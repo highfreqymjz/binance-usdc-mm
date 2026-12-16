@@ -82,6 +82,8 @@ pub struct Session {
 /// One decision the session took or refused, for the run log.
 #[derive(Clone, Debug, Serialize)]
 pub struct DecisionNote {
+    /// None for blockers that did not run a search.
+    pub evaluated_hawkes: Option<crate::model_lifecycle::HawkesRevision>,
     pub sequence: u64,
     pub wal_sequence: u64,
     pub now_ns: u64,
@@ -597,6 +599,7 @@ impl Session {
         // The transition is already emitted through the bounded run log.
         *blocker = Some(message.clone());
         self.decision_notes.borrow_mut().push(DecisionNote {
+            evaluated_hawkes: None,
             sequence: engine.state().sequence,
             wal_sequence: engine.wal_sequence(),
             now_ns,
@@ -742,6 +745,7 @@ impl Session {
                 Some(finished) if finished.evaluated.as_ref().is_ok_and(|record| now_ns >= record.value().review_ns) =>
                 {
                     self.decision_notes.borrow_mut().push(DecisionNote {
+                        evaluated_hawkes: finished.evaluated_hawkes,
                         sequence,
                         wal_sequence: engine.wal_sequence(),
                         now_ns,
@@ -770,7 +774,7 @@ impl Session {
                 }
             }
         };
-        let Some(FinishedDecision { sequence: evaluated_sequence, cut_ns: evaluated_ns, evaluated, elapsed_ns,
+        let Some(FinishedDecision { evaluated_hawkes, sequence: evaluated_sequence, cut_ns: evaluated_ns, evaluated, elapsed_ns,
             cut_to_proposal_ns: finished_cut_to_proposal_ns,
             cut_to_diff_ns,
             ingress_receive_ns: evaluated_receive_ns }) = finished else { return Ok(()) };
@@ -805,6 +809,7 @@ impl Session {
             other => other,
         };
         let mut note = DecisionNote {
+            evaluated_hawkes,
             sequence,
             wal_sequence: engine.wal_sequence(),
             now_ns,
@@ -905,6 +910,7 @@ impl Session {
             Ok(cut) => worker.submit(cut, now_ns, ingress_receive_ns, self.service_clock),
             Err(reason) => {
                 self.decision_notes.borrow_mut().push(DecisionNote {
+                    evaluated_hawkes: None,
                     sequence: engine.state().sequence,
                     wal_sequence: engine.wal_sequence(),
                     now_ns,
@@ -2162,6 +2168,7 @@ struct DecisionJob {
 }
 
 struct FinishedDecision {
+    evaluated_hawkes: Option<crate::model_lifecycle::HawkesRevision>,
     sequence: u64,
     cut_ns: u64,
     ingress_receive_ns: Option<u64>,
@@ -2231,6 +2238,7 @@ impl DecisionWorker {
                                 .unwrap_or(u64::MAX)
                         });
                     if outbox.send(FinishedDecision {
+                        evaluated_hawkes: crate::model_lifecycle::HawkesRevision::installed(&state),
                         sequence: state.sequence,
                         cut_ns, ingress_receive_ns, evaluated: result, elapsed_ns: elapsed,
                         cut_to_proposal_ns,

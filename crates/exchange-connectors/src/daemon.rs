@@ -194,6 +194,7 @@ fn emit_decision_notes(
                     "ingress_receive_ns": note.ingress_receive_ns,
                     "applied_at_ns": note.applied_at_ns,
                     "due_ns": note.due_ns,
+                    "hawkes": note.evaluated_hawkes,
                     "live_scan": record.decision.live_scan,
                     "model_sha256": record.decision.model_sha256,
                     "basis_sha256": record.decision.basis_sha256,
@@ -238,6 +239,7 @@ fn emit_decision_notes(
                             "trigger": note.trigger,
                             "cut_ns": note.cut_ns,
                             "ingress_receive_ns": note.ingress_receive_ns,
+                            "evaluated_hawkes": note.evaluated_hawkes,
                             "superseded": note.superseded,
                             "elapsed_ns": note.elapsed_ns,
                             "refusal": note.refusal,
@@ -826,6 +828,10 @@ pub struct Report {
 impl ConfigFile {
     /// Shared by offline release activation and the claimed writer before recovery.
     pub fn inspect_resume(&self) -> Result<()> {
+        self.resume_inputs().map(|_| ())
+    }
+
+    fn resume_inputs(&self) -> Result<(mm_core::fencing::Lease, Option<mm_core::control::model::Watermark>)> {
         let lease = mm_core::fencing::Authority::open(&self.execution.authority, self.maximum_record_bytes)?
             .inspect()?;
         if lease.epoch != self.execution.clock_epoch {
@@ -840,18 +846,33 @@ impl ConfigFile {
         )?;
         self.binding.check_state(&state)?;
         if !self.execution.emergency_only {
+            // Until the primary owns the successor term, the handback
+            // must remain on disk, even after a partial restart.
+            let root = state_dir(self);
+            for name in ["handback.pending", "emergency/core.wal"] {
+                match std::fs::symlink_metadata(root.join(name)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("inspect {name}: {e}")),
+                    Ok(_) => return Err(format!("unfinished watchdog takeover: {name}")),
+                }
+            }
+            if lease.term != 0 && lease.owner != self.execution.owner
+                && (lease.owner != format!("{}/watchdog", self.execution.owner) || marker.is_none())
+            {
+                return Err("primary lease requires verified watchdog handback".into());
+            }
             if mm_core::joint::controller::fingerprint(&state.config.mandate)?
                 != mm_core::joint::controller::fingerprint(&self.core.mandate)?
             {
                 return Err("configured mandate differs from the recovered ledger".into());
             }
             if state.service_identity.as_ref().is_none_or(|id| id.source_commit != crate::SOURCE_COMMIT)
-                && !state.certified_stop() && marker.is_none()
+                && !state.certified_stop() && !state.awaiting_identity_after_stop() && marker.is_none()
             {
                 return Err("stop the previous Trader cleanly before changing the executable".into());
             }
         }
-        Ok(())
+        Ok((lease, marker))
     }
 
     /// (soft, reserved) distances below `maximum_core_wal_bytes`.
@@ -870,10 +891,7 @@ impl ConfigFile {
     /// schedule is in effect (the fee gate decides on it, and the engine's
     /// logical clock cannot tell its expiry), and budget dimensions named
     /// after a Binance usage header have that header's window.
-    fn validate_venue_rules(&self, now_ms: u64) -> Result<()> {
-        if let Some(reason) = fee_schedule_lapse(&self.binding, now_ms) {
-            return Err(reason);
-        }
+    fn validate_counter_windows(&self) -> Result<()> {
         for (name, limit) in &self.core.requests.budget.limits {
             if name.starts_with("x-mbx-")
                 && crate::rest::counter_window_ms(name) != Some(limit.window_ms)
@@ -946,9 +964,28 @@ impl ConfigFile {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_protection()?;
+        if self.execution.emergency_only {
+            return Ok(());
+        }
+        if let Some(reason) = fee_schedule_lapse(&self.binding, crate::rest::system_wall_ms()?) {
+            return Err(reason);
+        }
+        self.model_lifecycle.as_ref()
+            .ok_or("execution that may quote requires the economic model lifecycle")?
+            .validate()?;
+        self.public_learning.as_ref()
+            .ok_or("model lifecycle requires the public learning policy")?
+            .spec(&self.core.contract.limits)?;
+        Ok(())
+    }
+
+    /// Used before the watchdog claims a term and again on its emergency
+    /// ledger. No estimator is started and no ordinary quote is authorized.
+    pub(crate) fn validate_protection(&self) -> Result<()> {
         self.binding.validate()?;
         self.validate_liveness()?;
-        self.validate_venue_rules(crate::rest::system_wall_ms()?)?;
+        self.validate_counter_windows()?;
         self.core.requests.budget.validate_throttle()?;
         let (soft, _) = self.core_wal_reserves();
         // The wal_budget halt latches one maximum record before the watermark;
@@ -975,23 +1012,11 @@ impl ConfigFile {
                 self.maximum_core_wal_bytes - soft
             ));
         }
-        if let Some(public) = &self.public_learning {
-            public.spec(&self.core.contract.limits)?;
-        }
-        if let Some(policy) = &self.model_lifecycle {
-            policy.validate()?;
-            self.public_learning
-                .as_ref()
-                .ok_or("model lifecycle requires the public learning policy")?;
-        }
         // A service that can hold orders must be able to leave; refuse to
         // start rather than discover the missing capability in an emergency.
         let execution = &self.execution;
         self.core.contract.validate_safe_exit()?;
         deadman_request_load(&self.core)?;
-        if !execution.emergency_only && self.model_lifecycle.is_none() {
-            return Err("execution that may quote requires the economic model lifecycle".into());
-        }
         let authorized = release_scope()?.safety_policy.health_ttl_ms;
         if execution.recovery.health_ttl_ms > authorized.min(self.core.safety_policy.health_ttl_ms) {
             return Err("recovery health exceeds authorized safety lifetime".into());
@@ -1080,16 +1105,26 @@ pub(crate) fn exit_before_stop(
     }
 }
 fn handback_cut(config: &ConfigFile) -> Result<Option<mm_core::control::model::Watermark>> {
+    use std::{io::Read, os::unix::fs::{MetadataExt, OpenOptionsExt}};
     let marker = state_dir(config).join("handback.json");
-    match std::fs::symlink_metadata(&marker) {
+    let file = match std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&marker)
+    {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("inspect handback marker: {e}")),
-        Ok(meta) if !meta.is_file() || config.execution.emergency_only => {
-            return Err("unexpected handback marker".into());
-        }
-        Ok(_) => {}
+        Err(e) => return Err(format!("open handback marker: {e}")),
+    };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.nlink() != 1 || config.execution.emergency_only {
+        return Err("unexpected handback marker".into());
     }
-    let bytes = read_bounded_file(&marker, config.maximum_record_bytes as u64, "handback")?;
+    let mut bytes = Vec::new();
+    let limit = config.maximum_record_bytes as u64;
+    file.take(limit.checked_add(1).ok_or("handback bound overflow")?)
+        .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("handback marker exceeds byte bound".into());
+    }
     let cut: mm_core::control::model::Watermark = serde_json::from_slice(&bytes)
         .map_err(|e| format!("invalid handback watermark: {e}"))?;
     cut.validate()?;
@@ -1119,8 +1154,14 @@ pub(crate) fn run_claimed(
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
     // checkpoint files, append Restart, create Core WALs, or arm egress.
-    if resume {
-        config.inspect_resume()?;
+    if execution.emergency_only != claimed.is_some() {
+        return Err("only a fenced watchdog may resume the emergency ledger".into());
+    }
+    let inspected = resume.then(|| config.resume_inputs()).transpose()?;
+    if let Some((lease, _)) = &inspected
+        && claimed.is_some_and(|term| lease.term != term || lease.owner != execution.owner)
+    {
+        return Err("watchdog lost its claimed term before recovery".into());
     }
     // The watchdog checks for a stale stop file before waiting for its
     // lease. A stop arriving during its takeover is a live shutdown request.
@@ -1131,8 +1172,7 @@ pub(crate) fn run_claimed(
     crate::network::arm(&state_dir(&config))?;
     let mut repaired_tails = Vec::new();
     let mut resumed_from = None;
-    let mut engine = if resume {
-        let handback = handback_cut(&config)?;
+    let (mut engine, observed, handback) = if let Some((lease, handback)) = inspected {
         let resumed = Engine::resume_with_handback(
             &config.core_wal,
             config.maximum_record_bytes,
@@ -1141,21 +1181,21 @@ pub(crate) fn run_claimed(
         )?;
         repaired_tails.extend(resumed.repaired);
         resumed_from = Some(resumed.origin);
-        resumed.engine
+        (resumed.engine, lease, handback)
     } else {
         // Only a newly initialized primary may establish term zero. Both
         // resumed writers must prove continuity before mutating the WAL.
         if execution.emergency_only || claimed.is_some() {
             return Err("watchdog cannot initialize an authority".into());
         }
-        mm_core::fencing::Authority::create(
+        let observed = mm_core::fencing::Authority::create(
             &execution.authority, execution.clock_epoch.clone(), config.maximum_record_bytes,
-        )?;
-        Engine::create(
-            &config.core_wal,
-            config.core.clone(),
-            config.maximum_record_bytes,
-        )?
+        )?.inspect()?;
+        if observed.term != 0 {
+            return Err("initial authority changed before ledger creation".into());
+        }
+        let engine = Engine::create(&config.core_wal, config.core.clone(), config.maximum_record_bytes)?;
+        (engine, observed, None)
     };
     engine.set_journal_segment_bytes(Some(config.core_wal_segment_bytes))?;
     engine.set_checkpoint_policy(Some(checkpoint_policy(&config)))?;
@@ -1255,15 +1295,6 @@ pub(crate) fn run_claimed(
             eprintln!("{reason} at {sequence}");
         }
     };
-    if resume {
-        resume_after_stop(
-            &config,
-            last_stop,
-            &mut engine,
-            &mut session,
-            &runlog,
-        )?;
-    }
     let mut watch = crate::runlog::Watch::default();
     let mut connections = crate::runlog::Connections::default();
     // Fills are the ledger's cumulative trades: start from those already
@@ -1388,11 +1419,19 @@ pub(crate) fn run_claimed(
                 config.timeout_ms,
                 config.maximum_record_bytes,
                 config.core.safety_policy.delivery_budget_ms,
-                claimed,
+                &observed,
                 watchdog_configuration_hash,
             )
         })
         .transpose()?;
+    // A failed lease claim must leave the operator's marker available.
+    // No venue connection has been started at this point.
+    if resume && driver.is_some() {
+        if handback_cut(&config)? != handback {
+            return Err("handback changed during recovery".into());
+        }
+        resume_after_stop(&config, handback.as_ref(), last_stop, &mut engine, &mut session, &runlog)?;
+    }
     if let Some(driver) = &mut driver {
         driver.set_runlog(runlog.clone());
     }
@@ -2707,6 +2746,7 @@ fn begin_stop(
 /// after full account reconciliation.
 fn resume_after_stop(
     config: &ConfigFile,
+    handback: Option<&mm_core::control::model::Watermark>,
     last_stop: Option<mm_core::engine::ServiceStop>,
     engine: &mut Engine,
     session: &mut Session,
@@ -2721,7 +2761,7 @@ fn resume_after_stop(
     // WAL's last record. Consumed once; it only lets the first complete
     // reconciliation clear what the previous process and its takeover left.
     let marker = state_dir(config).join("handback.json");
-    if let Some(cut) = handback_cut(config)? {
+    if let Some(cut) = handback {
         let hash = mm_core::journal::parse_hex(&cut.chain_sha256).ok_or("invalid handback hash")?;
         if engine.state().handback_sequence != Some(cut.sequence)
             || (engine.state_sequence_at(cut.sequence, &hash).is_none()
@@ -3131,9 +3171,6 @@ pub fn load_approved(
 fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
     let mut config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     derive_recovery_cadence(&mut config)?;
-    if let Some(policy) = &config.model_lifecycle {
-        policy.validate()?;
-    }
     Ok(config)
 }
 
@@ -3156,11 +3193,6 @@ fn flat_stop_accounts_for_sweeps_and_recovery_spacing() {
     assert!(flat_stop_grace_ms(u64::MAX, 950, 1, 2).is_err());
 }
 
-/// A clean stop requires facts, not elapsed time or a successful cancel HTTP.
-pub fn shutdown_is_flat(state: &mm_core::engine::State) -> bool {
-    state.session_settled()
-}
-
 /// Cash/order evidence after the shutdown request is required for a funded
 /// clean stop. A flat local ledger alone cannot prove the venue has no orders.
 pub fn shutdown_is_clean(
@@ -3168,23 +3200,5 @@ pub fn shutdown_is_clean(
     started_ns: u64,
     workers_quiescent: bool,
 ) -> bool {
-    // A funded stop also swept the venue (both cancel-alls confirmed in
-    // this stop) and saw no conditional order open after the sweep (§13.2).
-    let sweep = &state.venue_sweep;
-    let swept = sweep
-        .ordinary_ns
-        .zip(sweep.algo_ns)
-        .is_some_and(|(o, a)| o >= started_ns && a >= started_ns)
-        && sweep.open_algo_orders == Some(0)
-        && sweep
-            .algo_checked_ns
-            .zip(sweep.algo_ns)
-            .is_some_and(|(checked, swept)| checked >= swept);
-    shutdown_is_flat(state)
-        && state.position_confirmed
-        && state.ledger.missing_fees() == 0
-        && workers_quiescent
-        && swept
-        && state.recovery.as_ref()
-            .is_some_and(|r| r.issues.is_empty() && r.completed_ns >= started_ns)
+    workers_quiescent && state.position_confirmed && state.settled_after_sweeps(started_ns)
 }

@@ -971,6 +971,23 @@ impl MarketStatistics {
         }
         self.condition_exposure.record(before, after, input, sequence);
         self.candidate_exposure.record(after, input, sequence);
+        // A reconstructed model already earned complete stays on its own
+        // basis. Move only closed observations, never the left endpoint or
+        // the speculative memory. The next stay starts on a fresh receipt.
+        if matches!(event, Event::InstallModel { .. }) && matches!(input, StayInput::Idle)
+            && let Some(installed) = after.model.as_deref()
+            && let Some(tracked) = self.candidate_exposure.law.as_ref()
+            && tracked.shares_memory_basis(&installed.market)
+            && tracked.parameters_sha256 == installed.market.parameters_sha256
+            && self.candidate_exposure.memory.is_some()
+            && self.candidate_exposure.exposure.complete
+            && self.candidate_exposure.exposure.parameters_sha256.as_ref() == Some(&tracked.parameters_sha256)
+            && after.market.as_ref().is_some_and(|market| market.degraded.is_none())
+        {
+            self.condition_exposure = std::mem::take(&mut self.candidate_exposure.exposure);
+            self.condition_exposure.left = None;
+            self.candidate_exposure = CandidateExposure::default();
+        }
         self.depth_levels.observe(before, after, event);
         self.level_removal.observe(before, after, event);
         let budget = after.calibration_index_budget_bytes() as usize;
@@ -4268,9 +4285,13 @@ impl QuotePublisher {
                     .filter(|model| matches_replacement(&model.market)));
             incumbent.is_none_or(|model| {
                 let trained = &model.market.trained_through;
-                candidate.trained_through.sequence > trained.sequence
+                let latest = candidate.prospective.as_ref().map_or(&candidate.trained_through, |p| &p.scored_through);
+                let prior = model.market.evidence_cut();
+                (candidate.trained_through.sequence > trained.sequence
                     || (candidate.trained_through.sequence == trained.sequence
-                        && candidate.trained_through.chain_hash == trained.chain_sha256)
+                        && candidate.trained_through.chain_hash == trained.chain_sha256))
+                    && (latest.sequence > prior.sequence
+                        || (latest.sequence == prior.sequence && latest.chain_hash == prior.chain_sha256))
             })
         });
         let mut revised_market = None;
@@ -4305,23 +4326,15 @@ impl QuotePublisher {
         // release. A model is renewed when its successor would otherwise
         // arrive after the review end: the last solve's measured duration
         // plus the measured encoding, queueing and installation.
-        // One evolving model, not a series of replacements: before the first
-        // value release a model is solved through to that release. A newer
-        // parameter estimate on the same memory basis (same origin, features,
-        // decays and channels: the memory carries over unchanged) waits for
-        // it instead of restarting the solve; it is taken up by the next
-        // release, paired with its own value (`Lifecycle` installs a model
-        // without its control only while no control is in force). A changed
-        // basis or loss of memory still requires reconstruction.
+        // The serial solver completes its immutable pass before it observes
+        // the latest candidate. Suppress timer-only churn while warming up,
+        // but never require an old law to price its first control before
+        // considering a new law with its own eligible stays.
         let first_release_pending = replay_state.is_some_and(|state| state.control.is_none())
             && last_publication.as_ref().is_none_or(|release| release.snapshot.is_none());
-        let parameter_only_update = |m: &Model, candidate: &super::public_learner::MarketCandidate| {
-            m.market.parameters_sha256 != candidate.parameters_sha256 && candidate_shares_basis(&m.market, candidate)
-        };
         if let Some(candidate) = candidate {
             let needs_model = model.as_ref().is_none_or(|(m, _)| {
-                (m.market.parameters_sha256 != candidate.parameters_sha256
-                    && !(first_release_pending && parameter_only_update(m, candidate)))
+                m.market.parameters_sha256 != candidate.parameters_sha256
                     || m.market.time_origin_ns != candidate.time_origin_ns
                     || m.market.features != MarketFeature::law(candidate.imbalance_levels).to_vec()
                     // A review reads the public evidence. Restamping the
@@ -4331,11 +4344,13 @@ impl QuotePublisher {
                         && replay_state.is_some_and(|state|
                             m.review_at_ns.saturating_sub(state.clock_ns) <= renewal_lead_ns
                                 || state.control.as_ref().is_some_and(|control| control.renewal_due(state.clock_ns, renewal_lead_ns))))
-                    || (!first_release_pending && m.market.qualification.is_some() != candidate.prospective.is_some())
+                    || m.market.qualification.is_some() != candidate.prospective.is_some()
                     || current.position.as_ref().is_some_and(|(sequence, _, state)| {
                         if let Some(installed) = &state.model {
+                            if !m.market.shares_memory_basis(&installed.market) {
+                                return cold_start_needs_memory(&m.market, *sequence, state);
+                            }
                             state.model_unavailable.is_none()
-                                && m.market.shares_memory_basis(&installed.market)
                                 && state.model_since_ns.is_some_and(|formed_ns| {
                                     m.market.prehistory_cut.as_ref().is_none_or(|bound| {
                                         !(bound.formed_from_ns..=bound.formed_through_ns).contains(&formed_ns)
@@ -4369,7 +4384,10 @@ impl QuotePublisher {
                                 }).cloned();
                             market.prehistory_cut.is_none().then_some(formed_ns)
                         } else {
-                            // This publication requests retirement. Its installation cut is still in the future.
+                            // Prepare the replacement under its own basis while
+                            // the verified epoch still serves. Trader bridges
+                            // only trades after this authenticated cut.
+                            initialize_market(&mut market, state, &through)?;
                             None
                         }
                     } else {
@@ -4606,7 +4624,9 @@ impl QuotePublisher {
                                 let encoded = Arc::new(rebuilt).encoded()?;
                                 let sha = encoded.sha256();
                                 if revised_market.is_some() {
-                                    pending_memory_cut = state.model.is_none().then_some(state.sequence);
+                                    pending_memory_cut = state.model.as_ref()
+                                        .is_none_or(|installed| !encoded.market.shares_memory_basis(&installed.market))
+                                        .then_some(state.sequence);
                                 }
                                 model = Some((encoded, sha));
                                 execution_evaluated_cut = Some((*seq, *hash));
@@ -4712,8 +4732,7 @@ impl QuotePublisher {
             let serving = still_applicable && !successor_due;
             if serving { current.last_refusal = None; }
             // A replacement with observed stays is a model-only request
-            // until Core retires the old epoch and installs a reconstructed
-            // memory. Never decay the old coordinates with the new betas,
+            // until Core atomically installs its reconstructed memory. Never decay the old coordinates with the new betas,
             // channel scales, feature schema or time origin.
             let same_epoch = solve_cut.as_ref().is_some_and(|(_, _, state)| state.model.as_ref()
                 .is_some_and(|installed| installed.market.shares_memory_basis(&m.market)));

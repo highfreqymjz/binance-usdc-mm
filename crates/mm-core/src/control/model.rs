@@ -297,7 +297,7 @@ impl ReplacementMarket {
         Ok(Self {
             basis_sha256: market.basis_sha256()?,
             trained_law_sha256: market.trained_law_sha256()?,
-            trained_through: market.trained_through.clone(),
+            trained_through: market.evidence_cut().clone(),
         })
     }
 
@@ -310,11 +310,14 @@ impl ReplacementMarket {
     }
 
     pub fn covers(&self, market: &MarketLaw) -> Result<bool> {
-        if !market.trained_through.covers(&self.trained_through) {
+        if !market.evidence_cut().covers(&self.trained_through) {
             return Ok(false);
         }
         Ok(market.trained_through.sequence > self.trained_through.sequence
-            || market.trained_law_sha256()? == self.trained_law_sha256)
+            || market.trained_law_sha256()? == self.trained_law_sha256
+            || (market.trained_through == self.trained_through
+                && market.evidence_cut().sequence > self.trained_through.sequence
+                && market.unqualified_law_sha256()? == self.trained_law_sha256))
     }
 
     pub(crate) fn changes_basis(&self, market: &MarketLaw) -> Result<bool> {
@@ -323,14 +326,25 @@ impl ReplacementMarket {
 }
 
 impl MarketLaw {
+    /// A qualification-only publication advances evidence, not training.
+    pub fn evidence_cut(&self) -> &Watermark {
+        self.qualification.as_ref().map_or(&self.trained_through, |q| &q.scored_through)
+    }
+
     /// Identity of a trained law across memory initialization and execution updates.
+    fn unqualified_law_sha256(&self) -> Result<String> {
+        self.law_identity(None)
+    }
     fn trained_law_sha256(&self) -> Result<String> {
+        self.law_identity(self.qualification.as_ref())
+    }
+    fn law_identity(&self, qualification: Option<&MarketQualification>) -> Result<String> {
         crate::joint::controller::fingerprint(&(
             "trained-market-law-v1",
             self.basis_sha256()?,
             &self.parameters_sha256,
             &self.trained_through,
-            &self.qualification,
+            qualification,
         ))
     }
 
@@ -395,7 +409,7 @@ impl MarketLaw {
         self.trained_through.validate()?;
         if let Some(q) = &self.qualification {
             q.scored_through.validate()?;
-            if q.scored_through != self.trained_through
+            if !q.scored_through.covers(&self.trained_through)
                 || !q.exposure_seconds.is_finite()
                 || q.exposure_seconds <= 0.0
                 || !q.log_likelihood.is_finite()
@@ -1854,6 +1868,7 @@ impl Model {
     pub fn covers_model_evidence(&self, previous: &Self) -> bool {
         self.built_through.covers(&previous.built_through)
             && self.market.trained_through.covers(&previous.market.trained_through)
+            && self.market.evidence_cut().covers(previous.market.evidence_cut())
             && self.execution.evidence.through.covers(&previous.execution.evidence.through)
     }
 
@@ -1982,4 +1997,46 @@ fn depth_change_needs_evidence_for_identifying_the_selected_scale() {
     for at in 3..20 { gain.add(at, 0.5, 0.); }
     assert!(gain.supports_depth_change(8));
     assert!(!gain.supports_depth_change(1));
+}
+
+#[test]
+fn qualification_advances_evidence_without_retraining_or_rebasing() {
+    let parameters = crate::joint::response::conditional_flow_tests::parameters();
+    let hash = crate::joint::controller::fingerprint(&parameters).unwrap();
+    let cut = |sequence, c: &str| Watermark { sequence, chain_sha256: c.repeat(64) };
+    let mut law = MarketLaw {
+        time_origin_ns: 1,
+        instrument: "SOLUSDC".into(),
+        parameters,
+        parameters_sha256: hash.clone(),
+        conditional_exposure: ConditionalExposureEvidence::empty(hash, cut(5, "a")),
+        features: MarketFeature::law(1).to_vec(),
+        trained_through: cut(5, "a"),
+        qualification: None,
+        memory_initialization: None,
+        prehistory_cut: None,
+    };
+    law.validate().unwrap();
+    let target = ReplacementMarket::new(&law).unwrap();
+    let seed = law.clone();
+    law.qualification = Some(MarketQualification {
+        events: 1, exposure_seconds: 1., log_likelihood: -1.,
+        poisson_log_likelihood: -2., scored_through: cut(8, "b"),
+    });
+    law.validate().unwrap();
+    assert_eq!(law.trained_through, seed.trained_through);
+    assert_eq!(law.evidence_cut(), &cut(8, "b"));
+    assert!(target.covers(&law).unwrap());
+    assert!(!ReplacementMarket::new(&law).unwrap().covers(&seed).unwrap());
+    assert!(law.shares_memory_basis(&seed));
+    let mut changed = law.clone();
+    changed.parameters.beta[0] *= 2.;
+    assert!(!changed.shares_memory_basis(&law));
+    changed = law.clone();
+    changed.parameters.channels[0].mark_scale *= 2.;
+    assert!(!changed.shares_memory_basis(&law));
+    law.qualification.as_mut().unwrap().scored_through = cut(5, "b");
+    assert!(law.validate().is_err());
+    law.qualification.as_mut().unwrap().scored_through = cut(4, "a");
+    assert!(law.validate().is_err());
 }

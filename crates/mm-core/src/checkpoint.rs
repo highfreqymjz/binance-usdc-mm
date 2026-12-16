@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -274,7 +275,7 @@ pub fn decode_checked(bytes: &[u8]) -> std::result::Result<(Header, State), Refu
 }
 
 pub(crate) fn verify_retained_file(path: &Path, stamp: FileStamp) -> Result<()> {
-    let mut file = File::open(path).map_err(err)?;
+    let mut file = open_checkpoint(path)?;
     if FileStamp::from_metadata(file.metadata().map_err(err)?) != stamp {
         return Err("retained checkpoint file changed".into());
     }
@@ -495,6 +496,15 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
     Ok(state)
 }
 
+fn open_checkpoint(path: &Path) -> Result<File> {
+    let file = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err("checkpoint is not a regular file".into());
+    }
+    Ok(file)
+}
+
 /// Read and verify the checkpoint at `path`, whose name must agree with it.
 pub fn load(path: &Path) -> Result<Checkpoint> {
     load_checked(path).map_err(|refusal| format!("{}: {refusal}", path.display()))
@@ -503,7 +513,7 @@ pub fn load(path: &Path) -> Result<Checkpoint> {
 /// As `load`, telling an incompatible checkpoint apart from a damaged one.
 fn load_checked(path: &Path) -> std::result::Result<Checkpoint, Refusal> {
     let invalid = |reason: String| Refusal::Invalid(reason);
-    let mut file = File::open(path).map_err(|e| Refusal::Unavailable(err(e)))?;
+    let mut file = open_checkpoint(path).map_err(Refusal::Unavailable)?;
     let stamp = FileStamp::from_metadata(file.metadata().map_err(|e| Refusal::Unavailable(err(e)))?);
     let length = stamp.length;
     if length > MAXIMUM_BYTES {
@@ -549,12 +559,24 @@ pub(crate) struct FileStamp {
 
 impl FileStamp {
     pub(crate) fn from_metadata(metadata: std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
         Self {
             device: metadata.dev(), inode: metadata.ino(), length: metadata.len(),
             change_seconds: metadata.ctime(), change_nanos: metadata.ctime_nsec(),
         }
     }
+}
+
+// Between open and try_lock another writer may have published the
+// temporary inode. Never truncate a renamed checkpoint or a hard link.
+fn owns_temporary(file: &File, path: &Path) -> Result<bool> {
+    let locked = file.metadata().map_err(err)?;
+    let named = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(err(e)),
+    };
+    Ok(locked.is_file() && locked.nlink() == 1 && named.is_file()
+        && (locked.dev(), locked.ino()) == (named.dev(), named.ino()))
 }
 
 /// Write the checkpoint of `journal` at `sequence` durably. Hold the temporary
@@ -567,10 +589,10 @@ pub(crate) fn write_state(journal: &Path, state: &State, sequence: u64, chain_ha
     let mut options = OpenOptions::new();
     // Truncated only once the lock is held: the file may be another
     // writer's, in progress.
-    options.read(true).write(true).create(true).truncate(false);
+    options.read(true).write(true).create(true).truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         // Group-readable like the WAL segments: a Learner without its own
         // state starts from the newest Core checkpoint.
         options.mode(0o640);
@@ -578,6 +600,9 @@ pub(crate) fn write_state(journal: &Path, state: &State, sequence: u64, chain_ha
     let mut file = options.open(&temporary).map_err(err)?;
     file.try_lock()
         .map_err(|e| format!("checkpoint temporary file held by another writer: {e}"))?;
+    if !owns_temporary(&file, &temporary)? {
+        return Err("checkpoint staging file replaced or aliased".into());
+    }
     file.set_len(0).map_err(err)?;
     let encoder = flate2::write::ZlibEncoder::new(&mut file, flate2::Compression::fast());
     let encoded = serialize_body(state, encoder, MAXIMUM_BYTES)?;
@@ -635,6 +660,9 @@ pub(crate) fn write_state(journal: &Path, state: &State, sequence: u64, chain_ha
     }
     let archives = crate::engine::CheckpointArchives::from_state(restored);
     file.sync_all().map_err(err)?;
+    if !owns_temporary(file, &temporary)? {
+        return Err("checkpoint staging file changed before publication".into());
+    }
     std::fs::rename(&temporary, &target).map_err(err)?;
     sync_directory(directory(&target))?;
     Ok((target, length, FileStamp::from_metadata(file.metadata().map_err(err)?), archives))
@@ -668,13 +696,16 @@ fn prefix(journal: &Path) -> Result<String> {
 pub fn remove_stale_temporaries(journal: &Path) -> Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
     for path in temporaries(journal)? {
-        let Ok(handle) = OpenOptions::new().write(true).open(&path) else {
+        let Ok(handle) = OpenOptions::new().write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) else {
             continue;
         };
         match handle.try_lock() {
             Ok(()) => {
-                std::fs::remove_file(&path).map_err(err)?;
-                removed.push(path);
+                if owns_temporary(&handle, &path)? {
+                    std::fs::remove_file(&path).map_err(err)?;
+                    removed.push(path);
+                }
             }
             Err(std::fs::TryLockError::WouldBlock) => {}
             Err(std::fs::TryLockError::Error(e)) => return Err(err(e)),

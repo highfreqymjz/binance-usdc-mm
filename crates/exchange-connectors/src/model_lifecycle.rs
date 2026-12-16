@@ -74,6 +74,32 @@ pub enum Phase {
     Recovering,
 }
 
+/// Captured from the model at the actual cut. A new execution/control
+/// publication need not change the parameter identity or either evidence cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HawkesRevision {
+    pub model_sha256: String,
+    pub parameters_sha256: String,
+    pub trained_through: u64,
+    pub scored_through: Option<u64>,
+}
+
+impl HawkesRevision {
+    fn of(model: &mm_core::control::model::Model, sha: &str) -> Self {
+        let law = &model.market;
+        Self {
+            model_sha256: sha.to_owned(),
+            parameters_sha256: law.parameters_sha256.clone(),
+            trained_through: law.trained_through.sequence,
+            scored_through: law.qualification.as_ref().map(|q| q.scored_through.sequence),
+        }
+    }
+
+    pub(crate) fn installed(state: &State) -> Option<Self> {
+        Some(Self::of(state.model.as_deref()?, &state.market.as_ref()?.model_sha256))
+    }
+}
+
 /// What the operator reads (`model_lifecycle.json`, run log).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
@@ -85,6 +111,12 @@ pub struct Status {
     pub control_valid_until_ns: Option<u64>,
     pub continuation_evidence_sha256: Option<String>,
     pub published_model_sha256: Option<String>,
+    #[serde(default)]
+    pub published_hawkes: Option<HawkesRevision>,
+    #[serde(default)]
+    pub installed_hawkes: Option<HawkesRevision>,
+    #[serde(default)]
+    pub hawkes_parameter_installs: u64,
     pub published_control_sha256: Option<String>,
     pub installs: u64,
     pub control_installs: u64,
@@ -353,6 +385,9 @@ impl Lifecycle {
                 control_valid_until_ns: None,
                 continuation_evidence_sha256: None,
                 published_model_sha256: None,
+                published_hawkes: None,
+                installed_hawkes: None,
+                hawkes_parameter_installs: 0,
                 published_control_sha256: None,
                 installs: 0,
                 control_installs: 0,
@@ -400,6 +435,7 @@ impl Lifecycle {
     pub fn restore(&mut self, engine: &Engine, session: &mut Session) -> Result<()> {
         let state = engine.state();
         self.status.epoch = state.model_epoch;
+        self.status.installed_hawkes = HawkesRevision::installed(state);
         self.status.model_sha256 = state.model.as_ref().map(|m| m.sha256()).transpose()?;
         self.status.control_sha256 = state.control.as_ref().map(|c| c.sha256()).transpose()?;
         session.configure_model(&self.policy);
@@ -607,7 +643,10 @@ impl Lifecycle {
         };
         match release {
             Ok(Some(publication)) => {
-                self.status.published_model_sha256 = Some(publication.model_sha256.clone());
+                if self.status.published_model_sha256.as_ref() != Some(&publication.model_sha256) {
+                    self.status.published_hawkes = Some(HawkesRevision::of(&publication.model, &publication.model_sha256));
+                    self.status.published_model_sha256 = Some(publication.model_sha256.clone());
+                }
                 self.status.published_control_sha256 = publication.snapshot_sha256.clone();
                 let consume_started = std::time::Instant::now();
                 let consumed = self.consume(engine, session, &publication, now_ns, &mut notes);
@@ -679,7 +718,18 @@ impl Lifecycle {
             self.status.refusal = Some("model switch waits for an in-flight Maker write".into());
             return Ok(());
         }
-        match installed {
+        // A new basis carries its own reconstruction. Resolve the exact
+        // durable WAL cut just as for cold installation, keeping the serving
+        // model intact on any refusal. Core repeats the retirement checks.
+        let replacing = engine.state().model.as_ref()
+            .is_some_and(|held| !model.market.shares_memory_basis(&held.market));
+        if replacing && (learner::pins_epoch(engine.state(), model.market.qualification.is_some())
+            || engine.state().check_model_retirement(now_ns).is_err())
+        {
+            self.status.refusal = Some("new basis awaits settled execution, reconciliation or qualification".into());
+            return Ok(());
+        }
+        match installed.filter(|_| !replacing) {
             None => {
                 if engine.state().model_fault.is_some() {
                     return Ok(());
@@ -713,6 +763,11 @@ impl Lifecycle {
                     Ok(_) => {
                         let install_ns = elapsed_ns(install_started);
                         session.configure_model(&self.policy);
+                        if replacing {
+                            self.status.retired_epochs += 1;
+                            self.status.control_sha256 = None;
+                            self.control_encoding = None;
+                        }
                         self.status.installs += 1;
                         self.status.model_sha256 = Some(model_sha256.clone());
                         self.status.refusal = None;
@@ -856,43 +911,7 @@ impl Lifecycle {
                     }
                     return Ok(());
                 }
-                // A different observation basis requires a new epoch.
-                // A replacement must bring its own complete observed stays.
-                // Waiting for
-                // a snapshot that itself requires the new basis deadlocks.
-                if engine.state().model_cuts_verified()
-                    && engine.state().model_unavailable.is_none()
-                    && engine.state().model_fault.is_none()
-                    && learner::pins_epoch(engine.state(), model.market.qualification.is_some())
-                {
-                    self.status.refusal = Some("retaining market memory for unsettled execution or pending prospective evidence".into());
-                    return Ok(());
-                }
-                if engine.state().check_model_retirement(now_ns).is_ok() {
-                    match engine.retire_model_for_replacement(model, now_ns) {
-                        Ok(_) => {
-                            session.clear_model();
-                            self.status.retired_epochs += 1;
-                            self.status.model_sha256 = None;
-                            self.status.control_sha256 = None;
-                            notes.push(Note {
-                                phase: Phase::Recovering,
-                                detail: "model epoch retired for a newer publication".into(),
-                                model_sha256: Some(current),
-                                values: vec![("retired_ns", i128::from(now_ns))],
-                            });
-                            self.status.last_retirement = Some(Retirement {
-                                reason: "newer publication".into(), retired_ns: now_ns, active_again_ns: None,
-                            });
-                        }
-                        Err(refused) => {
-                            self.status.refusal = Some(format!("model replacement deferred: {refused}"));
-                        }
-                    }
-                } else {
-                    self.status.refusal = Some("new market memory basis awaits settled execution and account reconciliation".into());
-                }
-                return Ok(());
+                return Err("inconsistent market basis during model switch".into());
             }
             Some(_) => {
                 if snapshot.is_none() && let Some(installed) = engine.state().control.as_ref() {
@@ -1041,6 +1060,15 @@ impl Lifecycle {
                 values,
             });
             self.status.phase = phase;
+        }
+        if self.status.epoch != state.model_epoch || self.status.installed_hawkes.is_some() != state.model.is_some() {
+            let next = HawkesRevision::installed(state);
+            if next.as_ref().is_some_and(|new| self.status.installed_hawkes.as_ref()
+                .is_none_or(|old| old.parameters_sha256 != new.parameters_sha256))
+            {
+                self.status.hawkes_parameter_installs += 1;
+            }
+            self.status.installed_hawkes = next;
         }
         self.status.epoch = state.model_epoch;
         self.status.installed_fill_tilt = state.model.as_ref().map(|model| model.execution.price_residual);

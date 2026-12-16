@@ -3,7 +3,7 @@
 //! its cut, by its consumer; nothing here is held out.
 use super::{
     hawkes::{Channel, EventKind, ExactEvent, Mark, MarkBin, MarkLaw, Parameters},
-    numeric::{Fit, minimize_active},
+    numeric::{Fit, minimize_seeded},
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -291,6 +291,11 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
 /// Fit on explicitly covered intervals. Endpoints are parallel to windows
 /// and include every covered empty interval. Observations and covariate
 /// changes inside a covered window must lie on batch endpoints.
+/// Iterated projected empirical Fisher, with one score per covered interval.
+/// A full trial rebuilds the single-kernel memory and tangents at its own
+/// decay and scales. Only a stable, strictly improved regularized likelihood
+/// replaces the incumbent. The derivative-free fallback consumes the same
+/// evaluation budget, continuing from the last certified point.
 /// `between_evaluations` is called before each evaluation of the training
 /// objective: a caller that fits in the background may stand still there.
 /// `stop`, read before each evaluation, ends the search at its best point
@@ -494,10 +499,12 @@ pub fn fit_hawkes_batches(
         // with the same margin and term budget.
         Ok(p)
     };
-    let nll = |p: &Parameters| -> Result<f64> {
+    use super::hawkes::batch::BatchScore;
+    let nll = |p: &Parameters, mut score: Option<&mut BatchScore>| -> Result<f64> {
         parts.iter().try_fold(0.0, |acc, part| {
             let nll = super::hawkes::batch::nll(
                 p, part.window.start, &part.initial_features, &part.warmup, &part.events, &part.prepared,
+                score.as_deref_mut(),
             )?;
             Ok(acc + nll)
         })
@@ -524,7 +531,8 @@ pub fn fit_hawkes_batches(
         let (low, high) = scale_support[j - (caps - n)];
         low != high
     };
-    let fit = minimize_active(&start, f64::EPSILON * terms.max(1) as f64, active, stop, |x| {
+    let resolution = f64::EPSILON * terms.max(1) as f64;
+    let objective = |x: &[f64], score: Option<&mut BatchScore>| -> Result<f64> {
         between_evaluations();
         let law = decode(x)?;
         // Unit precision on dimensionless physical coordinates (a, not
@@ -534,8 +542,67 @@ pub fn fit_hawkes_batches(
                 + channel.weights.iter().map(|w| w * w).sum::<f64>()
         }).sum::<f64>() + (x[wn] - log_decay).powi(2)
             + law.excitation.iter().flatten().flatten().map(|a| a * a).sum::<f64>();
-        Ok(nll(&law)? + 0.5 * penalty)
-    })?;
+        Ok(nll(&law, score)? + 0.5 * penalty)
+    };
+    // Each candidate is scored at its own memory basis. An accepted trial
+    // already has the next Fisher factor; rejected trials cannot change the
+    // incumbent or the search ray. No in-sample factor enters online learning.
+    let mut score = BatchScore::new(start.len(), n);
+    let evaluate = |x: &[f64], score: &mut Option<BatchScore>| {
+        if let Some(s) = score { s.reset(x, &scale_support); }
+        objective(x, score.as_mut())
+    };
+    let mut best = evaluate(&start, &mut score)?;
+    if !best.is_finite() { return Err("non-finite initial objective".into()); }
+    let mut evaluations = 1;
+    let mut termination = None;
+    let mut trial = start.clone();
+    let max_log_beta = decay_cap.ln().next_down();
+    'fisher: while let Some(s) = score.as_mut() {
+        let Some(delta) = s.direction(&start, &rates, log_decay, max_log_beta) else { break };
+        let gain = s.ascent(&delta);
+        if !gain.is_finite() || gain < 0. { break; }
+        // Stop only on the full projected step, not on an arbitrarily
+        // shortened backtrack near a stability boundary.
+        if gain <= resolution * best.abs() {
+            termination = Some(super::numeric::Termination::Converged);
+            break;
+        }
+        let mut step = 1.;
+        loop {
+            for (j, value) in trial.iter_mut().enumerate() {
+                *value = if (wn + 1..caps - n).contains(&j) {
+                    let a = start[j].powi(2);
+                    let next = a + step * delta[j];
+                    if next == a { start[j] } else { next.max(0.).sqrt() }
+                } else {
+                    start[j] + step * delta[j]
+                };
+            }
+            if trial == start || step * gain <= resolution * best.abs() { break 'fisher; }
+            if let Some(reason) = stop() {
+                termination = Some(reason);
+                break 'fisher;
+            }
+            evaluations += 1;
+            if let Ok(value) = evaluate(&trial, &mut score)
+                && value.is_finite() && value < best - resolution * best.abs()
+            {
+                std::mem::swap(&mut start, &mut trial);
+                best = value;
+                continue 'fisher;
+            }
+            step *= 0.5;
+        }
+    }
+    drop(score);
+    // Coordinate fallback only for unavailable factors, failed solves or
+    // exhausted line searches (e.g. a non-smooth stability boundary).
+    let fit = if let Some(termination) = termination {
+        Fit { parameters: start, objective: best, evaluations, termination }
+    } else {
+        minimize_seeded(start, best, evaluations, resolution, active, stop, |x| objective(x, None))?
+    };
     let parameters = decode(&fit.parameters)?;
     Ok(HawkesFit {
         status: FITTED.into(),
@@ -548,9 +615,9 @@ pub fn fit_hawkes_batches(
     })
 }
 
-#[test]
-fn separated_directions_do_not_send_the_opposite_baseline_to_zero() {
-    let request = HawkesRequest {
+#[cfg(test)]
+fn separated_request() -> HawkesRequest {
+    HawkesRequest {
         kinds: vec![EventKind::ConsumeAsk, EventKind::ConsumeBid],
         windows: vec![EventWindow {
             start: 0., end: 4., warmup: vec![],
@@ -558,7 +625,51 @@ fn separated_directions_do_not_send_the_opposite_baseline_to_zero() {
             covariates: vec![(0.,vec![1.]), (1.,vec![-1.]), (2.,vec![1.]), (3.,vec![-1.])],
         }],
         mark_edges: vec![2], time_resolution: 0.001, execution_latency: 0., covariates: 1,
+    }
+}
+
+#[test]
+fn iterative_fisher_preserves_the_best_certified_point_on_interruption() {
+    use super::numeric::Termination;
+    let request = separated_request();
+    let run = |budget: usize, reason: Termination| {
+        let mut calls = 0;
+        let result = fit_hawkes_batches(&request, &[vec![1.,2.,3.,4.]], || {}, &mut || {
+            calls += 1;
+            (calls >= budget).then_some(reason)
+        }).unwrap();
+        result.parameters.unwrap().validate(0., 10000).unwrap();
+        let fit = result.fit.unwrap();
+        assert_eq!(fit.termination, reason);
+        assert_eq!(fit.evaluations, budget);
+        fit
     };
+    let seed = run(1, Termination::ResourceRefused);
+    let mut previous = seed.clone();
+    let mut accepted = 0;
+    // Vary the cut rather than assuming the first trial is accepted. A
+    // rejected trial or a backtrack must never displace a better incumbent.
+    for budget in 2..=16 {
+        let next = run(budget, Termination::Deadline);
+        assert!(next.objective <= previous.objective);
+        assert_eq!(&next.parameters[9..11], &seed.parameters[9..11]); // singleton scales
+        if next.objective < previous.objective {
+            assert_ne!(next.parameters[4], previous.parameters[4]); // log decay
+            assert_ne!(next.parameters[1], previous.parameters[1]);
+            assert_ne!(next.parameters[3], previous.parameters[3]);
+            accepted += 1;
+            if accepted == 2 { break; }
+        } else {
+            assert_eq!(previous.parameters, next.parameters);
+        }
+        previous = next;
+    }
+    assert_eq!(accepted, 2);
+}
+
+#[test]
+fn separated_directions_do_not_send_the_opposite_baseline_to_zero() {
+    let request = separated_request();
     let fit = fit_hawkes_batches(&request, &[vec![1.,2.,3.,4.]], || {}, &mut || None).unwrap();
     let p = fit.parameters.unwrap();
     let ask = p.baseline(&[1.,1.]).unwrap();

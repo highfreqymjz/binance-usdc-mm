@@ -3,6 +3,9 @@ use super::{EventKind, ExactEvent, Mark, MarkContext, Memory, Parameters, warmed
 use crate::Result;
 use std::collections::BTreeMap;
 
+mod scoring;
+pub(in crate::joint) use scoring::BatchScore;
+
 type MarkCounts = BTreeMap<(usize, i64, i64), usize>;
 
 fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCounts {
@@ -97,6 +100,8 @@ impl Memory {
         end: f64,
         counts: &MarkCounts,
         scratch: &mut Scratch,
+        features: &[f64],
+        score: Option<&mut BatchScore>,
     ) -> Result<f64> {
         if start != self.time {
             return Err("covered batch does not begin at the filtered endpoint".into());
@@ -126,6 +131,10 @@ impl Memory {
         }
         if !compensator.is_finite() || compensator < 0. {
             return Err("invalid integrated packet intensity".into());
+        }
+        // Differentiate before advancing or applying right-endpoint marks.
+        if let Some(score) = score {
+            score.observe(law, self, features, baseline, dt, counts, rates, decay[0], integral[0]);
         }
         self.apply_decay(end, decay.iter().copied());
         // Empty intervals still pay the complete integrated hazard and
@@ -193,10 +202,15 @@ pub(in crate::joint) fn nll(
     warmup: &[ExactEvent],
     origin_events: &[ExactEvent],
     batches: &[PreparedBatch],
+    mut score: Option<&mut BatchScore>,
 ) -> Result<f64> {
     let mut memory = warmed_memory(law, model_start, warmup)?;
     for event in origin_events {
         memory.excite(law, event.channel, &event.mark)?;
+    }
+    if let Some(s) = score.as_deref_mut() {
+        if law.beta.len() != 1 { return Err("batch score requires one exponential kernel".into()); }
+        s.begin_window(law, model_start, warmup, origin_events);
     }
     let context = MarkContext { bounds: vec![None; law.channels.len()] };
     let support_masses = context.support_masses(law)?;
@@ -221,13 +235,19 @@ pub(in crate::joint) fn nll(
         if changed {
             law.check_baseline_features(features)?;
             baseline.clear();
-            for channel in &law.channels {
-                baseline.push(channel.baseline(features)?);
+            for (i, channel) in law.channels.iter().enumerate() {
+                let (p, q) = channel.baseline_fractions(features)?;
+                let b = channel.cap * p;
+                baseline.push(b);
+                if let Some(s) = score.as_deref_mut() {
+                    s.slopes[i] = b * q;
+                }
             }
             changed = false;
         }
         let ll = memory.observe_batch_counts(
             law, &baseline, &context, &support_masses, batch.start, batch.end, &batch.counts, &mut scratch,
+            features, score.as_deref_mut(),
         )?;
         nll -= ll;
         if let Some(next) = batch.features_after.as_deref() {
@@ -255,7 +275,7 @@ fn empty_batches_preserve_hazard_memory_and_predictable_features() {
     let event = |time| ExactEvent { time, channel: 0, mark: mark.clone() };
     let batches = prepare(0., &[event(1.)], &[0.25, 0.5, 1.],
         vec![(0.25, vec![1., 1.]), (0.5, vec![1., 1.]), (1., vec![1., -1.])]).unwrap();
-    let got = nll(&law, 0., &[1., 0.], &[], &[event(0.)], &batches).unwrap();
+    let got = nll(&law, 0., &[1., 0.], &[], &[event(0.)], &batches, None).unwrap();
     let base = 2. * crate::joint::numeric::sigmoid(1.);
     let decay = (-2_f64).exp();
     let hazard = 0.25 + 0.75 * base + 0.125 * (1. - decay);

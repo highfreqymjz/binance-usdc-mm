@@ -996,6 +996,7 @@ impl Query<'_> {
         let mut result = Score::default();
         let mut var = GainVariance::default();
         let mut sq = 0.;
+        let mut path_pairs = 0.;
         let initial = self.initial;
         // Price calibration is conditional on the joint execution class.
         // It must not alter the probability of either fill or their intersection.
@@ -1069,6 +1070,7 @@ impl Query<'_> {
             if !w.is_finite() || w < 0. {
                 return Err("Unknown: invalid conditional path weight");
             }
+            if w == 0. { continue; }
             let v = fills.map(|f| f.0);
             let Some(cache) = baseline else {
                 let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
@@ -1103,14 +1105,19 @@ impl Query<'_> {
             })).ok_or("Unknown: Keep terminal cash or depth")?;
             let diff = utility_gain(cash, k, initial, e.wealth);
             let marked = utility_gain(cash + stress, k + keep_stress, initial, e.wealth);
-            if !diff.is_finite() || !marked.is_finite() {
+            if !diff.is_finite() {
                 return Err("Unknown: nonfinite paired utility");
             }
+            // Attribution only. A nonfinite mark suppresses the optional
+            // attribution vector in decide::attribution, never the gain.
             result.marked_gain += w * marked;
             let block = self.support.index[idx];
             blocks[block].0 += w;
             blocks[block].1 += w * diff;
             result.gain += w * diff;
+            // For normalized weights 1 - sum(w²) = 2 sum(i<j) w_i w_j.
+            // Accumulate the latter directly even if the largest w rounds to 1.
+            path_pairs += 2. * var.mass * w;
             var.add(w, diff);
             sq += w * w;
         }
@@ -1142,7 +1149,7 @@ impl Query<'_> {
         if !sq.is_finite() || !var.centered.is_finite() {
             return Err("Unknown: nonfinite path moments");
         }
-        if sq >= 1. {
+        if !path_pairs.is_finite() || path_pairs <= 0. {
             return Err("Unknown: insufficient effective paths");
         }
         // Only occupied blocks contribute to either sum.
@@ -1150,16 +1157,24 @@ impl Query<'_> {
         result.raw_cash += initial;
         result.net_cash += initial;
         let blocks = &blocks[..self.time_blocks()];
-        let b2 = blocks.iter().map(|(p, _)| p * p).sum::<f64>();
-        if blocks.len() < 2 || b2 >= 1. {
+        let mut block_mass = 0.;
+        let mut block_pairs = 0.;
+        for &(p, _) in blocks {
+            block_pairs += 2. * block_mass * p;
+            block_mass += p;
+        }
+        if !block_pairs.is_finite() || block_pairs <= 0. {
             return Err("Unknown: insufficient effective blocks");
         }
         let clustered = blocks
             .iter()
             .map(|(p, d)| (d - p * result.gain).powi(2))
             .sum::<f64>()
-            / (1. - b2);
-        let independent = var.centered * sq / (1. - sq);
+            / block_pairs;
+        let independent = var.centered * sq / path_pairs;
+        if !clustered.is_finite() || !independent.is_finite() {
+            return Err("Unknown: nonfinite sampling variance");
+        }
         result.sampling = clustered.max(independent).sqrt();
         result.error = result.sampling * (2. * (2. * trials.max(1) as f64).ln()).sqrt();
         if !result.error.is_finite() || !result.gain.is_finite() {
@@ -1174,7 +1189,7 @@ impl Query<'_> {
         let mut action = [Action::default(); 2];
         action[s] = Action::post(Leg { k: 0, n: 1, fee });
         for (&(r, w), cost) in self.rows.iter().zip(&self.fees) {
-            if r.leg[s][0].entries[0].outside { continue; }
+            if w == 0. || r.leg[s][0].entries[0].outside { continue; }
             let fills = r.fills(action);
             if fills[s].0 <= 0. { continue; }
             let keep = r.cash(Default::default(),e,cost,None)?.0;

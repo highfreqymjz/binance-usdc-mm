@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -116,6 +117,7 @@ impl Readiness {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(readiness_path(&self.authority, ".watchdog.lock"))
             .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
         match lock.try_lock() {
@@ -127,8 +129,13 @@ impl Readiness {
         // A replacement watchdog can hold the lifetime lock while the old
         // heartbeat is still on disk. Require the actual published inode to
         // be held by a live publisher through the read.
-        let ready = File::open(readiness_path(&self.authority, ".watchdog.ready"))
+        let ready = OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(readiness_path(&self.authority, ".watchdog.ready"))
             .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
+        if !ready.metadata().map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?.is_file() {
+            return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat file"));
+        }
         (&ready).take(READINESS_BYTES + 1).read_to_end(&mut bytes)
             .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
         if bytes.len() as u64 > READINESS_BYTES {
@@ -206,6 +213,7 @@ impl ReadinessWriter {
             options.mode(0o600);
         }
         let lock = options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(readiness_path(&proof.authority, ".watchdog.lock"))
             .map_err(|e| e.to_string())?;
         lock.try_lock()
@@ -319,7 +327,7 @@ impl PreflightWorker {
                         bound.take(),
                     )
                     .map(|advanced| bound = Some(advanced))
-                    .and_then(|()| storage_ready(&emergency_wal));
+                    .and_then(|()| storage_ready(&emergency_wal, false));
                     if results.send((preflight, checked)).is_err() {
                         break;
                     }
@@ -333,19 +341,23 @@ impl PreflightWorker {
 /// The small probe is distinct from the WAL; an empty WAL would falsely mean
 /// a previous takeover exists. This is a local capability check, not proof of
 /// future venue reachability or successful cancellation.
-fn storage_ready(path: &Path) -> Result<()> {
+fn storage_ready(path: &Path, resume_emergency: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if path.exists() {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
+    if resume_emergency {
+        let file = OpenOptions::new().read(true).write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path).map_err(|e| e.to_string())?;
         if !file.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("emergency WAL is not a regular file".into());
+        }
+    } else {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("inspect emergency destination: {e}")),
+            Ok(_) => return Err("emergency destination occupied during primary monitoring".into()),
         }
     }
     let probe = parent.join(format!(".watchdog-storage-{}", std::process::id()));
@@ -410,7 +422,7 @@ pub fn run(
     // waiting ends the watchdog without a takeover (`signals`).
     crate::signals::install()?;
     let stop = crate::signals::requested();
-    config.validate()?;
+    config.validate_protection()?;
     let configuration_hash = configuration_hash(&config)?;
     let maximum_source_records = config.execution.scheduling.watchdog_maximum_source_records;
     if emergency_wal == config.core_wal {
@@ -449,7 +461,7 @@ pub fn run(
     if !resume_emergency {
         primary_readable(&config, maximum_source_records)?;
     }
-    storage_ready(&emergency_wal)?;
+    storage_ready(&emergency_wal, resume_emergency)?;
     if resume_emergency {
         let state = Engine::inspect_state(
             &emergency_wal,
@@ -613,11 +625,15 @@ pub fn run(
             config.wal_tail_policy,
             || {
                 if last_renew.elapsed().as_nanos() >= u128::from(preflight_interval_ns) {
-                    authority.renew(&owner, term, &clock.fencing_sample()?, lease_ns)?;
+                    // Checkpoint decoding or sync may outlast a lease.
+                    // Reclaim only this unchanged term before continuing.
+                    authority.reclaim(&owner, term, &clock.fencing_sample()?, lease_ns)?;
                     last_renew = Instant::now();
                 }
                 Ok(())
             },
+            // Keep the term locked through the WAL link and directory sync.
+            || authority.guard(&owner, term, &clock.fencing_sample()?, 0),
         )?;
         if let Some(tail) = &torn_tail {
             eprintln!(

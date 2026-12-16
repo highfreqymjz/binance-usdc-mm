@@ -261,7 +261,7 @@ impl Driver {
         timeout_ms: u64,
         maximum_bytes: usize,
         delivery_budget_ms: u64,
-        claimed: Option<u64>,
+        observed: &mm_core::fencing::Lease,
         configuration_hash: String,
     ) -> Result<Self> {
         if config.owner.is_empty()
@@ -304,7 +304,8 @@ impl Driver {
             )?)
         };
         let authority = Authority::open(&config.authority, maximum_bytes)?;
-        let (term, lease_until_ns) = if let Some(term) = claimed {
+        let (term, lease_until_ns) = if config.emergency_only {
+            let term = observed.term;
             // The claimant (a watchdog takeover) replayed its ledger after
             // taking the term, without renewing: a long replay let the lease
             // lapse and every restart failed the same check (Tokyo
@@ -328,14 +329,18 @@ impl Driver {
             )?;
             (term, guard.lease.valid_until_ns)
         } else {
-            let lease = authority.acquire(
+            // Compare against the pre-replay record under the publication
+            // lock. Even an already-expired intervening term invalidates
+            // the ledger selected at startup.
+            let lease = authority.takeover(
                 &config.owner,
                 &clock.fencing_sample()?,
                 config
                     .lease_ms
                     .checked_mul(1_000_000)
                     .ok_or("lease overflow")?,
-            )?;
+                observed,
+            )?.ok_or("authority changed during primary recovery")?;
             (lease.term, lease.valid_until_ns)
         };
         config.recovery.validate()?;
@@ -1468,6 +1473,18 @@ impl Driver {
                         return Err(reason);
                     }
                     self.note_renewal_lost(engine, &reason);
+                } else if kind == Kind::CancelAllAlgoOrders {
+                    // The last sweep invalidates even an otherwise complete
+                    // pre-sweep account read. Start a full cycle on this cut.
+                    self.note_abandoned_in_flight(engine, "venue sweeps completed");
+                    if self.recovery.is_some() || self.refresh.is_some() {
+                        self.reads.abandon(engine)?;
+                    }
+                    self.recovery = None;
+                    self.refresh = None;
+                    self.full_required = true;
+                    self.last_full_started_ns = None;
+                    self.last_recovery_ns = 0;
                 }
             }
             Err(reason) if kind == Kind::Deadman && reason == crate::service::RENEWAL_PROOF_EXPIRED => {

@@ -406,6 +406,8 @@ pub(super) struct PublicState {
     fits_started: u64,
     fits_refused: u64,
     parameter_publications: u64,
+    #[serde(default)]
+    qualification_only_publications: u64,
     last_refusal: Option<String>,
     last_decision: Option<String>,
     /// The mark bins in force and their accumulated evidence (`MarkBins`),
@@ -569,6 +571,11 @@ struct Status<'a> {
     candidate_has_excitation: Option<bool>,
     trainer_qualified: bool,
     trainer_parameters_sha256: Option<&'a str>,
+    estimated_parameters_sha256: Option<String>,
+    estimated_wald_distance: Option<f64>,
+    estimated_wald_degrees: Option<usize>,
+    estimated_departure: Option<bool>,
+    qualification_only_publications: u64,
     trainer_log_likelihood_gain: Option<f64>,
     /// Prospective score difference during the trial, with no trading authority.
     trial_log_likelihood_ratio: Option<f64>,
@@ -1337,9 +1344,9 @@ impl PublicState {
         };
         let Some(((estimator, exposure_seconds), (distance, degrees))) = update.zip(departure) else {
             if newly_qualified {
-                incumbent.trained_through = cut;
+                // Qualification consumes later evidence, not a refit.
                 incumbent.prospective = prospective;
-                self.parameter_publications += 1;
+                self.qualification_only_publications += 1;
             }
             return Ok(newly_qualified);
         };
@@ -1548,7 +1555,13 @@ impl PublicState {
                     }
                 }
                 if let Some(evidence) = &candidate.prospective
-                    && (evidence.scored_through != candidate.trained_through
+                    && (evidence.scored_through.sequence < candidate.trained_through.sequence
+                        || (evidence.scored_through.sequence == candidate.trained_through.sequence
+                            && evidence.scored_through != candidate.trained_through)
+                        || evidence.scored_through.sequence > *sequence
+                        || mm_core::journal::parse_hex(&evidence.scored_through.chain_hash).is_none()
+                        || (evidence.scored_through.sequence == *sequence
+                            && evidence.scored_through.chain_hash != mm_core::journal::hex(position_hash))
                         || !evidence.log_likelihood.is_finite()
                         || !evidence.poisson_log_likelihood.is_finite()
                         || !evidence.exposure_seconds.is_finite()
@@ -1606,6 +1619,13 @@ impl PublicState {
                 Some(stats.log_likelihood() - poisson)
             });
         let trial_log_likelihood_ratio = trainer_log_likelihood_gain.filter(|_| !self.qualified);
+        // Report the current gap to the candidate, never an installation.
+        // New packet support can imply +infinity: JSON gets the departure
+        // flag and degrees, not a fabricated finite distance.
+        let distance = self.trainer.as_ref().zip(self.incumbent()).and_then(|((seed, learned), law)| {
+            seed.score.filter.completed_learning_exposure()?;
+            seed.score.filter.stats.estimator.information_distance(learned, &law.parameters).ok()
+        });
         let window = self.runs.iter().filter(|run| !run.events.is_empty());
         let window_start_seconds = window.clone().next().map(|run| run.start);
         let window_end_seconds = window.last().and_then(|run| run.events.back()).map(|event| event.end);
@@ -1652,6 +1672,12 @@ impl PublicState {
                 fits_started: self.fits_started,
                 fits_refused: self.fits_refused,
                 parameter_publications: self.parameter_publications,
+                qualification_only_publications: self.qualification_only_publications,
+                estimated_wald_distance: distance.map(|(d, _)| d).filter(|d| d.is_finite()),
+                estimated_wald_degrees: distance.map(|(_, k)| k),
+                estimated_departure: distance.map(|(d, k)| departure_identified(d, k)),
+                estimated_parameters_sha256: self.trainer.as_ref()
+                    .map(|(_, learned)| fingerprint(learned)).transpose()?,
                 last_refusal: &self.last_refusal,
                 last_decision: &self.last_decision,
                 candidate: self.incumbent(),

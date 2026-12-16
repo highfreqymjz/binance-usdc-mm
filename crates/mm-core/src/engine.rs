@@ -6257,11 +6257,44 @@ impl State {
             && self.recovery.is_none() && self.halted.contains("reconciliation_required")
     }
 
+    /// Both venue acknowledgements must precede the full account read.
+    /// A read already in flight can still contain pre-cancellation orders.
+    pub fn settled_after_sweeps(&self, started_ns: u64) -> bool {
+        let sweep = &self.venue_sweep;
+        let Some((ordinary, algo)) = sweep.ordinary_ns.zip(sweep.algo_ns) else {
+            return false;
+        };
+        let last = ordinary.max(algo);
+        ordinary.min(algo) >= started_ns
+            && self.halted.contains(SHUTDOWN_HALT)
+            && self.session_settled() && self.ledger.missing_fees() == 0
+            && sweep.open_algo_orders == Some(0)
+            && sweep.algo_checked_ns.is_some_and(|checked| checked >= last)
+            && self.recovery.as_ref().is_some_and(|report|
+                report.issues.is_empty() && report.started_ns >= last)
+    }
+
     /// Teardown disconnected the private stream. Use the final committed
     /// stop receipt, not the invalidated connection flag, as the exit proof.
     pub fn certified_stop(&self) -> bool {
         self.service_stop.as_ref().is_some_and(|s| s.clean && s.sequence == self.sequence)
+            && self.settled_after_sweeps(0)
+    }
+
+    /// A crash between Restart and ServiceIdentity must not consume the
+    /// only receipt authorizing an executable change. Accept exactly that
+    /// one transition, with no intervening record or active trading state.
+    pub fn awaiting_identity_after_stop(&self) -> bool {
+        self.service_identity.is_none() && self.service_stop.is_none()
+            && self.previous_service_stop.as_ref().is_some_and(|stop|
+                stop.clean && stop.sequence.checked_add(1) == Some(self.sequence))
+            && self.halted.contains(SHUTDOWN_HALT)
+            && self.halted.contains("reconciliation_required")
+            && !self.halted.contains(WATCHDOG_TAKEOVER_HALT)
+            && self.handback_sequence.is_none()
+            && !self.position_confirmed && self.recovery.is_none()
             && self.session_settled() && self.ledger.missing_fees() == 0
+            && self.model.is_none() && self.control.is_none()
     }
 
     /// No resting order, unsettled terminal report or pending command.
@@ -7311,6 +7344,16 @@ impl State {
                 if !sweeps(&self.halted) {
                     return Err("venue cancel-all outside a stop or takeover".into());
                 }
+                let expected = if *algo {
+                    crate::service::Kind::CancelAllAlgoOrders
+                } else {
+                    crate::service::Kind::CancelAllOrders
+                };
+                if !self.services.get(id).is_some_and(|service|
+                    service.attempt.kind == expected && service.attempt.now_ns <= *now_ns)
+                {
+                    return Err("venue cancellation does not match its attempt or clock".into());
+                }
                 if *algo {
                     self.venue_sweep.algo_ns = Some(*now_ns);
                 } else {
@@ -7955,8 +7998,33 @@ impl State {
                 self.clock(*now_ns)?;
                 model.validate()?;
                 self.check_model_contract(model)?;
-                if self.model.is_some() {
-                    return Err("a model is installed; retire its epoch first".into());
+                // A planned basis replacement is a single authenticated WAL
+                // transition. No retirement is visible if reconstruction,
+                // catch-up, settlement or chain verification fails.
+                let replacing = self.model.is_some();
+                if let Some(previous) = self.model.as_deref() {
+                    self.check_model_retirement(*now_ns)?;
+                    if !*cuts_verified || !self.model_cuts_verified()
+                        || !self.session_settled() || self.ledger.missing_fees() != 0
+                        || self.maker_write_in_flight() || self.model_unavailable.is_some()
+                        || self.market.as_ref().is_none_or(|m| m.degraded.is_some())
+                        || self.carried_memory.is_some()
+                        || model.market.shares_memory_basis(&previous.market)
+                        || !model.covers_model_evidence(previous)
+                        || (previous.market.qualification.is_some() && model.market.qualification.is_none())
+                    {
+                        return Err("market basis replacement requires a healthy settled epoch and current evidence".into());
+                    }
+                    let bound = model.market.prehistory_cut.as_ref()
+                        .ok_or("market basis replacement lacks reconstruction evidence")?;
+                    if bound.assumption_parameters_sha256 != model.market.parameters_sha256
+                        || !bound.through.covers(model.market.evidence_cut())
+                        || bound.formed_from_ns > *now_ns
+                        || model.market.memory_initialization.as_ref().is_some_and(|m| m.through != bound.through)
+                        || !memory_cut.is_some_and(|cut| self.public_trade_bridge.covers(cut))
+                    {
+                        return Err("market basis replacement requires a covered initialization cut".into());
+                    }
                 }
                 if self.model_fault.is_some() {
                     return Err("model installation while a model fault is latched".into());
@@ -8055,6 +8123,24 @@ impl State {
                     market.advance(&model.market, *now_ns)?;
                     formed_ns = bound.formed_from_ns;
                     market.omitted_prehistory_from_ns = Some(bound.formed_from_ns);
+                }
+                if replacing {
+                    model.market.prehistory_cut_at(Some(formed_ns), *now_ns)?;
+                    // MarketState::new starts degraded until the first book.
+                    // Form features and the stationary prefix on the new
+                    // basis before replacing the currently usable memory.
+                    if self.book.invalid.is_some() || self.has_model_input_gap() || self.has_depth_gap() {
+                        return Err("replacement requires continuous book and trade coverage".into());
+                    }
+                    let own = self.own_displayed_index()?;
+                    market.observe_book(&model.market, &self.book, &own.totals, &own.certain)?;
+                    if market.degraded.is_some() || market.features.is_none() {
+                        return Err("replacement memory lacks identified features after catch-up".into());
+                    }
+                    // A path opened under the old observation basis cannot
+                    // mature on the new one. Await a genuinely new book.
+                    self.surface.interrupt("model");
+                    self.market_inputs = None;
                 }
                 self.model_epoch = self
                     .model_epoch
@@ -9134,8 +9220,8 @@ impl State {
                 }).collect();
             }
             Event::ServiceStopped { clean } => {
-                if *clean && (!self.session_settled() || self.ledger.missing_fees() != 0) {
-                    return Err("clean stop requires settled obligations and complete fees".into());
+                if *clean && !self.settled_after_sweeps(0) {
+                    return Err("clean stop requires complete post-sweep reconciliation".into());
                 }
                 if *clean {
                     self.retire_quote_state();
@@ -11822,7 +11908,9 @@ impl Engine {
         engine.verified.extend(verified);
         engine.accept_resume_handback(claimed)?;
         engine.hygiene(&mut origin)?;
-        engine.apply(Event::Restart)?;
+        if !engine.state().awaiting_identity_after_stop() {
+            engine.apply(Event::Restart)?;
+        }
         Ok(Resumed { engine, repaired, origin })
     }
     fn hygiene(&mut self, origin: &mut ResumeOrigin) -> Result<()> {
@@ -11906,12 +11994,11 @@ impl Engine {
         }) {
             return Ok(Work::Withdraw { command_id });
         }
-        // A stop of a session that could have orders at the venue (a
-        // deadman was armed, or it ever had an order) sweeps the venue:
-        // the kernel's own cancels above, then every ordinary and every
-        // conditional order of the symbol, whoever placed them (§13.2).
+        // The bound service must verify both venue sweeps even when no
+        // local order was posted. An empty local catalog cannot establish
+        // the absence of ordinary or conditional orders at the venue.
         if sweeps(&self.state.halted)
-            && (self.state.safety.confirmed.is_some() || !self.state.orders.is_empty())
+            && self.state.adapter_binding.is_some() && self.state.service_identity.is_some()
         {
             if self.state.venue_sweep.ordinary_ns.is_none() {
                 return Ok(Work::CancelAllVenue { algo: false });
@@ -12067,6 +12154,7 @@ impl Engine {
         maximum_records: usize,
         policy: TailPolicy,
         mut progress: impl FnMut() -> Result<()>,
+        publication_guard: impl FnOnce() -> Result<crate::fencing::Guard>,
     ) -> Result<(Self, Option<TornTail>)> {
         if source == destination || maximum_records == 0 {
             return Err("invalid emergency journal bounds".into());
@@ -12162,7 +12250,12 @@ impl Engine {
         engine.apply(Event::Trip {
             reason: WATCHDOG_TAKEOVER_HALT.into(),
         })?;
+        // Check ownership again after checkpoint compression and fsync,
+        // including a fork with no suffix records to drive progress.
+        progress()?;
+        let guard = publication_guard()?;
         engine.journal.publish_takeover(destination)?;
+        guard.finish();
         engine.path = destination.to_path_buf();
         Ok((engine, torn))
     }

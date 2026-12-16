@@ -528,8 +528,11 @@ fn continue_saved(
                 if mm_core::engine::model_publication_cuts(model).into_iter().any(|verified| {
                     verified.sequence == cut.0 && verified.chain_sha256 != chain_hash
                 }) || learning.public.incumbent().is_some_and(|incumbent| {
-                    incumbent.trained_through.sequence == model.market.trained_through.sequence
-                        && incumbent.trained_through.chain_hash != model.market.trained_through.chain_sha256
+                    std::iter::once(&incumbent.trained_through)
+                        .chain(incumbent.prospective.iter().map(|p| &p.scored_through))
+                        .any(|candidate_cut| mm_core::engine::model_publication_cuts(model).into_iter()
+                            .any(|verified| verified.sequence == candidate_cut.sequence
+                                && verified.chain_sha256 != candidate_cut.chain_hash))
                 }) {
                     return Err("learning checkpoint conflicts with the installed model's verified cuts".into());
                 }
@@ -672,10 +675,42 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
         let note = format!("statistics restored at {cut}, observed after {anchor} through {}", head.0);
         return Ok((learning, Formed { note, continued_from: Some(cut), unobserved }, state));
     }
-    // Fresh formation requires the complete chain. A suffix cannot
-    // establish the private exposure or the consumed label watermark.
+    // The sealed stop retires all preceding runtime checkpoints. Replay
+    // the retained chain from its oldest usable anchor, but form statistics
+    // only from an actual Core-authorized reset. A suffix by itself cannot
+    // prove that no private labels or pending exposures were omitted.
     if reclaimed {
-        return Err("learning checkpoint missing and Core history incomplete".into());
+        let anchor = mm_core::checkpoint::list(path)?.into_iter()
+            .map(|(at, _)| at)
+            .filter(|&at| at >= first.0.saturating_sub(1) && at < head.0)
+            .min().ok_or("no retained anchor for learning reconstruction")?;
+        let mut warmup = None;
+        let mut learning = Learning::new(Arc::clone(config))?;
+        let (state, actual) = Engine::inspect_history_after_checkpoint(
+            path, limit, anchor, head.0, &DECODED_EVENTS,
+            |_, state| {
+                if !state.certified_stop() {
+                    return Err("learning reconstruction lacks a settled checkpoint".into());
+                }
+                Ok(())
+            },
+            |sequence, hash, _, before, event, after| {
+                if matches!(event, Event::BeginWarmup) {
+                    warmup = Some(sequence);
+                }
+                if warmup.is_some() {
+                    learning.observe_record(sequence, hash, before, event, after)?;
+                }
+                Ok(())
+            },
+        )?;
+        if actual != head.1 {
+            return Err("reconstructed learning history ended on another Core chain".into());
+        }
+        let start = warmup.ok_or("retained history has no authenticated warmup boundary")?;
+        learning.recovery.wal_sequence = Some(head.0);
+        let note = format!("statistics reconstructed from warmup {start} through {}", head.0);
+        return Ok((learning, Formed { note, continued_from: None, unobserved: None }, state));
     }
     let mut learning = Learning::new(Arc::clone(config))?;
     let mut position = None;
@@ -711,6 +746,7 @@ enum Job {
 #[derive(PartialEq)]
 struct Dependencies {
     incumbent: Option<(String, u64, usize, bool)>,
+    installed_parameters: Option<String>,
     mark_receipt: Option<u64>,
     covered_mark_start: Option<u64>,
     /// The held review time, once new scored evidence can advance it.
@@ -757,6 +793,7 @@ impl Dependencies {
             _ => None,
         };
         Ok(Self {
+            installed_parameters: state.model.as_ref().map(|model| model.market.parameters_sha256.clone()),
             incumbent: learning.public.incumbent().map(|candidate| {
                 (candidate.parameters_sha256.clone(), candidate.time_origin_ns,
                     candidate.imbalance_levels, candidate.prospective.is_some())
@@ -796,6 +833,7 @@ impl Dependencies {
         [
             (self.memory_formation != later.memory_formation, "memory_formation"),
             (self.incumbent != later.incumbent, "market_law"),
+            (self.installed_parameters != later.installed_parameters, "applied_parameters"),
             (self.model_available != later.model_available, "model_availability"),
             (!self.candidate_stays && later.candidate_stays, "candidate_stays"),
             (later.due_review.is_some() && self.due_review != later.due_review, "market_review"),
@@ -1813,6 +1851,10 @@ impl Driver {
                 // Recovery can reform the same memory basis between two
                 // observations. A price-response wait must not suppress
                 // the one solve that renews its prehistory evidence.
+                Some(last) if awaiting && last.dependencies.installed_parameters != dependencies.installed_parameters =>
+                    Some("applied_parameters"),
+                Some(last) if awaiting && last.dependencies.incumbent != dependencies.incumbent
+                    && dependencies.candidate_stays => Some("market_law"),
                 Some(last) if awaiting && last.dependencies.memory_formation != dependencies.memory_formation =>
                     Some("memory_formation"),
                 // A new private booking can change the required inventory

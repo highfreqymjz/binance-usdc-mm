@@ -136,7 +136,14 @@ impl Authority {
         if hash != record.hash {
             return Err("authority record checksum mismatch; external recovery required".into());
         }
-        Ok((file, record.lease))
+        let lease = record.lease;
+        if lease.epoch.is_empty() || (lease.term == 0 && (!lease.owner.is_empty()
+            || lease.valid_until_ns != 0 || lease.last_lower_ns != 0))
+            || (lease.term != 0 && (lease.owner.is_empty() || lease.valid_until_ns <= lease.last_lower_ns))
+        {
+            return Err("invalid authority owner, term or validity interval".into());
+        }
+        Ok((file, lease))
     }
     fn publish(&self, lease: &Lease, initialize: bool) -> Result<()> {
         let hash = format!(
@@ -162,7 +169,10 @@ impl Authority {
             .open(&path).map_err(|e| e.to_string())?;
         next.try_lock().map_err(|e| format!("authority publication busy: {e}"))?;
         let meta = next.metadata().map_err(|e| e.to_string())?;
-        if !meta.is_file() || meta.nlink() != 1 {
+        let named = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.nlink() != 1 || !named.is_file()
+            || (meta.dev(), meta.ino()) != (named.dev(), named.ino())
+        {
             return Err("unexpected authority staging file".into());
         }
         next.set_len(0).and_then(|_| next.write_all(&bytes))
@@ -186,21 +196,19 @@ impl Authority {
         let (_file, lease) = self.read_with(Lock::Shared, LOCK_WAIT)?;
         Ok(lease)
     }
-    pub fn acquire(&self, owner: &str, clock: &ClockSample, duration_ns: u64) -> Result<Lease> {
-        self.claim(owner, clock, duration_ns, None)?.ok_or_else(|| "lease changed".into())
+    #[cfg(test)]
+    fn acquire(&self, owner: &str, clock: &ClockSample, duration_ns: u64) -> Result<Lease> {
+        let initial = self.inspect()?;
+        self.takeover(owner, clock, duration_ns, &initial)?.ok_or_else(|| "lease changed".into())
     }
 
     /// Compare under the same exclusive lock that publishes the successor.
     pub fn takeover(&self, owner: &str, clock: &ClockSample, duration_ns: u64, observed: &Lease) -> Result<Option<Lease>> {
-        self.claim(owner, clock, duration_ns, Some(observed))
-    }
-
-    fn claim(&self, owner: &str, clock: &ClockSample, duration_ns: u64, observed: Option<&Lease>) -> Result<Option<Lease>> {
         if owner.is_empty() || duration_ns == 0 {
             return Err("invalid fencing owner/duration".into());
         }
         let (_guard, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
-        if observed.is_some_and(|lease| lease != &old) {
+        if observed != &old {
             return Ok(None);
         }
         Self::clock(&old, clock)?;

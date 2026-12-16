@@ -38,7 +38,8 @@ pub struct Fit {
 /// valid law like any other, marked as not converged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Termination {
-    /// The step no longer moves any coordinate representably.
+    /// Coordinate resolution reached, or the full projected Fisher gain
+    /// is below the objective's summation resolution.
     Converged,
     /// The caller's time budget ran out.
     Deadline,
@@ -73,7 +74,7 @@ pub(super) fn minimize_active(
     start: &[f64],
     objective_resolution: f64,
     active: impl Fn(usize) -> bool,
-    mut stop: impl FnMut() -> Option<Termination>,
+    stop: impl FnMut() -> Option<Termination>,
     mut objective: impl FnMut(&[f64]) -> Result<f64>,
 ) -> Result<Fit> {
     if start.is_empty()
@@ -82,13 +83,24 @@ pub(super) fn minimize_active(
     {
         return Err("invalid fitting contract".into());
     }
-    let mut x = start.to_vec();
-    let mut best = objective(&x)?;
+    let best = objective(start)?;
+    minimize_seeded(start.to_vec(), best, 1, objective_resolution, active, stop, objective)
+}
+
+/// Continue from a fully evaluated point, including all warm-start work in Fit.
+pub(super) fn minimize_seeded(
+    mut x: Vec<f64>,
+    mut best: f64,
+    mut evaluations: usize,
+    objective_resolution: f64,
+    active: impl Fn(usize) -> bool,
+    mut stop: impl FnMut() -> Option<Termination>,
+    mut objective: impl FnMut(&[f64]) -> Result<f64>,
+) -> Result<Fit> {
     if !best.is_finite() {
         return Err("non-finite initial objective".into());
     }
     let mut step = 1.0;
-    let mut evaluations = 1;
     let mut origin = x.clone();
     let mut trial = x.clone();
     let termination = 'search: loop {

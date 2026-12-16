@@ -524,7 +524,7 @@ impl ProjectedNaturalGradient {
     }
     /// Stack a row below R and restore the triangle by plane rotations:
     /// RᵀR gains rowᵀrow.
-    fn rank_one(r: &mut [f64], row: &mut [f64]) {
+    pub(super) fn rank_one(r: &mut [f64], row: &mut [f64]) {
         let n = row.len();
         for i in 0..n {
             if row[i] == 0.0 {
@@ -546,7 +546,7 @@ impl ProjectedNaturalGradient {
     /// the coordinates at 0, whose multipliers are nonnegative at the
     /// result. Keep R in square-root form even on a constrained face.
     #[allow(clippy::too_many_arguments)]
-    fn project(
+    pub(super) fn project(
         r: &[f64],
         unconstrained: usize,
         y: &[f64],
@@ -675,7 +675,7 @@ impl ProjectedNaturalGradient {
         Ok(())
     }
     /// Solve RᵀR x = b in place by triangular substitution.
-    fn solve(r: &[f64], b: &mut [f64]) -> Result<()> {
+    pub(super) fn solve(r: &[f64], b: &mut [f64]) -> Result<()> {
         let n = b.len();
         for i in 0..n {
             let cross = (0..i).map(|j| r[j * n + i] * b[j]).sum::<f64>();
