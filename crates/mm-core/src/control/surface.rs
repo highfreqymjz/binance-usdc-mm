@@ -1139,6 +1139,9 @@ impl ServiceNodes {
 
 #[derive(Default)]
 struct Fees {
+    // Per path and per query. Separate fresh and inherited exit laws so
+    // interleaved one- and two-sided proposals cannot evict each other.
+    release_values: [std::cell::Cell<Option<ReleaseValue>>; 2],
     // One query owns these cells. Only aligned, identified Post entries
     // are cached. Amend, cancel and incumbent ranks use their own clocks.
     post_service: [[std::cell::Cell<Option<(f64, f64)>>; GRID]; 2],
@@ -1527,6 +1530,49 @@ impl ExitOrder {
     fn capacity(self) -> f64 { self.posted.min(self.prints.fill(self.rank)) }
 }
 
+// Settlement is independent of proposal identity once the actual fills
+// and surviving reverse generation are fixed. The parent Fees binds the
+// historical path, fee ladder, renewal law and translated prices.
+#[derive(Clone, Copy, PartialEq)]
+struct ReleaseKey {
+    fills: Fills,
+    carry: Option<(Leg, f64, f64)>,
+    inventory: i64,
+    tick: f64,
+    wealth: f64,
+    initial: f64,
+    service: [[f64; 2]; 2],
+}
+#[derive(Clone, Copy)]
+struct ReleaseValue {
+    key: ReleaseKey,
+    value: Value,
+    moments: ReleaseMoments,
+}
+
+// Only the conditional settlement moments are reusable. Apply the current
+// calibrated probability even on a hit. Keep timing and queue reservation
+// on the candidate's own path in attribute_service.
+macro_rules! release_moments {
+    ($($field:ident),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        struct ReleaseMoments { $($field: f64),+ }
+        impl ReleaseMoments {
+            fn from_score(score: &Score) -> Self { Self { $($field: score.$field),+ } }
+            fn add(self, score: &mut Score, mass: f64) {
+                $(score.$field += mass * self.$field;)+
+            }
+        }
+    };
+}
+release_moments!(
+    avoided_sweep, renewal_loss, renewal_lot_seconds, exit_needed, carried,
+    inherited_maker, reverse_fill, reverse_complete, stress, entry_spread,
+    maker_paid, terminal_paid, movement, reverse_maker, raw_cash, fees_paid,
+    release_cost, net_cash, release_lot_seconds, inventory_lot_seconds,
+    occupied_seconds, waiting, exposure, remaining,
+);
+
 type Fills = [(f64, f64, f64); 2];
 
 // Entry offsets already include the actual partial lots at each price,
@@ -1715,15 +1761,36 @@ impl Sample {
     // Compound service from the projected flow and learned mark law. Condition price reach and FIFO extinction on
     // this same path. Keep and proposal integrate their own nonlinear cash.
     fn value(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees,
-        service: [[f64;2];2], initial: f64, mass: f64, deadline: Option<std::time::Instant>, mut diagnostic: Option<&mut Score>,
+        service: [[f64;2];2], initial: f64, mass: f64, deadline: Option<std::time::Instant>, diagnostic: Option<&mut Score>,
     ) -> Result<Value, &'static str> {
         if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
             return Err("Unknown: conditional execution deadline");
         }
+        let exit = self.exit_order(fills, actions, e, fees)?;
+        let Some(score) = diagnostic else {
+            return self.integrate_exit(fills, exit, e, fees, service, initial, deadline, None);
+        };
+        let key = ReleaseKey { fills, carry: exit.carry, inventory: e.inventory,
+            tick: e.tick, wealth: e.wealth, initial, service };
+        let slot = &fees.release_values[usize::from(exit.carry.is_some())];
+        if let Some(hit) = slot.get() && hit.key == key {
+            hit.moments.add(score, mass);
+            return Ok(hit.value);
+        }
+        let mut conditional = Score::default();
+        let value = self.integrate_exit(fills, exit, e, fees, service, initial, deadline, Some(&mut conditional))?;
+        let moments = ReleaseMoments::from_score(&conditional);
+        moments.add(score, mass);
+        slot.set(Some(ReleaseValue { key, value, moments }));
+        Ok(value)
+    }
+
+    fn integrate_exit(&self, fills: Fills, exit: ExitOrder, e: Economics, fees: &Fees,
+        service: [[f64;2];2], initial: f64, deadline: Option<std::time::Instant>, mut diagnostic: Option<&mut Score>,
+    ) -> Result<Value, &'static str> {
         let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
         let s = usize::from(q > 0.);
         let l = self.release[s];
-        let exit = self.exit_order(fills, actions, e, fees)?;
         let ExitOrder { prints, rank, .. } = exit;
         let i = usize::from(exit.carry.is_some());
         let n = exit.capacity();
@@ -1740,7 +1807,7 @@ impl Sample {
             else { fees.service_nodes(i,s,mu)?.fills(ahead,n) };
         let zero = (1.-outcomes.iter().map(|x|x.1).sum::<f64>()).max(0.);
         let anchor = self.settle(fills,exit,e,fees,diagnostic.as_deref_mut()
-            .map(|d|(d,mass * zero)),0.,initial)?;
+            .map(|d|(d,zero)),0.,initial)?;
         let mut v = Value { anchor, net: anchor.expected_net, marked: anchor.after_maker,
             du: anchor.renewal_gain, dm: 0., renewal_gain: anchor.renewal_gain };
         for (j,p) in outcomes {
@@ -1749,7 +1816,7 @@ impl Sample {
                 return Err("Unknown: conditional execution deadline");
             }
             let cash = self.settle(fills,exit,e,fees,diagnostic.as_deref_mut()
-                .map(|d|(d,mass*p)),j,initial)?;
+                .map(|d|(d,p)),j,initial)?;
             v.net += p*(cash.expected_net-anchor.expected_net);
             v.marked += p*(cash.after_maker-anchor.after_maker);
             let change = cash.renewal_gain - anchor.renewal_gain;
@@ -2153,6 +2220,9 @@ impl Query {
         work: &mut dyn super::inventory::SolverWork) -> crate::Result<usize> {
         let mut supported = 0;
         for ((row,_),fees) in self.rows.iter().zip(&mut self.fees) {
+            fees.renewal = None;
+            fees.release_values = Default::default();
+            fees.nodes[2] = Default::default();
             if let Some(mut next) = surface.timeline.continuation(row,self.deadline,work)? {
                 next.expected = expected;
                 // A gap at the inherited price invalidates continuation
@@ -2171,6 +2241,7 @@ impl Query {
         let [bid,ask] = sizes;
         let sizes = [bid?,ask?];
         for fees in &mut self.fees {
+            fees.release_values = Default::default();
             fees.sizes = sizes;
             fees.nodes = Default::default();
         }

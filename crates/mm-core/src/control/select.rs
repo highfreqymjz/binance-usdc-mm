@@ -1327,11 +1327,23 @@ pub struct FundingAudit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SizeAlternative {
+    pub lots: i64,
+    pub verdict: i64,
+    pub capital_rate_pico: Option<i64>,
+    pub executable_gain_pico: Option<i64>,
+    pub net_cash_pico: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SizeAudit {
     pub minimum_lots: i64,
     pub capacity_lots: i64,
     pub refinement_limit_lots: i64,
     pub largest_checked_legal_lots: i64,
+    /// Highest rate among fully evaluated larger sizes in the retained trace,
+    /// holding this price and the opposite action fixed. None if unobserved.
+    pub larger_alternative: Option<SizeAlternative>,
     pub adjacent_lots: Option<i64>,
     /// Larger minus smaller, holding price and the opposite leg fixed.
     pub delta_cash_pico: Option<i64>,

@@ -1897,6 +1897,7 @@ pub(crate) fn select(
     let mut centers = [[None::<[i64; 2]>; GRID]; GRID];
     let mut joint_rank = [[f64::NEG_INFINITY; GRID]; GRID];
     let mut admitted = [false; TRACE_ROWS];
+    let mut priced_rate = [f64::NEG_INFINITY; TRACE_ROWS];
     // Either command can be the only leg in force throughout the exposure.
     // Price that case once, including its own rejection and release branches.
     let mut singles: [Vec<(Move, Option<(bool,f64)>)>; 2] = [Vec::new(), Vec::new()];
@@ -2372,6 +2373,7 @@ pub(crate) fn select(
                     o.omitted_nonpositive += 1;
                 }
             }
+            if let Some(slot) = priced_rate.get_mut(index) { *slot = rate; }
             let values = [moments.net_cash, value].map(|v| (v * 1e12).round());
             row.1 = values.iter()
                 .all(|v| v.is_finite() && v.abs() < i64::MAX as f64)
@@ -2512,9 +2514,18 @@ pub(crate) fn select(
                 .filter(|((r,_),ok)| **ok && r[2*s] == winner.plan[2*s]
                     && r[other..other+2] == winner.plan[other..other+2])
                 .map(|((r,_),_)| r[2*s+1]).max().unwrap_or(leg.n).max(leg.n);
+            let larger_alternative = trace.iter().zip(priced_rate.iter().copied())
+                .take(traced).filter(|((r,_),rate)| rate.is_finite()
+                    && r[2*s] == winner.plan[2*s] && r[2*s+1] > leg.n
+                    && r[other..other+2] == winner.plan[other..other+2])
+                .max_by(|a,b| a.1.total_cmp(&b.1))
+                .map(|((r,values),rate)| super::select::SizeAlternative {
+                    lots: r[2*s+1], verdict: r[4], capital_rate_pico: fixed(rate),
+                    executable_gain_pico: values.map(|v|v[1]), net_cash_pico: values.map(|v|v[0]),
+                });
             let audit = evidence.sizes[s].insert(super::select::SizeAudit {
                 minimum_lots: minimum.n, capacity_lots: cap, refinement_limit_lots: refinement,
-                largest_checked_legal_lots: largest, adjacent_lots: None,
+                largest_checked_legal_lots: largest, larger_alternative, adjacent_lots: None,
                 delta_cash_pico: None, delta_utility_pico: None,
             });
             // Reuse a valued adjacent row. Never run a solver for logging.
