@@ -1504,10 +1504,13 @@ impl OperatingMetrics {
         ingress: Option<(bool, u64)>,
         latency: &mut Latency,
     ) {
+        // A turn can emit a decision note from before the last private
+        // booking in this same state. Never date the observed order book,
+        // coverage or fill counters earlier than the facts being read.
+        let now_ns = now_ns.max(state.clock_ns).max(self.last_ns);
         self.note_depth(state, now_ns);
-        let dt = now_ns.saturating_sub(self.last_ns);
-        self.last_ns = self.last_ns.max(now_ns);
-        let now_ns = self.last_ns;
+        let dt = now_ns - self.last_ns;
+        self.last_ns = now_ns;
         let held = self.held;
         self.each(|totals| totals.accrue(&held, dt));
         let changed = state.sequence != self.sequence;
