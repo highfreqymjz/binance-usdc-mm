@@ -128,6 +128,11 @@ def live_initial_config(policy, args, spec, directory, bounds):
     name = os.path.basename(directory)
     rules = spec["rules"]
     units = rules["units"]
+    # Preserve the existing SOLUSDC ledger scale independently of fee estimates.
+    scales = (units["price_decimals"], units["quantity_decimals"])
+    if any(type(v) is not int or v < 0 for v in scales) or sum(scales) > 18:
+        raise Refused("unsupported settlement precision")
+    money = max(8, sum(scales))
     settlement = spec["settlement_currency"]
     if rules["symbol"] != args.symbol or not 0 <= spec["liquidation_fee_18"] <= 10**18:
         raise Refused("invalid instrument identity or liquidation fee")
