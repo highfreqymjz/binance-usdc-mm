@@ -180,3 +180,7 @@ CommandForecast 保留已准备命令与证书、选中行、时钟和实际支�
 | both_resting_ppm | 两个方向均已在本地确认在簿 |
 
 economic_dual_without_desired_ns 统计经济双侧目标未对应双侧入选目标的时间，包括后者未知。desired_dual_without_resting_ns 统计双侧入选目标尚未对应两侧确认的时间。这两项按同一时段的状态交集计算，不直接相减各层比例。决策复核到期后两个目标均失效，实际在簿状态继续按订单事实计时。资格仍取发送前复核结果。CommandForecast.pricing 给出三时点公允价、条件方差、双侧保留价与经济比较次数，不能代替所有决策的驻留时间统计。
+
+### 反向缺单的计算耗时归因
+
+按服务身份和源码版本分别汇总窗口。条件估值截止、排队用尽计算预算、求解器资源拒绝分别计入 reverse_gap_conditional_deadline_ns、reverse_gap_queue_budget_ns、reverse_gap_solver_budget_ns。各字段表示该原因作为首要原因时的反向空单时长，不表示计算线程耗时。账户保护等优先原因仍优先，挂单在途和未确认另计。两侧的同名首要原因归入 compute_budget。新版与旧版比较时将这三项与剩余 decision_unknown 合并看总量，旧版不能按次数反推分项时长。

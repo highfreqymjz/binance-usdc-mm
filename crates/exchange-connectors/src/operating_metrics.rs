@@ -128,7 +128,10 @@ gap_fields! {
     PathMissing => "path_missing",
     NoService => "no_service",
     SearchUncovered => "search_uncovered",
-    /// The last decision ended Unknown, was refused, or reported no scan.
+    ConditionalDeadline => "conditional_deadline",
+    QueueBudget => "queue_budget",
+    SolverBudget => "solver_budget",
+    /// The last decision ended in another Unknown, was refused, or reported no scan.
     DecisionUnknown => "decision_unknown",
     PendingEntry => "pending_entry",
     /// The last decision generated a post of this side and left it out (not
@@ -212,6 +215,9 @@ fn gap_class(gap: usize) -> usize {
         classes[Gap::ControlMissing as usize] = VALUE_NOT_APPLICABLE;
         classes[Gap::ControlExpired as usize] = VALUE_NOT_APPLICABLE;
         classes[Gap::DecisionPending as usize] = COMPUTE_BUDGET;
+        classes[Gap::ConditionalDeadline as usize] = COMPUTE_BUDGET;
+        classes[Gap::QueueBudget as usize] = COMPUTE_BUDGET;
+        classes[Gap::SolverBudget as usize] = COMPUTE_BUDGET;
         classes[Gap::FundingRefused as usize] = ILLEGAL;
         classes[Gap::DepthMissing as usize] = CONDITION_MISSING;
         classes[Gap::FeeMissing as usize] = CONDITION_MISSING;
@@ -246,6 +252,25 @@ const POST_FIELDS: [[&str; 4]; 2] = [
     ["ask_post_prices", "ask_post_valued", "ask_post_no_legal_quantity", "ask_post_uncovered"],
     ["bid_post_prices", "bid_post_valued", "bid_post_no_legal_quantity", "bid_post_uncovered"],
 ];
+
+const _: () = assert!(GAP_COUNT <= u32::BITS as usize);
+const CONDITIONAL_DEADLINE: &str = "Unknown: conditional execution deadline";
+const QUEUE_BUDGET: &str = "Unknown: decision queue consumed the compute budget";
+const SOLVER_BUDGET: &str = "Unknown: inventory solver resource admission stopped:";
+
+fn unknown_gap(reason: &str) -> Gap {
+    match reason {
+        CONDITIONAL_DEADLINE => Gap::ConditionalDeadline,
+        QUEUE_BUDGET => Gap::QueueBudget,
+        r if r.starts_with(SOLVER_BUDGET) => Gap::SolverBudget,
+        r if r.contains("unresolved command") || r.contains("pending generation")
+            || r.contains("pending command") || r.contains("unresolved delivery") => Gap::CommandInFlight,
+        r if r.contains("depth") => Gap::DepthMissing,
+        r if r.contains("fee") => Gap::FeeMissing,
+        r if r.starts_with("Unknown: path ") => Gap::PathMissing,
+        _ => Gap::DecisionUnknown,
+    }
+}
 
 fn bit(gap: Gap) -> u32 {
     1 << gap as usize
@@ -2606,9 +2631,9 @@ impl OperatingMetrics {
                         r if r.starts_with("Unknown: path ") => &mut totals.unknown_path,
                         r if r.starts_with("Unknown: depth ") || r.starts_with("Unknown: surface ") =>
                             &mut totals.unknown_depth_other,
-                        "Unknown: conditional execution deadline" => &mut totals.unknown_conditional_deadline,
-                        "Unknown: decision queue consumed the compute budget" => &mut totals.unknown_queue_budget,
-                        r if r.starts_with("Unknown: inventory solver resource admission stopped:") => &mut totals.unknown_solver_budget,
+                        CONDITIONAL_DEADLINE => &mut totals.unknown_conditional_deadline,
+                        QUEUE_BUDGET => &mut totals.unknown_queue_budget,
+                        r if r.starts_with(SOLVER_BUDGET) => &mut totals.unknown_solver_budget,
                         "Unknown: entry queue coverage" => &mut totals.unknown_entry_queue,
                         r if r.starts_with("Unknown: deferred decision superseded:") || r == "Unknown: decision cut expired before application" => &mut totals.unknown_stale_cut,
                         _ => &mut totals.unknown_other,
@@ -2689,13 +2714,8 @@ impl OperatingMetrics {
         let mut causes = [0u32; 2];
         for side in [ASK, BID] {
             causes[side] = match (&decision.choice, &decision.live_scan) {
-                (Choice::Unknown(reason), _) if reason.contains("unresolved command")
-                    || reason.contains("pending generation") || reason.contains("pending command")
-                    || reason.contains("unresolved delivery") => bit(Gap::CommandInFlight),
-                (Choice::Unknown(reason), _) if reason.contains("depth") => bit(Gap::DepthMissing),
-                (Choice::Unknown(reason), _) if reason.contains("fee") => bit(Gap::FeeMissing),
-                (Choice::Unknown(reason), _) if reason.starts_with("Unknown: path ") => bit(Gap::PathMissing),
-                (Choice::Unknown(_), _) | (Choice::Baseline, None) => bit(Gap::DecisionUnknown),
+                (Choice::Unknown(reason), _) => bit(unknown_gap(reason)),
+                (Choice::Baseline, None) => bit(Gap::DecisionUnknown),
                 (Choice::PendingEntry, Some(scan)) if scan.evidence.conditional_book
                     || scan.evidence.pending_deferred != 0 => bit(Gap::CommandInFlight),
                 (Choice::PendingEntry, _) => bit(Gap::PendingEntry),
@@ -3160,4 +3180,30 @@ fn dual_time_partitions_authorized_intervals_once() {
     assert_eq!(t.dual_by_position.values().sum::<u64>(), 15);
     assert_eq!(t.dual_by_position[&(false, "changing", "resting", Some(true))], 5);
     assert_eq!((t.desired_dual_ns,t.desired_known_ns,t.both_resting_ns), (8,8,3));
+}
+
+#[test]
+fn reverse_compute_gaps_follow_primary_cause_and_preserve_missing_time() {
+    let mut t = Totals::default();
+    let mut h = Held { authorized: true, position_abs: 1, long: true,
+        quotes: [Quote::Empty; 2], ..Held::default() };
+    for (reason, expected) in [
+        (CONDITIONAL_DEADLINE, Gap::ConditionalDeadline),
+        (QUEUE_BUDGET, Gap::QueueBudget),
+        ("Unknown: inventory solver resource admission stopped: Work", Gap::SolverBudget),
+    ] {
+        let mask = bit(unknown_gap(reason));
+        assert_eq!(mask, bit(expected));
+        assert_eq!(gap_class(mask.trailing_zeros() as usize), gap_class(Gap::DecisionPending as usize));
+        h.causes[ASK] = mask;
+        t.accrue(&h, 3);
+        h.causes[ASK] |= bit(Gap::AccountGap);
+        t.accrue(&h, 2);
+        assert_eq!(t.reverse_gap_ns[mask.trailing_zeros() as usize], 3);
+    }
+    assert_eq!(t.reverse_gap_ns[Gap::AccountGap as usize], 6);
+    assert_eq!(t.reverse_gap_ns.iter().sum::<u64>(), 15);
+    assert_eq!(t.reverse_missing_ns, 15);
+    assert_eq!(bit(unknown_gap("Unknown: depth behind ticker time")), bit(Gap::DepthMissing));
+    assert_eq!(bit(unknown_gap("Unknown: other")), bit(Gap::DecisionUnknown));
 }
