@@ -204,7 +204,7 @@ fn disjoint_paths_match_only_the_forecast_clocks() {
     let query = surface.window_at(b.clone(), h, lag, release, &mut excluded, x, None, None).unwrap();
     assert_eq!(query.paths(), 2);
     let request = [lag,h,release/2];
-    assert_eq!(surface.supported_clocks(&b,request,request,|_,_| true).first().copied(),Some([lag,h,release]));
+    assert_eq!(surface.supported_clocks(&b,request,request,|_,_| true).get(1).copied(),Some([lag,h,release]));
     assert_eq!(surface.supported_clocks(&b,request,request,|_,_| false).first().copied(),None);
     assert_eq!(surface.supported_clocks(&b,[lag*2,h,release],request,|_,_| true).first().copied(),None);
     assert!(surface.window_at(b, h, lag, release / 2, &mut excluded, x, None, None).is_err());
@@ -778,6 +778,7 @@ fn prepare(
                 evidence.exit_uncovered += 1;
             }
         })?;
+        q.bind_trade_sizes(&m.market)?;
         if !c.protective && maker.is_free() && c.reductions.is_empty()
             && let Some(tail) = release.checked_mul(2)
             && validate_clocks(c.now_ns,l,h,tail,c.funding_review_limit_ns,
@@ -1051,6 +1052,7 @@ impl Cut {
                         result.avoided_sweep += w * score.avoided_sweep;
                         result.renewal_loss += w * score.renewal_loss;
                         result.renewal_lot_seconds += w * score.renewal_lot_seconds;
+                        result.reserved_lot_seconds += w * score.reserved_lot_seconds;
                         result.release_lot_seconds += w * score.release_lot_seconds;
                         for g in 0..4 { result.outcomes[g] += w * score.outcomes[g]; }
                         result.add_utility(w, arithmetic_bounds(&score)?)?;
@@ -2035,7 +2037,7 @@ pub(crate) fn select(
             };
             let mut value = moments.gain;
             let elapsed = hold_seconds + capital_share *
-                (moments.release_lot_seconds + moments.renewal_lot_seconds);
+                (moments.reserved_lot_seconds + moments.release_lot_seconds + moments.renewal_lot_seconds);
             if !elapsed.is_finite() || elapsed < hold_seconds || !(value/elapsed).is_finite() {
                 return Err("Unknown: nonfinite capital opportunity clock".into());
             }

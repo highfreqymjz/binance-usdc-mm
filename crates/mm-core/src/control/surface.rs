@@ -780,7 +780,7 @@ impl Surface {
             .filter(|r| r.projected && r.start.price[1]-r.start.price[0]==b.price[1]-b.price[0])
             .map(|r| [lag,r.h,r.release_ns])) {
             let [l,h,r] = key;
-            if key != packet && l == lag && h >= min_h && r >= min_r && eligible(h,r) {
+            if (key != packet || target == packet) && l == lag && h >= min_h && r >= min_r && eligible(h,r) {
                 clocks.push(key);
             }
         }
@@ -918,8 +918,68 @@ struct Renewal {
     expected: [f64;2],
     pending: [bool;2],
 }
+// Approximate compound count law. The conditional count uses Hawkes
+// integrated intensity as Poisson mean. Preserve zero exactly and use
+// a shifted lognormal quadrature for the positive compound quantity.
+#[derive(Clone,Copy)]
+struct TradeSize { mean: f64, second: f64 }
+impl Default for TradeSize {
+    fn default() -> Self { Self {mean:1.,second:1.} }
+}
+impl TradeSize {
+    fn from_marks(law: &crate::joint::hawkes::MarkLaw) -> crate::Result<Self> {
+        let mean = law.mean_lots()?;
+        let mut second = 0.;
+        for bin in &law.bins {
+            let (a,b) = (bin.lower as f64,bin.upper as f64);
+            second += bin.probability * (((a+b)*0.5).powi(2) + ((b-a+1.).powi(2)-1.)/12.);
+        }
+        if law.tail_probability > 0. {
+            let p = law.tail_success;
+            second += law.tail_probability * ((law.tail_start as f64+(1.-p)/p).powi(2)+(1.-p)/(p*p));
+        }
+        if !second.is_finite() || second <= 0. { return Err("Unknown: trade mark second moment".into()); }
+        Ok(Self {mean,second})
+    }
+    fn fills(self, mu:f64, ahead:f64, cap:f64) -> Result<[(f64,f64);10], &'static str> {
+        let mut out = [(0.,0.);10];
+        if mu == 0. || cap == 0. { return Ok(out); }
+        let intensity = mu/self.mean;
+        let positive = -(-intensity).exp_m1();
+        let mean = mu/positive;
+        let excess = (mean-1.).max(0.);
+        let variance = (intensity*self.second/positive - mean*mean*(-intensity).exp()).max(0.);
+        let sigma = if excess > 0. { (variance/(excess*excess)).ln_1p().sqrt() } else { 0. };
+        if !sigma.is_finite() || !mean.is_finite() { return Err("Unknown: conditional service dispersion"); }
+        // Five normal quadrature nodes. Normalize the excess mean before
+        // integer interpolation. Coalesce duplicate censored fills.
+        let a = (5.+10_f64.sqrt()).sqrt();
+        let b = (5.-10_f64.sqrt()).sqrt();
+        let u = (7.-2.*10_f64.sqrt())/60.;
+        let v = (7.+2.*10_f64.sqrt())/60.;
+        let nodes = [(-a,u),(-b,v),(0.,8./15.),(b,v),(a,u)]
+            .map(|(x,w)|(((x-a)*sigma).exp(),w));
+        let norm = nodes.iter().map(|(z,w)| z*w).sum::<f64>();
+        let mut len = 0;
+        for (z,w) in nodes {
+            let f = (1.+excess*(z/norm)-ahead).clamp(0.,cap);
+            let frac = f.fract();
+            for (lots,share) in [(f.floor(),1.-frac),(f.ceil(),frac)] {
+                if lots == 0. || share == 0. { continue; }
+                if len == 0 || out[len-1].0 != lots {
+                    out[len].0 = lots;
+                    len += 1;
+                }
+                out[len-1].1 += positive*w*share;
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Default)]
 struct Fees {
+    sizes: [TradeSize;2],
     renewal: Option<Renewal>,
     fresh_limits: [(i64,i64);2],
     // A bad translated quote is local to that side and execution.
@@ -1046,6 +1106,7 @@ pub struct Score {
     pub(super) avoided_sweep: f64,
     pub(super) renewal_loss: f64,
     pub(super) renewal_lot_seconds: f64,
+    pub(super) reserved_lot_seconds: f64,
     pub(super) release_lot_seconds: f64,
     pub(super) rate: Option<f64>,
     /// Entry spread relative to the decision midpoint, before fees.
@@ -1283,6 +1344,31 @@ impl Sample {
         let mut area = 0.;
         let mut lot_time = 0.;
         let mut occupied = 0u64;
+        // Before each acknowledgement reserve the old generation. Afterwards
+        // the path's full service plus its survivor define the reachable end.
+        // Opposite fills shrink that endpoint. Integrate across both clocks.
+        let boundary: [u64;2] = std::array::from_fn(|i| {
+            let a = actions[i];
+            if !a.change { self.h }
+            else if a.new.is_some() || a.termination { a.amend_ns.unwrap_or(self.lag) }
+            else { a.cancel_ns.unwrap_or(self.h) }
+        });
+        let endpoint: [f64;2] = std::array::from_fn(|i| left[i] +
+            actions[i].survivor(self,i,left[i]).map_or(0.,|(_,n,_)| n));
+        let reserve = |mut t:u64,end:u64,done:[f64;2]| {
+            let mut area = 0.;
+            while t < end {
+                let next = boundary.iter().copied().filter(|&x| x>t).min().unwrap_or(end).min(end);
+                let exposure = |i:usize| {
+                    let n = if t < boundary[i] { actions[i].old.map_or(0.,|(l,_)|l.n as f64) }
+                        else { endpoint[i] };
+                    (inventory as f64 * sign(i) as f64 + n - done[1-i]).max(0.)
+                };
+                area += exposure(0).max(exposure(1)) * (next-t) as f64;
+                t = next;
+            }
+            area * 1e-9
+        };
         let mut streams = [[Print::default(); 2]; 2];
         let mut prior = [0.; 2];
         if left != [0.; 2] && let Some(trace) = &self.service {
@@ -1322,6 +1408,7 @@ impl Sample {
                 } else { continue };
                 let take = left[side].min((cumulative - prior[side]).max(0.));
                 if take == 0. { continue; }
+                score.reserved_lot_seconds += w * reserve(last,step.age_ns,prior);
                 prior[side] += take;
                 let signed = take * sign(side) as f64;
                 let dt = step.age_ns - last;
@@ -1337,6 +1424,7 @@ impl Sample {
                 if left == [0.; 2] { break; }
             }
         }
+        score.reserved_lot_seconds += w * reserve(last,self.h,prior);
         for (missing, lots) in score.unobserved_service.iter_mut().zip(left) {
             *missing |= lots > 0.;
         }
@@ -1367,8 +1455,7 @@ impl Sample {
         self.settle(fills, actions, e, fees, diagnostic, None)
     }
 
-    // Conditional maximum entropy law on integer service lots given the
-    // QR-Hawkes first moment. Condition price reach and FIFO extinction on
+    // Compound service from the projected flow and learned mark law. Condition price reach and FIFO extinction on
     // this same path. Keep and proposal integrate their own nonlinear cash.
     fn value(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees,
         service: [[f64;2];2], initial: f64, mass: f64, deadline: Option<std::time::Instant>, mut diagnostic: Option<&mut Score>,
@@ -1400,12 +1487,10 @@ impl Sample {
         } else { 0. };
         if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment"); }
         let ahead = rank.min(prints.cleared.unwrap_or(prints.at));
-        // P(F >= j) = exp(-(K+j) log(1+1/mu)), 1 <= j <= n.
-        let rate = if mu > 0. { mu.recip().ln_1p() } else { f64::INFINITY };
-        let log_tail = -(ahead+1.) * rate;
-        let mut tail = log_tail.exp();
+        let outcomes = fees.sizes[s].fills(mu,ahead,n)?;
+        let zero = (1.-outcomes.iter().map(|x|x.1).sum::<f64>()).max(0.);
         let anchor = self.settle(fills,actions,e,fees,diagnostic.as_deref_mut()
-            .map(|d|(d,mass * -log_tail.exp_m1())),Some(0.))?;
+            .map(|d|(d,mass * zero)),Some(0.))?;
         let expected = |x: PathCash| x.net + x.renewal_p*x.renewal_delta;
         let premium = |x: PathCash| if x.renewal_p == 0. { 0. } else {
             x.renewal_p * utility_gain(x.net+x.renewal_delta,x.net,initial,e.wealth)
@@ -1416,16 +1501,13 @@ impl Sample {
         };
         let adjustment0 = adjustment(anchor,premium0);
         let mut v = Value { anchor, net: expected(anchor), marked: anchor.after_maker, du: premium0, dm: 0., renewal_gain: adjustment0 };
-        let stop = -(-rate).exp_m1();
-        for j in 1..=n as i64 {
-            if tail == 0. { break; }
+        for (j,p) in outcomes {
+            if j == 0. { break; }
             if deadline.is_some_and(|until| std::time::Instant::now()>=until) {
                 return Err("Unknown: conditional execution deadline");
             }
-            let p = if j == n as i64 { tail } else { tail*stop };
-            tail -= p;
             let cash = self.settle(fills,actions,e,fees,diagnostic.as_deref_mut()
-                .map(|d|(d,mass*p)),Some(j as f64))?;
+                .map(|d|(d,mass*p)),Some(j))?;
             v.net += p*(expected(cash)-expected(anchor));
             v.marked += p*(cash.after_maker-anchor.after_maker);
             let increment = premium(cash);
@@ -1528,14 +1610,8 @@ impl Sample {
                     if capacity > 0. && next.volume[s] > 0. {
                         let mu = next.expected[s] * (reached / next.volume[s]);
                         if !mu.is_finite() || mu < 0. { return Err("Unknown: renewal intensity"); }
-                        // Expected fraction served from the censored geometric tail.
-                        // Concavity bounds utility by the chord between full and
-                        // zero release. This is not a full-fill probability.
-                        if mu > 0. {
-                            let lambda = mu.recip().ln_1p();
-                            renewal_p = ((-(k+1.)*lambda).exp() *
-                                (-capacity*lambda).exp_m1()/(-lambda).exp_m1()/rest).min(1.);
-                        }
+                        renewal_p = fees.sizes[s].fills(mu,k,capacity)?.iter()
+                            .map(|(n,p)|p*n/rest).sum::<f64>().min(1.);
                     }
                     // Bound credit by avoided liquidation liability.
                     // Remaining inventory follows the observed signed mark
@@ -1755,6 +1831,14 @@ impl Query {
             }
         }
         Ok(supported)
+    }
+    pub(super) fn bind_trade_sizes(&mut self, law: &super::model::MarketLaw) -> crate::Result<()> {
+        let sizes = [law.channel_for_aggressor(-1)?,law.channel_for_aggressor(1)?]
+            .map(|i|TradeSize::from_marks(&law.parameters.channels[i].marks));
+        let [bid,ask] = sizes;
+        let sizes = [bid?,ask?];
+        for fees in &mut self.fees { fees.sizes = sizes; }
+        Ok(())
     }
     pub fn price_fees(
         &mut self,
@@ -2920,9 +3004,9 @@ mod tests {
         let mut score = Score::default();
         r.release[1].volume[1] = 2.;
         r.value([(1.,-1.,0.),(0.,0.,0.)],actions,E,&fees,[[1.;2];2],0.,1.,None,Some(&mut score)).unwrap();
-        assert_eq!(score.reverse_complete,0.5);
+        assert!((score.reverse_complete - (1.-(-1_f64).exp())).abs()<1e-12);
         assert_eq!(score.carried,1.);
-        assert_eq!(score.remaining,0.5);
+        assert!((score.remaining - (-1_f64).exp()).abs()<1e-12);
     }
 
     #[test]
