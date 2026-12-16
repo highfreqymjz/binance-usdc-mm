@@ -3945,23 +3945,21 @@ fn queue_filter_budget_at(
         let (units, complete) = probe(&mut stop).ok()?;
         Some((units, thread_cpu_ns()?.saturating_sub(started), complete))
     };
-    // The tracked orders' own expansions; with none (cold start: no
-    // budget, no track) the Core's order-free probe at the book's best
-    // prices, at the published public layer's p̃ at the best price for one
-    // lot, as the hot path uses it now.
+    // One CPU slice covers live tracks plus an entry at current BBO
+    // scale. A cheap identity cut alone cannot calibrate a new order.
     let measured = states.and_then(|states| {
-        let (units, cpu_ns, complete) = timed(&mut |stop| state.execution.queue_filter_work(states, stop))?;
-        if units > 0 { return Some((units, cpu_ns)); }
-        // Only an empty completed scan is a cold start. A refused or
-        // failed measurement cannot be replaced by a synthetic order.
-        if !complete { return None; }
         let allocation = state.model.as_ref()
             .and_then(|model| model.execution.service.public.as_ref())
             .and_then(|law| law.probability(mm_core::control::model::ServiceCondition {
                 side: 0, distance_ticks: 0, order_lots: 1, ordinary_lots: 1,
             }))
             .unwrap_or(mm_core::control::model::PUBLIC_FIFO_ALLOCATION);
-        timed(&mut |stop| state.queue_filter_probe(allocation, states, stop))
+        timed(&mut |stop| {
+            let (live, complete) = state.execution.queue_filter_work(states, stop)?;
+            if !complete || stop() { return Ok((live, false)); }
+            let (entry, done) = state.queue_filter_probe(allocation, states, stop)?;
+            Ok((live.saturating_add(entry), done))
+        })
             .map(|(units, cpu_ns, _)| (units, cpu_ns))
     });
     if let Some((units, cpu_ns)) = measured {

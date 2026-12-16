@@ -586,7 +586,7 @@ impl ExecutionBelief {
                                         && work.refusals > refusals_before
                                     {
                                         if let Some(mut job) = RemovalReduction::start(track,window,&mut work) {
-                                            job.step(&mut work,participants)?;
+                                            job.advance_rows(&mut work,participants)?;
                                             deferred = Some(Arc::new(job));
                                         }
                                     }
@@ -957,7 +957,22 @@ impl ExecutionBelief {
             let level = quantity / lot;
             let side_prints: Vec<Print> = prints.iter().filter(|print| print.2 == side && print.1 > 0)
                 .map(|&(ms, lots, _)| (ms, lots, allocation)).collect();
-            if level <= 0 || side_prints.is_empty() {
+            if level <= 0 { continue; }
+            // Exercise the real entry kernel at the observed depth scale.
+            // Mid-window placement maximizes split variance for this n.
+            // No synthetic observation enters the FIFO posterior.
+            let Some(split) = binomial(level, 0.5, &mut work) else {
+                return Ok((work.charged, false));
+            };
+            // Two lots exercise the general tilted removal recurrence
+            // (one lot has its own fast path) with linear total work.
+            let mut placed = QueueBelief { atoms: split.into(), beyond: Default::default() };
+            if !placed.admit_removals(2, level, &mut work) {
+                return Ok((work.charged, false));
+            }
+            std::hint::black_box(placed.remove(2, level, 1.)?);
+            std::hint::black_box(placed);
+            if side_prints.is_empty() {
                 continue;
             }
             let mut served = QueueBelief::point(level);
@@ -1784,7 +1799,7 @@ impl RemovalReduction {
         if width > window.before.atoms.len().saturating_mul(2) { return None; }
         // The original marginal is shared with the closing window.
         // Reserve the dense output and one row before starting work.
-        work.admit(width.checked_mul(2)?)?;
+        work.reserve_scratch(width.checked_mul(2)?, width)?;
         let mut mass = Vec::new();
         mass.try_reserve_exact(width).ok()?;
         mass.resize(width,0.);
@@ -1794,11 +1809,18 @@ impl RemovalReduction {
     fn can_resume(&self, work: &mut FilterWork) -> bool {
         // Copy-on-write accumulator, final output and the largest row.
         // A row's support fits inside the union of surviving ranks.
+        let copy = self.mass.len().saturating_add(self.identities.len()).saturating_add(1);
         self.track.history_has_room(work) &&
-            work.admit(self.mass.len().saturating_mul(3).saturating_add(self.identities.len()).saturating_add(1)).is_some()
+            work.reserve_scratch(copy.saturating_add(self.mass.len().saturating_mul(2)), copy).is_some()
     }
 
     fn step(&mut self, work: &mut FilterWork, participants: u64) -> Result<bool> {
+        self.advance_rows(work, participants)?;
+        Ok(self.cursor == self.window.before.atoms.len() && work.admit_cost(0,
+            self.mass.len().saturating_add(self.identities.len())).is_some())
+    }
+
+    fn advance_rows(&mut self, work: &mut FilterWork, participants: u64) -> Result<()> {
         let reserved = work.work - work.work / participants;
         let rows = &self.window.before.atoms;
         let population = self.window.level_before_lots;
@@ -1822,7 +1844,7 @@ impl RemovalReduction {
         let low = self.low;
         QueueBelief::remove_rows(&rows[start..self.cursor],n,population,odds,
             &mut self.moments, |rank,w| self.mass[(rank-low) as usize] += w)?;
-        Ok(self.cursor == rows.len())
+        Ok(())
     }
 
     fn finish(&self, span: Option<(u64,u64)>, work: &FilterWork) -> Option<QueueTrack> {
@@ -2785,11 +2807,17 @@ impl<'a> FilterWork<'a> {
     // term and storage only for the accumulator. Probes have no measured
     // work ceiling yet, so retain the physical ceiling per inner loop.
     fn admit_cost(&mut self, entries: usize, visits: usize) -> Option<()> {
+        self.reserve_scratch(entries, visits.max(entries))
+    }
+
+    // Reserve peak simultaneous storage separately from actual CPU work.
+    // Deferred rows and final output pay for visits when performed.
+    fn reserve_scratch(&mut self, entries: usize, visits: usize) -> Option<()> {
         let stopped = self.charged >= self.next_stop_check && self.stop.as_mut().is_some_and(|stop| {
             self.next_stop_check = self.charged.saturating_mul(2).max(1);
             stop()
         });
-        let admitted = u64::try_from(visits.max(entries)).ok().filter(|_| !stopped).and_then(|additional| {
+        let admitted = u64::try_from(visits).ok().filter(|_| !stopped).and_then(|additional| {
             let total = self.charged.checked_add(additional)?;
             let left = self.work.checked_sub(additional)?;
             let retained = self.retained.checked_add(u64::try_from(entries).ok()?)?;
