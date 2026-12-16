@@ -271,6 +271,7 @@ impl ExecutionBelief {
             order.queue_entering = false;
             if let Some(track) = order.queue_track.as_mut().filter(|track| track.reached) {
                 track.entry_belief = None;
+                track.entry_fall = None;
                 order.queue_ahead = None;
             } else {
                 order.queue_ahead = None;
@@ -898,7 +899,11 @@ pub struct QueueTrack {
     /// Entry distribution under the declared L2 bridge, prior to service
     /// after E. Absent for a generation first identified through its fill.
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
-    pub entry_belief: Option<QueueBelief>,
+    entry_belief: Option<QueueBelief>,
+    // Entry rank = initial - Binomial(fall, fraction). The closing
+    // posterior is a point, independent of this historical split.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entry_fall: Option<(i64, i64, f64)>,
     /// First raw L2 bound strictly after effect, including frames already
     /// buffered when the private timestamp arrives. A at this frame is in
     /// [0, displayed]. The bound describes this frame only.
@@ -924,6 +929,23 @@ pub struct QueueTrack {
 }
 
 impl QueueTrack {
+    /// The learner alone consumes the distribution at the effect time.
+    /// Insufficient workspace omits the entire optional observation.
+    pub fn entry_distribution(&self, max_terms: u64) -> Option<QueueBelief> {
+        let Some((initial, fall, fraction)) = self.entry_fall else {
+            return self.entry_belief.clone();
+        };
+        if fall <= 0 || initial < fall || !(0.0..=1.0).contains(&fraction) { return None; }
+        let mut work = FilterWork::of(Some(super::model::QueueFilterBudget {
+            states: max_terms, work: max_terms,
+        }));
+        let mut terms = binomial(fall, fraction, &mut work)?;
+        terms.reverse();
+        for (n, _) in &mut terms { *n = initial - *n; }
+        Some(QueueBelief { atoms: terms.into(), beyond: Default::default() })
+    }
+
+
     fn reset_windows(&mut self) {
         self.open_windows = Default::default();
         self.last_window = None;
@@ -1008,7 +1030,7 @@ impl QueueTrack {
         Self {
             entry_window_start_ms: None, effective_ms: None, others_level_lots: None, depth_ms, ahead_at_rest_lots: 0.0, first_depth_after_effect: None,
             printed_lots: 0, ahead_removals: AheadRemovals::default(),
-            entry_belief: None, reached: true, settled: QueueBelief::point(0), pending_prints: Vec::new(), open_windows: Default::default(), last_window: None,
+            entry_belief: None, entry_fall: None, reached: true, settled: QueueBelief::point(0), pending_prints: Vec::new(), open_windows: Default::default(), last_window: None,
         }
     }
 
@@ -1243,25 +1265,30 @@ impl QueueEntry {
         let later = lots_in(effective_ms, to);
         let position = ((effective_ms - from) as f64 / (to - from) as f64).clamp(0.0, 1.0);
         let (mut atoms, mut removals) = (Vec::new(), AheadRemovals::default());
-        let mut entry = QueueBelief { atoms: Vec::new(), beyond: Vec::new() };
-        // Without prints all pre-effect lots are ahead. Given the
-        // observed net change D, the entry split is Binomial(|D|,p).
-        // The closing rank is min(entry, after). No Cartesian expansion,
-        // no removal sensitivity (there are no lots behind on a fall).
-        if earlier.is_empty() && later.is_empty() {
-            let delta = after_level - before_level;
-            let Some(mut splits) = binomial(delta.abs(), position, work)
-                else { return Ok(QueueRest::Unknown) };
-            for (n, _) in &mut splits { *n = before_level + delta.signum() * *n; }
-            if delta < 0 {
-                splits.reverse();
-                atoms.push((after_level, 1.));
-            } else {
-                if work.admit(splits.len()).is_none() { return Ok(QueueRest::Unknown); }
-                atoms.clone_from(&splits);
+        let mut entry = QueueBelief { atoms: Default::default(), beyond: Default::default() };
+        // With known service fully accounted for by the fall, no
+        // arrivals are needed. At E the rank is before - early service
+        // - Binomial(unexplained fall, position). At close it is after.
+        let known = |prints: &[Print]| prints.iter().try_fold(0_i64, |sum, &(_, n, p)| {
+            if n < 0 { None } else if p == 1. { sum.checked_add(n) }
+                else if p == 0. { Some(sum) } else { None }
+        });
+        let falling = known(earlier).zip(known(later)).and_then(|(early,late)| {
+            let base = before_level.checked_sub(early)?;
+            let remaining = base.checked_sub(late)?;
+            (remaining >= after_level).then(|| (base, remaining - after_level))
+        });
+        let quiet = earlier.is_empty() && later.is_empty();
+        if let Some((_, unexplained)) = falling {
+            if !quiet && work.admit_cost(1, earlier.len().saturating_add(later.len())).is_none() {
+                return Ok(QueueRest::Unknown);
             }
-            entry.atoms = splits;
-            removals.expected_lots = (-delta).max(0) as f64 * (1. - position);
+            removals.expected_lots = unexplained as f64 * (1. - position);
+        } else if quiet {
+            let Some(mut splits) = binomial(after_level - before_level, position, work)
+                else { return Ok(QueueRest::Unknown) };
+            for (n, _) in &mut splits { *n += before_level; }
+            entry.atoms = splits.into();
         } else {
             // The prints' service is random (`Print`): the window's net change
             // is decomposed for each pair of totals served before and after E.
@@ -1310,22 +1337,33 @@ impl QueueEntry {
                 }
             }
         }
-        let evidence = entry.atoms.iter().map(|&(_,w)| w).sum::<f64>();
-        if !evidence.is_finite() || evidence <= 0. { return Ok(QueueRest::Unknown); }
-        // The removal label and both queue marginals condition on the
-        // same feasible paths. Normalize only after mixing all totals.
-        removals.expected_lots /= evidence;
-        entry.settle();
-        let mut settled = QueueBelief { atoms, beyond: Vec::new() };
-        settled.settle();
-        settled.cap(after_level);
+        let entry_fall = falling.filter(|&(_, n)| n > 0).map(|(base,n)| (base,n,position));
+        let (settled, ahead_at_rest_lots, entry_belief) = if let Some((base, n)) = falling {
+            let mean = (base - n) as f64 + removals.expected_lots;
+            let settled = QueueBelief::point(after_level);
+            let at_effect = (n == 0).then(|| if base == after_level { settled.clone() }
+                else { QueueBelief::point(base) });
+            (settled, mean, at_effect)
+        } else if quiet {
+            (entry.clone(), entry.mean(), Some(entry))
+        } else {
+            let evidence = entry.atoms.iter().map(|&(_,w)| w).sum::<f64>();
+            if !evidence.is_finite() || evidence <= 0. { return Ok(QueueRest::Unknown); }
+            // Both marginals condition on the same feasible paths.
+            removals.expected_lots /= evidence;
+            entry.settle();
+            let mut law = QueueBelief { atoms: atoms.into(), beyond: Default::default() };
+            law.settle();
+            law.cap(after_level);
+            (law, entry.mean(), Some(entry))
+        };
         let mut track = QueueTrack {
             entry_window_start_ms: Some(from),
             effective_ms: Some(effective_ms),
             first_depth_after_effect: self.updates.iter().find(|(ms, _, _)| *ms > effective_ms)
                 .map(|&(ms, lots, _)| (ms, lots)),
-            others_level_lots: Some(after_level), depth_ms: Some(to), ahead_at_rest_lots: entry.mean(),
-            entry_belief: Some(entry),
+            others_level_lots: Some(after_level), depth_ms: Some(to), ahead_at_rest_lots,
+            entry_belief, entry_fall,
             printed_lots: self.prints.iter().filter(|print| print.0 > effective_ms).map(|print| print.1).sum(),
             ahead_removals: removals, reached: false, settled, pending_prints: Vec::new(), open_windows: Default::default(), last_window: None,
         };
@@ -1376,7 +1414,8 @@ impl QueueWindow {
 
     fn settle(&self, odds: f64, work: &mut FilterWork) -> Result<Option<(QueueBelief, AheadRemovals)>> {
         if self.prints.is_empty() && self.fall_lots == 0 {
-            if work.admit(self.before.joint_len()).is_none() { return Ok(None); }
+            // Identity transition. The historical record still consumes
+            // space checked by advance_window; no atoms are expanded.
             return Ok(Some((self.before.clone(), AheadRemovals::default())));
         }
         // With all external lots ahead and even the maximum service
@@ -1426,7 +1465,7 @@ impl QueueWindow {
                     after.atoms.drain(..reached-1);
                     after.atoms[0] = (served,front+past);
                 }
-                for (a,_) in &mut after.atoms { *a -= served; }
+                for (a,_) in after.atoms.iter_mut() { *a -= served; }
                 after.normalize_atoms();
             }
             return Ok(Some((after,AheadRemovals::default())));
@@ -1617,6 +1656,26 @@ impl AheadRemovals {
     }
 }
 
+// A posterior is shared by the visible cut, the settled cut and every
+// open depth window until a transition actually changes that marginal.
+// Transparent serialization keeps each historical cut self-contained.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(transparent)]
+struct QueueMass(Arc<Vec<(i64, f64)>>);
+
+impl std::ops::Deref for QueueMass {
+    type Target = Vec<(i64, f64)>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl std::ops::DerefMut for QueueMass {
+    fn deref_mut(&mut self) -> &mut Self::Target { Arc::make_mut(&mut self.0) }
+}
+
+impl From<Vec<(i64, f64)>> for QueueMass {
+    fn from(values: Vec<(i64, f64)>) -> Self { Self(Arc::new(values)) }
+}
+
 /// The belief over the external lots A ahead of one own resting order: a
 /// probability mass on whole lots (final design §3 FIFO, §6), the one
 /// FIFO primitive of the Trader's filter and of the kernel (maintainer
@@ -1629,7 +1688,7 @@ impl AheadRemovals {
 #[serde(deny_unknown_fields)]
 pub struct QueueBelief {
     /// (lots, probability), lots strictly increasing, probabilities summing to 1.
-    atoms: Vec<(i64, f64)>,
+    atoms: QueueMass,
     /// The joint coordinate of own fills matched but not yet reported
     /// (final design "信念与可估覆盖"). Under FIFO an order with external
     /// lots ahead (A > 0) cannot have been reached, so its unreported fill
@@ -1639,7 +1698,7 @@ pub struct QueueBelief {
     /// probability), lots strictly increasing, summing to 1. Empty: the
     /// point U = 0 (no service past the front). The own fill is min(Q, U),
     /// Q the order's remaining lots. An unreported fill blocks ordinary valuation.
-    beyond: Vec<(i64, f64)>,
+    beyond: QueueMass,
 }
 
 /// U at which the order is wholly filled whatever its size: a window's
@@ -1648,7 +1707,7 @@ pub const REACHED_PAST: i64 = i64::MAX / 4;
 
 impl QueueBelief {
     pub fn point(lots: i64) -> Self {
-        Self { atoms: vec![(lots.max(0), 1.0)], beyond: Vec::new() }
+        Self { atoms: vec![(lots.max(0), 1.0)].into(), beyond: Default::default() }
     }
 
     pub(super) fn joint_len(&self) -> usize {
@@ -1687,7 +1746,7 @@ impl QueueBelief {
         if atoms.is_empty() {
             return Err("joint queue belief has no mass".into());
         }
-        let mut belief = Self { atoms: atoms.into_iter().collect(), beyond: past.into_iter().collect() };
+        let mut belief = Self { atoms: atoms.into_iter().collect::<Vec<_>>().into(), beyond: past.into_iter().collect::<Vec<_>>().into() };
         belief.normalize_atoms();
         belief.normalize_beyond();
         Ok(belief)
@@ -1711,7 +1770,7 @@ impl QueueBelief {
         }
         if zero_after > zero_before {
             let kept = zero_before / zero_after;
-            for atom in &mut self.beyond {
+            for atom in self.beyond.iter_mut() {
                 atom.1 *= kept;
             }
             match self.beyond.first_mut() {
@@ -1729,7 +1788,7 @@ impl QueueBelief {
             self.beyond.clear();
             return;
         }
-        for atom in &mut self.beyond {
+        for atom in self.beyond.iter_mut() {
             atom.1 /= total;
         }
     }
@@ -1756,7 +1815,7 @@ impl QueueBelief {
         }
         let first = self.beyond.partition_point(|a| a.0 < reported);
         self.beyond.drain(..first);
-        for atom in &mut self.beyond { atom.0 -= reported; }
+        for atom in self.beyond.iter_mut() { atom.0 -= reported; }
         self.normalize_beyond();
     }
 
@@ -1815,7 +1874,7 @@ impl QueueBelief {
         let merged = &mut self.atoms;
         merged.retain(|atom| atom.1 > 0.0);
         let total: f64 = merged.iter().map(|atom| atom.1).sum();
-        for atom in merged {
+        for atom in merged.iter_mut() {
             atom.1 /= total;
         }
     }
@@ -1856,7 +1915,7 @@ impl QueueBelief {
             work.admit(self.joint_len())?;
             let reached = self.atoms.partition_point(|a| a.0 <= lots);
             if reached == 0 {
-                for a in &mut self.atoms { a.0 -= lots; }
+                for a in self.atoms.iter_mut() { a.0 -= lots; }
                 return Some(());
             }
             let front = self.zero_mass();
@@ -1876,7 +1935,7 @@ impl QueueBelief {
             }
             if front > 0. {
                 if self.beyond.is_empty() { add(lots,front); }
-                for &(u,weight) in &self.beyond {
+                for &(u,weight) in self.beyond.iter() {
                     let mass = front * weight;
                     if mass <= 0. { return None; }
                     add(u.saturating_add(lots),mass);
@@ -1886,7 +1945,7 @@ impl QueueBelief {
             self.atoms.drain(..reached-1);
             self.atoms[0] = (0,cumulative);
             for a in &mut self.atoms[1..] { a.0 -= lots; }
-            self.beyond = past;
+            self.beyond = past.into();
             self.normalize_atoms();
             self.normalize_beyond();
             return Some(());
@@ -1974,7 +2033,7 @@ impl QueueBelief {
         };
         let mut weights = Vec::<(i64, f64)>::new();
         let (mut expected, mut variance) = (0.0, 0.0);
-        for &(lots, weight) in &self.atoms {
+        for &(lots, weight) in self.atoms.iter() {
             let ahead = lots.min(population);
             let behind = population - ahead;
             if removed == 1 {
@@ -2030,7 +2089,9 @@ impl QueueBelief {
             }
         }
         let zero_before = self.zero_mass();
-        self.atoms.clear();
+        // The prior can still be referenced by a late-print window.
+        // Replace it without copying atoms that are about to be discarded.
+        self.atoms = QueueMass::default();
         if dense.is_some() {
             self.atoms.extend(mass.into_iter().enumerate().filter(|entry| entry.1 > 0.0)
                 .map(|(offset, mass)| (lowest + offset as i64, mass)));

@@ -17,6 +17,10 @@ struct Entry {
     offset: Option<i64>,
     amend: bool,
     counted: bool,
+    // Reconsider a refused expansion only with a larger budget. Geometric
+    // growth bounds all failed work for this one effect by twice its peak.
+    #[serde(skip)]
+    next_bridge_terms: u64,
     bridge: Option<mm_core::control::execution::QueueBelief>,
     attempted_ns: Option<u64>,
     sent_ns: Option<u64>,
@@ -672,7 +676,7 @@ impl EntryFeedback {
                     self.depth_level_fit.observe_entry(queue, usize::from(side < 0), behind.unsigned_abs(), depth, after.calibration_index_budget_bytes() as usize);
                 }
                 self.open.push(Entry {
-                    amend: matches!(command.action, Action::Amend { .. }), offset, counted: false, bridge: None,
+                    amend: matches!(command.action, Action::Amend { .. }), offset, counted: false, bridge: None, next_bridge_terms: 0,
                     command_id: command.id, key, side, price, decision_ns: record.decision.now_ns,
                     decision_depth: depth, attempted_ns: None, sent_ns: None, answer_ns: None,
                     direct_answer_ns: None, effect_ms: None, effect_delay_ns: None, first_depth: None,
@@ -698,6 +702,7 @@ impl EntryFeedback {
             let effect = intent.receipt.as_ref().and_then(|r| r.effective_ms.or(r.placed_ms));
             let revised = entry.effect_ms != effect;
             if revised {
+                entry.next_bridge_terms = 0;
                 entry.first_depth = None;
                 entry.first_fill_after_depth_ms = None;
                 entry.effect_ms = effect;
@@ -738,30 +743,39 @@ impl EntryFeedback {
             // without both observations stay in the accepted denominator.
             let mature = intent.receipt.as_ref().is_some_and(|r| r.effective_ms.is_some());
             let active = after.execution.orders.get(&entry.key);
-            let bridge_candidate = active.and_then(|o| o.queue_track.as_ref())
-                .filter(|t| mature && t.effective_ms == effect && t.entry_covered(after.execution.continuous_prints)).and_then(|t| t.entry_belief.as_ref());
-            let bridge = bridge_candidate.filter(|law| {
-                if entry.bridge.as_ref() == Some(*law) {
-                    return true;
-                }
-                let added = estimated_vector_bytes::<(i64, f64)>(law.atoms().len())
-                    .saturating_add(law.atoms().len().saturating_mul(
-                        4 * std::mem::size_of::<usize>(),
-                    ))
-                    .saturating_mul(2)
-                    .saturating_mul(RETAINED_COPY_FACTOR);
-                if added > bridge_headroom {
-                    self.memory_paused_samples = self.memory_paused_samples.saturating_add(1);
-                    return false;
-                }
-                bridge_headroom -= added;
-                true
-            });
+            // Once the continuous print cursor has closed the entry
+            // window, this effect's historical law is immutable. Expand
+            // a compact fall only once, under both CPU and memory limits.
+            let term_bytes = (estimated_vector_bytes::<(i64, f64)>(1)
+                + 4 * std::mem::size_of::<usize>()) * 2 * RETAINED_COPY_FACTOR;
+            let max_terms = after.model.as_ref().and_then(|m| m.queue_filter_budget)
+                .map_or(0, |b| b.work.min(b.states)).min((bridge_headroom / term_bytes) as u64);
+            let bridge = active.and_then(|o| o.queue_track.as_ref())
+                .filter(|t| mature && t.effective_ms == effect
+                    && (revised || entry.bridge.is_none())
+                    && entry.decision_depth.is_some() && entry.offset.is_some()
+                    && max_terms >= entry.next_bridge_terms
+                    && t.entry_covered(after.execution.continuous_prints))
+                .and_then(|t| {
+                    let law = t.entry_distribution(max_terms);
+                    if law.is_none() {
+                        entry.next_bridge_terms = max_terms.saturating_mul(2).max(1);
+                    }
+                    law
+                }).filter(|law| {
+                    let added = law.atoms().len().saturating_mul(term_bytes);
+                    if added > bridge_headroom {
+                        self.memory_paused_samples = self.memory_paused_samples.saturating_add(1);
+                        return false;
+                    }
+                    bridge_headroom -= added;
+                    true
+                });
             // Coverage certifies a closed historical window. Later gaps in the
             // live book cannot rescind that observation. If the learner's
             // adaptive evidence budget is full, keep the generation identity
             // and omit this optional bridge sample.
-            let bridge_changed = bridge.is_some() && entry.bridge.as_ref() != bridge;
+            let bridge_changed = bridge.is_some();
             if (!entry.counted || revised || bridge_changed) && intent.receipt.as_ref().is_some_and(|r| r.outcome == ReceiptOutcome::Accepted)
                 && let (Some(depth), Some(offset)) = (entry.decision_depth, entry.offset) {
                 let key = (entry.side, depth, offset, entry.amend);
@@ -802,7 +816,7 @@ impl EntryFeedback {
                     }
                     cohort.observed += 1;
                     self.revision += 1;
-                    entry.bridge = Some(law.clone());
+                    entry.bridge = Some(law);
                 }
                 if let Some(total) = self.bridge_atom_count.get_mut() {
                     *total = *total - prior_atom_count + cohort.bridge_mass.len();
