@@ -21,8 +21,7 @@ pub struct ControlInputs<'a> {
     /// Proposal coordinates only. Never reuse a score or a queue.
     pub(crate) previous_quotes: [Option<(i64, i64)>; 2],
     pub(crate) protective: bool,
-    pub(crate) ask_first: bool,
-    pub(crate) pair_handoff: [[f64;2];2],
+    pub(crate) pair_handoff: [[f64;3];3],
     pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.
@@ -758,8 +757,6 @@ pub struct Decision {
     /// Candidates generated but not evaluated, with the reason.
     pub omissions: Vec<Omission>,
     pub economic_qualification: EconomicQualification,
-    /// Replay needs the side-rotation fact, never the diagnostic trace.
-    pub visited_proposals: bool,
     /// Exported directly by the run log. Excluded from decision identity,
     /// the permanent command chain and the recovery checkpoint.
     #[serde(skip)]
@@ -961,6 +958,14 @@ pub(crate) fn fill_exposures_of_decision(
             Action::Reduce { .. } => return Err("protective command forecast".into()),
         }
     }
+    // Preserve the chosen dispatch order for the non-atomic fill law.
+    if plan.commands.len() == 2 {
+        let id = match &plan.commands[0].action {
+            Action::Post{key,..}|Action::Amend{key,..}|Action::Cancel{key} => key.id,
+            Action::Reduce{..} => return Err("protective command forecast".into()),
+        };
+        if targets[1].as_ref().is_some_and(|o|o.order_id == id) { targets.swap(0,1); }
+    }
     Ok(targets.into_iter().flatten().collect())
 }
 
@@ -1033,7 +1038,6 @@ pub(crate) fn optimize_live_quotes(
         review_ns,
         omissions: Vec::with_capacity(4),
         economic_qualification: EconomicQualification::NotApplicable,
-        visited_proposals: false,
         live_scan: None,
         advantage: None,
         live_status: None,
@@ -1153,7 +1157,6 @@ pub(crate) fn optimize_live_quotes(
                 .map(|target| target.quote_coordinates());
         }
         scan.evidence = evidence;
-        decision.visited_proposals = scan.plans_visited > 1; // exclude Keep
         decision.live_scan = Some(scan);
         if selection.choice.is_none() && outcome.is_ok()
             && (evidence.pending_dependency.contains(&true) || evidence.conditional_book)

@@ -421,13 +421,10 @@ pub(crate) fn origin_clocks<'a>(
     let minimum = minimum_touch(b,contract);
     condition_cut(b, model, memory, features, command_clocks(model), None, None, minimum, inventory, working).map(|(clocks, _, _)| clocks)
 }
-fn first_ask(c: &ControlInputs<'_>) -> bool {
-    c.inventory_lots > 0 || (c.inventory_lots == 0 && c.ask_first)
-}
 
 struct Cut {
     first: usize,
-    pair_handoff: [[f64;2];2],
+    pair_handoff: [[f64;3];3],
     horizon: u64,
     lag: u64,
     timed: [bool; 3],
@@ -808,7 +805,7 @@ fn prepare(
         .is_some_and(|law| law.evidence.information.information > 0.);
     evidence.robust_fifo = robust_fifo;
     Ok(Cut {
-        first: usize::from(first_ask(c)),
+        first: usize::from(c.inventory_lots > 0),
         pair_handoff: c.pair_handoff,
         robust_fifo,
         branches: BranchValues::default(),
@@ -835,9 +832,23 @@ type Proposal = [Option<Move>; 2];
 /// One scan owns one cut, one calibrated law.
 type BranchResult = std::result::Result<Score, &'static str>;
 #[derive(Default)]
-struct BranchValues(Vec<(Proposal, Vec<BranchResult>)>);
+struct BranchValues(Vec<(Proposal, Vec<BranchResult>)>, Option<usize>);
 
 impl BranchValues {
+    // The two dispatch sequences are adjacent. Reuse one rank vector
+    // for their joint applied branch, independent of the number of prices.
+    fn joint(&mut self, action: Proposal, ranks: usize, work: &mut dyn SolverWork) -> Result<usize> {
+        if let Some(i) = self.1 {
+            if self.0[i].0 != action {
+                self.0[i].0 = action;
+                self.0[i].1.clear();
+            }
+            return Ok(i);
+        }
+        let index = self.slot(action,ranks,work)?;
+        self.1 = Some(index);
+        Ok(index)
+    }
     fn slot(&mut self, action: Proposal, ranks: usize, work: &mut dyn SolverWork) -> Result<usize> {
         let index = match self.0.iter().position(|(key, _)| *key == action) {
             Some(i) => i,
@@ -912,8 +923,10 @@ impl Cut {
     fn integrate(&mut self, a: Proposal, work: &mut dyn SolverWork) -> Result<Score> {
         // Conditional on the price path, venue command outcomes precede
         // service after the latency boundary. A rejection keeps the old order.
+        let operation = |s:usize, m:Move| if m.new.is_none() { 1 }
+            else if self.old[s].is_some() { 2 } else { 0 };
         let second_write = a[self.first].zip(a[1-self.first]).map(|(first,second)|
-            self.pair_handoff[usize::from(first.new.is_none())][usize::from(second.new.is_none())]);
+            self.pair_handoff[operation(self.first,first)][operation(1-self.first,second)]);
         // Carry both probability measures through the same branch traversal.
         // Never invert a small delivery probability to recover conditional gain.
         let distribution = |s: usize| -> Result<[(Option<Move>, f64, f64); 3]> {
@@ -981,7 +994,11 @@ impl Cut {
                     None => self.outcomes[1..].iter().any(|(r, _)| r.is_some_and(|x| x > 0.)),
                     Some(p) => p.new.is_none() && self.outcomes[2].1.is_some_and(|t| t > 0.),
                 });
-                let slot = if reusable { Some(self.branches.slot(action, ranks, work)?) } else { None };
+                let slot = if self.baseline.is_some() && action.iter().all(Option::is_some) && action == a {
+                    Some(self.branches.joint(action,ranks,work)?)
+                } else if reusable || (self.baseline.is_some() && action.contains(&None)) {
+                    Some(self.branches.slot(action, ranks, work)?)
+                } else { None };
                 branches[used] = (action, p, r, pb * pa, slot);
                 used += 1;
             }
@@ -1115,15 +1132,13 @@ impl Cut {
     }
 }
 
-fn proposal(c: &ControlInputs<'_>, a: Proposal, b: &BookCut) -> Result<Candidate> {
+fn proposal(c: &ControlInputs<'_>, a: Proposal, b: &BookCut, first: usize) -> Result<Candidate> {
     let mut commands = vec![];
     let mut legs = vec![];
     let mut next = c.next_order_id;
     let mut risk = false;
-    // Allocate ids in actual dispatch order. Keep the release quote first
-    // when both legs add liquidity, rotate only on a flat book.
-    let ask_first = first_ask(c);
-    for s in if ask_first { [1, 0] } else { [0, 1] } {
+    // Command ids, order ids and legal prefixes follow the scored order.
+    for s in [first,1-first] {
         let Some(p) = a[s] else { continue };
         let side = if s == 0 { 1 } else { -1 };
         let old = c
@@ -1461,7 +1476,7 @@ pub(crate) fn select(
     let ask_first = match cut.old {
         [Some(_), None] => true,
         [None, Some(_)] => false,
-        _ => c.ask_first,
+        _ => false,
     };
     let order = if c.inventory_lots > 0 || (c.inventory_lots == 0 && ask_first) {
         [1, 0]
@@ -1902,8 +1917,22 @@ pub(crate) fn select(
             }
             result.coverage.pairs += (candidates.len() - previous) as u64;
         }
-        result.coverage.plans += candidates.len() as u64;
-        for [bid, ask] in candidates.drain(..) {
+        // The writer always prioritizes a cancel over a risk-increasing
+        // command. Only same-priority peers have two executable orders.
+        let dispatch = |a: &Proposal| match *a {
+            [Some(b), Some(s)] if b.new.is_none() != s.new.is_none() =>
+                ([usize::from(s.new.is_none()),0],1),
+            [Some(_),Some(_)] => (order,2),
+            _ => (order,1),
+        };
+        let ordered = candidates.iter().filter(|a| dispatch(a).1 == 2).count() as u64;
+        result.coverage.plans += candidates.len() as u64 + ordered;
+        result.coverage.pairs += ordered;
+        for ([bid,ask],first) in candidates.drain(..).flat_map(|a| {
+            let (sides,n) = dispatch(&a);
+            sides.into_iter().take(n).map(move |first| (a,first))
+        }) {
+            cut.first = first;
             if result.choice.is_some()
                 && (work.remaining() == 0
                     || work.time_left().is_some_and(|t| {
@@ -1932,7 +1961,7 @@ pub(crate) fn select(
                 singles[s].push((a[s].unwrap(), None));
                 s
             });
-            let candidate = proposal(c, a, &b)?;
+            let candidate = proposal(c, a, &b, first)?;
             if !mandate_permits(c, &candidate.plan) {
                 row.0[4] = 1;
                 if let Some(s) = single { evidence.single_illegal[s] += 1; }
@@ -2116,7 +2145,7 @@ pub(crate) fn select(
                     } else {
                         let mut one = [None; 2];
                         one[s] = Some(leg);
-                        let plan = proposal(c, one, &b)?;
+                        let plan = proposal(c, one, &b,s)?;
                         if !mandate_permits(c, &plan.plan)
                             || plan.plan.commands.len() > c.request_headroom as usize
                             || !quota_admits(c, &plan.plan, &mut capacity)?
@@ -2408,6 +2437,9 @@ pub(crate) fn forecasts(
             }
         };
     }
+    if a.iter().all(Option::is_some) {
+        cut.first = usize::from(orders[0].side < 0);
+    }
     let score = cut.integrate(a, work)?;
     let applied = cut.tilt;
     cut.tilt = [0.; 2];
@@ -2471,7 +2503,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
     super::surface::paired_fixture(|q| {
         let e = Economics { wealth: 100., tick: 1., inventory: 0 };
         let mut cut = Cut {
-            first: 0, pair_handoff: [[1.;2];2],
+            first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q, e, old: [None;2],
@@ -2507,7 +2539,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
 fn opening_post_prices_reverse_service_and_terminal_risk() {
     super::surface::opening_fixture(|q| {
         let mut cut = Cut {
-            first: 0, pair_handoff: [[1.;2];2],
+            first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.25),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
@@ -2538,7 +2570,7 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
     super::surface::opening_fixture(|q| {
         let old = Leg { k: 0, n: 1, fee: 0. };
         let mut cut = Cut {
-            first: 0, pair_handoff: [[1.;2];2],
+            first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
@@ -2562,7 +2594,7 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
 fn both_posts_one_post_and_neither_are_priced_on_the_same_path() {
     super::surface::two_sided_fixture(|q| {
         let mut cut = Cut {
-            first: 0, pair_handoff: [[1.;2];2],
+            first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },

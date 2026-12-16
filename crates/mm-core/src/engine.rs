@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 248;
+pub const STATE_VERSION: u32 = 249;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -405,6 +405,40 @@ impl PreparedCut {
             else if self.execution != current.execution { "execution belief" }
             else { return Ok(()); };
         Err(format!("prepared Maker facts changed before send: {changed}"))
+    }
+}
+
+// Post, Cancel and Amend have distinct handoff populations. The ring
+// limits retained observations, never the TTL or the economic decision.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Delivery {
+    single: [std::collections::VecDeque<Option<u64>>;3],
+    paired: [[std::collections::VecDeque<Option<u64>>;3];3],
+}
+impl Delivery {
+    fn record(samples: &mut std::collections::VecDeque<Option<u64>>, delay: Option<u64>) {
+        if samples.len() == 128 { samples.pop_front(); }
+        samples.push_back(delay);
+    }
+    fn predict(&self, room: u64) -> [[f64;3];3] {
+        // Conditional on first handoff. In the shared-WAL path the second
+        // write has no second fsync. Its standalone total latency serves
+        // as a conservative proxy until paired writes are observed.
+        let hits = |samples: &std::collections::VecDeque<Option<u64>>| samples.iter()
+            .filter(|t| t.is_some_and(|d| d < room)).count() as f64;
+        let pooled_n = self.single.iter().map(|v|v.len()).sum::<usize>();
+        let pooled = (self.single.iter().map(hits).sum::<f64>() + 0.5)/(pooled_n as f64+1.);
+        let prior = self.single.each_ref().map(|v| (hits(v)+pooled)/(v.len() as f64+1.));
+        std::array::from_fn(|i| std::array::from_fn(|j| {
+            let v = &self.paired[i][j];
+            (hits(v)+prior[j])/(v.len() as f64+1.)
+        }))
+    }
+}
+fn delivery_op(intent: &Intent) -> usize {
+    match intent.command.action {
+        Action::Post{..} => 0, Action::Cancel{..} => 1, Action::Amend{..} => 2,
+        Action::Reduce{..} => unreachable!("ordinary commands exclude protective reductions"),
     }
 }
 
@@ -1618,12 +1652,9 @@ pub struct State {
     /// Coordinates only, rebuilt on a live scan. No checkpoint or WAL warm start.
     #[serde(skip)]
     quote_seed: [Option<(i64, i64)>; 2],
-    /// Alternation advances only on an applied flat scan, never on ingress.
-    flat_ask_first: bool,
-    // Counts by actual first/second operation (quote or cancel) and
-    // handoff result. A mixed plan does not share transport with two Posts.
+    // Process-local empirical write clocks, including the WAL barrier.
     #[serde(skip)]
-    pair_handoff: [[[u64; 2]; 2]; 2],
+    delivery: Delivery,
     #[serde(skip)]
     pair_withdrawals: BTreeMap<String,u64>,
     /// The analytic Hawkes memory of a retired epoch, kept for the next
@@ -2312,8 +2343,7 @@ impl State {
             control_withdrawn_through_ns: None,
             last_decision: None,
             quote_seed: [None; 2],
-            flat_ask_first: false,
-            pair_handoff: Default::default(),
+            delivery: Default::default(),
             pair_withdrawals: Default::default(),
             feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
@@ -4304,10 +4334,9 @@ impl State {
             ladder_lots: self.control.as_ref().map(|c| i64::from(c.continuation.maximum_gross_lots)),
             previous_quotes: self.quote_seed,
             protective: self.exit_tier() == ExitTier::Reduce,
-            ask_first: self.flat_ask_first,
-            pair_handoff: self.pair_handoff.map(|row| row.map(|[miss, sent]| {
-                (sent as f64 + 0.5) / (miss as f64 + sent as f64 + 1.)
-            })),
+            pair_handoff: self.delivery.predict(self.control.as_ref()
+                .map_or(funding_review_limit_ns, |ctl| Self::economic_review_deadline(ctl,funding_review_limit_ns))
+                .saturating_sub(now_ns)),
             volume_rate: self.config.volume_progress.as_ref().and_then(|v| v.required_rate(self, now_ns)),
             now_ns,
             economic_wealth,
@@ -5389,9 +5418,6 @@ impl State {
                     None
                 };
             }
-        }
-        if self.ledger.position == 0 && record.decision.visited_proposals {
-            self.flat_ask_first = !self.flat_ask_first;
         }
         if let Some(scan) = &record.decision.live_scan {
             self.quote_seed = scan.evidence.economic_quotes.unwrap_or([None; 2]);
@@ -6938,14 +6964,28 @@ impl State {
     pub fn peer_delivery_metrics(&self)->serde_json::Value {
         serde_json::json!({
             "state_version": STATE_VERSION,
-            "operations": ["quote","cancel"],
+            "operations": ["post","cancel","amend"],
             "outcomes": ["not_sent","sent"],
-            "by_first_second_outcome": self.pair_handoff,
+            "by_first_second_outcome": self.delivery.paired.each_ref().map(|r|r.each_ref().map(|v|{
+                let sent = v.iter().flatten().count();
+                [v.len()-sent,sent]
+            })),
+            "single_observations": self.delivery.single.each_ref().map(|v|v.len()),
             "not_sent_reasons": self.pair_withdrawals,
         })
     }
 
     fn remove_pending_command(&mut self, id: u64) {
+        // A missing response is not a failed transport observation.
+        if let Some(i) = self.commands.get(&id)
+            && i.has_retired_send_state() && i.is_ordinary()
+            && i.prepared_working_cut.as_ref().is_some_and(|c| c.peer.is_none())
+            && i.attempted_ns.is_some()
+            && (i.sent_ns.is_some() || i.receipt.as_ref().is_some_and(|r|r.evidence.starts_with("not-sent:")))
+        {
+            Delivery::record(&mut self.delivery.single[delivery_op(i)],
+                i.sent_ns.map(|t|t.saturating_sub(i.created_ns)));
+        }
         // Resolve only the exact prepared peer. A local non-write is
         // evidence about dispatch, never a negative venue response.
         // Retirement consumes the peer link exactly once.
@@ -6961,7 +7001,6 @@ impl State {
             && (next.sent_ns.is_some() || next.status == CommandStatus::Abandoned
                 || next.receipt.as_ref().is_some_and(|r| r.evidence.starts_with("not-sent:")))
         {
-            let cancel = |intent: &Intent| usize::from(matches!(intent.command.action, Action::Cancel { .. }));
             if next.sent_ns.is_none() {
                 let reason=next.resolved_evidence.as_deref().unwrap_or_default();
                 let cause=if first.status == CommandStatus::Rejected { "peer_rejected" }
@@ -6981,8 +7020,8 @@ impl State {
                 let count=self.pair_withdrawals.entry(cause.to_owned()).or_default();
                 *count=count.saturating_add(1);
             }
-            let n = &mut self.pair_handoff[cancel(first)][cancel(next)][usize::from(next.sent_ns.is_some())];
-            *n = n.saturating_add(1);
+            Delivery::record(&mut self.delivery.paired[delivery_op(first)][delivery_op(next)],
+                next.sent_ns.map(|t| t.saturating_sub(first.created_ns)));
         }
         if let Some(intent) = self.commands.get_mut(&id)
             && intent.has_retired_send_state()
@@ -7489,8 +7528,7 @@ impl State {
         self.control = None;
         self.control_cuts_verified = false;
         self.last_decision = None;
-        self.flat_ask_first = false;
-        self.pair_handoff = Default::default();
+        self.delivery = Default::default();
         self.pair_withdrawals.clear();
         self.surface = Default::default();
         self.public_trade_bridge.restart(self.sequence.saturating_add(1));
