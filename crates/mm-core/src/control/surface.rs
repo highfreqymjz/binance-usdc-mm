@@ -19,6 +19,9 @@ const HISTORY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ROWS: usize = HISTORY_BYTES / std::mem::size_of::<Sample>() + ORIGINS;
 const ORIGINS: usize = 16;
 const EXPOSURE_STEPS: usize = 8;
+// Each retained path may use at most its equal share of the history
+// budget for service timing. The enclosing byte cap includes these vectors.
+const SERVICE_CAP: usize = HISTORY_BYTES / MAX_ROWS / std::mem::size_of::<ServiceStep>();
 const FEE_SLOTS: usize = 256;
 // Distinct legal anchors depend on the observed spread. Each window
 // matches that spread exactly, preserving relative tick offsets.
@@ -372,10 +375,10 @@ struct ServiceStep {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sample {
-    // Pure attribution never enters the ledger or a recovery image.
-    // A restored partial path has no full service trace.
+    // Process-local ordered service. Reconstruct restored paths from the
+    // timeline before using their protection clock.
     #[serde(skip)]
-    service: Option<[ServiceStep; EXPOSURE_STEPS]>,
+    service: Option<Arc<Vec<ServiceStep>>>,
     exits: [ExitPath; 2],
     start: BookCut,
     end: BookCut,
@@ -397,6 +400,8 @@ struct Sample {
 impl Sample {
     fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self.service.as_ref().map_or(0, |v| v.capacity() * std::mem::size_of::<ServiceStep>()
+                + std::mem::size_of::<Vec<ServiceStep>>() + 2 * std::mem::size_of::<usize>())
             + std::mem::size_of::<Vec<Vec<f64>>>() + 2 * std::mem::size_of::<usize>()
             + self.origin_memory.capacity() * std::mem::size_of::<Vec<f64>>()
             + self.origin_memory.iter().map(|v| v.capacity() * std::mem::size_of::<f64>()).sum::<usize>()
@@ -540,9 +545,13 @@ impl Sample {
                 if through { l.total.through += n; } else { l.total.at += n; }
             }
             if let Some(trace) = &mut self.service
-                && let Some(step) = trace.iter_mut().find(|x| x.lots == 0.)
+                && trace.len() < SERVICE_CAP
             {
-                *step = ServiceStep { age_ns: age, midpoint, lots: n, side: s as u8, price: p };
+                let trace = Arc::make_mut(trace);
+                if trace.len() == trace.capacity() {
+                    trace.reserve_exact(trace.len().max(1).min(SERVICE_CAP - trace.len()));
+                }
+                trace.push(ServiceStep { age_ns: age, midpoint, lots: n, side: s as u8, price: p });
             }
         } else if age < self.h.saturating_add(self.release_ns) {
             let l = &mut self.release[s];
@@ -990,7 +999,7 @@ impl Surface {
                     }
                 }
             }
-            let reconstructed = if !direct || missing || prefix_missing {
+            let reconstructed = if !direct || missing || prefix_missing || row.service.is_none() {
                 self.timeline.interval(row,&b,key,deadline)
             } else { None };
             let view = reconstructed.or_else(||aligned.map(Arc::new)).unwrap_or_else(||row.clone());
@@ -1080,6 +1089,7 @@ impl Surface {
         data.try_reserve_exact(rows.len()).map_err(|_| "Unknown: calibration allocation")?;
         data.resize(rows.len(), (0, [(0.,0.,0.);2], 0.));
         Ok(Query {
+            protection_ns: None,
             pending_amend_remaining: [0; 2],
             calibration: std::cell::RefCell::new(data),
             rebuilt,duplicate,deadline:None,
@@ -1342,6 +1352,7 @@ impl PathSupport {
 
 pub struct Query {
     // Capital only. An unconfirmed increase cannot acquire the old FIFO rank.
+    pub(super) protection_ns: Option<u64>,
     pub(super) pending_amend_remaining: [i64; 2],
     pub(super) service: [[f64;2];2],
     pub(super) rebuilt: u64,
@@ -1691,11 +1702,99 @@ impl Sample {
     fn fills(&self, actions: [Action; 2]) -> Fills {
         array::from_fn(|s| actions[s].filled(self, s))
     }
+    // The same FIFO increments determine the fill class, cash, and the
+    // subsequent inventory clock. A stop is exclusive at equal timestamps.
+    fn walk_service(&self, actions: [Action; 2], mut left: [f64; 2], delay: Option<u64>,
+        mut take_fill: impl FnMut(&ServiceStep, usize, i64, f64, f64)) -> ([f64; 2], u64, bool)
+    {
+        let mut streams = [[Print::default(); 2]; 2];
+        let mut prior = [0.; 2];
+        let mut last = 0;
+        let mut stop = self.h;
+        if left != [0.; 2] && let Some(trace) = &self.service {
+            for step in trace.iter() {
+                if step.lots == 0. { break; }
+                if step.age_ns >= stop { return (left, stop, true); }
+                let side = usize::from(step.side);
+                if left[side] == 0. { continue; }
+                let action = actions[side];
+                if step.age_ns < last || step.age_ns >= self.h { break; }
+                let slot = self.slot(action.amend_ns);
+                let entry_time = action.amend_ns.unwrap_or(self.lag);
+                let replacement = action.new.filter(|leg| action.change
+                    && self.leg[side][leg.k].entries[slot].conditional(action.visible).queue.is_some());
+                let boundary = if !action.change { self.h }
+                    else if action.termination || replacement.is_some() { entry_time }
+                    else if action.new.is_none() { action.cancel_ns.unwrap_or(self.h) }
+                    else { self.h };
+                let (price, fee, cumulative) = if let Some((old, rank)) = action.old
+                    && step.age_ns < boundary {
+                    let px = self.start.px(side, old.k);
+                    let stream = &mut streams[side][0];
+                    stream.add(side, step.price, px, step.lots);
+                    stream.rank_cap = self.leg[side][old.k].total.rank_cap;
+                    (px, old.fee, stream.fill(rank as f64).min(old.n as f64))
+                } else if let Some(new) = replacement && step.age_ns >= entry_time {
+                    let px = self.start.px(side, new.k);
+                    let entry = self.leg[side][new.k].entries[slot].conditional(action.visible);
+                    let stream = &mut streams[side][1];
+                    stream.add(side, step.price, px, step.lots);
+                    let mut since = entry;
+                    since.rank_cap = entry.rank_cap.map(|v| v - entry.before.at);
+                    since.before = Print::default();
+                    let old = action.old.map_or(0., |(old, rank)| {
+                        self.leg[side][old.k].entries[slot].before.fill(rank as f64).min(old.n as f64)
+                    });
+                    (px, new.fee, old + since.fill(*stream))
+                } else { continue };
+                let take = left[side].min((cumulative - prior[side]).max(0.));
+                if take == 0. { continue; }
+                if prior == [0.; 2] && let Some(ns) = delay {
+                    // A command still in flight cannot be cancelled before
+                    // its own response. Use the later resolution as the
+                    // common upper clock for the remaining joint service.
+                    let resolved = actions.iter().filter(|a| a.change).map(|a| {
+                        if a.termination || a.new.is_some() { a.amend_ns.unwrap_or(self.lag) }
+                        else { a.cancel_ns.unwrap_or(self.h) }
+                    }).fold(step.age_ns, u64::max);
+                    stop = self.h.min(resolved.saturating_add(ns));
+                }
+                take_fill(step, side, price, fee, take);
+                prior[side] += take;
+                last = step.age_ns;
+                left[side] -= take;
+                if left == [0.; 2] { break; }
+            }
+        }
+        (left, stop, false)
+    }
+
+    fn protected_fills(&self, actions: [Action; 2], full: Fills, delay: Option<u64>)
+        -> Result<Fills, &'static str>
+    {
+        let Some(ns) = delay.filter(|&ns| ns < self.h) else { return Ok(full) };
+        if full[0].0 + full[1].0 <= 1. { return Ok(full); }
+        let mut prefix = [(0., 0., 0.); 2];
+        let (left, stop, crossed) = self.walk_service(actions, full.map(|f| f.0), Some(ns),
+            |_, side, price, fee, take| {
+                prefix[side].0 += take;
+                prefix[side].1 += take * (price as f64 - self.start.mid());
+                prefix[side].2 += take * fee;
+            });
+        if crossed { return Ok(prefix); }
+        if left == [0.; 2] || stop == self.h && left != full.map(|f| f.0) {
+            return Ok(full);
+        }
+        // Missing times cannot establish which remaining lots preceded
+        // the protective response. Do not price them as a complete fill.
+        Err("Unknown: protective service prefix")
+    }
+
     /// Integrate inventory between actual FIFO service increments. Even when
     /// the two fills net to zero at H, the first can carry inventory until
     /// the other side trades. Reservation time also enters capital_rate.
     fn attribute_service(&self, score: &mut Score, actions: [Action; 2],
-        mut left: [f64; 2], inventory: i64, w: f64, pending_amend_remaining: [i64; 2])
+        left: [f64; 2], inventory: i64, w: f64, pending_amend_remaining: [i64; 2], protection_ns: Option<u64>)
     {
         let mut q = inventory as f64;
         let mut last = 0;
@@ -1728,45 +1827,9 @@ impl Sample {
             }
             area * 1e-9
         };
-        let mut streams = [[Print::default(); 2]; 2];
         let mut prior = [0.; 2];
-        if left != [0.; 2] && let Some(trace) = &self.service {
-            for step in trace {
-                if step.lots == 0. { break; }
-                let side = usize::from(step.side);
-                if left[side] == 0. { continue; }
-                let action = actions[side];
-                if step.age_ns < last || step.age_ns >= self.h { break; }
-                let slot = self.slot(action.amend_ns);
-                let entry_time = action.amend_ns.unwrap_or(self.lag);
-                let replacement = action.new.filter(|leg| action.change
-                    && self.leg[side][leg.k].entries[slot].queue.is_some());
-                let boundary = if !action.change { self.h }
-                    else if action.termination || replacement.is_some() { entry_time }
-                    else if action.new.is_none() { action.cancel_ns.unwrap_or(self.h) }
-                    else { self.h };
-                let (price, cumulative) = if let Some((old, rank)) = action.old
-                    && step.age_ns < boundary {
-                    let px = self.start.px(side, old.k);
-                    let stream = &mut streams[side][0];
-                    stream.add(side, step.price, px, step.lots);
-                    stream.rank_cap = self.leg[side][old.k].total.rank_cap;
-                    (px, stream.fill(rank as f64).min(old.n as f64))
-                } else if let Some(new) = replacement && step.age_ns >= entry_time {
-                    let px = self.start.px(side, new.k);
-                    let entry = self.leg[side][new.k].entries[slot].conditional(action.visible);
-                    let stream = &mut streams[side][1];
-                    stream.add(side, step.price, px, step.lots);
-                    let mut since = entry;
-                    since.rank_cap = entry.rank_cap.map(|v| v - entry.before.at);
-                    since.before = Print::default();
-                    let old = action.old.map_or(0., |(old, rank)| {
-                        self.leg[side][old.k].entries[slot].before.fill(rank as f64).min(old.n as f64)
-                    });
-                    (px, old + since.fill(*stream))
-                } else { continue };
-                let take = left[side].min((cumulative - prior[side]).max(0.));
-                if take == 0. { continue; }
+        let (left, stop, _) = self.walk_service(actions, left, protection_ns,
+            |step, side, price, _, take| {
                 score.reserved_lot_seconds += w * reserve(last,step.age_ns,prior);
                 prior[side] += take;
                 let signed = take * sign(side) as f64;
@@ -1779,11 +1842,9 @@ impl Sample {
                 score.service_edge[side] += w * signed * (step.midpoint - price as f64);
                 score.service_move[side] += w * signed * (self.end.mid() - step.midpoint);
                 score.service_age_ns[side] += w * take * step.age_ns as f64;
-                left[side] -= take;
-                if left == [0.; 2] { break; }
-            }
-        }
-        score.reserved_lot_seconds += w * reserve(last,self.h,prior);
+            });
+        score.reserved_lot_seconds += w * (reserve(last,stop,prior)
+            + q.abs() * (self.h - stop) as f64 * 1e-9);
         for (missing, lots) in score.unobserved_service.iter_mut().zip(left) {
             *missing |= lots > 0.;
         }
@@ -2234,8 +2295,8 @@ impl Query {
         work: &mut dyn super::inventory::SolverWork) -> crate::Result<Vec<(i64,i64)>> {
         // At most one ramp per recorded service step plus the terminal
         // ramp and an uncovered-tail transition for each retained row.
-        let capacity = self.rows.len().checked_mul(EXPOSURE_STEPS + 2)
-            .and_then(|n| n.checked_add(1)).ok_or("Unknown: FIFO range overflow")?;
+        let capacity = self.rows.iter().try_fold(1usize, |sum, (row, _)|
+            sum.checked_add(2 + row.service.as_ref().map_or(0, |trace| trace.len()))).ok_or("Unknown: FIFO range overflow")?;
         super::inventory::reserve_solver_items::<(i64,i64)>(work,capacity)?;
         let mut spans = Vec::new();
         spans.try_reserve_exact(capacity).map_err(|_| {
@@ -2256,9 +2317,10 @@ impl Query {
             // Mirror attribute_service's cumulative stream. Each prefix
             // changes only where queue consumption leaves 0..n lots.
             if let Some(trace) = &row.service {
+                work.charge(trace.len())?;
                 let mut prefix = Print::default();
                 let px = row.start.px(side,k);
-                for step in trace {
+                for step in trace.iter() {
                     if step.lots == 0. || step.age_ns >= row.h { break; }
                     if usize::from(step.side) != side { continue; }
                     prefix.add(side,step.price,px,step.lots);
@@ -2347,7 +2409,32 @@ impl Query {
             let level = &row.leg[s][old.k];
             let hold = (level.total.fill(0.).ceil() as i64).min(old.n);
             let mut range: Option<Interval> = None;
-            let accepted = row.fills(action);
+            let accepted = row.protected_fills(action, row.fills(action), self.protection_ns)?;
+            // An earlier pending fill may cut off the sibling sooner.
+            // Enumerate only distinct observed service prefixes, never
+            // the Cartesian product of the two lot axes.
+            let mut prefixes = [0.; SERVICE_CAP];
+            let mut count = 0;
+            if let Some(delay) = self.protection_ns
+                && hold > 0 && accepted[other].0 > 0.
+            {
+                let trace = row.service.as_ref().ok_or("Unknown: pending protection trace")?;
+                let px = row.start.px(s, old.k);
+                let first = trace.iter().find(|step| usize::from(step.side) == s
+                    && (px - step.price) * sign(s) >= 0)
+                    .ok_or("Unknown: pending first service")?;
+                let earliest = first.age_ns.saturating_add(delay);
+                if earliest < row.h {
+                    work.charge(trace.len())?;
+                    let mut lots = 0.;
+                    let (left, _, _) = row.walk_service(action, accepted.map(|f| f.0), None,
+                        |step, _, _, _, take| {
+                            if step.age_ns >= earliest { prefixes[count] = lots; count += 1; }
+                            lots += take;
+                        });
+                    if left[other] > 0. { return Err("Unknown: pending protection prefix".into()); }
+                }
+            }
             // Bound the same incremental utility as tilted(). The density
             // intervals must never reweight the common inventory return.
             work.charge(1)?;
@@ -2377,6 +2464,15 @@ impl Query {
                 let base_k = wk.mul(continuation(fills,keep,None)?)?;
                 let absent = base_a.sub(base_k)?;
                 range = Some(range.map_or(absent, |r| r.hull(absent)));
+                if done > 0 {
+                    for &lots in &prefixes[..count] {
+                        work.charge(1)?;
+                        let mut earlier = fills;
+                        earlier[other] = (lots, lots * (row.start.px(other, post.k) as f64 - row.start.mid()), lots * post.fee);
+                        let gain = wa.mul(continuation(earlier,action,None)?)?.sub(base_k)?;
+                        range = Some(range.map_or(gain, |r| r.hull(gain)));
+                    }
+                }
                 if !depends_a && !depends_k { continue; }
                 let last_rank = self.carry_rank_limit(row,fees,s,old.k)?
                     .min(level.total.residual(f64::INFINITY) as i64);
@@ -2540,6 +2636,9 @@ impl Query {
         let mut high = [f64::NEG_INFINITY; 4];
         let mut norm = [0.; 4];
         for (idx, &(ref row, base)) in self.rows.iter().enumerate() {
+            if idx % 8 == 0 && self.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("Unknown: conditional execution deadline");
+            }
             let mut fills = [(0.,0.,0.);2];
             for s in 0..2 {
                 let action = a[s];
@@ -2566,6 +2665,7 @@ impl Query {
                 }
                 fills[s] = action.filled(row,s);
             }
+            let fills = row.protected_fills(a, fills, self.protection_ns)?;
             let v = fills.map(|f| f.0);
             let group = usize::from(v[0] > 0.) + 2 * usize::from(v[1] > 0.);
             let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
@@ -2699,7 +2799,7 @@ impl Query {
                     for j in 0..2 {
                         result.sensitivity[i][j] += scatter * (delta[i] * delta[j]);
                         if !a[i].cancel_trace || j == 0 {
-                            result.cumulative[i][j] += w * f64::from(a[i].at(row, i, j).0 > 0.);
+                            result.cumulative[i][j] += w * f64::from(v[i] > 0. && a[i].at(row, i, j).0 > 0.);
                         }
                     }
                 }
@@ -2718,7 +2818,7 @@ impl Query {
                 result.arithmetic.get_or_insert(Interval::point(0.));
                 continue;
             }
-            row.attribute_service(&mut result, a, v, e.inventory, w, self.pending_amend_remaining);
+            row.attribute_service(&mut result, a, v, e.inventory, w, self.pending_amend_remaining, self.protection_ns);
             for i in 0..2 {
                 result.fills[i] += w * f64::from(v[i] > 0.);
                 result.lots[i] += w * v[i];
@@ -2860,7 +2960,7 @@ impl Query {
             ..Action::post(legs[s]).bind_depth(&self.b,s)
         });
         for (&(ref row, w), cost) in self.rows.iter().zip(&self.fees) {
-            let fills = row.fills(actions);
+            let Ok(fills) = row.protected_fills(actions, row.fills(actions), self.protection_ns) else { return corners() };
             let inventory = e.inventory as f64 + (fills[0].0 - fills[1].0);
             let mut base = None;
             let mut slopes = [0.; 2];
@@ -2868,12 +2968,11 @@ impl Query {
                 if upper[s] == min[s] { continue; }
                 let mut next = actions;
                 next[s].new = Some(Leg { n: min[s] + 1, ..legs[s] });
-                let mut changed = fills;
-                changed[s] = next[s].filled(row, s);
+                let Ok(changed) = row.protected_fills(next, row.fills(next), self.protection_ns) else { return corners() };
                 // At unchanged fills only the surviving reverse order
                 // can change terminal cash. The other side's extra lot
                 // affects capital, which the full scorer prices separately.
-                if changed[s] == fills[s]
+                if changed == fills
                     && (!uninterrupted(fills) || inventory == 0. || s != usize::from(inventory > 0.)) {
                     continue;
                 }
@@ -3273,6 +3372,7 @@ mod tests {
     pub(super) fn query<'a>(row: &'a Sample, next: &'a Sample) -> Query {
         let rows = vec![(Arc::new(row.clone()), 0.5), (Arc::new(next.clone()), 0.5)];
         Query {
+            protection_ns: None,
             pending_amend_remaining: [0; 2],
             calibration: std::cell::RefCell::new(vec![(0, [(0.,0.,0.);2], 0.); rows.len()]),
             rebuilt:0,duplicate:0,deadline:None,

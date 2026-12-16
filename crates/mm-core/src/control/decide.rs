@@ -726,6 +726,7 @@ fn prepare(
         ranks.push(atom);
         Ok(())
     };
+    q.protection_ns = c.protection_ns.filter(|&delay| delay < h);
     let mut queue = [RankSupport::default(),RankSupport::default()];
     for pending in &c.pending {
         let s = usize::from(pending.side < 0);

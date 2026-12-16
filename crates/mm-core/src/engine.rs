@@ -464,6 +464,8 @@ impl PreparedCut {
 // limits retained observations, never the TTL or the economic decision.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Delivery {
+    protection: std::collections::VecDeque<Option<u64>>,
+    protection_ns: Option<u64>,
     single: [std::collections::VecDeque<Option<u64>>;3],
     paired: [[std::collections::VecDeque<Option<u64>>;3];3],
 }
@@ -471,6 +473,18 @@ impl Delivery {
     fn record(samples: &mut std::collections::VecDeque<Option<u64>>, delay: Option<u64>) {
         if samples.len() == 128 { samples.pop_front(); }
         samples.push_back(delay);
+    }
+    // REST protection has no economic command certificate. Keep it out
+    // of the WS Cancel law. A failed cancellation has no finite stop.
+    fn observe_protection(&mut self, delay: Option<u64>) {
+        Self::record(&mut self.protection, delay);
+        let mut sample = [u64::MAX; 128];
+        for (out, observation) in sample.iter_mut().zip(&self.protection) {
+            *out = observation.unwrap_or(u64::MAX);
+        }
+        let n = self.protection.len();
+        let median = *sample[..n].select_nth_unstable(n / 2).1;
+        self.protection_ns = (median != u64::MAX).then_some(median);
     }
     fn predict(&self, room: u64) -> [[f64;3];3] {
         // Conditional on first handoff. In the shared-WAL path the second
@@ -4444,6 +4458,7 @@ impl State {
             ladder_lots: self.control.as_ref().map(|c| i64::from(c.continuation.maximum_gross_lots)),
             previous_quotes: self.quote_seed,
             protective: self.exit_tier() == ExitTier::Reduce,
+            protection_ns: self.delivery.protection_ns,
             pair_handoff: self.delivery.predict(self.control.as_ref()
                 .map_or(funding_review_limit_ns, |ctl| Self::economic_review_deadline(ctl,funding_review_limit_ns))
                 .saturating_sub(now_ns)),
@@ -7097,6 +7112,8 @@ impl State {
                 let sent = v.iter().flatten().count();
                 [v.len()-sent,sent]
             })),
+            "protection_ns": self.delivery.protection_ns,
+            "protection_observations": self.delivery.protection.len(),
             "single_observations": self.delivery.single.each_ref().map(|v|v.len()),
             "not_sent_reasons": self.pair_withdrawals,
         })
@@ -7301,7 +7318,34 @@ impl State {
         };
         if cash_rows != 0 { self.ledger.prepare_cash_frame(cash_rows)?; }
         if trade_rows != 0 { self.ledger.prepare_trade_frame(trade_rows)?; }
+        // Capture the first actual answer, whether the private terminal
+        // or the REST response wins the race. A later revision cannot
+        // supply another observation. History and local withdrawals have
+        // no command receive clock.
+        let protection = match event {
+            Event::ReceiptObserved { .. } => true,
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) =>
+                frame.source == "private/ORDER_TRADE_UPDATE",
+            _ => false,
+        }.then(|| self.pending_commands().find_map(|(id, intent)| {
+            if intent.origin != CommandOrigin::Protective
+                || !matches!(intent.command.action, Action::Cancel { .. })
+                || intent.status != CommandStatus::Attempted { return None; }
+            let received = crate::learning::command_result_receive_ns(event, id)?;
+            let sent = intent.sent_ns?;
+            (received >= sent && sent >= intent.created_ns && received > intent.created_ns)
+                .then(|| (id, received - intent.created_ns))
+        })).flatten();
         self.apply_scoped(event, false)?;
+        if let Some((id, delay)) = protection
+            && let Some(intent) = self.commands.get(&id)
+            && matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected)
+            && let Some(receipt) = &intent.receipt
+        {
+            let cancelled = receipt.outcome == ReceiptOutcome::Accepted && receipt.terminal
+                && receipt.filled < receipt.total;
+            Arc::make_mut(&mut self.delivery).observe_protection(cancelled.then_some(delay));
+        }
         if let Event::InstallModel { model, cuts_verified: true, .. }
             | Event::SwitchModel { model, cuts_verified: true, .. } = event
         {

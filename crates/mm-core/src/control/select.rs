@@ -20,6 +20,7 @@ pub struct ControlInputs<'a> {
     /// Proposal coordinates only. Never reuse a score or a queue.
     pub(crate) previous_quotes: [Option<(i64, i64)>; 2],
     pub(crate) protective: bool,
+    pub(crate) protection_ns: Option<u64>,
     pub(crate) pair_handoff: [[f64;3];3],
     pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
