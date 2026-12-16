@@ -53,7 +53,7 @@ impl Drop for RenewalView {
 }
 #[derive(Debug)]
 enum Event {
-    Frame(BookCut, Depth, Mutex<Option<View>>, Mutex<Option<Box<RenewalView>>>),
+    Frame(BookCut, Depth, Mutex<Vec<View>>, Mutex<Option<Box<RenewalView>>>),
     Trade(u64, usize, i64, i64, bool),
 }
 impl Event {
@@ -194,7 +194,7 @@ impl Timeline {
             *slot = None;
             let bytes = std::mem::size_of::<RenewalView>();
             if self.cached.try_update(Relaxed, Relaxed, |old|
-                old.checked_add(bytes).filter(|&n| n <= HISTORY_BYTES)).is_ok() {
+                old.checked_add(bytes).filter(|&n| n <= 3 * HISTORY_BYTES)).is_ok() {
                 *slot = Some(Box::new(RenewalView {key,end:boundary,observed:next,
                     allocated: Arc::clone(&self.cached)}));
             }
@@ -240,11 +240,16 @@ impl Timeline {
         let cancel = b.cancel.filter(|&t| t < h);
         let amend = b.amend.filter(|&t| t < h);
         let cached = cache.try_lock().ok().and_then(|slot| {
-            let view = slot.as_ref()?;
-            (view.boundary.ptr_eq(&boundary)
+            let view = slot.iter().filter(|view| view.boundary.ptr_eq(&boundary)
                 && Arc::ptr_eq(&view.row.origin_memory, &r.origin_memory)
                 && [view.row.lag, view.row.h, view.row.release_ns] == key)
-                .then(|| (view.row.clone(), view.law.clone()))
+                .max_by_key(|view| {
+                    let start = &view.row.start;
+                    (start.cancel == cancel && start.amend == amend,
+                     start.working == working && start.structure == b.structure
+                        && start.fee_distance == b.fee_distance)
+                })?;
+            Some((view.row.clone(), view.law.clone()))
         });
         // Hawkes coordinates depend on the origin, law and time grid.
         // Only the execution trace depends on command and price slots.
@@ -378,17 +383,34 @@ impl Timeline {
         self.store_interval(cache,boundary,row)
     }
 
-    fn store_interval(&self, cache: &Mutex<Option<View>>, boundary: Weak<Event>, row: Sample) -> Option<Arc<Sample>> {
+    fn store_interval(&self, cache: &Mutex<Vec<View>>, boundary: Weak<Event>, row: Sample) -> Option<Arc<Sample>> {
         let row = Arc::new(row);
         // Frames and their derived views have independent budgets.
         // Clones held by overlapping readers share the same reservation.
         let bytes = row.bytes() + std::mem::size_of::<View>();
         if let Ok(mut slot) = cache.try_lock() {
-            *slot = None;
-            if self.cached.try_update(Relaxed, Relaxed, |old|
-                old.checked_add(bytes).filter(|&n| n <= HISTORY_BYTES)).is_ok()
+            // Alternate clocks must not evict one another on each query.
+            // Charge the replacement delta atomically, retaining both old
+            // entries on failed admission. Two histories plus active origins
+            // and continuation share a single bounded allocation.
+            let law = Arc::downgrade(self.law.as_ref()?);
+            let replace = slot.iter().position(|v| {
+                let p = &v.row;
+                [p.lag,p.h,p.release_ns] == [row.lag,row.h,row.release_ns]
+                    && p.start.cancel == row.start.cancel && p.start.amend == row.start.amend
+                    && p.start.working == row.start.working && p.start.structure == row.start.structure
+                    && p.start.fee_distance == row.start.fee_distance
+            }).or_else(|| (slot.len() == 2).then_some(0));
+            let credit = replace.map_or(0, |i| slot[i].bytes);
+            if (replace.is_some() || slot.try_reserve_exact(1).is_ok())
+                && self.cached.try_update(Relaxed, Relaxed, |old|
+                    old.checked_sub(credit)?.checked_add(bytes).filter(|&n| n <= 3 * HISTORY_BYTES)).is_ok()
             {
-                *slot = Some(View { law: Arc::downgrade(self.law.as_ref()?), boundary, row: row.clone(),
+                if let Some(i) = replace {
+                    slot[i].bytes = 0;
+                    slot.remove(i);
+                }
+                slot.push(View { law, boundary, row: row.clone(),
                     allocated: Arc::clone(&self.cached), bytes });
             }
         }
