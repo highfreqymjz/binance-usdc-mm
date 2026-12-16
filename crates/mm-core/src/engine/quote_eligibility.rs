@@ -17,7 +17,13 @@ impl State {
         obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
         self.check_quote_quantity(action)?;
-        self.support_gate(model, market, obligations)?;
+        // Only real orders use this gate. Candidate overlays always build
+        // their own upper and lower touches in check_live_plan.
+        if self.maker_funding.verified().is_some() {
+            market.freshness.as_ref().map_err(Clone::clone)?;
+        } else {
+            self.support_gate(model, market, obligations)?;
+        }
         let (side, ticks, post) = match action {
             Action::Post { key, side, price, .. } => (i64::from(*side), *price, Some(key)),
             Action::Amend { key, price, .. } => {

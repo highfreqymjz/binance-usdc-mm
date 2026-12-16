@@ -104,7 +104,10 @@ impl State {
     /// command facts (§6) and the market covariates (§5). Each follows its
     /// own inputs and is recomputed only when they changed.
     fn derive_committed(&mut self, public_advanced: bool) -> Result<()> {
+        // A funded Maker cut already passed position_margin at this mark
+        // and depth. Only Attempt/Sent can carry that proof into derivation.
         if self.ledger.position != 0
+            && self.maker_funding.verified().is_none()
             && let Some(h) = &self.health
         {
             let margin = (|| -> Result<(i128, i128)> {

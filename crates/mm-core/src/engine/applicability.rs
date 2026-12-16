@@ -110,7 +110,17 @@ impl State {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
         let model = self.model.as_ref().ok_or("Funding validation lacks an installed model")?;
-        let memory_h = self.checked_control_memory(model, control, now_ns, need_memory)?;
+        let memory_h = if !need_memory && self.maker_funding.verified().is_some() {
+            // The same installed release and immutable market already passed
+            // basis, coordinate and binding validation. Time still advances.
+            if control.continuation.released.is_some() {
+                let market = self.market.as_deref().ok_or("Unknown: degraded market")?;
+                market.memory.check_advance_time(model.model_time(now_ns)?)?;
+            }
+            None
+        } else {
+            self.checked_control_memory(model, control, now_ns, need_memory)?
+        };
         self.check_inventory_funding_current(control, now_ns)?;
         Ok((control, memory_h))
     }

@@ -156,26 +156,24 @@ impl State {
         self.check_risk_feeds(now_ns)?;
         // Time can advance without a ledger event. Recheck every deadline,
         // order generation and execution condition, even on a funding hit.
-        let cache = self.maker_funding.0.as_ref();
-        let funded = match cache.and_then(OnceLock::get) {
-            Some(funded) => {
-                self.reconciled(now_ns)?;
-                self.check_order_capacity(now_ns, self.active_orders().len().max(funded.len()))?;
-                self.current_rate_authority(now_ns)?;
-                Arc::clone(funded)
-            }
-            None => {
-                let funded = Arc::new(self.fund_maker_obligations(now_ns)?);
-                // Attempt changes request usage, never the installed limits
-                // or reserve policy. Actual quota is charged by begin_command_attempt.
-                self.authority_rate_gate(now_ns)?;
-                if let Some(cache) = cache { let _ = cache.set(Arc::clone(&funded)); }
-                funded
-            }
+        let quote = |funded: &BTreeMap<u64, OwnDisplay>| {
+            self.check_model_available()?;
+            self.quote_gate_for_model(&intent.command.action, &self.maker_market(now_ns), model,
+                Some(Obligations::of(funded)))
         };
-        self.check_model_available()?;
-        self.quote_gate_for_model(&intent.command.action, &self.maker_market(now_ns), model,
-            Some(Obligations::of(&funded)))
+        if let Some(funded) = self.maker_funding.verified() {
+            self.reconciled(now_ns)?;
+            self.check_order_capacity(now_ns, self.active_orders().len().max(funded.len()))?;
+            self.current_rate_authority(now_ns)?;
+            return quote(funded);
+        }
+        let funded = self.fund_maker_obligations(now_ns)?;
+        // Attempt changes request usage, never the installed limits or
+        // reserve policy. Actual quota is charged by begin_command_attempt.
+        self.authority_rate_gate(now_ns)?;
+        quote(&funded)?;
+        if let Some(cache) = &self.maker_funding.0 { let _ = cache.set(Arc::new(funded)); }
+        Ok(())
     }
 
     fn fund_maker_obligations(&self, now_ns: u64) -> Result<BTreeMap<u64, OwnDisplay>> {

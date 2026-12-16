@@ -243,10 +243,16 @@ struct CompatibleRelease<'a> {
     control: &'a ControlSnapshot,
 }
 
-// Successful funded exposure for one live state. A standalone clone or
+// Funded obligations and book support for one live state. A standalone clone or
 // restored snapshot must never inherit a proof from a mutable predecessor.
 #[derive(Debug, Default)]
 struct MakerFunding(Option<OnceLock<Arc<BTreeMap<u64, OwnDisplay>>>>);
+
+impl MakerFunding {
+    fn verified(&self) -> Option<&BTreeMap<u64, OwnDisplay>> {
+        self.0.as_ref()?.get().map(Arc::as_ref)
+    }
+}
 
 impl Clone for MakerFunding {
     fn clone(&self) -> Self { Self::default() }
@@ -4071,7 +4077,13 @@ impl Engine {
         next.apply_committed(&event)?;
         // A withdrawal can validate the old obligations before mutating
         // them. Enable its fresh cache only after all nested events finish.
-        next.maker_funding.0.get_or_insert_with(OnceLock::new);
+        // Derivation may replace the market even for a bookkeeping event.
+        // Never carry a validated Hawkes basis across that replacement.
+        if next.maker_funding.0.is_none() || !matches!((&self.state.market, &next.market),
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new))
+        {
+            next.maker_funding.0 = Some(OnceLock::new());
+        }
         lap(2);
         let class = self.journal_class(&event);
         // The record is written straight from the event (#409 M0): no JSON

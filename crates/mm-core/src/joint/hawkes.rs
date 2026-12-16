@@ -729,6 +729,10 @@ impl Memory {
 
     pub(crate) fn check_advance(&self, p: &Parameters, time: f64) -> Result<()> {
         self.validate(p)?;
+        self.check_advance_time(time)
+    }
+
+    pub(crate) fn check_advance_time(&self, time: f64) -> Result<()> {
         if !time.is_finite() || time < self.time {
             return Err(format!("invalid Hawkes advance from {} to {time} seconds", self.time));
         }
