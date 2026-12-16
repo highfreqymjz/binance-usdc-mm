@@ -771,18 +771,19 @@ pub const WS_SESSION_STATUS: WsCost = WsCost { method: "session.status", ip_weig
 pub type WsWindows = BTreeMap<String, (Limit, Option<u64>)>;
 
 pub fn parse_ws_rate_limits(rate_limits: &serde_json::Value) -> Result<WsWindows> {
-    #[derive(Deserialize)]
-    struct Row {
-        #[serde(flatten)]
-        window: RateWindow,
-        count: Option<u64>,
+    let rows = rate_limits.as_array().ok_or("invalid WebSocket API rateLimits")?;
+    if rows.len() > 64 {
+        return Err("excessive WebSocket API rateLimits".into());
     }
-    let rows = Vec::<Row>::deserialize(rate_limits)
-        .map_err(|e| format!("invalid WebSocket API rateLimits: {e}"))?;
     let mut windows = BTreeMap::new();
     for row in rows {
-        let (dimension, limit) = row.window.dimension(Some(WS_WEIGHT_PREFIX))?;
-        if windows.insert(dimension.clone(), (limit, row.count)).is_some() {
+        // Decode the window directly. An absent, negative or non-integral
+        // observation is not evidence of usage (especially not zero).
+        let window = RateWindow::deserialize(row)
+            .map_err(|e| format!("invalid WebSocket API rate window: {e}"))?;
+        let (dimension, limit) = window.dimension(Some(WS_WEIGHT_PREFIX))?;
+        let count = row.get("count").and_then(serde_json::Value::as_u64);
+        if windows.insert(dimension.clone(), (limit, count)).is_some() {
             return Err(format!("duplicate WebSocket API rate limit dimension {dimension}"));
         }
     }
@@ -791,4 +792,23 @@ pub fn parse_ws_rate_limits(rate_limits: &serde_json::Value) -> Result<WsWindows
 
 pub fn ws_counters(windows: &WsWindows) -> BTreeMap<String, u64> {
     windows.iter().filter_map(|(key, (_, count))| count.map(|used| (key.clone(), used))).collect()
+}
+
+#[test]
+fn ws_usage_is_independent_for_each_valid_window() {
+    let mut rows = serde_json::json!([
+        {"rateLimitType":"ORDERS","interval":"SECOND","intervalNum":10,"limit":300,"count":-1},
+        {"rateLimitType":"ORDERS","interval":"MINUTE","intervalNum":1,"limit":1200,"count":5}
+    ]);
+    for count in [serde_json::json!(-1), serde_json::json!(0.5), serde_json::json!("0"), serde_json::Value::Null] {
+        rows[0]["count"] = count;
+        let windows = parse_ws_rate_limits(&rows).unwrap();
+        assert_eq!(windows["x-mbx-order-count-10s"].0.capacity, 300);
+        assert_eq!(windows["x-mbx-order-count-10s"].1, None);
+        assert_eq!(ws_counters(&windows), BTreeMap::from([("x-mbx-order-count-1m".to_owned(), 5)]));
+    }
+    rows[0]["count"] = serde_json::json!(0);
+    assert_eq!(parse_ws_rate_limits(&rows).unwrap()["x-mbx-order-count-10s"].1, Some(0));
+    rows[0]["limit"] = serde_json::json!(-1);
+    assert!(parse_ws_rate_limits(&rows).is_err());
 }

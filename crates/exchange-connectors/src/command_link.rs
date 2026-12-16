@@ -142,14 +142,30 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
         counters: BTreeMap::new(),
         derived: None,
     };
-    match rate_limits {
-        Ok(windows) => response.counters = crate::binance_request_load::ws_counters(&windows),
-        Err(reason) => {
-            // Bad counters supply no usage credit. A separate venue
-            // restriction still has to reach the account owner.
-            let (_, throttle, restriction) = response.usage();
-            if throttle.is_none() && restriction.is_none() { return Err(reason); }
-        }
+    // Only valid counters inform usage. Keep the local reservation and
+    // preserve correlated results, errors, throttles and restrictions even
+    // when the optional usage metadata is malformed.
+    if let Ok(windows) = rate_limits {
+        response.counters = crate::binance_request_load::ws_counters(&windows);
     }
     Ok(response)
+}
+
+#[test]
+fn bad_usage_cannot_erase_a_correlated_answer() {
+    let result = serde_json::json!({"orderId":42,"status":"NEW"});
+    let (ack, at) = timed_response(Some(CommandEvent::Accepted {
+        epoch: 1, request_id: "a".into(), command_id: 1, attempt: 1,
+        receive_ns: 17, result: result.clone(), rate_limits: Err("invalid number".into()), after_unknown: false,
+    })).unwrap();
+    assert_eq!((ack.status, at), (200, 17));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&ack.body).unwrap(), result);
+    assert!(ack.counters.is_empty());
+    let (limited, _) = timed_response(Some(CommandEvent::Throttled {
+        epoch: 1, request_id: "b".into(), command_id: 2, attempt: 1,
+        receive_ns: 20, status: 429, code: Some(-1015), retry_after_seconds: Some(4),
+        rate_limits: Err("invalid number".into()), after_unknown: false,
+    })).unwrap();
+    assert_eq!((limited.status, limited.retry_after_seconds), (429, Some(4)));
+    assert!(timed_response(None).is_err());
 }
