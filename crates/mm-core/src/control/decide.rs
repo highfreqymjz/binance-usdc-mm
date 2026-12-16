@@ -296,12 +296,24 @@ fn condition_cut(
     // Use only complete observed intervals with exact event boundaries.
     // No fills, returns or candidate scores enter this choice. Identical
     // selection for valuation and forward forecasts, before scoring Keep.
-    if let Some((surface,c,until,deadline)) = decision
-        && c.reductions.is_empty() && c.depth.usable()
-    {
-      for [_,h,r] in surface.supported_clocks(b,packet,queue.unwrap_or(packet),|h,r|
-            validate_clocks(c.now_ns,lag,h,r,c.funding_review_limit_ns,c.earliest_funding_ns,until).is_ok())
-      {
+    if let Some((surface,c,until,deadline)) = decision {
+      // Every admissible window is at least as long as the packet.
+      // Reject an expired calendar before touching the historical timeline.
+      let valid = |h,r| validate_clocks(c.now_ns,lag,h,r,c.funding_review_limit_ns,
+          c.earliest_funding_ns,until);
+      valid(packet[1],packet[2])?;
+      if !surface.bound_to(law) {
+          return Err("Unknown: valuation law differs from projected market".into());
+      }
+      if surface.len() == 0 { return Err("Unknown: path sample immature".into()); }
+      let domain = if c.reductions.is_empty() {
+          surface.supported_clocks(b,packet,queue.unwrap_or(packet),|h,r| valid(h,r).is_ok())
+      } else {
+          // Protective reduction exposure has only the packet clock.
+          vec![packet]
+      };
+      let mut missing = None;
+      for [_,h,r] in domain {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return Err("Unknown: conditional execution deadline".into());
         }
@@ -323,7 +335,7 @@ fn condition_cut(
         let mut audit = opening.as_deref().copied();
         match surface.window_at(probe,h,lag,r,&mut excluded,x,audit.as_mut(),deadline) {
           Err("Unknown: conditional execution deadline") => return Err("Unknown: conditional execution deadline".into()),
-          Err(_) => continue,
+          Err(reason) => { missing.get_or_insert(reason); continue; }
           Ok(q) => {
             if let (Some(output), Some(input)) = (opening.as_deref_mut(), audit) {
                 output.windows = input.windows;
@@ -336,6 +348,9 @@ fn condition_cut(
             break;
           }
         }
+      }
+      if selected.is_none() {
+          return Err(missing.unwrap_or("Unknown: path horizon mismatch").into());
       }
     }
     if let Some(o) = opening {
@@ -604,7 +619,11 @@ fn prepare(
     let deadline = work.time_left().and_then(|d|query_started.checked_add(d));
     let (((h,l,release),queue_label), selected, service) = condition_cut(&mut b,m,&c.memory_h,
         c.features.as_deref().or(conditional_features.as_deref()).ok_or("Unknown: features")?,clocks,evidence.opening.as_mut(),
-        Some((surface,c,fee_until_ns,deadline)),minimum,c.inventory_lots,working)?;
+        Some((surface,c,fee_until_ns,deadline)),minimum,c.inventory_lots,working)
+        .inspect_err(|_| {
+            evidence.interval_query_ns = query_started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
+            evidence.incompatible_origins = surface.incompatible() as u64;
+        })?;
     evidence.clocks_ns = Some([l,h,release]);
     if let Some(o) = &mut evidence.opening {
         o.min_touch_coverage_pico = std::array::from_fn(|s| {
@@ -619,35 +638,22 @@ fn prepare(
     // Disabled operations must not constrain Keep or the other side.
     if !c.amend_allowed || evidence.outcome_missing[2] { b.amend = None; }
     if !c.cancel_allowed || evidence.outcome_missing[1] { b.cancel = None; }
-    validate_clocks(c.now_ns, l, h, release, c.funding_review_limit_ns,
-        c.earliest_funding_ns, fee_until_ns)?;
-    let mut exclusions = [0; 5];
-    let x = Surface::coordinates(&b);
     if taker.is_some() {
+        let x = Surface::coordinates(&b);
         let values = x.map(|v| (v * 1e9).round());
         evidence.features_nano = values.iter().all(|v| v.abs() < i64::MAX as f64)
             .then(|| values.map(|v| v as i64));
     }
-    if !surface.bound_to(&m.market) {
-        return Err("Unknown: valuation law differs from projected market".into());
-    }
-    // Retain prefix exclusions discovered while normalizing the common measure.
-    evidence.queue_window = selected.is_some() && queue_label == Some([l,h,release]);
-    let window = match selected {
-        Some((mut q, counts)) => {
-            q.b.cancel = q.b.cancel.filter(|t| Some(*t) == b.cancel);
-            q.b.amend = q.b.amend.filter(|t| Some(*t) == b.amend);
-            exclusions = counts;
-            Ok(q)
-        }
-        None => surface.window_at(b, h, l, release, &mut exclusions, x, evidence.opening.as_mut(),deadline),
-    };
+    // The selected window is the sole source of both path and clock evidence.
+    let (mut q, exclusions) = selected.ok_or("Unknown: path horizon mismatch")?;
+    evidence.queue_window = c.reductions.is_empty() && queue_label == Some([l,h,release]);
+    q.b.cancel = q.b.cancel.filter(|t| Some(*t) == b.cancel);
+    q.b.amend = q.b.amend.filter(|t| Some(*t) == b.amend);
     evidence.match_excluded = exclusions.map(|count| count as u64);
     evidence.incompatible_origins = surface.incompatible() as u64;
-    evidence.matched = window.as_ref().map_or(0, |q| q.paths() as u64);
+    evidence.matched = q.paths() as u64;
     evidence.interval_query_ns=query_started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
-    let mut q = window?;
-    q.deadline=work.time_left().and_then(|d|std::time::Instant::now().checked_add(d));
+    q.deadline = deadline;
     evidence.interval_views=q.rebuilt;
     evidence.duplicate_origins=q.duplicate;
     (evidence.release_identified,evidence.release_eligible)=q.release_coverage();

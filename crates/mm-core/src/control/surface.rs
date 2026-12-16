@@ -781,8 +781,8 @@ impl Surface {
         self.window_at(b, h, lag, release_ns, excluded, x, None, None)
     }
     #[allow(clippy::too_many_arguments)]
-    // Order by distance before accessing any path outcomes. The packet
-    // is handled once by the common window query if no alternate binds.
+    // Order by distance before accessing outcomes. The packet belongs
+    // to the ordinary domain only when it is itself the target.
     pub(super) fn supported_clocks(&self, b: &BookCut, packet: [u64;3], target: [u64;3],
         eligible: impl Fn(u64,u64)->bool) -> Vec<[u64;3]> {
         let [lag,min_h,min_r] = packet;
