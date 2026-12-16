@@ -455,10 +455,14 @@ impl Surface {
             self.last = b;
             return;
         };
-        let spacing = (h + release_ns).div_ceil(ORIGINS as u64);
+        // The active list contains only intervals whose terminal cut is
+        // strictly in the future. A matching interval already covers this
+        // label. Allocate the next slot to a different exposure instead of
+        // letting near-identical, overlapping starts evict disjoint history.
+        // Selection reads only origin data, never the unfinished outcome.
         if starts.len() >= ORIGINS {
             self.skipped_capacity = self.skipped_capacity.saturating_add(1);
-        } else if starts.iter().rev().take_while(|a| b.at - a.start.at < spacing).any(|a| {
+        } else if starts.iter().rev().any(|a| {
             mismatch(a, &b, h, lag, release_ns).is_none()
         }) {
             self.skipped_spacing = self.skipped_spacing.saturating_add(1);
@@ -1662,12 +1666,33 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_origins_share_prints_and_interrupt_once() {
+    fn dense_matching_cuts_preserve_disjoint_service_and_boundary() {
         let mut surface = Surface::default();
         let mut b = sample().last;
-        for at in [1, 2] {
+        for at in 1..=33 {
             b.at = at;
+            // Every update changes our predictor. Admission must not depend
+            // on its future service or feed frequency within the window.
+            b.qr[0] = at as f64 / 33.;
+            if at == 5 { surface.print(at, 0, 99, 3); }
             surface.observe(b.clone(), Some((8, 2, 8)), |_, _| Some(2));
+        }
+        assert_eq!((surface.started, surface.matured, surface.skipped_spacing), (3, 2, 30));
+        assert_eq!(surface.active[0].start.at, 33);
+        let q = surface.window(b, 8, 2, 8, &mut [0;5]).unwrap();
+        assert_eq!((q.paths(), q.time_blocks()), (2, 2));
+        assert_eq!(q.effective_blocks(), q.effective_paths());
+        assert_eq!(q.rows[0].0.leg[0][0].total.at, 3.);
+        assert_eq!(q.rows[1].0.leg[0][0].total.at, 0.);
+    }
+
+    #[test]
+    fn different_horizons_share_prints_and_interrupt_once() {
+        let mut surface = Surface::default();
+        let mut b = sample().last;
+        for (at, release) in [(1, 8), (2, 16)] {
+            b.at = at;
+            surface.observe(b.clone(), Some((8, 2, release)), |_, _| Some(2));
         }
         assert_eq!(surface.active.len(), 2);
         surface.print(5, 0, 99, 3);
