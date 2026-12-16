@@ -261,6 +261,7 @@ struct QueueFilterSamples {
     reference: (Moments, Moments),
     since: (Moments, Moments),
     measured_share: Option<bool>,
+    published_share_ns: Option<u64>,
     /// The Core's filter refusals per tracked order at the last evaluation
     /// (`ExecutionBelief::filter_refusals`), and their increase since the
     /// reference was formed, orders that left included.
@@ -274,6 +275,7 @@ static QUEUE_FILTER_SAMPLES: std::sync::Mutex<QueueFilterSamples> = std::sync::M
     reference: (Moments::EMPTY, Moments::EMPTY),
     since: (Moments::EMPTY, Moments::EMPTY),
     measured_share: None,
+    published_share_ns: None,
     refusals_seen: std::collections::BTreeMap::new(),
     refusals_since: 0,
     evaluations_seen: std::collections::BTreeMap::new(),
@@ -492,7 +494,8 @@ pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u
 /// - too tight: the Core refused expansions since (`refusals`, per order,
 ///   counted as they rise, orders that left included) and the
 ///   measurements since are significantly wider (more memory or fewer ns
-///   per entry).
+///   per entry), or recovered time covers additional work even at the
+///   upper cost estimate for the renewal batch.
 /// "Significantly": one-sided, the mean difference beyond one standard
 /// error (the moment estimate of a moved mean,
 /// `statistics::departure_identified` with one degree), each standard error
@@ -551,6 +554,7 @@ pub(crate) fn queue_filter_budget(
         samples.reference = batch;
         samples.since = (Moments::EMPTY, Moments::EMPTY);
         samples.measured_share = Some(measured_share);
+        samples.published_share_ns = share_ns;
         samples.refusals_since = 0;
         QUEUE_FILTER_NS_PER_UNIT.store(batch.0.mean().to_bits(), std::sync::atomic::Ordering::Release);
         Some(budget)
@@ -595,8 +599,18 @@ pub(crate) fn queue_filter_budget(
         - z * reference.0.mean_variance(reference.0.autocorrelation().unwrap_or(0.0)).unwrap_or(0.0).sqrt();
     let share_short = credible_ns > 0.0 && (published.work as f64) > (share_ns as f64 / credible_ns).floor();
     let unsafe_now = share_short || reference.0.exceeded_by(&since.0, z).unwrap_or(false);
+    // A drop in non-filter apply P99 can free CPU time even if the
+    // cost per entry and available memory have not changed. Only act on
+    // observed refusals and a measured improvement in affordable work.
+    let recovered = samples.published_share_ns.is_some_and(|old| share_ns > old)
+        && renewal.0.mean_variance(renewal.0.autocorrelation().unwrap_or(0.0))
+            .is_some_and(|variance| {
+                let upper = renewal.0.mean() + z * variance.sqrt();
+                upper.is_finite() && upper > 0.0
+                    && (share_ns as f64 / upper).floor() > published.work as f64
+            });
     let too_tight = samples.refusals_since > 0
-        && (reference.1.exceeded_by(&since.1, z).unwrap_or(false)
+        && (recovered || reference.1.exceeded_by(&since.1, z).unwrap_or(false)
             || since.0.exceeded_by(&reference.0, z).unwrap_or(false));
     if !(unsafe_now || too_tight) {
         return Some(published);
