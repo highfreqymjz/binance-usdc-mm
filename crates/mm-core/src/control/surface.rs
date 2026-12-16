@@ -1118,19 +1118,27 @@ impl TradeSize {
 #[derive(Default,Clone,Copy)]
 struct ServiceNodes([(f64,f64);5]);
 impl ServiceNodes {
-    fn fills(self, ahead:f64, cap:f64) -> [(f64,f64);10] {
-        let mut out = [(0.,0.);10];
+    // Interpolate the integer service count before censoring. A zero
+    // own fill can still advance the surviving order. Merge only states
+    // with the same fill AND the same next rank. The reference state's
+    // probability is one minus the mass of the returned transitions.
+    fn transitions<T: Copy + PartialEq>(self, project: impl Fn(f64) -> T) -> [(T,f64);10] {
+        let reference = project(0.);
+        let mut out = [(reference,0.);10];
         let mut len = 0;
-        for (lots_available,w) in self.0 {
-            let f = (lots_available-ahead).clamp(0.,cap);
-            let frac = f.fract();
-            for (lots,share) in [(f.floor(),1.-frac),(f.ceil(),frac)] {
-                if lots == 0. || share == 0. { continue; }
-                if len == 0 || out[len-1].0 != lots {
-                    out[len].0 = lots;
+        for (available,w) in self.0 {
+            if w == 0. { continue; }
+            let frac = available.fract();
+            for (lots,share) in [(available.floor(),1.-frac),(available.ceil(),frac)] {
+                let probability = w * share;
+                if probability == 0. { continue; }
+                let state = project(lots);
+                if state == reference { continue; }
+                if len == 0 || out[len-1].0 != state {
+                    out[len].0 = state;
                     len += 1;
                 }
-                out[len-1].1 += w*share;
+                out[len-1].1 += probability;
             }
         }
         out
@@ -1733,7 +1741,7 @@ impl Sample {
         diagnostic: Option<(&mut Score, f64)>,
     ) -> Result<PathCash, &'static str> {
         let exit = self.exit_order(fills, actions, e, fees)?;
-        self.settle(fills, exit, e, fees, diagnostic, exit.capacity(), 0.)
+        self.settle(fills, exit, e, fees, diagnostic, (exit.capacity(), 0.), 0.)
     }
 
     fn exit_order(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees)
@@ -1770,7 +1778,7 @@ impl Sample {
         // caller still integrates the intra-H inventory and reservation.
         if e.inventory as f64 + (fills[0].0 - fills[1].0) == 0. {
             let anchor = self.settle(fills, ExitOrder::default(), e, fees,
-                diagnostic.map(|score| (score,mass)), 0., initial)?;
+                diagnostic.map(|score| (score,mass)), (0.,0.), initial)?;
             return Ok(Value { anchor, net: anchor.net, marked: anchor.after_maker,
                 du: 0., dm: 0., renewal_gain: 0. });
         }
@@ -1803,28 +1811,50 @@ impl Sample {
         let i = usize::from(exit.carry.is_some());
         let n = exit.capacity();
         let reached = prints.at + prints.through;
-        if n > 0. && (l.volume[i] < reached || !l.volume[i].is_finite()) {
+        // When service stops ahead of us, only the projected consumed
+        // lots leave the queue. The recorded tape limits that consumption
+        // but cannot supply extra service in the zero-event atom.
+        let renewal = fees.renewal.as_ref().filter(|next| !next.ineligible[s]
+            && exit.posted > 0. && exit.posted <= q.abs() && exit.fee == 0.
+            && exit.price == self.last.price[s] && prints.through == 0.
+            && next.tails[s].carry.consumed() > 0.);
+        let ahead = rank.min(prints.consumed());
+        let pending = exit.carry.map_or(l.pending, |(leg,_,_)| self.leg[s][leg.k].tail.pending);
+        let project = |served: f64| {
+            let filled = (served-ahead).clamp(0.,n);
+            let remaining = if filled > 0. { 0. } else {
+                renewal.map_or(0., |next| {
+                    let tail = &next.tails[s];
+                    let rank = rank.min(prints.rank_cap.unwrap_or(rank)) - served.min(ahead);
+                    tail.inherited(rank.max(0.),pending).min(self.last.depth[s] as f64)
+                        .min(tail.carry.consumed())
+                })
+            };
+            (filled,remaining)
+        };
+        let reference = project(0.);
+        let needs_service = n > 0. || (reference.1 > 0. && ahead > 0.);
+        if needs_service && (l.volume[i] < reached || !l.volume[i].is_finite()) {
             return Err("Unknown: inconsistent reverse volume");
         }
-        let mu = if n > 0. && reached > 0. {
+        let mu = if needs_service && reached > 0. {
             service[i][s] * (reached / l.volume[i])
         } else { 0. };
         if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment"); }
-        let ahead = rank.min(prints.consumed());
-        let outcomes = if n == 0. || mu == 0. { [(0.,0.);10] }
-            else { fees.service_nodes(i,s,mu)?.fills(ahead,n) };
+        let outcomes = if mu == 0. { [(reference,0.);10] }
+            else { fees.service_nodes(i,s,mu)?.transitions(project) };
         let zero = (1.-outcomes.iter().map(|x|x.1).sum::<f64>()).max(0.);
         let anchor = self.settle(fills,exit,e,fees,diagnostic.as_deref_mut()
-            .map(|d|(d,zero)),0.,initial)?;
+            .map(|d|(d,zero)),reference,initial)?;
         let mut v = Value { anchor, net: anchor.expected_net, marked: anchor.after_maker,
             du: anchor.renewal_gain, dm: 0., renewal_gain: anchor.renewal_gain };
-        for (j,p) in outcomes {
-            if j == 0. { break; }
+        for (state,p) in outcomes {
+            if p == 0. { break; }
             if deadline.is_some_and(|until| std::time::Instant::now()>=until) {
                 return Err("Unknown: conditional execution deadline");
             }
             let cash = self.settle(fills,exit,e,fees,diagnostic.as_deref_mut()
-                .map(|d|(d,p)),j,initial)?;
+                .map(|d|(d,p)),state,initial)?;
             v.net += p*(cash.expected_net-anchor.expected_net);
             v.marked += p*(cash.after_maker-anchor.after_maker);
             let change = cash.renewal_gain - anchor.renewal_gain;
@@ -1846,7 +1876,7 @@ impl Sample {
         e: Economics,
         fees: &Fees,
         diagnostic: Option<(&mut Score, f64)>,
-        out: f64,
+        (out, renewal_rank): (f64, f64),
         initial: f64,
     ) -> Result<PathCash, &'static str> {
         let mut stress = 0.;
@@ -1867,7 +1897,6 @@ impl Sample {
         let mut occupancy = None;
         if q != 0. {
             let s = usize::from(q > 0.);
-            let l = &self.release[s];
             // The reversal quote keeps its own price, fee and residual
             // queue. Its actual remaining lots can overshoot flat.
             let ExitOrder { carry, posted, price, fee, .. } = exit_order;
@@ -1913,15 +1942,7 @@ impl Sample {
                 {
                     let tail = &next.tails[s];
                     let prints = tail.carry;
-                    let (rank, prior, pending) = match carry {
-                        Some((leg,_,rank)) => {
-                            let level = &self.leg[s][leg.k];
-                            (rank,level.tail.carry,level.tail.pending)
-                        }
-                        None => (l.queue.unwrap_or_default() as f64,l.late,l.pending),
-                    };
-                    let ahead = if out > 0. { 0. }
-                        else { tail.inherited(prior.residual(rank),pending).min(self.last.depth[s] as f64) };
+                    let ahead = renewal_rank;
                     let k = ahead.min(prints.consumed());
                     let reached = prints.at + prints.through;
                     let capacity = prints.fill(ahead).min(covered);
@@ -1941,8 +1962,11 @@ impl Sample {
                         // Zero service is the reference outcome. Integrate
                         // only nonzero fills, never a product of lot counts.
                         let full_fee = terminal_fee;
-                        for (filled, probability) in nodes.fills(k,capacity) {
+                        let outcomes = nodes.transitions(|lots| (lots-k).clamp(0.,capacity));
+                        let mut positive = 0.;
+                        for (filled, probability) in outcomes {
                             if filled == 0. { break; }
+                            positive += probability;
                             let left = rest - filled;
                             let live = covered - filled;
                             if live < 0. { return Err("Unknown: renewal exceeds working quantity"); }
@@ -1956,16 +1980,23 @@ impl Sample {
                             renewal_gain += probability * (gain-unresolved);
                         }
                         if diagnostic.is_some() {
-                            let served = |cap:f64| nodes.0.iter()
-                                .map(|(n,p)|p*(n-k).clamp(0.,cap)).sum::<f64>().min(cap);
-                            // E[min(F, cumulative service)] at each integer
-                            // prefix preserves the same censored terminal law.
+                            // Both cumulative service and the discrete
+                            // fill law are sorted. Walk each once to get
+                            // E[min(F,B)] = E[F;F<=B] + B P(F>B).
+                            let (mut cursor,mut complete) = (0,0.);
                             let mut last = 0;
                             let mut remaining = covered;
                             let mut area = 0.;
                             for &(at,prefix) in &tail.carry_steps[..tail.carry_len] {
                                 area += remaining * (at-last) as f64;
-                                remaining = covered-served(prefix.fill(ahead).min(capacity));
+                                let cap = prefix.fill(ahead).min(capacity);
+                                while let Some(&(filled,p)) = outcomes.get(cursor) {
+                                    if p == 0. || filled > cap { break; }
+                                    complete += filled*p;
+                                    positive = (positive-p).max(0.);
+                                    cursor += 1;
+                                }
+                                remaining = covered - (complete + cap*positive).min(cap);
                                 last = at;
                             }
                             extra_lot_seconds = (area + remaining*(self.release_ns-last) as f64)/1e9;
