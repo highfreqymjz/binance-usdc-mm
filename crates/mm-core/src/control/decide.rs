@@ -628,15 +628,11 @@ fn prepare<'a>(
         let (levels,bytes) = q.fee_workspace(e.inventory);
         work.charge(levels)?;
         work.reserve(bytes)?;
-        q.price_fees(e, maker, taker)
-            .ok_or_else(|| {
-                if !q.initial_covered(e.inventory) {
-                    evidence.exit_uncovered += 1;
-                    "Unknown: insufficient starting liquidation depth"
-                } else {
-                    "Unknown: path fee construction"
-                }
-            })?;
+        q.price_fees(e, maker, taker).inspect_err(|reason| {
+            if *reason == "Unknown: insufficient starting liquidation depth" {
+                evidence.exit_uncovered += 1;
+            }
+        })?;
         work.reserve(n.checked_mul(std::mem::size_of::<KeepValue>()).ok_or("Unknown: Keep byte overflow")?)?;
         let mut cache = Vec::new();
         cache.try_reserve_exact(n).map_err(|_| {
@@ -1204,8 +1200,8 @@ pub(crate) fn select(
             if let Some(old) = cut.old[s] && b.px(s, old.k) == price { return Ok(old.fee); }
             Ok(maker.split_lot(price).ok_or("Unknown: price fee")?.upper)
         };
-        let touch_fee = fee_at(b.price[s])?;
-        let reference = cut.q.reference(s, touch_fee, cut.e);
+        let touch_fee = fee_at(b.price[s]).ok();
+        let reference = touch_fee.and_then(|fee| cut.q.reference(s, fee, cut.e));
         let mut grid = std::array::from_fn::<_, GRID, _>(|k| k);
         if let Some(reference) = reference {
             grid.sort_by(|&i, &j| {
@@ -1245,7 +1241,11 @@ pub(crate) fn select(
                 stats.no_legal_quantity += 1;
                 continue;
             }
-            let fee = if k == 0 { touch_fee } else { fee_at(price)? };
+            let Some(fee) = (if k == 0 { touch_fee } else { fee_at(price).ok() }) else {
+                stats.uncovered += 1;
+                evidence.fee_omitted[s] += 1;
+                continue;
+            };
             let leg = Leg { k, n: min, fee };
             work.charge(cut.q.paths())?;
             work.reserve(cut.q.paths() * std::mem::size_of::<(i64,f64,f64,f64,f64)>())?;

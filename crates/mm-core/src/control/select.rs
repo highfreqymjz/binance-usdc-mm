@@ -1371,6 +1371,7 @@ pub struct ScanEvidence {
     pub single_nonpositive: [u64; 2],
     pub single_numerical: [u64; 2],
     pub depth_omitted: [u64; 2],
+    pub fee_omitted: [u64; 2],
     /// 0 unavailable, 1 aligned, 2 ticker ahead, 3 service ahead, 4 both.
     pub depth_class: u8,
     pub exit_uncovered: u64,

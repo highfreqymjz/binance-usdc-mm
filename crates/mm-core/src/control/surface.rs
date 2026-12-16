@@ -755,6 +755,9 @@ impl Surface {
 }
 #[derive(Default)]
 struct Fees {
+    // A bad translated quote is local to that side and execution.
+    reverse_unpriced: [bool; 2],
+    truncated_fee: [bool; 2],
     maker: [f64; 2],
     exit: [Vec<SweepPoint>; 2],
 }
@@ -1084,6 +1087,7 @@ impl Sample {
                 return None;
             }
             let out = l.queue.map_or(0., |z| l.late.fill(z as f64).min(q.abs()));
+            if out > 0. && fees.reverse_unpriced[s] { return None; }
             let rest = q.abs() - out;
             let side = q.signum();
             reverse_maker = side * out * (self.end.price[s] as f64 - self.end.mid()) * e.tick;
@@ -1160,18 +1164,12 @@ impl Query<'_> {
         let n = initial + self.rows.iter().map(|(r,_)| r.last.level_count()).sum::<usize>();
         (n,n.saturating_mul(std::mem::size_of::<SweepPoint>()))
     }
-    // Diagnose only a failed valuation. Never charge a second depth walk on success.
-    pub fn initial_covered(&self, inventory: i64) -> bool {
-        inventory == 0 || self.b.levels[usize::from(inventory < 0)].iter()
-            .take_while(|&&(p,_)| p > 0)
-            .fold(0u64, |n,&(_,q)| n.saturating_add(q.max(0) as u64)) >= inventory.unsigned_abs()
-    }
     pub fn price_fees(
         &mut self,
         e: Economics,
         maker: super::reward::MakerFee,
         taker: super::reward::MakerFee,
-    ) -> Option<()> {
+    ) -> Result<(), &'static str> {
         let free_maker = maker.is_free();
         let mut cache = [[(0i64, 0.); FEE_SLOTS]; 2];
         let mut fee = |op: usize, price: i64| -> Option<f64> {
@@ -1184,38 +1182,52 @@ impl Query<'_> {
             }
             Some(cell.1)
         };
-        let mut costs = |start: &BookCut, end: &BookCut, last: &BookCut| -> Option<Fees> {
-            let shift = self.b.price[0].checked_sub(start.price[0])?;
+        let mut costs = |start: &BookCut, end: &BookCut, last: &BookCut, initial: Option<usize>|
+            -> Result<Fees, &'static str> {
+            let shift = self.b.price[0].checked_sub(start.price[0]).ok_or("Unknown: path price translation")?;
             let mut f = Fees::default();
             for s in 0..2 {
-                let px = end.price[s].checked_add(shift)?;
-                if px <= 0 { return None; }
-                if !free_maker { f.maker[s] = fee(0, px)?; }
-                f.exit[s].try_reserve_exact(last.levels[s].len()).ok()?;
-                for &(p, size) in last.levels[s].iter() {
-                    if p <= 0 {
-                        break;
+                if initial.is_some_and(|side| side != s) { continue; }
+                if initial.is_none() {
+                    match end.price[s].checked_add(shift).filter(|p| *p > 0) {
+                        Some(_) if free_maker => {}
+                        Some(px) => match fee(0, px) {
+                            Some(cost) => f.maker[s] = cost,
+                            None => f.reverse_unpriced[s] = true,
+                        },
+                        None => f.reverse_unpriced[s] = true,
                     }
-                    let paid = fee(1, p.checked_add(shift)?)?;
+                }
+                f.exit[s].try_reserve_exact(last.levels[s].len())
+                    .map_err(|_| "Unknown: terminal depth workspace")?;
+                for &(p, size) in last.levels[s].iter() {
+                    if p <= 0 || size <= 0 { break; }
+                    // Keep the usable prefix. Never skip a bad level to use
+                    // cheaper or deeper liquidity beyond it.
+                    let Some(paid) = p.checked_add(shift).and_then(|px| fee(1, px)) else {
+                        f.truncated_fee[s] = true;
+                        break;
+                    };
                     let marginal = (last.mid() - p as f64)*sign(s) as f64*e.tick + paid;
                     f.push(s,size,marginal,paid);
                 }
             }
-            Some(f)
+            Ok(f)
         };
-        // Repricing must never read the preceding fee schedule or carry
-        // the liquidation credit of a position that has since gone flat.
         self.fees.clear();
         self.initial = if e.inventory == 0 { 0. } else {
-            costs(&self.b,&self.b,&self.b)?.sweep(
-                usize::from(e.inventory < 0),e.inventory.unsigned_abs() as f64,
+            let side = usize::from(e.inventory < 0);
+            let initial = costs(&self.b, &self.b, &self.b, Some(side))?;
+            initial.sweep(side, e.inventory.unsigned_abs() as f64).ok_or(
+                if initial.truncated_fee[side] { "Unknown: path fee construction" }
+                else { "Unknown: insufficient starting liquidation depth" }
             )?.0
         };
-        self.fees.try_reserve_exact(self.rows.len()).ok()?;
+        self.fees.try_reserve_exact(self.rows.len()).map_err(|_| "Unknown: terminal depth workspace")?;
         for (row, _) in &self.rows {
-            self.fees.push(costs(&row.start, &row.end, &row.last)?)
+            self.fees.push(costs(&row.start, &row.end, &row.last, None)?)
         }
-        Some(())
+        Ok(())
     }
     pub(super) fn tilted(
         &self,
