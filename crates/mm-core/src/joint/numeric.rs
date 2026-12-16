@@ -15,12 +15,16 @@ pub(crate) fn positive_mass_of(xs: impl Iterator<Item = f64>) -> Result<f64> {
     Ok(z)
 }
 pub fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let y = x.exp();
-        y / (1.0 + y)
-    }
+    sigmoid_pair(x).0
+}
+
+/// Compute σ(x) and σ(−x) from one exponential. Subtraction from one
+/// loses the small tail entirely once the positive sigmoid rounds to one.
+#[inline]
+pub(super) fn sigmoid_pair(x: f64) -> (f64, f64) {
+    let e = (-x.abs()).exp();
+    let d = 1.0 + e;
+    if x >= 0.0 { (1.0 / d, e / d) } else { (e / d, 1.0 / d) }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +61,18 @@ pub enum Termination {
 pub fn minimize(
     start: &[f64],
     objective_resolution: f64,
+    stop: impl FnMut() -> Option<Termination>,
+    objective: impl FnMut(&[f64]) -> Result<f64>,
+) -> Result<Fit> {
+    minimize_active(start, objective_resolution, |_| true, stop, objective)
+}
+
+/// Preserve the full parameter layout while omitting coordinates known
+/// analytically to have no effect on the objective for this fit.
+pub(super) fn minimize_active(
+    start: &[f64],
+    objective_resolution: f64,
+    active: impl Fn(usize) -> bool,
     mut stop: impl FnMut() -> Option<Termination>,
     mut objective: impl FnMut(&[f64]) -> Result<f64>,
 ) -> Result<Fit> {
@@ -79,6 +95,9 @@ pub fn minimize(
         origin.copy_from_slice(&x);
         let mut moved = false;
         for j in 0..x.len() {
+            if !active(j) {
+                continue;
+            }
             for sign in [-1.0, 1.0] {
                 if let Some(reason) = stop() {
                     break 'search reason;
@@ -418,4 +437,30 @@ fn pattern_search_skips_only_exact_reversals() {
         (calls == 3).then_some(Termination::Deadline)
     }, |x| Ok(if x[0] > 0. { 2. } else { x[0].abs() })).unwrap();
     assert_eq!(fit.parameters, [0.]);
+}
+
+#[test]
+fn fixed_coordinate_preserves_solution_and_saves_evaluations() {
+    let objective = |x: &[f64]| Ok((x[0] - 1.).powi(2) + x[2].powi(2));
+    let start = [0., 0., 1.];
+    let full = minimize(&start, f64::EPSILON, || None, objective).unwrap();
+    let reduced = minimize_active(&start, f64::EPSILON, |j| j != 1, || None, objective).unwrap();
+    assert_eq!(full.parameters, reduced.parameters);
+    assert_eq!(full.objective, reduced.objective);
+    assert_eq!(full.termination, reduced.termination);
+    assert!(reduced.evaluations < full.evaluations);
+}
+
+#[test]
+fn sigmoid_preserves_both_tails_and_curvature_sign() {
+    for x in [0.0_f64, 1., 40., 152.0625, 700.] {
+        let (p, q) = sigmoid_pair(x);
+        assert_eq!(sigmoid_pair(-x), (q, p));
+        let e = (-x).exp();
+        let reference = e / (1. + e).powi(2);
+        assert!((p * q / reference - 1.).abs() <= 4. * f64::EPSILON);
+        if x > 0. {
+            assert!(p * q * (q - p) < 0.);
+        }
+    }
 }

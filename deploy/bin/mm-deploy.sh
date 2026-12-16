@@ -91,6 +91,12 @@ if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789a
 print(head, digest)'
 }
 
+verify_marker() {
+  [[ -f $dir/handback.json && ! -L $dir/handback.json ]] &&
+    printf '{"sequence":%s,"chain_sha256":"%s"}\n' "${1%% *}" "${1#* }" | cmp -s - "$dir/handback.json" ||
+    handback_fail "handback marker differs from the promoted WAL"
+}
+
 handback_fail() {
   echo "$1: handback incomplete; run stop again to resume" >&2
   exit 3
@@ -100,7 +106,7 @@ handback_fail() {
 # previous boot's later monotonic sample can serve as a lease receipt.
 start_primary() {
   python3 -I - "$dir/config.json" "$real" "$1" <<'PY_LEASE'
-import fcntl, hashlib, json, subprocess, sys, time
+import fcntl, hashlib, json, os, subprocess, sys, time
 config, unit, action = sys.argv[1:]
 execution = json.load(open(config))["execution"]
 clock = time.monotonic_ns
@@ -118,9 +124,16 @@ def read_lease():
     try:
         source = open(execution["authority"], "rb")
     except FileNotFoundError:
+        if os.path.lexists(os.path.join(os.path.dirname(config), "core.wal")):
+            sys.exit("existing ledger has no authority")
         return None
     with source:
         fcntl.flock(source, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        locked = os.fstat(source.fileno())
+        if not os.path.samestat(locked, os.stat(execution["authority"], follow_symlinks=False)):
+            raise BlockingIOError("lease replaced")
+        if locked.st_nlink != 1:
+            sys.exit("aliased authority")
         record = json.load(source)
     lease = record["lease"]
     encoded = json.dumps(lease, ensure_ascii=False, separators=(",", ":")).encode()
@@ -164,7 +177,7 @@ PY_LEASE
 }
 
 handback() {
-  local active archive head identity promoted backup staging marker=$dir/handback.pending
+  local active archive head identity promoted backup staging partial marker=$dir/handback.pending
   active=$(systemctl show --value -p ActiveState "$real")
   if [[ $active != inactive && $active != failed ]]; then
     echo "a watchdog takeover is present while the Trader runs: not handing back" >&2
@@ -183,6 +196,7 @@ handback() {
     identity=$(handback_verify "$archive/emergency/core.wal" --require-clean-stop)
     promoted=$(handback_verify "$dir/core.wal" --require-clean-stop)
     [[ $identity == "$promoted" ]] || handback_fail "archived and promoted ledgers differ"
+    verify_marker "$promoted"
     mv -- "$marker" "$archive/handback.pending"
     sync -f -- "$dir"
     return 0
@@ -197,10 +211,11 @@ handback() {
     archive=$(mktemp -d "$dir/archive/handback-XXXXXXXXXX")
     chown mm:mm "$archive"
   fi
-  printf '{"archive":"%s","head":%s}\n' "$archive" "$head" >"$marker.new"
-  chown mm:mm "$marker.new"
-  sync -- "$marker.new"
-  mv -f -- "$marker.new" "$marker"
+  partial=$(mktemp "$dir/.pending-XXXXXXXXXX")
+  printf '{"archive":"%s","head":%s}\n' "$archive" "$head" >"$partial"
+  chown mm:mm "$partial"
+  sync -- "$partial"
+  mv -f -- "$partial" "$marker"
   sync -f -- "$dir"
   # Never reuse staged files: the emergency writer may have advanced
   # and reclaimed segments since a previous attempt. Keep every displaced
@@ -220,12 +235,16 @@ handback() {
   find "$staging" -maxdepth 1 -name 'core.wal*' -exec mv -t "$dir" -- {} +
   rmdir -- "$staging"
   sync -f -- "$dir"
-  printf '{"sequence":%s,"chain_sha256":"%s"}\n' "$head" "${identity#* }" >"$dir/handback.json.new"
-  chown mm:mm "$dir/handback.json.new"
-  chmod 0640 "$dir/handback.json.new"
-  sync -- "$dir/handback.json.new"
-  mv -f -- "$dir/handback.json.new" "$dir/handback.json"
+  promoted=$(handback_verify "$dir/core.wal" --require-clean-stop) || handback_fail "published ledger does not verify"
+  [[ $promoted == "$identity" ]] || handback_fail "published WAL differs from emergency ledger"
+  partial=$(mktemp "$dir/.handback-XXXXXXXXXX")
+  printf '{"sequence":%s,"chain_sha256":"%s"}\n' "$head" "${identity#* }" >"$partial"
+  chown mm:mm "$partial"
+  chmod 0640 "$partial"
+  sync -- "$partial"
+  mv -f -- "$partial" "$dir/handback.json"
   sync -f -- "$dir"
+  verify_marker "$promoted"
   # Protection ownership moves only now: the promoted ledger is complete and
   # named. The emergency ledger is archived whole, then the marker leaves.
   mv -T -- "$dir/emergency" "$archive/emergency"
@@ -314,7 +333,9 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
     if [[ -e $dir/emergency/core.wal ]]; then
       handback
     else
-      handback_verify "$dir/core.wal" --require-clean-stop >/dev/null
+      local promoted
+      promoted=$(handback_verify "$dir/core.wal" --require-clean-stop) || handback_fail "invalid promoted ledger"
+      verify_marker "$promoted"
     fi
     protect_on_exit=0
   else
@@ -465,7 +486,7 @@ case $operation in
     platform=$(ssh -o BatchMode=yes "$host" 'set -eu
       test "$(uname -s)" = Linux
       test -d /run/systemd/system
-      for tool in python3 rsync busctl flock systemctl sudo; do command -v "$tool" >/dev/null; done
+      for tool in python3 rsync busctl flock systemctl sudo cmp; do command -v "$tool" >/dev/null; done
       printf "%s %s" "$(uname -m)" "$(getconf GNU_LIBC_VERSION)"')
     [[ $platform =~ ^(x86_64|aarch64)[[:space:]]glibc[[:space:]]([0-9]+[.][0-9]+)$ ]] ||
       { echo "unsupported target platform" >&2; exit 78; }

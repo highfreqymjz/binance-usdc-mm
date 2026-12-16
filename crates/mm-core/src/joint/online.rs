@@ -489,12 +489,23 @@ impl ProjectedNaturalGradient {
     }
     /// RᵀR − I₀, dense row major.
     fn excess_information(r: &[f64], n: usize, excess: &mut Vec<f64>) {
+        // Accumulate only the upper triangle in contiguous row slices.
+        // Keep the original increasing-k order for every dot product.
         excess.clear();
-        excess.extend((0..n * n).map(|index| {
-            let (i, j) = (index / n, index % n);
-            let value = (0..=i.min(j)).map(|k| r[k * n + i] * r[k * n + j]).sum::<f64>();
-            if i == j { value - 1.0 } else { value }
-        }));
+        excess.resize(n * n, 0.);
+        for i in 0..n {
+            let upper = &mut excess[i * n + i..(i + 1) * n];
+            for k in 0..=i {
+                let row = &r[k * n + i..(k + 1) * n];
+                for (sum, &x) in upper.iter_mut().zip(row) {
+                    *sum += row[0] * x;
+                }
+            }
+            excess[i * n + i] -= 1.;
+            for j in i + 1..n {
+                excess[j * n + i] = excess[i * n + j];
+            }
+        }
     }
     /// RᵀR becomes ρ RᵀR + (1 − ρ) I₀, I₀ the identity, by scaling R and
     /// stacking the prior rows.
@@ -846,13 +857,14 @@ impl ProjectedNaturalGradient {
         candidate.packet_totals()?;
         endpoint.clear();
         let (mut total, mut total_v) = (0., 0.);
-        for (i, channel) in candidate.channels.iter().enumerate() {
-            let fraction = channel.baseline_fraction(features)?;
+        for (i, channel) in parameters.channels.iter().enumerate() {
+            let (fraction, complement) = channel.baseline_fractions(features)?;
             let b = channel.cap * fraction;
-            let rate = memory.integrate_excitation(&candidate.excitation[i], |j| decay[j], b);
+            let rate = memory.integrate_excitation(&parameters.excitation[i], |j| decay[j], b);
             let v = &forgetting.parameter_sensitivity[i];
-            let slope = b * (1. - fraction);
-            let mut tangent = slope * features.iter().zip(v).map(|(x,y)| x*y).sum::<f64>();
+            let slope = b * complement;
+            let baseline_v = slope * features.iter().zip(v).map(|(x,y)| x*y).sum::<f64>();
+            let mut tangent = baseline_v;
             for (h, weights) in memory.h.iter().zip(v[features.len()..].chunks_exact(decay.len())) {
                 tangent += h.iter().zip(&*decay).zip(weights).map(|((h,d),w)| h*d*w).sum::<f64>();
             }
@@ -861,16 +873,18 @@ impl ProjectedNaturalGradient {
             }
             total += rate;
             total_v += tangent;
-            endpoint.push((rate,tangent));
+            endpoint.push(FrozenEndpoint {
+                rate, tangent, baseline: b, slope, bend_v: baseline_v * (complement - fraction),
+            });
         }
         if !total.is_finite() || (extra > 0. && total <= 0.) { return Err("invalid packet rate".into()); }
         let same = if size > 1 { counts.iter().position(|&n| n == size) } else { None };
         let (_, shared) = super::hawkes::packet::adjustment(candidate.shared_direction, size,
-            same.map(|i| endpoint[i].0), total);
+            same.map(|i| endpoint[i].rate), total);
         // d log mixture is the posterior mean of the two scores.
         // Differentiate that posterior as well for the forgetting tangent.
         let shared_v = same.map_or(0., |i| shared * (1.-shared) * extra
-            * (total_v / total - endpoint[i].1 / endpoint[i].0));
+            * (total_v / total - endpoint[i].tangent / endpoint[i].rate));
         let common = if extra > 0. { extra * (1.-shared) / total } else { 0. };
         let common_v = if extra > 0. { common * (total_v / total) + extra * shared_v / total } else { 0. };
         // Per target: ∂A/∂κ and which coordinates the projection clamped.
@@ -878,21 +892,16 @@ impl ProjectedNaturalGradient {
         clamped.resize_with(channels, Vec::new);
         for (target, &observed) in counts.iter().enumerate() {
             let channel = &mut candidate.channels[target];
-            let fraction = channel.baseline_fraction(features)?;
-            let baseline = channel.cap * fraction;
             let weights = channel.weights.len();
             let n = weights + candidate.excitation[target].iter().map(Vec::len).sum::<usize>();
             let v = &forgetting.parameter_sensitivity[target];
             if v.len() != n || features.len() != weights {
                 return Err("online estimator: information dimension mismatch".into());
             }
-            let (rate, rate_v) = endpoint[target];
+            let FrozenEndpoint { rate, tangent: rate_v, slope, bend_v, .. } = endpoint[target];
             let own = if observed > 0 { (observed as f64 - extra * shared) / rate } else { 0. };
             let factor_rate = own - common;
             let tangent_rate = common_v - if observed > 0 { own * (rate_v / rate) + extra * shared_v / rate } else { 0. };
-            let slope = baseline * (1. - fraction);
-            let feature_v = features.iter().zip(v).map(|(a,b)| a*b).sum::<f64>();
-            let bend_v = slope * (1. - 2. * fraction) * feature_v;
             rate_gradient.clear();
             rate_gradient.extend(features.iter().map(|x| slope * x));
             for h in &memory.h {
@@ -1007,12 +1016,18 @@ impl ProjectedNaturalGradient {
         }
         // Compare on the identical frozen exposure, including the probability
         // of observed marks. Bin widths and packet multiplicities cancel.
-        let likelihood = |law: &Parameters| -> Result<f64> {
+        let likelihood = |law: &Parameters, frozen: Option<&[FrozenEndpoint]>| -> Result<f64> {
             let (mut log, mut sum) = (0., 0.);
             let mut mono_rate = None;
             for (i, channel) in law.channels.iter().enumerate() {
-                let b = channel.cap * channel.baseline_fraction(features)?;
-                let rate = memory.integrate_excitation(&law.excitation[i], |j| decay[j], b);
+                // Only the incumbent has the frozen endpoint. Recompute every
+                // trial, including all backtracks, under its own parameters.
+                let (b, rate) = if let Some(points) = frozen {
+                    (points[i].baseline, points[i].rate)
+                } else {
+                    let b = channel.baseline(features)?;
+                    (b, memory.integrate_excitation(&law.excitation[i], |j| decay[j], b))
+                };
                 sum += rate;
                 if same == Some(i) { mono_rate = Some(rate); }
                 let mean = memory.integrate_excitation(&law.excitation[i], |j| integrals[j], b * dt);
@@ -1036,7 +1051,7 @@ impl ProjectedNaturalGradient {
             if !log.is_finite() { return Err("invalid forward packet score".into()); }
             Ok(log)
         };
-        let initial = likelihood(parameters)?;
+        let initial = likelihood(parameters, Some(endpoint.as_slice()))?;
         forgetting.forward_log_likelihood += initial;
         forgetting.forward_rate_score += score;
         // Score evidence advances on every completed forecast, so it
@@ -1052,7 +1067,7 @@ impl ProjectedNaturalGradient {
             .flat_map(|c| &c.weights).chain(law.excitation.iter().flatten().flatten())
             .map(|x| x * x).sum::<f64>();
         let objective = initial - penalty(parameters);
-        let mut admissible = |law: &Parameters| likelihood(law).is_ok_and(|l| l - penalty(law) >= objective)
+        let mut admissible = |law: &Parameters| likelihood(law, None).is_ok_and(|l| l - penalty(law) >= objective)
             && law.validate_online(&self.stability_weights, stability).is_ok();
         let mut accepted = 1.0;
         if !admissible(candidate) {
@@ -1364,6 +1379,16 @@ pub fn tilted_probabilities(weights: &[f64], linear: &[f64], out: &mut Vec<f64>)
 }
 
 
+/// Local to one packet, never carried across laws or serialized.
+#[derive(Debug, Clone, Copy)]
+struct FrozenEndpoint {
+    rate: f64,
+    tangent: f64,
+    baseline: f64,
+    slope: f64,
+    bend_v: f64,
+}
+
 #[derive(Debug, Default)]
 struct StepWorkspace {
     candidate: Option<Parameters>,
@@ -1371,7 +1396,7 @@ struct StepWorkspace {
     stability: StabilityWorkspace,
     integrals: Vec<f64>,
     decay: Vec<f64>,
-    endpoint: Vec<(f64, f64)>,
+    endpoint: Vec<FrozenEndpoint>,
     rate_gradient: Vec<f64>,
     gradient: Vec<f64>,
     fisher_row: Vec<f64>,
@@ -2046,4 +2071,35 @@ fn covered_silence_supplies_information_and_raw_forward_score() {
         // Sherman–Morrison with unit initial precision and score −dt.
         assert!((ch.weights[0] + dt / (1. + dt * dt)).abs() < 1e-12);
     }
+}
+
+#[test]
+fn excess_information_matches_dense_reference_across_workspace_reuse() {
+    let mut actual = Vec::new();
+    for n in [4usize, 9, 1, 3] {
+        let r: Vec<_> = (0..n*n).map(|k| (k as f64 - 3.) / 7.).collect();
+        ProjectedNaturalGradient::excess_information(&r, n, &mut actual);
+        assert_eq!(actual.len(), n * n);
+        for i in 0..n {
+            for j in 0..n {
+                let dot = (0..=i.min(j)).map(|k| r[k*n+i] * r[k*n+j]).sum::<f64>();
+                assert_eq!(actual[i*n+j], if i == j { dot - 1. } else { dot });
+            }
+        }
+    }
+}
+
+#[test]
+fn saturated_endpoint_retains_slope_and_incumbent_score() {
+    let mut p = crate::joint::response::conditional_flow_tests::parameters();
+    p.channels[0].weights[0] = 40.;
+    let mut fit = ProjectedNaturalGradient::new(&p, p.certified_weights(0., 10000).unwrap());
+    let memory = Memory::empty(&p, 0.).unwrap();
+    let mut workspace = StepWorkspace::default();
+    fit.step(&mut p, &memory, &[1., 0.], 1., &[0, 0],
+        &[vec![0, 0], vec![0, 0]], &[0, 0], &mut workspace).unwrap();
+    let point = workspace.endpoint[0];
+    assert_eq!(point.baseline, 4.);
+    assert_eq!(point.slope, 4. * (-40_f64).exp());
+    assert_eq!(fit.forgetting.forward_log_likelihood, -6.);
 }

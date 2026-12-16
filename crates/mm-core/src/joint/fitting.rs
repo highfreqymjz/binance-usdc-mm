@@ -3,7 +3,7 @@
 //! its cut, by its consumer; nothing here is held out.
 use super::{
     hawkes::{Channel, EventKind, ExactEvent, Mark, MarkBin, MarkLaw, Parameters},
-    numeric::{Fit, minimize},
+    numeric::{Fit, minimize_active},
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -515,7 +515,16 @@ pub fn fit_hawkes_batches(
     // covariate change: its rounding is at most that many unit roundoffs
     // of its magnitude (`minimize`).
     let terms: usize = parts.iter().map(|part| part.terms).sum();
-    let fit = minimize(&start, f64::EPSILON * terms.max(1) as f64, stop, |x| {
+    // A singleton support gives q_min * 1^σ(y) = q_min for every y.
+    // Neither the penalty nor the likelihood can depend on that coordinate.
+    let active = |j: usize| {
+        if !(caps - n..caps).contains(&j) {
+            return true;
+        }
+        let (low, high) = scale_support[j - (caps - n)];
+        low != high
+    };
+    let fit = minimize_active(&start, f64::EPSILON * terms.max(1) as f64, active, stop, |x| {
         between_evaluations();
         let law = decode(x)?;
         // Unit precision on dimensionless physical coordinates (a, not

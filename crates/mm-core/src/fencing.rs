@@ -33,7 +33,7 @@ impl ClockSample {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {
     pub epoch: String,
     pub term: u64,
@@ -114,10 +114,11 @@ impl Authority {
         // the next one. Never authorize a socket write from a detached file.
         let locked = file.metadata().map_err(|e| e.to_string())?;
         let live = std::fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
-        if !locked.is_file() || !live.is_file() || locked.nlink() != 1
-            || (locked.dev(), locked.ino()) != (live.dev(), live.ino())
-        {
-            return Err("authority currently held: record replaced or aliased".into());
+        if (locked.dev(), locked.ino()) != (live.dev(), live.ino()) {
+            return Err("authority currently held: record replaced".into());
+        }
+        if !locked.is_file() || !live.is_file() || locked.nlink() != 1 {
+            return Err("invalid or aliased authority record".into());
         }
         let mut bytes = Vec::new();
         (&mut file)
@@ -186,10 +187,22 @@ impl Authority {
         Ok(lease)
     }
     pub fn acquire(&self, owner: &str, clock: &ClockSample, duration_ns: u64) -> Result<Lease> {
+        self.claim(owner, clock, duration_ns, None)?.ok_or_else(|| "lease changed".into())
+    }
+
+    /// Compare under the same exclusive lock that publishes the successor.
+    pub fn takeover(&self, owner: &str, clock: &ClockSample, duration_ns: u64, observed: &Lease) -> Result<Option<Lease>> {
+        self.claim(owner, clock, duration_ns, Some(observed))
+    }
+
+    fn claim(&self, owner: &str, clock: &ClockSample, duration_ns: u64, observed: Option<&Lease>) -> Result<Option<Lease>> {
         if owner.is_empty() || duration_ns == 0 {
             return Err("invalid fencing owner/duration".into());
         }
         let (_guard, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
+        if observed.is_some_and(|lease| lease != &old) {
+            return Ok(None);
+        }
         Self::clock(&old, clock)?;
         if clock.lower_ns < old.valid_until_ns {
             return Err("prior writer lease has not provably expired".into());
@@ -208,7 +221,7 @@ impl Authority {
             return Err("clock uncertainty exhausts lease".into());
         }
         self.publish(&next, false)?;
-        Ok(next)
+        Ok(Some(next))
     }
     pub fn renew(
         &self,
@@ -288,4 +301,27 @@ impl Authority {
         }
         Ok(Guard { file, lease })
     }
+}
+
+#[test]
+fn renewal_invalidates_stale_takeover_and_only_the_new_term_can_write() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("mm-authority-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("lease");
+    let at = |t| ClockSample { epoch: "fixture".into(), lower_ns: t, upper_ns: t };
+    let primary = Authority::create(&path, "fixture".into(), 1024).unwrap();
+    let old = primary.acquire("primary", &at(10), 10).unwrap();
+    let other = Authority::open(&path, 1024).unwrap();
+    let renewed = primary.renew("primary", old.term, &at(15), 10).unwrap();
+    assert_eq!(other.inspect().unwrap(), renewed);
+    assert_eq!(other.takeover("protection", &at(21), 10, &old).unwrap(), None);
+    assert!(other.takeover("protection", &at(21), 10, &renewed).is_err());
+    primary.guard("primary", old.term, &at(22), 2).unwrap().finish();
+    assert!(primary.guard("primary", old.term, &at(22), 3).is_err());
+    let next = other.takeover("protection", &at(25), 10, &renewed).unwrap().unwrap();
+    assert!(primary.guard("primary", old.term, &at(26), 1).is_err());
+    other.guard("protection", next.term, &at(26), 1).unwrap().finish();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

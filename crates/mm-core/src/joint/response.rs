@@ -978,6 +978,7 @@ pub(crate) fn conditional_marks(
 ) -> Result<[[f64; 2]; 3]> {
     let k = law.beta.len();
     if law.channels.len() != 2 || mu.len() != 2 || memory.len() != 2 || k == 0
+        || memory.iter().flatten().chain(mu).any(|x| !x.is_finite() || *x < 0.)
         || memory.iter().any(|h| h.len() != k) || clocks.iter().any(|t| !t.is_power_of_two())
         || clocks[0] >= clocks[1] || clocks[0] >= clocks[2]
     {

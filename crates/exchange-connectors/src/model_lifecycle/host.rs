@@ -34,9 +34,8 @@
 //!   budget; statistics that lose their records after that are formed
 //!   again at the head and report the span as unobserved.
 //! - The statistics are written beside each Core checkpoint, at its cut.
-//!   A clean stop starts a new learning cut with no historical statistics.
-//!   On abnormal interruption we still authenticate the retained evidence,
-//!   report gaps and refuse unverifiable private history.
+//!   Settled, fenced starts create a new learning cut. Outstanding trading
+//!   obligations require authenticated continuity and explicit gap accounting.
 use super::{
     background::{self, BackgroundStatus, Kind, Shortage},
     learner::{Awaits, CommandReconciliation, QuotePublisher, ExecutionInputs, LearnerState, Publication},
@@ -2092,7 +2091,7 @@ impl Host {
     /// record is applied in this run.
     pub(crate) fn start(config: Arc<ConfigFile>, engine: &mut Engine) -> Result<Self> {
         super::resource_pressure::start_observer();
-        let fresh = engine.state().previous_service_stop.as_ref().is_some_and(|stop| stop.clean);
+        let fresh = engine.state().can_begin_warmup();
         let before = if fresh {
             let before = engine.shared_state();
             engine.apply(Event::BeginWarmup)?;
@@ -2116,7 +2115,7 @@ impl Host {
                 .ok_or("fresh learning cut unavailable")?;
             super::evidence_checkpoint::publish_state(&directory, CHECKPOINT, &identity, &saved)?;
             (learning, Formed {
-                note: format!("fresh live warmup at clean restart {sequence}"),
+                note: format!("fresh live warmup at settled cut {sequence}"),
                 continued_from: None,
                 unobserved: None,
             })

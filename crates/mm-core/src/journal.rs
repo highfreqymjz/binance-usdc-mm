@@ -1296,7 +1296,7 @@ impl Journal {
         header.extend_from_slice(&self.next.to_le_bytes());
         header.extend_from_slice(&self.hash);
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

@@ -831,10 +831,12 @@ impl ConfigFile {
         if lease.epoch != self.execution.clock_epoch {
             return Err("authority epoch differs from the configured clock".into());
         }
-        let state = Engine::inspect_state(
+        let marker = handback_cut(self)?;
+        let state = Engine::inspect_resume_state(
             &self.core_wal,
             self.maximum_record_bytes,
             self.wal_tail_policy,
+            marker.as_ref(),
         )?;
         self.binding.check_state(&state)?;
         if !self.execution.emergency_only {
@@ -844,7 +846,7 @@ impl ConfigFile {
                 return Err("configured mandate differs from the recovered ledger".into());
             }
             if state.service_identity.as_ref().is_none_or(|id| id.source_commit != crate::SOURCE_COMMIT)
-                && !state.certified_stop()
+                && !state.certified_stop() && marker.is_none()
             {
                 return Err("stop the previous Trader cleanly before changing the executable".into());
             }

@@ -32,9 +32,8 @@ use mm_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::{self, OpenOptions},
+    fs,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     sync::Arc,
 };
 
@@ -46,14 +45,7 @@ pub(crate) const MAX_CONTROL_BYTES: u64 = 1 << 20;
 /// Atomic, fsynced write of bytes already encoded elsewhere.
 pub(super) fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("json.partial");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .create(true)
-        .mode(0o640)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut file = super::evidence_checkpoint::create_partial(&tmp)?;
     file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     sync_directory(path.parent().ok_or("status directory missing")?)

@@ -91,6 +91,18 @@ pub(super) fn read_state<T: serde::de::DeserializeOwned>(
     Ok(Some(progress))
 }
 
+/// Single publisher per destination. Discard only the stale staging name,
+/// never truncate the inode it references (it may alias permanent data).
+pub(super) fn create_partial(path: &Path) -> Result<fs::File> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    OpenOptions::new().write(true).create_new(true).mode(0o640)
+        .open(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub(super) fn publish_state<T: Serialize>(
     directory: &Path,
     name: &str,
@@ -101,14 +113,7 @@ pub(super) fn publish_state<T: Serialize>(
     // could not be read back: the previous checkpoint is kept instead.
     mm_core::finite::check(progress)?;
     let tmp = directory.join(format!("{name}.partial"));
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o640)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
+    let file = create_partial(&tmp)?;
     let sink = LimitedWriter::new(BufWriter::new(file), MAX_COMPRESSED);
     // serde_json emits one write per token, and every write into the encoder
     // re-runs the compressor on its output buffer; hand it whole blocks.

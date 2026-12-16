@@ -6249,6 +6249,14 @@ impl State {
         self.ledger.position == 0 && self.execution_settled()
     }
 
+    /// Trading facts must already be settled. Starting a new estimator
+    /// never releases the restart fence or confirms venue inventory.
+    pub fn can_begin_warmup(&self) -> bool {
+        self.service_identity.is_some() && self.session_settled()
+            && self.ledger.missing_fees() == 0 && !self.position_confirmed
+            && self.recovery.is_none() && self.halted.contains("reconciliation_required")
+    }
+
     /// Teardown disconnected the private stream. Use the final committed
     /// stop receipt, not the invalidated connection flag, as the exit proof.
     pub fn certified_stop(&self) -> bool {
@@ -9115,12 +9123,8 @@ impl State {
                 });
             }
             Event::BeginWarmup => {
-                if !self.previous_service_stop.as_ref().is_some_and(|stop| stop.clean)
-                    || !self.session_settled() || self.ledger.missing_fees() != 0
-                    || self.position_confirmed || self.recovery.is_some()
-                    || !self.halted.contains("reconciliation_required")
-                {
-                    return Err("warmup requires a clean stop and a fenced restart".into());
+                if !self.can_begin_warmup() {
+                    return Err("warmup requires settled obligations and a fenced service".into());
                 }
                 self.retire_quote_state();
                 self.public_sources = self.public_sources.iter().map(|(key, source)| {
@@ -10930,6 +10934,9 @@ impl Engine {
         }
     }
     pub fn apply(&mut self, event: Event) -> Result<u64> {
+        if matches!(&event, Event::AuthorizeHandback { .. }) {
+            return Err("handback authorization requires a verified resume watermark".into());
+        }
         self.check_wal_risk_headroom()?;
         self.commit(event)
     }
@@ -11554,6 +11561,13 @@ impl Engine {
     /// the identity check does not block the repair the operator configured;
     /// the file is not modified either way.
     pub fn inspect_state(path: &Path, max_record: usize, policy: TailPolicy) -> Result<State> {
+        Self::inspect_resume_state(path, max_record, policy, None)
+    }
+
+    pub fn inspect_resume_state(
+        path: &Path, max_record: usize, policy: TailPolicy,
+        marker: Option<&crate::control::model::Watermark>,
+    ) -> Result<State> {
         let checkpoint = Self::latest_anchor(path)?.map(|(_, cp)| cp);
         let mut reader = Self::recovery_reader(path, max_record, policy, checkpoint.as_ref())?;
         let mut replay = match checkpoint {
@@ -11563,7 +11577,21 @@ impl Engine {
         for record in reader.by_ref() {
             replay.visit(&record?)?;
         }
-        replay.finish(reader.head()).map(|(state, _)| state)
+        let head = reader.head();
+        let (state, _) = replay.finish(head)?;
+        if let Some(cut) = marker {
+            cut.validate()?;
+            let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid handback hash")?;
+            let authorized = state.handback_sequence == Some(cut.sequence)
+                && recent_wal_cut(&replay.recent_cuts, cut.sequence).is_some_and(|(_, _, h)| *h == hash);
+            let promoted = state.certified_stop() && head.0.checked_sub(1) == Some(cut.sequence) && head.1 == hash;
+            if !(authorized || promoted) || !state.halted.contains(WATCHDOG_TAKEOVER_HALT)
+                || !state.session_settled() || state.ledger.missing_fees() != 0 || state.model.is_some()
+            {
+                return Err("resume marker does not certify a settled watchdog handback".into());
+            }
+        }
+        Ok(state)
     }
     /// Inspect the verified chain through a selected sequence. When the consumer
     /// has a durable cut, require its committed hash before accepting the result.

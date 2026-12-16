@@ -247,7 +247,12 @@ impl ReadinessWriter {
         }
         let temporary = readiness_path(&self.proof.authority, ".watchdog.next");
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        match std::fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("remove stale watchdog heartbeat: {e}")),
+        }
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -575,8 +580,9 @@ pub fn run(
                 if sample.lower_ns < lease.valid_until_ns {
                     wait = wait.min(Duration::from_nanos(lease.valid_until_ns - sample.lower_ns));
                 } else {
-                    match authority.acquire(&owner, &sample, lease_ns) {
-                        Ok(next) => break next.term,
+                    match authority.takeover(&owner, &sample, lease_ns, &lease) {
+                        Ok(Some(next)) => break next.term,
+                        Ok(None) => continue,
                         Err(error) if error.starts_with("authority currently held") => {}
                         Err(error) => return Err(error),
                     }

@@ -2,7 +2,7 @@ pub mod batch;
 
 pub mod history;
 pub mod packet;
-use super::numeric::{StabilityWorkspace, nonnegative_add_upper, nonnegative_product_upper, positive_mass_of, sigmoid};
+use super::numeric::{StabilityWorkspace, nonnegative_add_upper, nonnegative_product_upper, positive_mass_of, sigmoid_pair};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -424,15 +424,15 @@ pub struct Channel {
 }
 impl Channel {
     pub(super) fn baseline(&self, features: &[f64]) -> Result<f64> {
-        Ok(self.cap * self.baseline_fraction(features)?)
+        Ok(self.cap * self.baseline_fractions(features)?.0)
     }
 
-    pub(super) fn baseline_fraction(&self, features: &[f64]) -> Result<f64> {
+    pub(super) fn baseline_fractions(&self, features: &[f64]) -> Result<(f64, f64)> {
         let predictor: f64 = self.weights.iter().zip(features).map(|(w, x)| w * x).sum();
         if !predictor.is_finite() {
             return Err("baseline linear predictor overflow".into());
         }
-        Ok(sigmoid(predictor))
+        Ok(sigmoid_pair(predictor))
     }
 
     pub fn excitation_strength(&self, lots: i64) -> Result<f64> {
