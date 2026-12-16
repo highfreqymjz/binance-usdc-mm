@@ -679,7 +679,7 @@ impl Session {
             // resting order unmanaged. Core still resolves UNKNOWN first.
             if engine.state().active_orders().len() != 0 {
                 let ttl = Self::cancel_ttl_ns(engine, config)?;
-                engine.prepare_protective_cancels(ttl, now_ns)?;
+                engine.prepare_protective_cancels(ttl, now_ns, "missing installed model".into())?;
             }
             if evaluate_economics {
                 self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: no installed market and execution model");
@@ -695,7 +695,7 @@ impl Session {
             if evaluate_economics {
                 self.record_unknown_with_prefix(engine, trigger, now_ns, "Unknown: ", reason);
             }
-            engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
+            engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, reason.to_owned())?;
             return Ok(());
         }
         if state.control.is_none() {
@@ -705,9 +705,9 @@ impl Session {
             // No valid snapshot: resting orders stay while the independent
             // risk check admits their reachable exposure (§14.3).
             if state.active_orders().len() != 0
-                && state.check_risk(now_ns).is_err()
+                && let Err(risk_error) = state.check_risk(now_ns)
             {
-                engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
+                engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, risk_error)?;
             }
             return Ok(());
         }
@@ -716,7 +716,7 @@ impl Session {
                 self.record_statistical_unknown(engine, trigger, now_ns,
                     &format!("Unknown: authority facts unavailable: {:?}", state.authority_faults));
             }
-            engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
+            engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, "authority facts unavailable".into())?;
             return Ok(());
         }
         let inactive_publication = evaluate_economics
@@ -727,9 +727,9 @@ impl Session {
                     "Unknown: local operating publication expired or not yet active");
             }
             if state.active_orders().len() != 0
-                && state.check_risk(now_ns).is_err()
+                && let Err(risk_error) = state.check_risk(now_ns)
             {
-                engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
+                engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, risk_error)?;
             }
             return Ok(());
         }
@@ -919,9 +919,9 @@ impl Session {
                     engine.apply(Event::ModelFault { reason: reason.clone() })?;
                 }
                 if engine.state().active_orders().len() != 0
-                    && engine.state().check_risk(now_ns).is_err()
+                    && let Err(risk_error) = engine.state().check_risk(now_ns)
                 {
-                    engine.prepare_protective_cancels(cancel_ttl_ns, now_ns)?;
+                    engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, risk_error)?;
                 }
                 note.refusal = Some(reason);
             }

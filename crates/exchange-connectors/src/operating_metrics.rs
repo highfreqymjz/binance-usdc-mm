@@ -2698,6 +2698,7 @@ impl OperatingMetrics {
                     "checked_ns": intent.and_then(|i| i.decision_certificate.as_ref()).map(|c| c.checked_ns),
                     "created_ns": intent.map(|i| i.created_ns), "attempt_ns": trace.attempt_ns,
                     "origin":intent.map(|i|i.origin),
+                    "protection_reason":intent.and_then(|i|i.protection_reason.as_deref()),
                     "decision_sequence":intent.and_then(|i|i.decision_sequence),
                     "durable_observed_ns":trace.durable_wait_ns.and_then(|dt|trace.attempt_ns.checked_add(dt)),
                     "permit_sample_ns": trace.permit_sample_ns,

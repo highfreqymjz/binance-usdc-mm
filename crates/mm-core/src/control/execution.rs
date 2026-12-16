@@ -1968,6 +1968,7 @@ impl QueueBelief {
         let mut mass = vec![0.0_f64; dense.unwrap_or(0)];
         let mut sparse = BTreeMap::<i64, f64>::new();
         let mut accumulate = |lots: i64, weight: f64| {
+            if weight == 0.0 { return; }
             if dense.is_some() { mass[(lots - lowest) as usize] += weight; }
             else { *sparse.entry(lots).or_default() += weight; }
         };
@@ -1987,31 +1988,36 @@ impl QueueBelief {
             let least = (removed - behind).max(0);
             let most = ahead.min(removed);
             // w(k + 1) / w(k), decreasing in k.
-            let ratio = |k: i64| odds * (ahead - k) as f64 * (removed - k) as f64
+            let shape = |k: i64| ((ahead - k) as f64 * (removed - k) as f64)
                 / ((k + 1) as f64 * (behind - removed + k + 1) as f64);
+            // Compare before multiplying by extreme odds. For the lower
+            // tail evaluate the inverse directly, without overflowing w(k+1)/w(k).
+            let inverse_odds = 1.0 / odds;
             // The mode: the least k whose next weight is smaller.
             let (mut low, mut high) = (least, most);
             while low < high {
                 let middle = low + (high - low) / 2;
-                if ratio(middle) < 1.0 { high = middle; } else { low = middle + 1; }
+                if shape(middle) < inverse_odds { high = middle; } else { low = middle + 1; }
             }
             let mode = low;
             weights.clear();
-            weights.push((mode, 1.0));
-            let mut value = 1.0;
+            // As in binomial(), keep subnormal tails off the rounding plateau.
+            const SCALE: f64 = (1u128 << 64) as f64;
+            weights.push((mode, SCALE));
+            let mut value = SCALE;
             let mut k = mode;
             while k < most {
-                value *= ratio(k);
+                value = if odds > 1.0 { value * (shape(k) * odds) } else { (value * shape(k)) * odds };
                 k += 1;
-                if value == 0.0 { break; }
+                if value < f64::MIN_POSITIVE { break; }
                 weights.push((k, value));
             }
-            value = 1.0;
+            value = SCALE;
             k = mode;
             while k > least {
-                value /= ratio(k - 1);
+                value = if odds < 1.0 { value / (shape(k - 1) * odds) } else { (value / shape(k - 1)) / odds };
                 k -= 1;
-                if value == 0.0 { break; }
+                if value < f64::MIN_POSITIVE { break; }
                 weights.push((k, value));
             }
             let total: f64 = weights.iter().map(|entry| entry.1).sum();

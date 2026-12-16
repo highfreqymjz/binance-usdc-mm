@@ -347,6 +347,9 @@ pub enum CommandOrigin { Economic, CrossedBook, Protective, SafeExit }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Intent {
     pub origin: CommandOrigin,
+    /// Live diagnostics only. Never used for authorization or recovery.
+    #[serde(skip)]
+    pub protection_reason: Option<String>,
     /// Context only for a protective command, never its authorization.
     pub decision_sequence: Option<u64>,
     /// Originating immutable model/value and decision evidence. Required on
@@ -974,6 +977,8 @@ pub enum EventOf<C, M, D, R, F> {
         now_ns: u64,
     },
     ProtectiveCancelRequested {
+        #[serde(skip)]
+        reason: Option<String>,
         cancel_ttl_ns: u64,
         now_ns: u64,
     },
@@ -1589,12 +1594,6 @@ pub struct State {
     economic_observation_cache: OnceLock<(usize, std::result::Result<String, String>)>,
     #[serde(skip)]
     working_transition_cut_cache: OnceLock<Result<String>>,
-    /// The whole covered book's sweep prefix on each reducing side, own
-    /// displayed quantity excluded (`ExitDepth`): read by every exit
-    /// liability of this cut (account cut, risk cut, health check, funded
-    /// lattice) and built once until the next event.
-    #[serde(skip)]
-    exit_prefix_cache: [OnceLock<Result<crate::facts::SweepPrefix>>; 2],
     terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
     #[serde(skip)]
@@ -1671,6 +1670,9 @@ pub struct State {
     /// Durable cancel obligation retained across receipts and process restart.
     #[serde(deserialize_with = "required_option")]
     pub protective_cancel_ttl_ns: Option<u64>,
+    /// Live diagnostics only. Never used for authorization or recovery.
+    #[serde(skip)]
+    pub protection_reason: Option<String>,
     /// Model epochs installed on this journal (`InstallModel`).
     pub model_epoch: u64,
     /// The Core WAL record (journal sequence and chain hash) of the
@@ -2318,7 +2320,6 @@ impl State {
             execution_signature_cache: OnceLock::new(),
             economic_observation_cache: OnceLock::new(),
             working_transition_cut_cache: OnceLock::new(),
-            exit_prefix_cache: [OnceLock::new(), OnceLock::new()],
             terminal_reports: imbl::OrdMap::new(),
             settled_reports: Default::default(),
             settled_native_terminals: Vec::new(),
@@ -2347,6 +2348,7 @@ impl State {
             pair_withdrawals: Default::default(),
             feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
+            protection_reason: None,
             model_epoch: 0,
             model_install: None,
             safety,
@@ -3020,7 +3022,7 @@ impl State {
     /// liability is then not certifiable and whatever new risk depends on
     /// it is refused. Cancels and reductions never read it.
     pub(crate) fn exit_liability(&self, position: i64, reference: i64, fee_price: i64, now_ns: u64) -> Result<ExitLiability> {
-        let depth = ExitDepth { limit: Some(position.saturating_abs()), ..Default::default() };
+        let depth = ExitDepth::default();
         depth.liability(self, position, reference, fee_price, now_ns)
     }
 
@@ -3368,7 +3370,7 @@ impl State {
     /// The risk gate on `obligations` with `active` own orders, from its
     /// cut: prefix exposure, funded margin, and the funded-exposure base
     /// with every obligation added (margin, fee reserve, the authorized
-    /// stress loss). Reads the obligations in place; allocates nothing.
+    /// stress loss). Reads obligations in place and shares reducing depth across candidates.
     fn check_risk_at(&self, cut: &RiskCut, now: u64, obligations: Obligations<'_>, active: usize) -> Result<crate::control::select::FundingAudit> {
         let (reachable, gross) = self.check_prefix_exposure(now, obligations, active)?;
         let (funding, price) = self.funded_margin_and_price_from(&cut.health, now, obligations)?;
@@ -3604,6 +3606,7 @@ impl State {
                 command.id,
                 Intent {
                     origin,decision_sequence,
+                    protection_reason: if origin == CommandOrigin::Protective { self.protection_reason.clone() } else { None },
                     decision_certificate: None,
                     command: command.clone(),
                     status: CommandStatus::Waiting,
@@ -5395,6 +5398,7 @@ impl State {
                     }
                 }
                 self.protective_cancel_ttl_ns = None;
+                self.protection_reason = None;
             }
             None => {
                 if !record.plan.commands.is_empty() {
@@ -5403,13 +5407,13 @@ impl State {
                 // Keep or Unknown: resting orders stay
                 // while the independent risk check admits their reachable
                 // exposure; otherwise protection withdraws them (§14.3).
-                self.protective_cancel_ttl_ns = if !self.active_order_ids().is_empty()
-                    && self.check_risk(now_ns).is_err()
-                {
-                    Some(self.feedback_cancel_ttl_ns)
-                } else {
+                let failure = if self.active_order_ids().is_empty() {
                     None
+                } else {
+                    self.check_risk(now_ns).err()
                 };
+                self.protective_cancel_ttl_ns = failure.as_ref().map(|_| self.feedback_cancel_ttl_ns);
+                self.protection_reason = failure;
             }
         }
         if let Some(scan) = &record.decision.live_scan {
@@ -6912,8 +6916,6 @@ impl State {
     }
 
     fn refresh_own_displayed(&mut self, id: u64) {
-        // The exit prefix excludes own displayed quantity.
-        for side in &mut self.exit_prefix_cache { side.take(); }
         if let Some(cached) = self.own_displayed.take() {
             if let Ok(mut index) = cached {
                 let next = self.own_displayed_contribution(id)
@@ -7199,7 +7201,7 @@ impl State {
                     .checked_abs()
                     .ok_or("position overflow")?;
                 let notional = self.config.contract.notional(m.mark_price, quantity)?;
-                self.position_margin(&m, notional, &ExitDepth { limit: Some(quantity), ..Default::default() })
+                self.position_margin(&m, notional, &ExitDepth::default())
             })();
             match margin {
                 Ok((own, needed)) if own < needed => {
@@ -7226,7 +7228,6 @@ impl State {
         self.execution_signature_cache.take();
         self.economic_observation_cache.take();
         self.working_transition_cut_cache.take();
-        for side in &mut self.exit_prefix_cache { side.take(); }
     }
 
     /// The facts of one evidence frame already validated for this
@@ -7744,7 +7745,6 @@ impl State {
                 }
                 if self.config.contract.units().tick != contract.units().tick {
                     self.own_displayed.take();
-                    for side in &mut self.exit_prefix_cache { side.take(); }
                 }
                 Arc::make_mut(&mut self.config).contract = (**contract).clone();
                 self.contract_identity = OnceLock::new();
@@ -7973,6 +7973,7 @@ impl State {
                 self.activate_ready(*now_ns)?;
                 self.last_decision = None;
                 self.protective_cancel_ttl_ns = Some(self.feedback_cancel_ttl_ns);
+                self.protection_reason = Some(format!("model outage: {reason}"));
                 self.model_outages = self
                     .model_outages
                     .checked_add(1)
@@ -8616,6 +8617,7 @@ impl State {
                 self.clock(*now_ns)?;
                 if self.feedback_cancel_ttl_ns != *cancel_ttl_ns {
                     if self.last_decision.is_some() || self.protective_cancel_ttl_ns.is_some() {
+                        self.protection_reason = Some("feedback lifetime changed".into());
                         self.protective_cancel_ttl_ns = Some(*cancel_ttl_ns);
                     }
                     self.last_decision = None;
@@ -8623,8 +8625,7 @@ impl State {
                 }
             }
             Event::ProtectiveCancelRequested {
-                cancel_ttl_ns,
-                now_ns,
+                reason, cancel_ttl_ns, now_ns,
             } => {
                 if *cancel_ttl_ns != self.feedback_cancel_ttl_ns {
                     return Err("protective cancel lifetime differs from feedback policy".into());
@@ -8634,6 +8635,7 @@ impl State {
                     .ok_or("cancel deadline overflow")?;
                 self.clock(*now_ns)?;
                 self.last_decision = None;
+                self.protection_reason = reason.clone();
                 self.protective_cancel_ttl_ns = Some(*cancel_ttl_ns);
             }
             Event::DeadmanRequested { now_ns } => {
@@ -11855,12 +11857,13 @@ impl Engine {
 
     /// Persist protection before preparing cancellations. The scheduler retains
     /// this obligation while unresolved commands are awaiting venue evidence.
-    pub fn prepare_protective_cancels(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
+    pub fn prepare_protective_cancels(&mut self, cancel_ttl_ns: u64, now_ns: u64, reason: String) -> Result<()> {
         self.configure_feedback_protection(cancel_ttl_ns, now_ns)?;
         if self.state.protective_cancel_ttl_ns != Some(cancel_ttl_ns)
             || self.state.last_decision.is_some()
         {
             self.apply(Event::ProtectiveCancelRequested {
+                reason: Some(reason),
                 cancel_ttl_ns,
                 now_ns,
             })?;
@@ -12595,9 +12598,8 @@ impl Engine {
 /// quantities that actually need it. No prefix survives its source cut.
 #[derive(Default)]
 struct ExitDepth {
-    // One-off health checks need only the current position.
-    limit: Option<i64>,
-    sides: [std::cell::OnceCell<Result<crate::facts::SweepPrefix>>; 2],
+    // Grow only on demand within this cut. Never clone depth into event snapshots.
+    sides: [std::cell::RefCell<Option<(i64, crate::facts::SweepPrefix)>>; 2],
 }
 
 impl ExitDepth {
@@ -12617,13 +12619,13 @@ impl ExitDepth {
         let quantity = position.checked_abs().ok_or("exit quantity overflow")?;
         let build = |limit: i64| state.book.sweep_prefix(side, limit, state.own_displayed_bounds()?)
             .map_err(|reason| format!("Unknown: exit liability: {reason}"));
-        // The whole-book prefix is the cut's (`State::exit_prefix_cache`);
-        // only a quantity-limited one is this reader's own.
-        let slot = usize::from(side > 0);
-        let prefix = match self.limit {
-            None => state.exit_prefix_cache[slot].get_or_init(|| build(i64::MAX)),
-            Some(limit) => self.sides[slot].get_or_init(|| build(limit)),
-        }.as_ref().map_err(|reason| reason.to_string())?;
+        let mut cache = self.sides[usize::from(side > 0)].borrow_mut();
+        let previous = cache.as_ref().map_or(0, |(limit, _)| *limit);
+        if quantity > previous {
+            let limit = quantity.max(previous.saturating_mul(2));
+            *cache = Some((limit, build(limit)?));
+        }
+        let (_, prefix) = cache.as_ref().ok_or("missing exit depth")?;
         let (adverse, ceiling) = prefix.adverse_product(side, reference, quantity)?;
         Ok((adverse.checked_mul(state.config.contract.notional_multiplier()?).ok_or("exit slippage overflow")?, ceiling))
     }
