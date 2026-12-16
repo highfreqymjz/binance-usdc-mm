@@ -35,6 +35,16 @@ pub fn passive_offsets(spread: i64) -> [i64; BASE] {
 fn sign(s: usize) -> i64 {
     if s == 0 { 1 } else { -1 }
 }
+/// Continuous lot equivalent of engine::margin_reserve_atoms for pricing
+/// only. Partial service changes both the held position and the remaining
+/// obligations. A pure unwind shares principal with the held position.
+pub(super) fn capital_lots(q: f64, [bid, ask]: [f64; 2]) -> f64 {
+    if (bid == 0. && ask <= q) || (ask == 0. && bid <= -q) {
+        return q.abs();
+    }
+    let extreme = (q + bid).max(ask - q);
+    (q.abs() + bid + ask).max(2. * extreme)
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BookCut {
     pub at: u64,
@@ -1704,12 +1714,13 @@ impl Sample {
             let mut area = 0.;
             while t < end {
                 let next = boundary.iter().copied().filter(|&x| x>t).min().unwrap_or(end).min(end);
-                let exposure = |i:usize| {
-                    let n = if t < boundary[i] { actions[i].old.map_or(0.,|(l,_)|l.n as f64) }
+                let remaining = [0, 1].map(|i| {
+                    let total = if t < boundary[i] { actions[i].old.map_or(0.,|(l,_)|l.n as f64) }
                         else { endpoint[i] };
-                    (inventory as f64 * sign(i) as f64 + n - done[1-i]).max(0.)
-                };
-                area += exposure(0).max(exposure(1)) * (next-t) as f64;
+                    (total - done[i]).max(0.)
+                });
+                let held = inventory as f64 + done[0] - done[1];
+                area += capital_lots(held, remaining) * (next-t) as f64;
                 t = next;
             }
             area * 1e-9
@@ -2699,7 +2710,7 @@ impl Query {
                 // A missing arrival has no resting generation on that path.
                 let reserved = [0,1].map(|s| a[s].new.map_or(0, |leg|
                     if row.leg[s][leg.k].entries[0].queue.is_some() { leg.n } else { 0 }));
-                result.reserved_lot_seconds += w * (reserved[0].max(reserved[1]) as f64
+                result.reserved_lot_seconds += w * (capital_lots(0., reserved.map(|n| n as f64))
                     * row.h.saturating_sub(row.lag) as f64 * 1e-9);
                 result.arithmetic.get_or_insert(Interval::point(0.));
                 continue;

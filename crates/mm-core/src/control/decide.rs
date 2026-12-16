@@ -2326,15 +2326,18 @@ pub(crate) fn select(
                         // as cash. Bound all inventory between the two
                         // one-sided extremes over H and both release spans.
                         value = score.lower;
-                        let exposure = |s:usize| {
-                            let qty = cut.old[s].map_or(0,|x|x.n)
-                                .max(a[s].and_then(|x| x.new).map_or(0,|x|x.n));
-                            (if s == 0 { 1. } else { -1. }) * cut.e.inventory as f64 + qty as f64
-                        };
+                        let remaining = [0, 1].map(|s| cut.old[s].map_or(0, |x| x.n)
+                            .max(a[s].and_then(|x| x.new).map_or(0, |x| x.n)) as f64);
+                        let held = cut.e.inventory as f64;
+                        let reserved = super::surface::capital_lots(held, remaining);
+                        let extreme = (held + remaining[0]).max(remaining[1] - held);
                         let [_,h,release] = evidence.clocks_ns.ok_or("Unknown: pending capital clocks")?;
                         let spans = if evidence.renewal_paths > 0 { 2. } else { 1. };
-                        let seconds = (h as f64 + spans*release as f64)*1e-9;
-                        let upper = h as f64*1e-9 + cut.capital_share*seconds*exposure(0).max(exposure(1));
+                        // During H each fill consumes at least as much open
+                        // quantity as it can add to |held|. After H only the
+                        // residual inventory occupies the release path.
+                        let lot_ns = h as f64 * reserved + spans * release as f64 * extreme;
+                        let upper = (h as f64 + cut.capital_share * lot_ns) * 1e-9;
                         if !upper.is_finite() || upper <= 0. { return Err("Unknown: pending capital envelope".into()); }
                         rate = rate.min(value/upper);
                         evidence.pending_robust += 1;
