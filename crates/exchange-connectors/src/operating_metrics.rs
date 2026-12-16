@@ -2338,6 +2338,7 @@ impl OperatingMetrics {
                     "stage": "dispatch", "decision_ingress_ns": trace.decision_ingress_ns,
                     "checked_ns": intent.and_then(|i| i.decision_certificate.as_ref()).map(|c| c.checked_ns),
                     "created_ns": intent.map(|i| i.created_ns), "attempt_ns": trace.attempt_ns,
+                    "permit_sample_ns": trace.permit_sample_ns,
                     "durable_wait_ns": trace.durable_wait_ns, "send_ns": trace.send_ns,
                     "response_ns": trace.response_ns, "ws": trace.ws,
                     "placed_ms": receipt.and_then(|r| r.placed_ms),

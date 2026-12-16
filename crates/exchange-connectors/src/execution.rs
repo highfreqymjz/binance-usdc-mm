@@ -484,6 +484,9 @@ pub struct SendTrace {
     pub command_id: u64,
     pub decision_ingress_ns: Option<u64>,
     pub attempt_ns: u64,
+    /// Local admission sample before encoding on WS. REST uses the same
+    /// final-window sample as the handoff to its request worker.
+    pub permit_sample_ns: Option<u64>,
     /// Attempt → durable watermark, for a write that waits for it.
     pub durable_wait_ns: Option<u64>,
     /// The socket handoff; None when nothing was sent.
@@ -592,6 +595,7 @@ impl WsWriter {
     /// handoff to the connection, as on the REST path.
     fn send_permitted(
         &mut self, handoff: &std::sync::atomic::AtomicU8, gate: &std::sync::Mutex<u64>,
+        permit_sample_ns: &std::sync::atomic::AtomicU64,
         sent_ns: &std::sync::atomic::AtomicU64, not_sent: &std::sync::atomic::AtomicBool,
     ) {
         use std::sync::atomic::Ordering;
@@ -630,6 +634,7 @@ impl WsWriter {
             match handoff.compare_exchange(WRITE_PERMITTED, WRITE_STARTED, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     drop(limit);
+                    permit_sample_ns.store(final_now, Ordering::Release);
                     let write = crate::network::command::CommandWrite {
                         command_id: self.command_id,
                         attempt: self.attempt.ok_or("ws-fapi write without its Attempt")?,
@@ -711,6 +716,7 @@ pub struct AsyncDispatch {
     maximum_response_bytes: usize,
     handoff: std::sync::Arc<std::sync::atomic::AtomicU8>,
     writer: Writer,
+    permit_sample_ns: std::sync::atomic::AtomicU64,
     /// The writer's clock when it handed the write to its socket; zero
     /// until then. Committed to the Core once (`record_sent`) and read by
     /// the latency trace (`trace`).
@@ -998,6 +1004,7 @@ impl AsyncDispatch {
             maximum_response_bytes,
             handoff,
             writer,
+            permit_sample_ns: std::sync::atomic::AtomicU64::new(0),
             sent_ns,
             not_sent,
             ws,
@@ -1023,7 +1030,11 @@ impl AsyncDispatch {
     /// The local times of this write so far (`SendTrace`).
     pub(crate) fn trace(&self) -> SendTrace {
         let send_ns = self.sent_ns.load(std::sync::atomic::Ordering::Acquire);
+        let permit = if self.ws {
+            self.permit_sample_ns.load(std::sync::atomic::Ordering::Acquire)
+        } else { send_ns };
         SendTrace {
+            permit_sample_ns: (permit != 0).then_some(permit),
             command_id: self.id,
             decision_ingress_ns: self.decision_ingress_ns,
             attempt_ns: self.attempt_ns,
@@ -1062,7 +1073,7 @@ impl AsyncDispatch {
     fn send_permitted(&self) {
         if let Writer::Ws(writer) = &self.writer {
             writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .send_permitted(&self.handoff, &self.deadline, &self.sent_ns, &self.not_sent);
+                .send_permitted(&self.handoff, &self.deadline, &self.permit_sample_ns, &self.sent_ns, &self.not_sent);
         }
     }
     /// Only the reactor can release a staged attempt. Keep the fence on
