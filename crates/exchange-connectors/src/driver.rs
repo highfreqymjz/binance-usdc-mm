@@ -134,9 +134,7 @@ pub struct Driver {
     /// Start of the last full cycle: full cycles start at most once per
     /// `full_spacing_ms`.
     last_full_started_ns: Option<u64>,
-    /// Start of the last light refresh: light refreshes start at most once
-    /// per `refresh_ms`, even when health is cleared in between.
-    last_light_started_ns: Option<u64>,
+    last_light: Option<LightStart>,
     last_recovery_ns: u64,
     /// The health observation (`observed_ns`) for which a skipped deadman
     /// renewal last forced a recovery cycle (`renewal_fits_health`).
@@ -352,7 +350,7 @@ impl Driver {
             refresh: None,
             full_required: true,
             last_full_started_ns: None,
-            last_light_started_ns: None,
+            last_light: None,
             last_recovery_ns: 0,
             refresh_forced_for: None,
             renewal_deferred_until_ns: 0,
@@ -1124,9 +1122,32 @@ impl Driver {
         }
         let refresh = self.config.recovery.refresh_ms.checked_mul(1_000_000)
             .ok_or("refresh interval overflow")?;
-        let spaced = self.last_light_started_ns
-            .is_none_or(|started| now.saturating_sub(started) >= refresh);
-        Ok(spaced.then_some(Cycle::Light))
+        let state = engine.state();
+        let booking = state.operating_ledger.last_booking_sequence();
+        let mut start = LightStart { actual_ns: now, virtual_ns: now, booking };
+        if let Some(last) = self.last_light {
+            let fresh = state.health.is_none() && booking.is_some() && booking != last.booking;
+            if !fresh && now.saturating_sub(last.actual_ns) < refresh {
+                return Ok(None);
+            }
+            start.virtual_ns = now.max(last.virtual_ns.checked_add(refresh)
+                .ok_or("light schedule overflow")?);
+            let debt = start.virtual_ns - now;
+            if debt != 0 {
+                // For C = floor(W/d)+1, virtual starts C apart span at least
+                // C*d. Keeping debt strictly below C*d-W makes actual starts
+                // C apart span > W, preserving per_window even across fills.
+                let limits = &state.requests.budget.limits;
+                if limits.is_empty() || limits.values().any(|limit| {
+                    let remainder = (u128::from(limit.window_ms) * 1_000_000
+                        % u128::from(refresh)) as u64;
+                    debt >= refresh - remainder
+                }) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(Cycle::Light(start)))
     }
     /// Reuse exchangeInfo only if it covers the next scheduled full cycle and its reads.
     fn rules_due(&self, engine: &Engine, now: u64) -> Result<bool> {
@@ -1834,12 +1855,12 @@ impl Driver {
                         self.last_full_started_ns = Some(now);
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
                     }
-                    Some(Cycle::Light) => {
+                    Some(Cycle::Light(start)) => {
                         self.refresh = Some(crate::auto_recovery::Refresh::new(
                             self.config.recovery.clone(),
                             now,
                         ));
-                        self.last_light_started_ns = Some(now);
+                        self.last_light = Some(start);
                         self.note_refresh(engine, crate::runlog::Reason::RecoveryStarted, None);
                     }
                     None => {}
@@ -2167,7 +2188,13 @@ pub const STOP_ABANDONED: &str = "service stopping";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cycle {
     Full { read_rules: bool },
-    Light,
+    Light(LightStart),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LightStart {
+    actual_ns: u64,
+    virtual_ns: u64,
+    booking: Option<u64>,
 }
 /// Halt latched when the configured number of consecutive recovery cycles
 /// ended in `AccountChanged`: the account could not be verified for that

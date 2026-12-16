@@ -567,8 +567,8 @@ fn release_scope() -> Result<ReleaseScope> {
 ///   `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms`
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
 ///   end of every health period (`Driver::renewal_fits_health`).
-/// - A light refresh (`Work::Light` queries) starts at
-///   most once per `refresh_ms`, a full cycle at most once per
+/// - Light refresh starts stay within `per_window(W, refresh_ms)` even
+///   when a new booking advances a read. A full cycle starts at most once per
 ///   `full_spacing_ms`. With the deadman renewals they must
 ///   leave every configured budget dimension they are charged to its
 ///   standing reserve (`binance_request_load::standing_reserve`: the
