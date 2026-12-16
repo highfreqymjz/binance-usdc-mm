@@ -3175,35 +3175,31 @@ impl State {
         // side's Unknown and does not veto this direction. A defined
         // opposite liability still enters the max: only one extreme is
         // realized, and the larger one is what the account must carry.
-        let extreme_exit = [liability(low.min(0)), liability(high.max(0))];
-        let can_fund = |direction: i64, lots: i64| -> bool {
-            let Ok(held) = &held_exit else { return false };
-            let (same, opposite) = if direction > 0 { (&extreme_exit[1], &extreme_exit[0]) } else { (&extreme_exit[0], &extreme_exit[1]) };
-            let Ok(same) = same else { return false };
-            let existing = match opposite { Ok(opposite) => (*same).max(*opposite), Err(_) => *same };
-            let existing = &existing;
-            let gross = (gross_base + lots) * lot;
-            let endpoints = if direction > 0 { (low, high + lots * lot) } else { (low - lots * lot, high) };
-            let Some(reserved) = margin_reserve_atoms(gross, position, endpoints.0, endpoints.1) else { return false };
-            let signed = if direction > 0 { endpoints.1.max(0) } else { endpoints.0.min(0) };
-            let net = signed.abs().max(low.abs()).max(high.abs());
-            contract.notional(price, net)
-                .and_then(|notional| crate::risk::maintenance(notional, &contract.maintenance))
-                .and_then(|_| liability(signed))
-                .and_then(|exit| margin.check_obligations(contract, price, reserved, [exit.max(*existing), *held]))
-                .is_ok()
-        };
-        // Bracket the capacity near the account's actual funded size before
-        // bisecting. The arithmetic ceiling can be many orders of magnitude
-        // above the position this cut can carry.
+        let extremes = [low.min(0), high.max(0)];
+        let extreme_exit = extremes.map(|q| if q == position { held_exit.clone() } else { liability(q) });
         let funded_in = |direction: i64| -> i64 {
-            if !mandate.allows_side(direction) {
-                return 0;
-            }
+            if !mandate.allows_side(direction) { return 0; }
+            let Ok(held) = held_exit.as_ref() else { return 0 };
+            let side = usize::from(direction > 0);
+            let Ok(same) = extreme_exit[side].as_ref() else { return 0 };
+            let existing = extreme_exit[1 - side].as_ref().map_or(*same, |other| (*same).max(*other));
+            let can_fund = |lots: i64| -> bool {
+                let gross = (gross_base + lots) * lot;
+                let endpoints = if direction > 0 { (low, high + lots * lot) } else { (low - lots * lot, high) };
+                let Some(reserved) = margin_reserve_atoms(gross, position, endpoints.0, endpoints.1) else { return false };
+                let signed = if direction > 0 { endpoints.1.max(0) } else { endpoints.0.min(0) };
+                let net = signed.abs().max(low.abs()).max(high.abs());
+                contract.notional(price, net)
+                    .and_then(|notional| crate::risk::maintenance(notional, &contract.maintenance))
+                    .and_then(|_| if signed == extremes[side] { Ok(*same) } else { liability(signed) })
+                    .and_then(|exit| margin.check_obligations(contract, price, reserved, [exit.max(existing), *held]))
+                    .is_ok()
+            };
+            // Bracket the funded size before bisecting the arithmetic ceiling.
             let mut funded = 0;
             let mut upper = capacity.min(1);
             while upper > funded {
-                if !can_fund(direction, upper) {
+                if !can_fund(upper) {
                     upper -= 1;
                     break;
                 }
@@ -3212,7 +3208,7 @@ impl State {
             }
             while funded < upper {
                 let middle = upper - (upper - funded) / 2;
-                if can_fund(direction, middle) {
+                if can_fund(middle) {
                     funded = middle;
                 } else {
                     upper = middle - 1;
@@ -4301,6 +4297,9 @@ impl State {
         }) {
             return Ok(());
         }
+        // Both new placements see the same immutable BBO and depth clocks.
+        // Resolve lazily so an unrelated event never needs a ticker.
+        let mut anchors = None;
         let mut facts = Vec::with_capacity(self.active_order_ids().len());
         for (&id, managed) in self.active_orders() {
             let unacknowledged =
@@ -4321,10 +4320,17 @@ impl State {
                 && !self.execution.orders.contains_key(&OrderKey { id, generation: managed.generation })
             {
                 let side = usize::from(managed.order.side < 0);
-                self.economic_bbo_at(self.clock_ns)?.and_then(|top| {
-                    if managed.price != [top.bid,top.ask][side] { return None; }
-                    self.depth_evidence_at(self.clock_ns,Some(top)).post_anchor(side)
-                })
+                let (top, evidence) = match anchors {
+                    Some(pair) => pair,
+                    None => {
+                        let top = self.economic_bbo_at(self.clock_ns)?;
+                        let pair = (top, self.depth_evidence_at(self.clock_ns, top));
+                        anchors = Some(pair);
+                        pair
+                    }
+                };
+                top.filter(|t| managed.price == [t.bid, t.ask][side])
+                    .and_then(|_| evidence.post_anchor(side))
             } else { None };
             facts.push(OrderFact {
                 post_anchor,
@@ -4577,20 +4583,18 @@ impl State {
         // Capacity before checking each candidate's price and minimum notional.
         let (low, high) = account.reachable;
         let lattice = self.funded_inventory_lattice(now_ns, account)?;
-        let legal = |side: i8| -> Result<Option<i64>> {
-            let Some(room) = self.config.mandate.quote_capacity_lots(
-                side,
-                account.reachable,
-                units.lot,
-                &lattice,
-            )? else {
-                return Ok(None);
-            };
-            let max_lots = room.min(contract.limits.max_quantity / units.lot);
-            self.margin_headroom_lots(account, side, max_lots.max(0))
+        // funded_inventory_lattice proved mandate completeness, positive
+        // lot size and alignment. Keep the path back to flat on either side.
+        if low > high || lattice.is_empty() {
+            return Err("invalid authorized quote-domain inputs".into());
+        }
+        let venue_max = contract.limits.max_quantity / units.lot;
+        let legal = |side: i8, room: i64| -> Result<Option<i64>> {
+            if !self.config.mandate.allows_side(i64::from(side)) { return Ok(None); }
+            self.margin_headroom_lots(account, side, room.min(venue_max).max(0))
         };
-        let bid_lots = legal(1)?;
-        let ask_lots = legal(-1)?;
+        let bid_lots = legal(1, lattice.end().saturating_sub(high / units.lot))?;
+        let ask_lots = legal(-1, (low / units.lot).saturating_sub(*lattice.start()))?;
         let (_, funding_clock, (earliest_funding_ns, _)) =
             self.current_inventory_funding(now_ns)?;
         let funding_review_limit_ns = earliest_funding_ns.min(funding_clock.valid_until_ns.unwrap_or(now_ns));

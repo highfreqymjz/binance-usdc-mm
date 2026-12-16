@@ -38,12 +38,6 @@ pub struct RiskMandate {
 #[serde(deny_unknown_fields)]
 pub struct OperatingAuthorization {}
 
-impl OperatingAuthorization {
-    pub fn validate(&self) -> Result<()> {
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuoteSides {
@@ -52,9 +46,6 @@ pub struct QuoteSides {
 }
 impl RiskMandate {
     pub fn validate(&self) -> Result<()> {
-        if let Some(operating) = &self.operating {
-            operating.validate()?;
-        }
         if self.provenance.is_empty()
             || self
                 .exit_policy
@@ -86,44 +77,6 @@ impl RiskMandate {
         self.quote_sides
             .is_some_and(|s| if side > 0 { s.bid } else { s.ask })
     }
-
-    /// Additional ordinary quote lots inside the currently reachable hard
-    /// exposure domain of the reconciled funded lattice. The caller checks
-    /// margin and venue filters again at the actual candidate price.
-    pub(crate) fn quote_capacity_lots(
-        &self,
-        side: i8,
-        reachable_atoms: (i64, i64),
-        lot_atoms: i64,
-        funded_inventory_lots: &std::ops::RangeInclusive<i64>,
-    ) -> Result<Option<i64>> {
-        if !matches!(side, -1 | 1)
-            || reachable_atoms.0 > reachable_atoms.1
-            || lot_atoms <= 0
-            || funded_inventory_lots.is_empty()
-            || reachable_atoms.0 % lot_atoms != 0
-            || reachable_atoms.1 % lot_atoms != 0
-        {
-            return Err("invalid authorized quote-domain inputs".into());
-        }
-        self.validate()?;
-        if !self.allows_side(i64::from(side)) {
-            return Ok(None);
-        }
-
-        let lot = i128::from(lot_atoms);
-        let (low, high) = (i128::from(reachable_atoms.0), i128::from(reachable_atoms.1));
-        let support_room = if side > 0 {
-            i128::from(*funded_inventory_lots.end()) * lot - high
-        } else {
-            low - i128::from(*funded_inventory_lots.start()) * lot
-        };
-        let capacity = (support_room.max(0) / lot)
-            .min(i128::from(i64::MAX));
-        let capacity = i64::try_from(capacity).map_err(|_| "authorized quote capacity overflow")?;
-        Ok(Some(capacity))
-    }
-
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +92,7 @@ pub fn maintenance(notional: i128, brackets: &[Bracket]) -> Result<i128> {
     if notional < 0 || brackets.is_empty() {
         return Err("invalid margin inputs".into());
     }
+    let mut selected = None;
     let mut last = 0;
     for b in brackets {
         if b.floor != last
@@ -149,15 +103,14 @@ pub fn maintenance(notional: i128, brackets: &[Bracket]) -> Result<i128> {
         {
             return Err("invalid margin schedule".into());
         }
+        // Keep validating the entire schedule, even after finding a match.
+        if notional >= b.floor && notional < b.cap { selected = Some(b); }
         last = b.cap;
     }
     if notional == 0 {
         return Ok(0);
     }
-    let b = brackets
-        .iter()
-        .find(|b| notional >= b.floor && notional < b.cap)
-        .ok_or("unsupported margin bracket")?;
+    let b = selected.ok_or("unsupported margin bracket")?;
     let product = notional
         .checked_mul(b.rate_numerator)
         .ok_or("margin overflow")?;
