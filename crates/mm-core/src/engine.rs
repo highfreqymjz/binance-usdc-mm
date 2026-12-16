@@ -4081,7 +4081,7 @@ impl State {
         crate::control::execution::ExecutionBelief::queue_filter_probe(&self.book, units.lot, &prints, allocation, states, stop)
     }
 
-    fn refresh_execution(&mut self) -> Result<()> {
+    fn refresh_execution(&mut self, public_advanced: bool) -> Result<()> {
         let units = *self.config.contract.units();
         if self.execution_inputs.as_ref().is_some_and(|inputs| {
             inputs.continuous_prints == self.execution.continuous_prints
@@ -4092,6 +4092,9 @@ impl State {
                 && inputs.book.shares_queue_depth(&self.book)
                 && inputs.tick == units.tick
                 && inputs.lot == units.lot
+                // New BBO/mark frames can fund another chunk even if
+                // the depth clock and active generations did not move.
+                && !(public_advanced && self.execution.orders.values().any(|o| o.removal_pending()))
         }) {
             return Ok(());
         }
@@ -4132,7 +4135,7 @@ impl State {
         // before a measured one: queue laws Unknown).
         let budget = self.model.as_ref().and_then(|model| model.queue_filter_budget);
         self.execution
-            .condition(facts, &self.book, units.tick, units.lot, removal_odds, budget)?;
+            .condition(facts, &self.book, units.tick, units.lot, removal_odds, budget, public_advanced)?;
         self.execution_inputs = Some(ExecutionInputs {
             continuous_prints: self.execution.continuous_prints,
             depth_ms: self.execution.depth_ms,
@@ -5454,7 +5457,7 @@ impl State {
                 self.prepare(&record.plan, now_ns, deadline, CommandOrigin::Economic, Some(record.sequence))?;
                 if working_transition_cut.is_some() {
                     // Bind the order belief after incorporating this command's own preparation.
-                    self.refresh_execution()?;
+                    self.refresh_execution(false)?;
                 }
                 for command in &record.plan.commands {
                     if let Action::Cancel { key } = &command.action {
@@ -7227,12 +7230,13 @@ impl State {
             _ => None,
         };
         self.apply_inner(event)?;
-        self.derive_committed()?;
+        let advanced = public_frame.filter(|(frame, _, before)|
+            self.source_sequences.get(&frame.source).map(|(sequence, _)| *sequence) != *before);
+        self.derive_committed(advanced.is_some())?;
         // Replaces the per-frame HealthSystem record: a pure function of this
         // event and the committed state after its derivation (it reads the
         // covariates' coverage), so replay derives it.
-        if let Some((frame, applied_ns, before)) = public_frame
-            && self.source_sequences.get(&frame.source).map(|(sequence, _)| *sequence) != before
+        if let Some((frame, applied_ns, _)) = advanced
             && let Some(health) = crate::health::after_public_frame(self, &frame.source, frame.receive_ns, applied_ns)
         {
             self.system_health = Some(health);
@@ -7272,7 +7276,7 @@ impl State {
     /// §4.3, §6.5), the execution belief over the authoritative order and
     /// command facts (§6) and the market covariates (§5). Each follows its
     /// own inputs and is recomputed only when they changed.
-    fn derive_committed(&mut self) -> Result<()> {
+    fn derive_committed(&mut self, public_advanced: bool) -> Result<()> {
         if self.ledger.position != 0
             && let Some(h) = &self.health
         {
@@ -7301,7 +7305,7 @@ impl State {
         // The execution belief follows the authoritative order and command
         // facts within the same transaction (final design §5).
         if self.model.is_some() {
-            self.refresh_execution()?;
+            self.refresh_execution(public_advanced)?;
         } else {
             self.execution_inputs = None;
         }

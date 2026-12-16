@@ -298,6 +298,7 @@ impl ExecutionBelief {
         lot: i64,
         removal_ahead_odds: f64,
         budget: Option<super::model::QueueFilterBudget>,
+        public_advanced: bool,
     ) -> Result<()> {
         let mut work = FilterWork::of(budget);
         if tick <= 0 || lot <= 0 {
@@ -446,9 +447,13 @@ impl ExecutionBelief {
                 && now >= job.window.to_ms
                 && (now > job.window.to_ms || depth == job.closing_depth())
             {
-                let cursor = job.cursor;
-                let mut job = Arc::clone(job);
-                if job.can_resume(&mut work) {
+                // A command preparation, duplicate or checkpoint cache
+                // miss does not supply another public event's budget.
+                if !public_advanced && now == job.window.to_ms {
+                    deferred = Some(Arc::clone(job));
+                } else if job.can_resume(&mut work) {
+                    let cursor = job.cursor;
+                    let mut job = Arc::clone(job);
                     let state = Arc::make_mut(&mut job);
                     if state.step(&mut work,participants)? {
                         queue_track = state.finish(self.continuous_prints,&work);
