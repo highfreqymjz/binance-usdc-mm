@@ -891,23 +891,28 @@ impl Surface {
         }
         // Completed labels need not contain the nearest observable span.
         // The oldest projected start with continuous packet coverage has
-        // the most usable history. For each octave of distance, halving
-        // the larger reducible phase saves the most elapsed time. Both
-        // calendar validity and timeline coverage are monotone in H+R.
-        if target != packet && target[0] == lag && target[1] >= min_h && target[2] >= min_r
+        // the most usable history. For each H keep the longest covered
+        // R up to target. A shorter R cannot improve the packet integral
+        // at the same H. Changing H changes excitation at release, so a
+        // single greedy descent by total duration can miss valid pairs.
+        if min_h > 0 && min_r > 0 && target != packet && target[0] == lag && target[1] >= min_h && target[2] >= min_r
             && let Some(origin) = self.origins()
                 .filter(|row| row.projected && self.timeline.covers(row,b,packet))
                 .min_by_key(|row| row.start.at)
         {
-            let [_,mut h,mut r] = target;
-            while h > min_h || r > min_r {
-                let key = [lag,h,r];
-                if eligible(h,r) && self.timeline.covers(origin,b,key) {
-                    if key != target { clocks.push(key); }
-                    break;
+            // Increasing H can only reduce available R. Both clocks are
+            // dyadic, so this visits at most one pass over each axis.
+            let mut h = min_h;
+            let mut r = target[2];
+            while h <= target[1] {
+                while r >= min_r && !(eligible(h,r) && self.timeline.covers(origin,b,[lag,h,r])) {
+                    r /= 2;
                 }
-                if h > min_h && (r == min_r || h >= r) { h /= 2; }
-                else { r /= 2; }
+                if r < min_r { break; }
+                let key = [lag,h,r];
+                if key != packet && key != target { clocks.push(key); }
+                let Some(next) = h.checked_mul(2) else { break };
+                h = next;
             }
         }
         let distance = |x:u64,y:u64| x.ilog2().abs_diff(y.ilog2());
