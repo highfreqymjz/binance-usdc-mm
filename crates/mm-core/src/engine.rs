@@ -249,6 +249,30 @@ impl ControlAccountCut {
     }
 }
 
+/// Reserve room for an ordinary counterquote after an opening fill.
+/// A filled endpoint q then needs |q| held plus |q| on the opposite
+/// side under the same gross rule. Outstanding opposite lots already
+/// contribute to gross, so take the maximum, never sum the two budgets.
+/// A pure unwind must not require rebuilding the entry reserve.
+fn gross_with_release(gross: i64, held: i64, low: i64, high: i64) -> Option<i64> {
+    if low >= held.min(0) && high <= held.max(0) {
+        return Some(gross);
+    }
+    let endpoint = low.checked_abs()?.max(high.checked_abs()?);
+    Some(gross.max(endpoint.checked_mul(2)?))
+}
+
+#[test]
+fn counterquote_reserve_covers_either_fill_without_double_counting() {
+    assert_eq!(gross_with_release(443, 0, 0, 443), Some(886));
+    assert_eq!(gross_with_release(443, 0, -443, 0), Some(886));
+    assert_eq!(gross_with_release(886, 0, -443, 443), Some(886));
+    assert_eq!(gross_with_release(500, 443, 386, 443), Some(500));
+    assert_eq!(gross_with_release(500, -443, -443, -386), Some(500));
+    assert_eq!(gross_with_release(500, 443, 443, 500), Some(1000));
+    assert_eq!(gross_with_release(i64::MAX, 0, 0, i64::MAX), None);
+}
+
 impl AccountMargin {
     fn at_position(health: &AccountHealth, held_atoms: i64) -> Self {
         let eligible = health.equity.max(0);
@@ -2884,7 +2908,9 @@ impl State {
             let existing = match opposite { Ok(opposite) => (*same).max(*opposite), Err(_) => *same };
             let existing = &existing;
             let gross = (gross_base + lots) * lot;
-            let signed = if direction > 0 { (high + lots * lot).max(0) } else { (low - lots * lot).min(0) };
+            let endpoints = if direction > 0 { (low, high + lots * lot) } else { (low - lots * lot, high) };
+            let Some(gross) = gross_with_release(gross, position, endpoints.0, endpoints.1) else { return false };
+            let signed = if direction > 0 { endpoints.1.max(0) } else { endpoints.0.min(0) };
             let net = signed.abs().max(low.abs()).max(high.abs());
             contract.notional(price, net)
                 .and_then(|notional| crate::risk::maintenance(notional, &contract.maintenance))
@@ -5344,6 +5370,16 @@ impl State {
             return Err("risk mandate does not authorize quoting this side".into());
         }
         let price = ticks.checked_mul(self.config.contract.units().tick).ok_or("quote price overflow")?;
+        // An entry needs a pre-effect cut, continuous prints and space
+        // for the initial depth, its odds and the first closing update.
+        // Without these a successful ACK leads straight to protective Cancel.
+        if !self.execution.can_start_entry(model.queue_filter_budget)
+            || crate::control::execution::covered_depth_lots(
+                &self.book, i8::try_from(side).map_err(|_| "invalid order side")?, price, self.config.contract.units().lot,
+            ).is_none()
+        {
+            return Err("Unknown: FIFO entry cannot be recorded at this cut".into());
+        }
         self.passive_quote_eligibility_from(side, price, now_ns, obligations)?;
         self.price_band_gate(side, price, now_ns)
     }
@@ -12545,6 +12581,8 @@ impl FundedExposureBase {
         {
             return Err("contingent loss exceeds authorized resources".into());
         }
+        let gross = gross_with_release(gross, self.position, low, high)
+            .ok_or("counterquote reserve overflow")?;
         funding.check_obligations(contract, margin_price, gross, [exit, held_exit])?;
         state.safety.check_margin()
     }

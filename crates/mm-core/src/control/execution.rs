@@ -238,6 +238,12 @@ pub struct OrderFact {
 }
 
 impl ExecutionBelief {
+    pub(crate) fn can_start_entry(&self, budget: Option<super::model::QueueFilterBudget>) -> bool {
+        !self.depth_rebased && self.depth_ms.zip(self.continuous_prints)
+            .is_some_and(|(depth, (first, last))| first < depth && last <= depth)
+            && budget.is_some_and(|b| b.states >= 3 && b.work > 0)
+    }
+
     pub(crate) fn reached(&mut self, key: OrderKey, fill: &crate::ledger::Trade) -> Result<()> {
         if fill.quantity <= 0 {
             return Err("invalid FIFO report quantity".into());
@@ -2183,4 +2189,19 @@ fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
     assert!(matches!(entry.rest(15, 1, Some((1, 21)), &mut work).unwrap(), QueueRest::Placed(_)));
     QueueEntry::follow(&mut order.queue_entry, Some(21), true, None, 0, 1.0, &work);
     assert!(!order.awaiting_entry());
+}
+
+#[test]
+fn entry_needs_an_observable_pre_effect_window() {
+    let mut execution = ExecutionBelief::default();
+    let budget = Some(super::model::QueueFilterBudget { states: 3, work: 10 });
+    execution.depth_ms = Some(10);
+    execution.continuous_prints = Some((1, 10));
+    assert!(execution.can_start_entry(budget));
+    assert!(!execution.can_start_entry(None));
+    execution.continuous_prints = Some((1, 11));
+    assert!(!execution.can_start_entry(budget));
+    execution.continuous_prints = Some((1, 9));
+    execution.depth_rebased = true;
+    assert!(!execution.can_start_entry(budget));
 }
