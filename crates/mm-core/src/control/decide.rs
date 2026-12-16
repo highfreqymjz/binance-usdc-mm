@@ -463,7 +463,7 @@ struct Cut {
     e: Economics,
     old: [Option<Leg>; 2],
     queue: [RankSupport; 2],
-    robust_fifo: bool,
+    robust_fifo: [bool; 2],
     baseline: Option<RankPages<KeepValue>>,
     branches: BranchValues,
 }
@@ -682,7 +682,6 @@ fn prepare(
         Ok(())
     };
     let mut queue = [RankSupport::default(),RankSupport::default()];
-    let mut unknown_rank = false;
     for pending in &c.pending {
         let s = usize::from(pending.side < 0);
         if pending.waiting {
@@ -786,7 +785,6 @@ fn prepare(
                 return Err("Unknown: pending FIFO rank budget".into());
             }
             work.charge(intervals)?;
-            unknown_rank |= count > 1;
             super::inventory::reserve_solver_items::<(i64,i64)>(work,intervals)?;
             queue[s].ranges.try_reserve_exact(intervals).map_err(|_| {
                 work.refuse(super::inventory::ResourceRefusal::Memory);
@@ -834,9 +832,11 @@ fn prepare(
     let baseline = taker.map(|_| RankPages::new(ranks,q.paths()));
     // Use the discounted private information actually behind ahead_odds.
     // Lifetime totals can stay positive after the published fit lost its data.
-    let robust_fifo = unknown_rank || ranks > 1 && !m.execution.queue_removal.as_ref()
+    let identified = m.execution.queue_removal.as_ref()
         .is_some_and(|law| law.evidence.information.information > 0.);
-    evidence.robust_fifo = robust_fifo;
+    let robust_fifo = queue.each_ref().map(|side|
+        side.len() > 1 && (side.range_count > 0 || !identified));
+    evidence.robust_fifo = robust_fifo.contains(&true);
     let (num,den) = c.contract.initial_margin_rate();
     let capital_share = (b.mid()*e.tick/e.wealth)*(num as f64/den as f64);
     if taker.is_some() && !(capital_share.is_finite() && capital_share > 0. && h > 0) {
@@ -1090,13 +1090,23 @@ impl Cut {
         let amend_trace = [0, 1].map(|s| self.old[s].is_some() && a[s].is_some_and(|op| op.new.is_some()));
         let cancel_trace = a.map(|p| p.is_some_and(|op| op.new.is_none()));
         let mut result = Score::default();
-        let robust = self.robust_fifo && self.baseline.is_some();
+        let uncertain = self.robust_fifo.map(|v| v && self.baseline.is_some());
+        let robust = uncertain.contains(&true);
+        // Keep each unknown rank fixed while integrating the other side's
+        // identified posterior. Rank pages follow this same traversal for
+        // every proposal on the cut, irrespective of dispatch priority.
+        let outer = usize::from(uncertain == [false, true]);
+        let inner = 1 - outer;
         let mut range = [f64::INFINITY, f64::NEG_INFINITY];
         let mut worst = None::<Interval>;
         let mut minimum_rate = f64::INFINITY;
-        for (i, (z0, p0)) in self.queue[0].iter().enumerate() {
-            for (j, (z1, p1)) in self.queue[1].iter().enumerate() {
-                let rank = i * self.queue[1].len() + j;
+        for (i, (x, px)) in self.queue[outer].iter().enumerate() {
+            let mut scenario = Score::default();
+            for (j, (y, py)) in self.queue[inner].iter().enumerate() {
+                let rank = i * self.queue[inner].len() + j;
+                let ranks_by_side = if outer == 0 { [x, y] } else { [y, x] };
+                let mass = (if uncertain[outer] { 1. } else { px })
+                    * (if uncertain[inner] { 1. } else { py });
                 let baseline = if let Some(cache) = &mut self.baseline {
                     let (page,start) = cache.page(rank,work)?;
                     let end = start+self.q.paths();
@@ -1108,8 +1118,7 @@ impl Cut {
                 } else { None };
                 // Nonzero posterior atoms whose product underflows cannot
                 // be skipped: the branch cache uses dense rank coordinates.
-                if !robust && p0 * p1 == 0. { return Err("Unknown: FIFO probability underflow".into()); }
-                let mut scenario = Score::default();
+                if mass == 0. { return Err("Unknown: FIFO probability underflow".into()); }
                 for &(a, p, r, both, slot) in &branches[..used] {
                     if work.time_left().is_some_and(|t| t.is_zero()) {
                         work.refuse(super::inventory::ResourceRefusal::Work);
@@ -1119,7 +1128,7 @@ impl Cut {
                         let mut v = a[s].unwrap_or_default();
                         v.cancel_trace = baseline.is_none() && cancel_trace[s];
                         v.amend_trace = baseline.is_none() && amend_trace[s];
-                        v.old = self.old[s].map(|l| (l, [z0, z1][s]));
+                        v.old = self.old[s].map(|l| (l, ranks_by_side[s]));
                         v
                     });
                     let evaluate = || self.q.tilted(
@@ -1131,11 +1140,11 @@ impl Cut {
                         work.charge(self.q.paths())?;
                         evaluate()?
                     };
-                    let w = if robust { p * r } else { (p0 * p1) * (p * r) };
+                    let w = mass * (p * r);
                     if w == 0. { return Err("Unknown: joint execution probability underflow".into()); }
                     if baseline.is_some() {
                         let result = if robust { &mut scenario } else { &mut result };
-                        result.both_sent_gain += (if robust { both } else { p0*p1*both }) * score.gain;
+                        result.both_sent_gain += (mass * both) * score.gain;
                         result.inherited_maker += w * score.inherited_maker;
                         result.renewal_gain += w * score.renewal_gain;
                         result.avoided_sweep += w * score.avoided_sweep;
@@ -1202,7 +1211,7 @@ impl Cut {
                     result.joint += w * score.joint;
                     result.cross += w * score.cross;
                 }
-                if robust {
+                if robust && (uncertain[inner] || j + 1 == self.queue[inner].len()) {
                     // The binding cash scenario and the binding rate
                     // scenario need not be the same FIFO pair.
                     minimum_rate = minimum_rate.min(self.capital_rate(&scenario)?);
@@ -1213,6 +1222,7 @@ impl Cut {
                     });
                     if scenario.gain < range[0] { result = scenario; }
                     range = [range[0].min(scenario.gain),range[1].max(scenario.gain)];
+                    scenario = Score::default();
                 }
             }
         }
@@ -2607,7 +2617,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
             tilt: [0.;2], post_shift: [0.;2], q, e, old: [None;2],
             queue: [vec![(0,1.)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
             baseline: Some(RankPages::new(1,2)),
-            branches: BranchValues::default(), robust_fifo: false,
+            branches: BranchValues::default(), robust_fifo: [false; 2],
         };
         let proposal = [Some(Move::post(Leg { k: 0, n: 2, fee: 0.25 })),None];
         let mut work = 1000usize;
@@ -2645,7 +2655,7 @@ fn opening_post_prices_reverse_service_and_terminal_risk() {
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
             old: [None;2], queue: [vec![(0,1.)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
             baseline: Some(RankPages::new(1,2)),
-            branches: BranchValues::default(), robust_fifo: false,
+            branches: BranchValues::default(), robust_fifo: [false; 2],
         };
         let price = |cut: &mut Cut, fee| {
             let action = [Some(Move::post(Leg { k: 0, n: 1, fee })),None];
@@ -2676,11 +2686,11 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
             old: [Some(old),None], queue: [vec![(0,0.25),(3,0.75)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
             baseline: Some(RankPages::new(2,2)),
-            branches: BranchValues::default(), robust_fifo: false,
+            branches: BranchValues::default(), robust_fifo: [false; 2],
         };
         let cancel = [Some(Move { change:true, ..Default::default() }),None];
         let (_, average) = cut.score(cancel, &mut 1000usize).unwrap();
-        cut.robust_fifo = true;
+        cut.robust_fifo = [true, false];
         let (_, conservative) = cut.score(cancel, &mut 1000usize).unwrap();
         let [low,high] = conservative.rank_range.unwrap();
         assert!(low < 0. && high == 0.);
@@ -2701,7 +2711,7 @@ fn both_posts_one_post_and_neither_are_priced_on_the_same_path() {
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
             old: [None;2], queue: [vec![(0,1.)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
             baseline: Some(RankPages::new(1,2)),
-            branches: BranchValues::default(), robust_fifo: false,
+            branches: BranchValues::default(), robust_fifo: [false; 2],
         };
         let post = Some(Move::post(Leg { k: 0, n: 1, fee: 0. }));
         let price = |cut: &mut Cut, a| cut.score(a, &mut 1000usize).unwrap().1;

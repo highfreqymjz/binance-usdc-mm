@@ -26,6 +26,8 @@ PostRisk 按方向和二进制窗口分组，每侧最多 64 个窗口。单段�
 
 同一切面内，已核对的市场记忆交给控制输入。按操作读取的请求容量、单侧价位的提案边界与单腿准入结果只服务本次选择。实际发送仍须重新核验。单腿与组合按未取整的完整效用增量排序。向外取整仅用于识别浮点求和的符号及保持执行证书绑定。
 
+逐笔成交在深度更新前到达时，直接推进已有 FIFO 后验并保留逐笔证据。同一深度时间和外部数量下，账户事件复用已推进的后验。深度更新时按窗口统一结算，迟到成交重新计算受影响的窗口及其后续。
+
 每个 FIFO 排位组合单独缓存 Keep 的校准质量、条件期望效用和现金。缺失的退出证据也记录为缺失。每个动作重新使用自己的联合成交类别、权重和现金。未决订单的排位支持用互不重叠的整数区间保存。已知后验仅在首次释放和续持的服务均不再区分排位时合并尾部。Keep 与分支缓存按访问次序分页分配，每页目标 16 KiB，单个排位的全部路径始终连续。每次扩页前检查预算和期限，未访问组合不预分配整张表。完整遍历的 Keep 元素空间仍为 O(Z × S)，仅在全部必要排位完成后才可获得该候选的估值。每个实际复用的命令结果和排位配对只缓存一个聚合 Score 或缺失原因。决策结束即丢弃。基准计算次数的上界不代表端到端耗时改善。
 
 成交预测只读取排位、服务路径与校准分布，不估计终端现金。缺终端深度时依然能记录可观测的成交分布，不能据此批准风险。决策及状态中的 `quote_diagnostics` 只记录获选经济方案的模型预期名义额、释放等待秒数、手数平方对时间的积分和期末剩余手数。无经济赢家或诊断不可用时为 null。
@@ -135,7 +137,7 @@ scan_pair_quantities_domain 统计进入联合候选列表的组合，已剔除�
 
 未决命令锁定所属侧。在途变更只有在所有匹配路径中连队首都没有服务且新旧价位都有证据时，才可消去该变更的成交时点差异。已全成的旧代际也须核对未入账责任。无法确定的执行分支、保护性减仓和未核清库存不按零处理。入队等待的已确认单保留原数量，按所有影响路径成交的整数排位等价类取最差条件期望，不为未知排位指定先验。同一组路径一次选定，缺少某一撤单或改单前缀时只禁用消费该前缀的操作，不通过缩小样本重新估值。候选和 Keep 使用同一组路径。
 
-CommandForecast 保留目标和 joint_outcomes_pico，顺序是均未成交、仅买、仅卖、双侧成交。每项为联合路径质量乘 10¹²。robust_fifo 为真时对应最差排位情景。QuoteState 记录本地观测的订单状态变化。以 authorized_ns 为分母，both_resting_ns、single_resting_ns 和 no_resting_ns 分割确认在簿时间。flat_authorized_ns 和 inventory_authorized_ns 各自对应 flat_both_resting_ns 和 inventory_both_resting_ns。持仓时 reverse_resting_ns 加 reverse_missing_ns 等于 inventory_authorized_ns。各侧 fill_to_resting_ns 除以 fill_to_resting_count 得到从本地识别全成至同侧下一张确认在簿的平均等待。分母为零时结果缺失。pair_funding_refused 统计已识别的联合资金检查拒绝，不能推断所有拒绝均由资金造成。
+CommandForecast 保留目标和 joint_outcomes_pico，顺序是均未成交、仅买、仅卖、双侧成交。每项为联合路径质量乘 10¹²。robust_fifo 为真时对应期望效用最低的未知排位情景，已识别侧在该情景内按后验积分。QuoteState 记录本地观测的订单状态变化。以 authorized_ns 为分母，both_resting_ns、single_resting_ns 和 no_resting_ns 分割确认在簿时间。flat_authorized_ns 和 inventory_authorized_ns 各自对应 flat_both_resting_ns 和 inventory_both_resting_ns。持仓时 reverse_resting_ns 加 reverse_missing_ns 等于 inventory_authorized_ns。各侧 fill_to_resting_ns 除以 fill_to_resting_count 得到从本地识别全成至同侧下一张确认在簿的平均等待。分母为零时结果缺失。pair_funding_refused 统计已识别的联合资金检查拒绝，不能推断所有拒绝均由资金造成。
 
 
 ### 双侧控制与时间口径
