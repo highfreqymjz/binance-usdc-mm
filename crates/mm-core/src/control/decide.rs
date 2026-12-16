@@ -450,6 +450,7 @@ impl RankSupport {
 }
 
 struct Cut {
+    capital_share: f64,
     first: usize,
     pair_handoff: [[f64;3];3],
     horizon: u64,
@@ -827,7 +828,13 @@ fn prepare(
     let robust_fifo = unknown_rank || ranks > 1 && !m.execution.queue_removal.as_ref()
         .is_some_and(|law| law.evidence.information.information > 0.);
     evidence.robust_fifo = robust_fifo;
+    let (num,den) = c.contract.initial_margin_rate();
+    let capital_share = (b.mid()*e.tick/e.wealth)*(num as f64/den as f64);
+    if taker.is_some() && !(capital_share.is_finite() && capital_share > 0. && h > 0) {
+        return Err("Unknown: capital opportunity clock".into());
+    }
     Ok(Cut {
+        capital_share,
         first: usize::from(c.inventory_lots > 0),
         pair_handoff: c.pair_handoff,
         robust_fifo,
@@ -966,6 +973,16 @@ fn branch_values_share_only_the_same_outcome_and_rank() {
 }
 
 impl Cut {
+    fn capital_rate(&self, score: &Score) -> Result<f64> {
+        let hold = self.horizon as f64 * 1e-9;
+        let elapsed = hold + self.capital_share *
+            (score.reserved_lot_seconds + score.release_lot_seconds + score.renewal_lot_seconds);
+        let rate = score.gain / elapsed;
+        if !elapsed.is_finite() || elapsed < hold || !rate.is_finite() {
+            return Err("Unknown: nonfinite capital opportunity clock".into());
+        }
+        Ok(rate)
+    }
     fn score(
         &mut self,
         a: Proposal,
@@ -1067,6 +1084,7 @@ impl Cut {
         let robust = self.robust_fifo && self.baseline.is_some();
         let mut range = [f64::INFINITY, f64::NEG_INFINITY];
         let mut worst = None::<Interval>;
+        let mut minimum_rate = f64::INFINITY;
         for (i, (z0, p0)) in self.queue[0].iter().enumerate() {
             for (j, (z1, p1)) in self.queue[1].iter().enumerate() {
                 let rank = i * self.queue[1].len() + j;
@@ -1176,6 +1194,9 @@ impl Cut {
                     result.cross += w * score.cross;
                 }
                 if robust {
+                    // The binding cash scenario and the binding rate
+                    // scenario need not be the same FIFO pair.
+                    minimum_rate = minimum_rate.min(self.capital_rate(&scenario)?);
                     let bound = arithmetic_bounds(&scenario)?;
                     worst = Some(match worst {
                         None => bound,
@@ -1189,6 +1210,10 @@ impl Cut {
         if robust {
             result.arithmetic = worst;
             result.rank_range = Some(range);
+            result.rate = Some(minimum_rate);
+        } else if self.baseline.is_some() {
+            // For an identified law take the ratio of expectations.
+            result.rate = Some(self.capital_rate(&result)?);
         }
         result.second_write = second_write;
         result.first_side = self.first;
@@ -1803,14 +1828,6 @@ pub(crate) fn select(
     result.coverage.plans = 1;
     result.coverage.valued = 1;
     let mut seen = [[false; GRID]; 2];
-    // All plans use the same H. Only the share of equity tied up by
-    // outstanding inventory delays reuse beyond H. Never charge H twice.
-    let (num,den) = c.contract.initial_margin_rate();
-    let capital_share = (b.mid()*cut.e.tick/cut.e.wealth)*(num as f64/den as f64);
-    let hold_seconds = cut.horizon as f64 * 1e-9;
-    if !(capital_share.is_finite() && capital_share > 0. && hold_seconds > 0.) {
-        return Err("Unknown: capital opportunity clock".into());
-    }
     let mut best_value = 0.;
     let mut economic_value = 0.;
     let mut winning = None;
@@ -2097,16 +2114,11 @@ pub(crate) fn select(
                 }
             };
             let mut value = moments.gain;
-            let elapsed = hold_seconds + capital_share *
-                (moments.reserved_lot_seconds + moments.release_lot_seconds + moments.renewal_lot_seconds);
-            if !elapsed.is_finite() || elapsed < hold_seconds || !(value/elapsed).is_finite() {
-                return Err("Unknown: nonfinite capital opportunity clock".into());
-            }
-            moments.rate = Some(value/elapsed);
+            let mut rate = moments.rate.ok_or("Unknown: missing capital rate")?;
             evidence.economic_valued += 1;
             evidence.all_priced.observe(&moments, cut.e.tick);
-            if score.lower > 0. && value/elapsed > economic_value {
-                economic_value = value/elapsed;
+            if score.lower > 0. && rate > economic_value {
+                economic_value = rate;
                 result.economic = Some(candidate.clone());
                 evidence.economic_gain_pico = fixed(value);
             }
@@ -2163,7 +2175,21 @@ pub(crate) fn select(
                     }
                     if let Ok(range) = bounds && range.lower > 0. && score.lower > 0. {
                         score = score.hull(range);
+                        // A pending fill can alter the capital path as well
+                        // as cash. Bound all inventory between the two
+                        // one-sided extremes over H and both release spans.
                         value = score.lower;
+                        let exposure = |s:usize| {
+                            let qty = cut.old[s].map_or(0,|x|x.n)
+                                .max(a[s].and_then(|x| x.new).map_or(0,|x|x.n));
+                            (if s == 0 { 1. } else { -1. }) * cut.e.inventory as f64 + qty as f64
+                        };
+                        let [_,h,release] = evidence.clocks_ns.ok_or("Unknown: pending capital clocks")?;
+                        let spans = if evidence.renewal_paths > 0 { 2. } else { 1. };
+                        let seconds = (h as f64 + spans*release as f64)*1e-9;
+                        let upper = h as f64*1e-9 + cut.capital_share*seconds*exposure(0).max(exposure(1));
+                        if !upper.is_finite() || upper <= 0. { return Err("Unknown: pending capital envelope".into()); }
+                        rate = rate.min(value/upper);
                         evidence.pending_robust += 1;
                     } else {
                         evidence.pending_deferred += 1;
@@ -2245,7 +2271,6 @@ pub(crate) fn select(
                     continue;
                 }
             }
-            let rate = value/elapsed;
             moments.rate = Some(rate);
             let interaction = if let [Some(bid_gain), Some(ask_gain)] = standalone_gain {
                 let delta = moments.both_sent_gain - (bid_gain + ask_gain);
@@ -2566,6 +2591,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
     super::surface::paired_fixture(|q| {
         let e = Economics { wealth: 100., tick: 1., inventory: 0 };
         let mut cut = Cut {
+            capital_share: 0.01,
             first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.),Some(0.));3],
@@ -2602,6 +2628,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
 fn opening_post_prices_reverse_service_and_terminal_risk() {
     super::surface::opening_fixture(|q| {
         let mut cut = Cut {
+            capital_share: 0.01,
             first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.25),Some(0.));3],
@@ -2633,6 +2660,7 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
     super::surface::opening_fixture(|q| {
         let old = Leg { k: 0, n: 1, fee: 0. };
         let mut cut = Cut {
+            capital_share: 0.01,
             first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
@@ -2657,6 +2685,7 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
 fn both_posts_one_post_and_neither_are_priced_on_the_same_path() {
     super::surface::two_sided_fixture(|q| {
         let mut cut = Cut {
+            capital_share: 0.01,
             first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
