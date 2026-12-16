@@ -103,13 +103,19 @@ impl State {
     }
 
     pub(super) fn publication_with_account(&self, now_ns: u64, need_memory: bool) -> Result<(&ControlSnapshot, ControlAccountCut, Option<Vec<Vec<f64>>>)> {
+        let (control, memory_h) = self.publication_inputs(now_ns, need_memory)?;
+        Ok((control, self.continuation_account(now_ns)?, memory_h))
+    }
+
+    pub(super) fn publication_inputs(&self, now_ns: u64, need_memory: bool) -> Result<(&ControlSnapshot, Option<Vec<Vec<f64>>>)> {
         let control = self.control.as_deref().ok_or("Unknown: no published continuation")?;
         if !control.covers(now_ns) {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
         let model = self.model.as_ref().ok_or("Funding validation lacks an installed model")?;
-        let (account, memory_h) = self.applicable_account(model, control, now_ns, need_memory)?;
-        Ok((control, account, memory_h))
+        let memory_h = self.checked_control_memory(model, control, now_ns, need_memory)?;
+        self.check_inventory_funding_current(control, now_ns)?;
+        Ok((control, memory_h))
     }
 
     pub(super) fn decayed_memory(model: &Model, market: &MarketState, now_ns: u64) -> Result<Vec<Vec<f64>>> {
@@ -143,7 +149,7 @@ impl State {
         }
     }
 
-    fn continuation_account(&self, now_ns: u64) -> Result<ControlAccountCut> {
+    pub(super) fn continuation_account(&self, now_ns: u64) -> Result<ControlAccountCut> {
         let account = self.control_account_cut(now_ns)?;
         account.funded_account.as_ref().ok_or("Unknown: continuation requires a reconciled private account")?;
         Ok(account)
@@ -170,17 +176,10 @@ impl State {
     /// (`check_reachable`), so the release stays installed and serves again
     /// as soon as the portfolio is back inside, while a successor for the
     /// wider domain is built.
-    fn applicable_account(
-        &self, model: &Model, control: &ControlSnapshot, now_ns: u64, need_memory: bool,
-    ) -> Result<(ControlAccountCut, Option<Vec<Vec<f64>>>)> {
-        let memory_h = self.checked_control_memory(model, control, now_ns, need_memory)?;
+    pub fn check_control_applicability(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+        self.check_control_memory(model, control, now_ns)?;
         self.check_inventory_funding_current(control, now_ns)?;
         let account = self.continuation_account(now_ns)?;
-        Ok((account, memory_h))
-    }
-
-    pub fn check_control_applicability(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
-        let (account, _) = self.applicable_account(model, control, now_ns, false)?;
         self.check_portfolio_at(&control.continuation, &account)
     }
 

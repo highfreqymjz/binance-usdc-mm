@@ -67,6 +67,7 @@ impl State {
             execution_signature_cache: OnceLock::new(),
             economic_observation_cache: OnceLock::new(),
             working_transition_cut_cache: OnceLock::new(),
+            maker_funding: MakerFunding::default(),
             terminal_reports: imbl::OrdMap::new(),
             settled_reports: Default::default(),
             settled_native_terminals: Vec::new(),

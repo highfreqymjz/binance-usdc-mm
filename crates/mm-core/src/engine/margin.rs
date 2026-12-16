@@ -150,14 +150,36 @@ impl State {
         base.check(self, cut, reachable, gross, funding, price)
     }
 
-    /// One immutable state per admission. Attempt creation and socket
-    /// admission use different states and must each establish this proof.
     pub(super) fn check_maker_send(&self, intent: &Intent, now_ns: u64) -> Result<()> {
-        let (model, account) = self.check_maker_commitment(intent, now_ns)?;
+        let model = self.check_maker_commitment(intent, now_ns)?;
         model.market.prehistory_cut_at(self.model_since_ns, now_ns)?;
-        // This publication already checked the mandate, account lattice and
-        // reconciliation at now_ns. No hypothetical overlay exists at send.
         self.check_risk_feeds(now_ns)?;
+        // Time can advance without a ledger event. Recheck every deadline,
+        // order generation and execution condition, even on a funding hit.
+        let cache = self.maker_funding.0.as_ref();
+        let funded = match cache.and_then(OnceLock::get) {
+            Some(funded) => {
+                self.reconciled(now_ns)?;
+                self.check_order_capacity(now_ns, self.active_orders().len().max(funded.len()))?;
+                self.current_rate_authority(now_ns)?;
+                Arc::clone(funded)
+            }
+            None => {
+                let funded = Arc::new(self.fund_maker_obligations(now_ns)?);
+                // Attempt changes request usage, never the installed limits
+                // or reserve policy. Actual quota is charged by begin_command_attempt.
+                self.authority_rate_gate(now_ns)?;
+                if let Some(cache) = cache { let _ = cache.set(Arc::clone(&funded)); }
+                funded
+            }
+        };
+        self.check_model_available()?;
+        self.quote_gate_for_model(&intent.command.action, &self.maker_market(now_ns), model,
+            Some(Obligations::of(&funded)))
+    }
+
+    fn fund_maker_obligations(&self, now_ns: u64) -> Result<BTreeMap<u64, OwnDisplay>> {
+        let account = self.continuation_account(now_ns)?;
         let (health, funding, price) = account.funded_account
             .ok_or("Unknown: missing reconciled account facts")?;
         let cut = self.risk_at_mark(account.depth, health)?;
@@ -171,9 +193,7 @@ impl State {
             self.add_exposure(&mut base, &mut sides, id, display, quantity)?;
         }
         base.check(self, &cut, reachable, gross, funding, price)?;
-        self.check_model_available()?;
-        self.authority_rate_gate(now_ns)?;
-        self.quote_gate_for_model(&intent.command.action, &self.maker_market(now_ns), model, Some(obligations))
+        Ok(account.obligations)
     }
 
     /// The candidate-independent part of the funded-exposure gate at one

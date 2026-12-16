@@ -51,6 +51,22 @@ impl State {
         self.passive_quote_eligibility_from(side, price, market, obligations, post)?;
         Self::price_band_gate(side, price, market)
     }
+    pub(super) fn current_rate_authority(&self, now_ns: u64) -> Result<&crate::input::AuthorityObservation> {
+        let observed = self
+            .authority_sources
+            .get("/fapi/v1/exchangeInfo")
+            .ok_or("official request limits unavailable")?;
+        if observed.receive_ns > now_ns
+            || observed.valid_until_ns.is_none_or(|until| now_ns >= until)
+            || observed.rate_limits.is_empty()
+            || observed.contract_sha256
+                != self.contract_identity()?
+        {
+            return Err("official request limits stale or unidentified".into());
+        }
+        Ok(observed)
+    }
+
     /// Exchange capacities are upper bounds on the configured local budget.
     /// Refresh cannot grant a larger mandate or silently remove a dimension.
     pub(crate) fn authority_rate_gate(&self, now_ns: u64) -> Result<()> {
@@ -98,18 +114,7 @@ impl State {
         {
             return Err("derived protection request reserve unavailable".into());
         }
-        let observed = self
-            .authority_sources
-            .get("/fapi/v1/exchangeInfo")
-            .ok_or("official request limits unavailable")?;
-        if observed.receive_ns > now_ns
-            || observed.valid_until_ns.is_none_or(|until| now_ns >= until)
-            || observed.rate_limits.is_empty()
-            || observed.contract_sha256
-                != self.contract_identity()?
-        {
-            return Err("official request limits stale or unidentified".into());
-        }
+        let observed = self.current_rate_authority(now_ns)?;
         if !observed
             .rate_limits
             .keys()

@@ -1,12 +1,17 @@
 use super::*;
 
 impl State {
+    pub(super) fn check_order_capacity(&self, now: u64, count: usize) -> Result<()> {
+        if count > self.venue_order_limit(now) {
+            return Err("active order capacity exceeded".into());
+        }
+        Ok(())
+    }
+
     /// Prefix exposure and visible exit liquidity need no private balance.
     /// They do not establish margin, reconciliation or whole-path safety.
     pub(super) fn check_prefix_exposure(&self, now: u64, obligations: Obligations<'_>, active: usize, known: Option<(i64, i64)>) -> Result<((i64, i64), i64)> {
-        if active.max(obligations.len()) > self.venue_order_limit(now) {
-            return Err("active order capacity exceeded".into());
-        }
+        self.check_order_capacity(now, active.max(obligations.len()))?;
         let (low, high) = match known {
             Some(bounds) => bounds,
             None => self.reachable_inventory_from(obligations)?,

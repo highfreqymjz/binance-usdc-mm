@@ -243,6 +243,15 @@ struct CompatibleRelease<'a> {
     control: &'a ControlSnapshot,
 }
 
+// Successful funded exposure for one live state. A standalone clone or
+// restored snapshot must never inherit a proof from a mutable predecessor.
+#[derive(Debug, Default)]
+struct MakerFunding(Option<OnceLock<Arc<BTreeMap<u64, OwnDisplay>>>>);
+
+impl Clone for MakerFunding {
+    fn clone(&self) -> Self { Self::default() }
+}
+
 struct ControlAccountCut {
     depth: ExitDepth,
     obligations: BTreeMap<u64, OwnDisplay>,
@@ -1622,6 +1631,8 @@ pub struct State {
     economic_observation_cache: OnceLock<(usize, std::result::Result<String, String>)>,
     #[serde(skip)]
     working_transition_cut_cache: OnceLock<Result<String>>,
+    #[serde(skip)]
+    maker_funding: MakerFunding,
     terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
     #[serde(skip)]
@@ -3313,6 +3324,9 @@ impl Engine {
         restored_checkpoint: Option<u64>,
     ) -> Self {
         let (next, hash) = journal.head();
+        // Caching is enabled only on Engine-owned immutable snapshots.
+        let mut state = state;
+        state.maker_funding.0 = Some(OnceLock::new());
         let mut appended = std::collections::VecDeque::new();
         if next > 1 && journal.durable_head() == (next, hash) {
             appended.push_back((next - 1, state.sequence, hash));
@@ -3999,7 +4013,9 @@ impl Engine {
         }
         if let Event::Attempt { command_id, .. } = &event {
             let intent = self.state.commands.get(command_id).ok_or("missing durable command")?;
-            self.state.check_current_command_evidence(intent)?;
+            // The reducer checks the current publication for every Maker
+            // and economic cancel before reserving the request.
+            self.state.check_installation_flags(intent)?;
         }
         if let Event::Decision { record, .. } = &event {
             // The Core epoch: the decided state is the one this writer
@@ -4045,8 +4061,17 @@ impl Engine {
         }
         lap(0);
         let mut next = self.state.as_ref().clone();
+        // Attempt reserves request capacity and Sent records the handoff.
+        // Both keep the entire pending exposure, including the sibling.
+        // All other transactions start without a funding proof.
+        if matches!(&event, Event::Attempt { .. } | Event::Sent { .. }) {
+            next.maker_funding.0 = self.state.maker_funding.0.clone();
+        }
         lap(1);
         next.apply_committed(&event)?;
+        // A withdrawal can validate the old obligations before mutating
+        // them. Enable its fresh cache only after all nested events finish.
+        next.maker_funding.0.get_or_insert_with(OnceLock::new);
         lap(2);
         let class = self.journal_class(&event);
         // The record is written straight from the event (#409 M0): no JSON

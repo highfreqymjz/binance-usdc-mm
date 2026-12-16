@@ -289,7 +289,8 @@ impl State {
             // before Attempt. Attempt and socket admission still recheck it.
             self.check_maker_send(intent, now_ns)
         } else {
-            self.check_maker_commitment(intent, now_ns).map(|_| ())
+            self.check_maker_commitment(intent, now_ns)?;
+            self.continuation_account(now_ns).map(|_| ())
         }
     }
     // Maker sends and economic cancels always validate the model binding
@@ -313,7 +314,7 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<(&Model, ControlAccountCut)> {
+    pub(super) fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<&Model> {
         self.check_prepared_working_cut(intent)?;
         if now_ns < intent.created_ns
             || now_ns >= self.feedback_review_deadline_ns(intent.command.id)?
@@ -344,10 +345,10 @@ impl State {
             return Err("missing operating authorization".into());
         }
         // Revalidate the publication of the command's economic evidence.
-        let (control, account, _) = self.publication_with_account(now_ns, false)?;
+        let (control, _) = self.publication_inputs(now_ns, false)?;
         if control.sha256()? != certificate.basis_sha256 {
             return Err("operating intent was decided under another control snapshot".into());
         }
-        Ok((model, account))
+        Ok(model)
     }
 }
