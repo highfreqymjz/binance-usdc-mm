@@ -2063,6 +2063,18 @@ impl Query {
         // Price calibration is conditional on the joint execution class.
         // It must not alter the probability of either fill or their intersection.
         let mut mass = [0_f64; 4];
+        // Apply policy calibration only on new posts. Within each
+        // command/FIFO branch preserve structural zeros and the joint
+        // odds ratio. Rejected commands and Keep have no post correction.
+        let [x, y] = array::from_fn(|s| {
+            if a[s].old.is_none() && a[s].new.is_some() {
+                post_shift[s]
+            } else {
+                0.
+            }
+        });
+        let shifted = x != 0. || y != 0.;
+        if tilt.iter().any(|x| !x.is_finite()) { return Err("Unknown: nonfinite price tilt"); }
         let tilted = tilt != [0.; 2];
         let mut high = [f64::NEG_INFINITY; 4];
         let mut norm = [0.; 4];
@@ -2085,26 +2097,23 @@ impl Query {
             let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
             // Center the full log weight, including the kernel. Centering
             // just the tilt can underflow before the two factors cancel.
-            let logit = if tilted { base.ln() + (f[0] * tilt[0] + f[1] * tilt[1]) } else { 0. };
+            // With no fills every tilt feature is zero. Preserve the
+            // conditional kernel directly instead of taking log then exp.
+            let logit = if tilted && group != 0 { base.ln() + (f[0] * tilt[0] + f[1] * tilt[1]) } else { base };
             if !logit.is_finite() {
                 return Err("Unknown: nonfinite price tilt");
+            }
+            if !tilted && !shifted {
+                if base < 0. { return Err("Unknown: invalid conditional path weight"); }
+                data[idx] = (group, fills, base);
+                continue;
             }
             high[group] = high[group].max(logit);
             mass[group] += base;
             data[idx] = (group, fills, logit);
         }
-        // Apply policy calibration only on new posts. Within each
-        // command/FIFO branch preserve structural zeros and the joint
-        // odds ratio. Rejected commands and Keep have no post correction.
-        let [x, y] = array::from_fn(|s| {
-            if a[s].old.is_none() && a[s].new.is_some() {
-                post_shift[s]
-            } else {
-                0.
-            }
-        });
+        if !tilted && !shifted { return Ok(()); }
         let original_mass = mass;
-        let shifted = x != 0. || y != 0.;
         if shifted {
             let logits = [0., x, y, x + y];
             let max = (0..4).filter(|&g| mass[g] > 0.)
@@ -2120,12 +2129,13 @@ impl Query {
         }
         if tilted {
             for (g, _, l) in &mut data[..self.paths()] {
+                if *g == 0 { continue; }
                 *l = (*l - high[*g]).exp();
                 norm[*g] += *l;
             }
         }
         for ((_, base), (g, _, weight)) in self.rows.iter().zip(data.iter_mut()) {
-            *weight = if tilted { (*weight / norm[*g]) * mass[*g] }
+            *weight = if tilted && *g != 0 { (*weight / norm[*g]) * mass[*g] }
                 else if shifted { (*base / original_mass[*g]) * mass[*g] }
                 else { *base };
             if !weight.is_finite() || *weight < 0. { return Err("Unknown: invalid conditional path weight"); }
@@ -2164,6 +2174,9 @@ impl Query {
         let mut result = Score::default();
         let initial = self.initial;
         let mut data = [(0usize, [(0., 0., 0.); 2], 0.); MAX_ROWS];
+        let opening = baseline.is_some() && e.inventory == 0 && initial == 0.
+            && a.iter().all(|leg| leg.old.is_none() && leg.amend_ns.is_none()
+                && leg.change == leg.new.is_some() && !leg.termination);
         // One Keep law per FIFO pair. Its calibration cannot inherit the
         // candidate's fill classes, post shift or amendment clock.
         // Populate in row order. An interrupted prefix is never a complete law.
@@ -2217,6 +2230,17 @@ impl Query {
                 result.cross += w * v[0] * v[1];
                 continue;
             };
+            if opening && g == 0 {
+                // Both the post and flat Keep have zero cash in this class.
+                // A surviving post still reserves capital from ACK through H.
+                // A missing arrival has no resting generation on that path.
+                let reserved = [0,1].map(|s| a[s].new.map_or(0, |leg|
+                    if row.leg[s][leg.k].entries[0].queue.is_some() { leg.n } else { 0 }));
+                result.reserved_lot_seconds += w * (reserved[0].max(reserved[1]) as f64
+                    * row.h.saturating_sub(row.lag) as f64 * 1e-9);
+                result.arithmetic.get_or_insert(Interval::point(0.));
+                continue;
+            }
             row.attribute_service(&mut result, a, v, e.inventory, w);
             for i in 0..2 {
                 result.fills[i] += w * f64::from(v[i] > 0.);
@@ -2259,6 +2283,9 @@ impl Query {
                     if active { *mass += w; }
                 }
             }
+        }
+        if self.deadline.is_some_and(|until| std::time::Instant::now() >= until) {
+            return Err("Unknown: conditional execution deadline");
         }
         if baseline.is_none() {
             if result
