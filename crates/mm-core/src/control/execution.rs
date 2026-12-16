@@ -76,6 +76,9 @@ pub struct OrderBelief {
     /// for the generation's matured label.
 #[serde(deserialize_with = "Option::deserialize")]
     pub queue_track: Option<QueueTrack>,
+    // An incomplete reduction is never a posterior or a learner label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deferred: Option<Arc<RemovalReduction>>,
     /// The level this generation is entering, recorded from the first sight
     /// of its command until its effect time places it (final design §6).
     #[serde(deserialize_with = "Option::deserialize")]
@@ -113,12 +116,15 @@ pub struct OrderBelief {
 }
 
 impl OrderBelief {
-    /// An intact entry may still be waiting for the private effect, closing
-    /// depth or trade watermark. A discarded entry cannot justify waiting,
-    /// even if a print invalidated it between conditioning passes.
-    pub(super) fn awaiting_entry(&self) -> bool {
+    /// The last complete track is held privately until the removal
+    /// integral is finished. Keep the generation open in the learner.
+    pub fn removal_pending(&self) -> bool { self.deferred.is_some() }
+
+    /// Only an intact entry or a complete no-service depth record can
+    /// wait under the conservative rank envelope.
+    pub(super) fn awaiting_rank(&self) -> bool {
         self.resting && self.remaining_lots > 0 && !self.reduce_only
-            && self.queue_entering && self.queue_entry.is_some()
+            && ((self.queue_entering && self.queue_entry.is_some()) || self.deferred.is_some())
             && self.queue_track.is_none() && self.queue_ahead.is_none()
     }
 }
@@ -266,6 +272,7 @@ impl ExecutionBelief {
 
     pub(crate) fn invalidate_public_queues(&mut self) {
         for order in Arc::make_mut(&mut self.orders).values_mut() {
+            order.deferred = None;
             order.queue_entry = None;
             order.amend_entry = None;
             order.queue_entering = false;
@@ -342,7 +349,9 @@ impl ExecutionBelief {
         let started = if facts.is_empty() { None } else { super::inventory::thread_cpu_ns() };
         let mut seen = std::collections::BTreeSet::new();
         let mut unresolved_ids = std::collections::BTreeSet::new();
-        for fact in &facts {
+        for (index,fact) in facts.iter().enumerate() {
+            // Optional row work cannot spend the remaining orders' share.
+            let participants = (facts.len()-index) as u64;
             let refusals_before = work.refusals;
             let key = OrderKey { id: fact.order_id, generation: fact.generation };
             seen.insert(key.clone());
@@ -427,6 +436,28 @@ impl ExecutionBelief {
                 QueueEntry::follow(&mut entry, self.depth_ms, self.depth_rebased, amend_level, own_before, removal_ahead_odds, &work);
                 entry.map(|entry| (generation, amend_ticks, entry))
             });
+            let mut deferred = None;
+            if fact.resting && !revised && !self.depth_rebased && !reached
+                && let Some(previous) = prior
+                && let Some(job) = &previous.deferred
+                && previous.remaining_lots == remaining_lots && previous.price_ticks == price_ticks
+                && previous.side == fact.side && previous.filled_lots == filled_lots
+                && let Some((now, depth)) = self.depth_ms.zip(others)
+                && now >= job.window.to_ms
+                && (now > job.window.to_ms || depth == job.closing_depth())
+            {
+                let cursor = job.cursor;
+                let mut job = Arc::clone(job);
+                if job.can_resume(&mut work) {
+                    let state = Arc::make_mut(&mut job);
+                    if state.step(&mut work,participants)? {
+                        queue_track = state.finish(self.continuous_prints,&work);
+                        queue_ahead = queue_track.as_ref().map(|t| t.settled.clone());
+                    } else if now == state.window.to_ms && state.cursor > cursor {
+                        deferred = Some(job);
+                    }
+                }
+            }
             if !fact.resting {
                 // A placement not yet confirmed has no queue position.
                 queue_ahead = None;
@@ -499,13 +530,27 @@ impl ExecutionBelief {
                                     }
                                     track.depth_ms = Some(to);
                                 }
-                                // The expansion was refused memory.
-                                None => expansion_refused = true,
+                                None => {
+                                    // Only a pure depth fall can wait: no
+                                    // unreported service and no missing cut.
+                                    if queue_entry.is_none() && track.pending_prints.is_empty()
+                                        && window.prints.is_empty() && window.before.beyond.is_empty()
+                                        && work.refusals > refusals_before
+                                    {
+                                        if let Some(mut job) = RemovalReduction::start(track,window,&mut work) {
+                                            job.step(&mut work,participants)?;
+                                            deferred = Some(Arc::new(job));
+                                        }
+                                    }
+                                    expansion_refused = true;
+                                }
                             }
                         }
                         track.others_level_lots = Some(now);
-                        track.settled.cap(now);
-                        queue_ahead = track.view(Some(now), &mut work);
+                        if !expansion_refused {
+                            track.settled.cap(now);
+                            queue_ahead = track.view(Some(now), &mut work);
+                        }
                     }
                     (_, Some(now), _, Some(to)) => {
                         // Coverage returns or the book was rebuilt: no fall
@@ -583,6 +628,7 @@ impl ExecutionBelief {
                     conditioned_effect_ms: fact.effective_ms,
                     queue_ahead,
                     queue_track,
+                    deferred,
                     queue_entry,
                     amend_entry,
                     queue_entering,
@@ -665,6 +711,16 @@ impl ExecutionBelief {
                 ordinary_lots: u64::try_from(lots).ok()?,
             }))
         };
+        // A same-price print can alter the removal decomposition or
+        // introduce hidden service. Never use an unfinished depth-only
+        // reduction after that evidence changes.
+        let invalidates = |o: &OrderBelief| o.deferred.is_some()
+            && o.side == -aggressor && o.price_ticks == price_ticks;
+        if self.orders.values().any(invalidates) {
+            for order in Arc::make_mut(&mut self.orders).values_mut().filter(|o| invalidates(o)) {
+                order.deferred = None;
+            }
+        }
         let touched = |order: &OrderBelief| order.resting && order.side == -aggressor
             && order.price_ticks == price_ticks && order.queue_track.is_some();
         let entering = |order: &OrderBelief| order.side == -aggressor
@@ -1427,6 +1483,96 @@ pub struct QueueWindow {
     prints: Vec<Print>,
 }
 
+/// A single unfinished no-print fall. Each event either advances whole
+/// conditional rows or abandons this cut. No chain of pending windows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemovalReduction {
+    track: QueueTrack,
+    window: QueueWindow,
+    cursor: usize,
+    low: i64,
+    mass: Vec<f64>,
+    moments: (f64,f64),
+}
+
+impl RemovalReduction {
+    fn closing_depth(&self) -> i64 {
+        self.window.level_before_lots - self.window.fall_lots
+    }
+
+    fn start(track: &QueueTrack, window: QueueWindow, work: &mut FilterWork) -> Option<Self> {
+        let n = window.fall_lots;
+        let population = window.level_before_lots;
+        if n <= 0 || n > population || window.before.atoms.len() < 2
+            || !track.history_has_room(work) { return None; }
+        let (low,high) = window.before.survivor_bounds(n,population);
+        let width = usize::try_from(high.checked_sub(low)?).ok()?.checked_add(1)?;
+        // Dense, contiguous posteriors only. Do not allocate across a
+        // sparse gap or grow a buffer beyond the event's memory allowance.
+        if width > window.before.atoms.len().saturating_mul(2) { return None; }
+        // The original marginal is shared with the closing window.
+        // Reserve the dense output and one row before starting work.
+        work.admit(width.checked_mul(2)?)?;
+        let mut mass = Vec::new();
+        mass.try_reserve_exact(width).ok()?;
+        mass.resize(width,0.);
+        Some(Self { track: track.clone(), window, cursor: 0, low, mass, moments: (0.,0.) })
+    }
+
+    fn can_resume(&self, work: &mut FilterWork) -> bool {
+        // Copy-on-write accumulator, final output and the largest row.
+        // A row's support fits inside the union of surviving ranks.
+        self.track.history_has_room(work) &&
+            work.admit(self.mass.len().saturating_mul(3)).is_some()
+    }
+
+    fn step(&mut self, work: &mut FilterWork, participants: u64) -> Result<bool> {
+        let reserved = work.work - work.work / participants;
+        let rows = &self.window.before.atoms;
+        let population = self.window.level_before_lots;
+        let n = self.window.fall_lots;
+        let odds = self.window.frozen_odds.ok_or("deferred queue odds missing")?;
+        let start = self.cursor;
+        let (low,high) = self.window.before.survivor_bounds(n,population);
+        if start > rows.len() || n <= 0 || n > population || low != self.low
+            || high.checked_sub(low).and_then(|v|v.checked_add(1)) != Some(self.mass.len() as i64)
+            || !odds.is_finite() || odds <= 0. {
+            return Err("invalid pending removal window".into());
+        }
+        while let Some(&(rank,_)) = rows.get(self.cursor) {
+            let a = rank.min(population);
+            let span = a.min(population-a).min(n).min(population-n);
+            let width = usize::try_from(span).map_err(|_| "invalid deferred queue span")?;
+            if (width as u64).saturating_add(2) > work.work - reserved { break; }
+            if work.admit_cost(0,width.saturating_add(2)).is_none() { break; }
+            self.cursor += 1;
+        }
+        let low = self.low;
+        QueueBelief::remove_rows(&rows[start..self.cursor],n,population,odds,
+            &mut self.moments, |rank,w| self.mass[(rank-low) as usize] += w)?;
+        Ok(self.cursor == rows.len())
+    }
+
+    fn finish(&self, span: Option<(u64,u64)>, work: &FilterWork) -> Option<QueueTrack> {
+        let mut atoms = Vec::new();
+        atoms.try_reserve_exact(self.mass.len()).ok()?;
+        atoms.extend(self.mass.iter().enumerate().filter(|(_,p)| **p > 0.)
+            .map(|(i,&p)| (self.low+i as i64,p)));
+        if atoms.is_empty() { return None; }
+        let mut track = self.track.clone();
+        track.settled = QueueBelief { atoms: atoms.into(), beyond: Default::default() };
+        track.settled.normalize_atoms();
+        let (expected_lots,slope_lots) = self.moments;
+        track.ahead_removals = self.window.removals_before.plus(AheadRemovals {
+            expected_lots, slope_lots, slope_log_odds_lots: slope_lots*self.window.frozen_odds?.ln(),
+        });
+        track.others_level_lots = Some(self.closing_depth());
+        track.depth_ms = Some(self.window.to_ms);
+        track.advance_window(self.window.clone(),span,work).then_some(track)
+    }
+}
+
 impl QueueWindow {
     fn covers(&self, additional: i64) -> bool {
         self.prints.iter().try_fold(additional, |lots, p| lots.checked_add(p.1))
@@ -2099,15 +2245,34 @@ impl QueueBelief {
             if dense.is_some() { mass[(lots - lowest) as usize] += weight; }
             else { *sparse.entry(lots).or_default() += weight; }
         };
+        let mut moments = (0.,0.);
+        Self::remove_rows(&self.atoms,removed,population,odds,&mut moments,&mut accumulate)?;
+        let zero_before = self.zero_mass();
+        // The prior can still be referenced by a late-print window.
+        // Replace it without copying atoms that are about to be discarded.
+        self.atoms = QueueMass::default();
+        if dense.is_some() {
+            self.atoms.extend(mass.into_iter().enumerate().filter(|entry| entry.1 > 0.0)
+                .map(|(offset, mass)| (lowest + offset as i64, mass)));
+        } else {
+            self.atoms.extend(sparse);
+        }
+        self.normalize_atoms();
+        self.rebalance_beyond(zero_before);
+        Ok(moments)
+    }
+
+    fn remove_rows(rows: &[(i64,f64)], removed: i64, population: i64, odds: f64,
+        moments: &mut (f64,f64), mut accumulate: impl FnMut(i64,f64)) -> Result<()> {
         let mut weights = Vec::<(i64, f64)>::new();
-        let (mut expected, mut variance) = (0.0, 0.0);
-        for &(lots, weight) in self.atoms.iter() {
+
+        for &(lots, weight) in rows {
             let ahead = lots.min(population);
             let behind = population - ahead;
             if removed == 1 {
                 let (p, q) = Self::removal_probability(ahead, behind, odds)?;
-                expected += weight * p;
-                variance += weight * p * q;
+                moments.0 += weight * p;
+                moments.1 += weight * p * q;
                 if p > 0. { accumulate(ahead - 1, weight * p); }
                 if q > 0. { accumulate(ahead, weight * q); }
                 continue;
@@ -2150,25 +2315,13 @@ impl QueueBelief {
             let total: f64 = weights.iter().map(|entry| entry.1).sum();
             let mean = weights.iter().map(|&(k, value)| k as f64 * value).sum::<f64>() / total;
             let spread = weights.iter().map(|&(k, value)| (k as f64 - mean).powi(2) * value).sum::<f64>() / total;
-            expected += weight * mean;
-            variance += weight * spread;
+            moments.0 += weight * mean;
+            moments.1 += weight * spread;
             for &(k, value) in &weights {
                 accumulate(ahead - k, weight * value / total);
             }
         }
-        let zero_before = self.zero_mass();
-        // The prior can still be referenced by a late-print window.
-        // Replace it without copying atoms that are about to be discarded.
-        self.atoms = QueueMass::default();
-        if dense.is_some() {
-            self.atoms.extend(mass.into_iter().enumerate().filter(|entry| entry.1 > 0.0)
-                .map(|(offset, mass)| (lowest + offset as i64, mass)));
-        } else {
-            self.atoms.extend(sparse);
-        }
-        self.normalize_atoms();
-        self.rebalance_beyond(zero_before);
-        Ok((expected, variance))
+        Ok(())
     }
 
 }
@@ -2445,19 +2598,19 @@ fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
     let mut order = OrderBelief {
         order_id: 1, generation: 1, side: 1, price_ticks: 100, remaining_lots: 1,
         queue_ahead_lots: None, same_level_ahead_lots: None, conditioned_effect_ms: Some(15),
-        queue_ahead: None, queue_track: None, amend_entry: None, queue_entering: true,
+        queue_ahead: None, queue_track: None, deferred: None, amend_entry: None, queue_entering: true,
         queue_entry: QueueEntry::begin(Some(10), Some((1, 9)), false, Some(2), 0, 1.0, &work),
         filter_refusals: RuntimeCount(0), filter_evaluations: RuntimeCount(0),
         filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
     };
-    assert!(order.awaiting_entry());
+    assert!(order.awaiting_rank());
     assert!(matches!(order.queue_entry.as_ref().unwrap().rest(15, 1, Some((1, 9)), &mut work).unwrap(), QueueRest::Waiting));
     QueueEntry::follow(&mut order.queue_entry, Some(20), false, Some(3), 0, 1.0, &work);
     let entry = order.queue_entry.as_ref().unwrap();
     assert!(matches!(entry.rest(15, 1, Some((1, 20)), &mut work).unwrap(), QueueRest::Waiting));
     assert!(matches!(entry.rest(15, 1, Some((1, 21)), &mut work).unwrap(), QueueRest::Placed(_)));
     QueueEntry::follow(&mut order.queue_entry, Some(21), true, None, 0, 1.0, &work);
-    assert!(!order.awaiting_entry());
+    assert!(!order.awaiting_rank());
 }
 
 #[test]

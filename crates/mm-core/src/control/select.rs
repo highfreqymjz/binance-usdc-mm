@@ -1061,7 +1061,7 @@ pub(crate) fn optimize_live_quotes(
                 if o.remaining_lots <= 0 || !o.resting || o.reduce_only || o.command_pending {
                     return false;
                 }
-                !o.awaiting_entry() && o.queue_ahead.as_ref().is_none_or(|q| q.validate().is_err())
+                !o.awaiting_rank() && o.queue_ahead.as_ref().is_none_or(|q| q.validate().is_err())
             }) {
                 let key = OrderKey {
                     id: o.order_id,
@@ -1094,7 +1094,7 @@ pub(crate) fn optimize_live_quotes(
         }
         // An entry freezes its own side. Still form the common economic
         // cut when both sides are awaiting private confirmation.
-        let entering = inputs.orders.iter().filter(|o| o.awaiting_entry()).count();
+        let entering = inputs.orders.iter().filter(|o| o.awaiting_rank()).count();
         let support = *inputs.unallocated.as_ref().map_err(Clone::clone)?;
         if review_ns >= inputs.earliest_funding_ns {
             return Err("Unknown: reference review reaches funding settlement".into());

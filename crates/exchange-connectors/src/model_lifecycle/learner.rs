@@ -1702,7 +1702,7 @@ impl QueueRemovalCalibration {
                 track.first_print = Some((ms, lots));
             }
             if !reached && current.is_some_and(|order| {
-                order.resting && order.queue_track.as_ref().is_some_and(|queue| !queue.reached)
+                order.resting && (order.removal_pending() || order.queue_track.as_ref().is_some_and(|queue| !queue.reached))
             }) {
                 index += 1;
                 continue;
@@ -1754,7 +1754,7 @@ impl QueueRemovalCalibration {
                 || order.queue_track.as_ref().is_none_or(|queue| queue.reached)
                 || self.pending_unreached.contains_key(key)
                 || self.open.iter().any(|track| (track.order_id, track.generation) == (key.id, key.generation))
-                || before.execution.orders.get(key).is_some_and(|prior| prior.queue_track.is_some()
+                || before.execution.orders.get(key).is_some_and(|prior| (prior.queue_track.is_some() || prior.removal_pending())
                     && prior.same_level_ahead_lots.is_some())
             {
                 // Only a generation the Core has just placed in its queue

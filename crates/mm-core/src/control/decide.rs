@@ -715,7 +715,7 @@ fn prepare(
     }
     // Renewal can distinguish ranks which have identical service through
     // H+R. Bind its actual observation before merging any posterior tail.
-    for order in c.orders.iter().filter(|o| o.awaiting_entry()) {
+    for order in c.orders.iter().filter(|o| o.awaiting_rank()) {
         evidence.locked_side[usize::from(order.side < 0)] = true;
     }
     if let Some(taker) = taker {
@@ -778,7 +778,7 @@ fn prepare(
             push_rank(&mut queue[s].posterior, (0, 1.), work)?;
             continue;
         }
-        if o.awaiting_entry() || (evidence.pending_dependency[s] && o.queue_ahead.is_none()) {
+        if o.awaiting_rank() || (evidence.pending_dependency[s] && o.queue_ahead.is_none()) {
             work.charge(q.paths())?;
             if taker.is_none() && q.rank_ceiling(s,k) > 0 {
                 return Err("Unknown: pending FIFO has no probability law".into());
@@ -788,7 +788,7 @@ fn prepare(
             // Only a confirmed generation with a strictly later depth
             // frame has this bound. A still-unconfirmed Post may join
             // behind liquidity arriving after the decision cut.
-            let ceiling = if o.awaiting_entry() { o.same_level_ahead_lots } else { None };
+            let ceiling = if o.awaiting_rank() { o.same_level_ahead_lots } else { None };
             let spans = q.locked_rank_changes(s,k,o.remaining_lots,ceiling,work)?;
             work.charge(spans.len())?;
             let count = spans.iter().fold(0usize, |n,&(lo,hi)|
