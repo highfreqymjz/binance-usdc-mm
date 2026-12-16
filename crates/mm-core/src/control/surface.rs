@@ -693,12 +693,16 @@ impl Surface {
         self.window_at(b, h, lag, release_ns, excluded, x, None)
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn window_at(&self, b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>) -> Result<Query<'_>, &'static str> {
+    pub(super) fn window_at(&self, mut b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>) -> Result<Query<'_>, &'static str> {
         let mut rows = Vec::with_capacity(self.len());
         let mut total = 0.;
         *excluded = [0; 5];
         let mut minimum = f64::INFINITY;
         let mut invalid_distance = false;
+        // Membership depends on the common observation, never on whether
+        // a different command has a prefix. Use one joint law for all legs.
+        let resting = b.resting;
+        b.resting = [false; 2];
         for row in &self.samples {
             if !row.projected { continue; }
             if let Some(audit) = opening.as_deref_mut()
@@ -743,6 +747,14 @@ impl Surface {
         }
         // One joint empirical measure. Physical service and private
         // calibration determine fills. Price error cannot tilt fill odds.
+        b.resting = resting;
+        if resting.contains(&true) {
+            // A missing boundary disables only the operation consuming it.
+            b.cancel = b.cancel.filter(|&t| t == lag || rows.iter().all(|(row,_)|
+                row.start.cancel == Some(t) || row.start.amend == Some(t)));
+            b.amend = b.amend.filter(|&t| t == lag || rows.iter().all(|(row,_)|
+                row.start.amend == Some(t)));
+        }
         let support = PathSupport::measure(&rows)?;
         Ok(Query {
             support,
@@ -1990,6 +2002,25 @@ mod tests {
             assert!(sign * score.gain > 0.);
             assert!(sign * score.net_cash > 0.);
         }
+    }
+
+    #[test]
+    fn command_prefix_support_does_not_select_the_keep_population() {
+        let mut a = sample();
+        a.start.amend = Some(4);
+        let mut b = a.clone();
+        b.start.amend = Some(3);
+        b.start.at += a.h+a.release_ns;
+        let mut cut = a.start.clone();
+        cut.resting = [true,false];
+        cut.cancel = Some(a.lag);
+        let mut surface = Surface::default();
+        surface.samples.extend([Arc::new(a),Arc::new(b)]);
+        let q = surface.window(cut,8,2,8,&mut [0;5]).unwrap();
+        assert_eq!(q.paths(),2);
+        assert_eq!(q.b.amend,None);
+        assert_eq!(q.b.cancel,Some(2));
+        assert!(q.b.resting[0]);
     }
 
     #[test]

@@ -124,6 +124,7 @@ gap_fields! {
     DepthMissing => "depth_missing",
     FeeMissing => "fee_missing",
     PathMissing => "path_missing",
+    NoService => "no_service",
     SearchUncovered => "search_uncovered",
     /// The last decision ended Unknown, was refused, or reported no scan.
     DecisionUnknown => "decision_unknown",
@@ -213,6 +214,7 @@ fn gap_class(gap: usize) -> usize {
         classes[Gap::DepthMissing as usize] = CONDITION_MISSING;
         classes[Gap::FeeMissing as usize] = CONDITION_MISSING;
         classes[Gap::PathMissing as usize] = CONDITION_MISSING;
+        classes[Gap::NoService as usize] = CONDITION_MISSING;
         classes[Gap::SearchUncovered as usize] = CONDITION_MISSING;
         classes[Gap::CommandInFlight as usize] = PENDING_OBLIGATION;
         classes[Gap::PendingEntry as usize] = PENDING_OBLIGATION;
@@ -2378,6 +2380,7 @@ impl OperatingMetrics {
                     let mut mask = 0;
                     let s = 1 - side;
                     let e = &scan.evidence;
+                    if e.no_service_by_side[s] > 0 { mask |= bit(Gap::NoService); }
                     if e.funding_refused[s] > 0 { mask |= bit(Gap::FundingRefused); }
                     if e.fee_omitted[s] > 0 { mask |= bit(Gap::FeeMissing); }
                     if e.depth_omitted[s] > 0 { mask |= bit(Gap::DepthMissing); }

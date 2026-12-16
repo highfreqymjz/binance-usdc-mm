@@ -542,6 +542,10 @@ fn prepare<'a>(
     evidence.matched = surface.len().saturating_sub(exclusions.iter().sum::<usize>()
         + evidence.incompatible_origins as usize) as u64;
     let mut q = window?;
+    if q.b.resting.contains(&true) {
+        evidence.timing_missing[1] |= q.b.cancel.is_none();
+        evidence.timing_missing[2] |= q.b.amend.is_none();
+    }
     let movement = (q.move_ticks() * 1e6).round();
     evidence.path_move_microticks = (movement.abs() < i64::MAX as f64).then_some(movement as i64);
     evidence.weighted_paths = q.paths() as u64;
@@ -612,6 +616,14 @@ fn prepare<'a>(
                 .upper,
         });
         if evidence.locked_side[s] && q.no_service_at(s, o.price_ticks) {
+            // No future service cannot resolve a possible earlier fill.
+            if let Some(belief) = o.queue_ahead.as_ref() {
+                belief.validate()?;
+                for (_, unreported, _) in belief.joint_atoms() {
+                    work.charge(1)?;
+                    if unreported > 0 { return Err("Unknown: unreported fill".into()); }
+                }
+            }
             // The full obligation remains in DesiredState, capital and risk.
             // All ranks and all command outcomes give the same zero fill.
             push_rank(&mut queue[s], (0, 1.), work)?;
@@ -1324,6 +1336,7 @@ pub(crate) fn select(
             if max_service == 0 && cut.old[s].is_none() {
                 // No observed service cannot certify a zero population fill rate.
                 stats.uncovered += 1;
+                evidence.no_service_by_side[s] += 1;
                 result.coverage.no_service += 1;
                 continue;
             }
@@ -1384,15 +1397,27 @@ pub(crate) fn select(
     let mut prefix = 0;
     if c.request_headroom >= 2 {
         for common in [true, false] {
-            let leg = |s: usize| prices[s].iter().find_map(|&l| {
+            let leg = |s: usize, l: Leg| {
                 let cap = limits[s][l.k]?.1;
                 let n = if common { reference.clamp(l.n, cap) } else { l.n };
                 let next = Leg { n, ..l };
                 (!unchanged(s, next)).then_some(next)
-            });
-            if let (Some(x), Some(y)) = (leg(0), leg(1))
-                && b.px(0, x.k) < b.px(1, y.k)
-            {
+            };
+            // A crossed pair of individual reference prices must not hide
+            // the next compatible pair. Tie order follows the inventory.
+            let mut best = None;
+            for (i, &bid) in prices[0].iter().enumerate() {
+                let Some(x) = leg(0, bid) else { continue };
+                for (j, &ask) in prices[1].iter().enumerate() {
+                    let Some(y) = leg(1, ask) else { continue };
+                    if b.px(0, x.k) >= b.px(1, y.k) { continue; }
+                    let key = (i + j, [i, j][order[0]]);
+                    if best.is_none_or(|(prior, _, _)| key < prior) {
+                        best = Some((key, x, y));
+                    }
+                }
+            }
+            if let Some((_, x, y)) = best {
                 let pair = [Some(Move::post(x)), Some(Move::post(y))];
                 if !seeds.contains(&pair) {
                     // Evaluate a seed's standalone plans once, before the
@@ -1447,7 +1472,10 @@ pub(crate) fn select(
                     let (_, cap, first) = limits[s][k].unwrap();
                     let reducing =
                         (s == 1 && c.inventory_lots > 0) || (s == 0 && c.inventory_lots < 0);
-                    if !promising[s][k] && first <= 0. && !reducing && cut.old[s].is_none() {
+                    // A negative standalone slope cannot bound the joint
+                    // gain when opposite-side service can offset inventory.
+                    let can_pair = c.request_headroom >= 2 && !prices[1-s].is_empty();
+                    if !can_pair && !promising[s][k] && first <= 0. && !reducing && cut.old[s].is_none() {
                         continue;
                     }
                     if cap == leg.n {

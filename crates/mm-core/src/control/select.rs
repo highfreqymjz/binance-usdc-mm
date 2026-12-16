@@ -1380,6 +1380,8 @@ pub struct ScanEvidence {
     #[serde(default)]
     pub locked_side: [bool; 2],
     #[serde(default)]
+    pub no_service_by_side: [u64; 2],
+    #[serde(default)]
     pub funding_refused: [u64; 2],
     #[serde(default)]
     pub pair_funding_refused: u64,
