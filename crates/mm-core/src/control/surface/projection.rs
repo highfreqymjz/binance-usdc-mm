@@ -162,3 +162,31 @@ fn queue_change_during_packet_freezes_its_own_origin_once() {
     surface.observe(book, None, vec![], &law, |_, _| Some(2));
     assert_eq!(surface.matured, 2);
 }
+
+#[test]
+fn short_prior_clock_can_restart_while_long_primary_is_covered() {
+    use super::{BookCut, fixture_law};
+    let mut surface = Surface::default();
+    let law = fixture_law();
+    surface.bind_market(&law).unwrap();
+    for (at, h) in [(1, 8), (2, 32), (17, 32), (18, 32)] {
+        let book = BookCut {
+            at,
+            price: [99, 100],
+            depth: [2, 2],
+            ..Default::default()
+        };
+        surface.observe_clocks(
+            book,
+            Some(((h, 2, h), None)),
+            vec![vec![0.]; 2],
+            &law,
+            |_, _| Some(2),
+        );
+    }
+    assert_eq!(surface.matured, 1);
+    assert_eq!(surface.started, 3);
+    assert_eq!(surface.active.len(), 2);
+    assert_eq!(surface.active[1].start.at, 17);
+    assert_eq!(surface.active[1].h, 8);
+}

@@ -224,6 +224,25 @@ fn emit_decision_notes(
                     "prepared_command_ids": record.plan.commands.iter().filter(|_| !crate::session::quote_read_only()).map(|command| command.id).collect::<Vec<_>>(),
                     "certificate": record.certificate,
                 });
+                // Command evidence survives rotation of the much larger candidate trace.
+                // A prepared id is not a send or fill. Join those through the ledger.
+                if !record.plan.commands.is_empty() && !crate::session::quote_read_only() && !note.superseded {
+                    let scan = record.decision.live_scan.as_ref();
+                    runlog.emit(Log::new(Category::Operating, Reason::CommandForecast)
+                        .wal_seq(note.wal_sequence).state_sequence(note.sequence)
+                        .diagnostic(json!({
+                            "cut_ns": note.cut_ns,
+                            "certificate": record.certificate,
+                            "model_sha256": record.decision.model_sha256,
+                            "prepared_command_ids": diagnostic["prepared_command_ids"],
+                            "chosen": diagnostic["chosen"],
+                            "touch_ticks": scan.and_then(|x| x.evidence.quote_ticks),
+                            "clocks_ns": scan.and_then(|x| x.evidence.clocks_ns),
+                            "paths": scan.map(|x| x.evidence.weighted_paths),
+                            "effective_milli": scan.map(|x| x.evidence.effective_milli),
+                            "winner": scan.and_then(|x| x.winner.as_ref())
+                        })));
+                }
                 runlog.emit(
                     log(Reason::DecisionTaken)
                         .hash(&record.decision.basis_sha256)

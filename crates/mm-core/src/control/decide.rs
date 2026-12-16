@@ -31,6 +31,7 @@ pub(crate) struct SideCoverage {
 pub(crate) struct Coverage {
     pub candidates: Vec<[i64; 5]>,
     pub candidate_values_pico: Vec<Option<[i64; 2]>>,
+    pub winner: Option<CandidateAudit>,
     pub positive_audits: Vec<CandidateAudit>,
     pub opening_nonpositive: Vec<CandidateAudit>,
     pub reference_lots: i64,
@@ -461,17 +462,21 @@ fn prepare<'a>(
                 && o.price_ticks == ticks && o.remaining_lots > 0)
                 .try_fold(size / c.lot_atoms, |lots, o| lots.checked_sub(o.remaining_lots))
                 .filter(|&lots| lots > 0).ok_or("Unknown: no external quantity at native touch")?;
+            if c.depth.ladder(s) && b.price[s] == ticks && b.depth[s] == external {
+                continue;
+            }
             b.price[s] = ticks;
             b.depth[s] = external;
             b.levels[s] = Default::default();
             // A native observation can condition the path distribution
             // without proving that this quantity is still executable.
             // The starting sweep reads levels, never the conditioning size.
-            if c.depth.touch()[s] {
+            if c.depth.sweep_touch(s) {
                 b.levels[s] = std::sync::Arc::new(vec![(ticks, external)]);
             }
         }
     }
+    evidence.quote_ticks = Some(b.price);
     b.bind_fee_distance(maker.schedule_identity().rate_millibp);
     b.working = [None; 2];
     b.resting = [false; 2];
@@ -625,8 +630,12 @@ fn prepare<'a>(
         work.reserve(bytes)?;
         q.price_fees(e, maker, taker)
             .ok_or_else(|| {
-                if e.inventory != 0 { evidence.exit_uncovered += 1; }
-                "Unknown: fee lattice or starting depth"
+                if !q.initial_covered(e.inventory) {
+                    evidence.exit_uncovered += 1;
+                    "Unknown: insufficient starting liquidation depth"
+                } else {
+                    "Unknown: path fee construction"
+                }
             })?;
         work.reserve(n.checked_mul(std::mem::size_of::<KeepValue>()).ok_or("Unknown: Keep byte overflow")?)?;
         let mut cache = Vec::new();
@@ -1718,6 +1727,13 @@ pub(crate) fn select(
             {
                 best_value = value;
                 volume = turnover;
+                // Preserve the winning row even when the bounded trace filled up.
+                result.coverage.winner = Some(result.coverage.positive_audits.last()
+                    .filter(|audit| audit.index == index).cloned().unwrap_or_else(|| {
+                        let mut audit = candidate_audit(index,[bk,bn,ak,an],&moments,score,legs,independently_positive);
+                        audit.standalone_pico = standalone;
+                        audit
+                    }));
                 record_moments(evidence, &moments);
                 result.diagnostics = [
                     turnover,

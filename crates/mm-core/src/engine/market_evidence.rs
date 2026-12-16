@@ -10,6 +10,7 @@ pub struct DepthEvidence {
     book_matches: bool,
     touch: [bool; 2],
     pending: [bool; 2],
+    sweep_touch: [bool; 2],
 }
 
 impl DepthEvidence {
@@ -17,6 +18,8 @@ impl DepthEvidence {
     pub fn usable(self) -> bool { self.usable }
     pub fn book_matches(self) -> bool { self.book_matches }
     pub fn touch(self) -> [bool; 2] { self.touch }
+    pub(crate) fn ladder(self, s: usize) -> bool { self.book_matches && !self.pending[s] }
+    pub(crate) fn sweep_touch(self, s: usize) -> bool { self.sweep_touch[s] }
     pub fn full(self) -> bool { self.book_matches && self.pending == [false; 2] }
     pub fn class(self) -> usize {
         if !self.usable { return 0; }
@@ -49,7 +52,11 @@ impl DepthEvidence {
             (false, true) => "Unknown: depth behind print",
             (true, true) => "Unknown: depth behind ticker and print",
         };
-        Ok(Self { reason, usable: true, book_matches: !ahead, touch, pending })
+        // A newer native price and size identify a single liquidation level.
+        // They never establish the historical rank or levels behind that price.
+        let sweep_touch = std::array::from_fn(|s| touch[s]
+            || (ahead && service[s].is_none_or(|ms| ms < top_ms)));
+        Ok(Self { reason, usable: true, book_matches: !ahead, touch, pending, sweep_touch })
     }
 }
 
@@ -60,7 +67,7 @@ impl State {
 
     pub(super) fn depth_evidence_at(&self, now: u64, ticker: Option<&crate::facts::Ticker>) -> DepthEvidence {
         self.checked_depth_evidence(now, ticker).unwrap_or_else(|reason| DepthEvidence {
-            reason, usable: false, book_matches: false, touch: [false; 2], pending: [false; 2],
+            reason, usable: false, book_matches: false, touch: [false; 2], pending: [false; 2], sweep_touch: [false; 2],
         })
     }
 
@@ -135,4 +142,15 @@ fn rank_requires_matching_side_and_unserved_cut() {
     assert!(!partial.permits(0, 9, [10, 13]));
     assert!(partial.permits(1, 12, [10, 13]));
     assert_eq!(resolve((8, 20), (8, 20), [Some(21), Some(22)], both).unwrap().touch(), [false; 2]);
+}
+
+#[cfg(test)]
+#[test]
+fn liquidation_capacity_is_side_specific_and_does_not_prove_rank() {
+    let d = DepthEvidence::resolve((8,20),(8,20),[Some(21),None],[true;2]).unwrap();
+    assert!(!d.ladder(0) && d.ladder(1));
+    let d = DepthEvidence::resolve((8,20),(9,22),[Some(21),Some(22)],[false;2]).unwrap();
+    assert!(d.sweep_touch(0) && !d.sweep_touch(1));
+    assert!(!d.ladder(0) && !d.ladder(1));
+    assert!(!d.permits(0,10,[10,13]));
 }

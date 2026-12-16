@@ -31,8 +31,8 @@
 //! public law, V = U diag(v) Uᵀ, a = Uᵀθ̂: the published tilt is
 //! U diag(τ²/(τ² + v_i)) a — per eigen-direction δ̂ = τ²/(τ² + v)·r̄ — with
 //! τ² maximizing the marginal likelihood −½Σ[ln(τ² + v_i) + a_i²/(τ² + v_i)].
-//! Identified only when both sides carry labels, I and V are positive
-//! definite; otherwise the public law (θ = 0). τ² = 0 is reported apart: an
+//! Fit only the numerically resolved range of I, with both sides observed
+//! and positive variance on that range. τ² = 0 is reported apart: an
 //! identified fit that shrinks to the public law.
 //!
 //! The statistic f·ΔM is the own fill of an event times the mid change of
@@ -106,14 +106,33 @@ impl Statistics {
         x.map(|x| x.value)
     }
 
-    /// I⁻¹ when I is positive definite.
+    /// Invert only the range resolved by the symmetric 2x2 information
+    /// matrix. A singular direction has no price response to learn from.
     fn solve(&self) -> Option<PriceSolve> {
-        let (scaled, scale, determinant) = scaled_positive(Self::values(&self.information))?;
-        let [a, b, c] = scaled;
-        let inverse = [c, -b, a].map(|x| (x / determinant) / scale);
+        let [a,b,c] = Self::values(&self.information);
+        let scale = a.max(c);
+        if !(scale.is_normal() && scale > 0. && a >= 0. && c >= 0. && b.is_finite()) {
+            return None;
+        }
+        let (x, y, z) = (a/scale, b/scale, c/scale);
+        let high = 0.5 * (x + z + (x-z).hypot(2.*y));
+        let low = x.mul_add(z, -y*y) / high;
+        // Dimension times machine precision relative to the largest eigenvalue.
+        let resolution = 2. * f64::EPSILON * high;
+        if !low.is_finite() || low < -resolution { return None; }
+        let (inverse, scaled, determinant, axis) = if low <= resolution {
+            let (u,v) = if x >= z { (high-z, y) } else { (y, high-x) };
+            let norm = u.hypot(v);
+            let (u,v) = (u/norm, v/norm);
+            ([u*u,u*v,v*v].map(|t| (t/high)/scale), [x,y,z], 0., Some([u,v]))
+        } else {
+            let (scaled, factor, determinant) = scaled_positive([a,b,c])?;
+            let [x,y,z] = scaled;
+            ([z,-y,x].map(|t| (t/determinant)/factor), scaled, determinant, None)
+        };
         if !inverse.iter().all(|x| x.is_finite()) { return None; }
         let theta = apply(inverse, Self::values(&self.vector));
-        theta.iter().all(|v| v.is_finite()).then_some(PriceSolve { theta, inverse, scaled, determinant })
+        theta.iter().all(|v| v.is_finite()).then_some(PriceSolve { theta, inverse, scaled, determinant, axis })
     }
 
     /// A first-order bound on |fl(θ̂) − θ̂| per component, θ̂ = I⁻¹h as the
@@ -131,7 +150,8 @@ impl Statistics {
             (u < 1.0).then(|| u / (1.0 - u))
         };
         let [a, _, c] = Self::values(&self.information);
-        let PriceSolve { theta, inverse, scaled: [x, y, z], determinant } = solved;
+        if solved.axis.is_some() { return None; }
+        let PriceSolve { theta, inverse, scaled: [x, y, z], determinant, .. } = solved;
         let inverse = inverse.map(f64::abs);
         let sums = gamma(2.0 * additions as f64 + 1.0)?;
         let d_information = [sums * a, sums * a.sqrt() * c.sqrt(), sums * c];
@@ -151,6 +171,7 @@ impl Statistics {
 
     /// ∂θ̂/∂η = I⁻¹(∂h − ∂I θ̂).
     fn d_raw(&self, solved: PriceSolve) -> Option<[f64; 2]> {
+        if solved.axis.is_some() { return None; }
         let theta = solved.theta;
         let d = self.information.map(|x| x.d_value);
         let moved = [
@@ -198,6 +219,7 @@ struct PriceSolve {
     inverse: [f64; 3],
     scaled: [f64; 3],
     determinant: f64,
+    axis: Option<[f64; 2]>,
 }
 
 fn apply([a, b, c]: [f64; 3], [x, y]: [f64; 2]) -> [f64; 2] {
@@ -490,6 +512,19 @@ impl PriceTilt {
         let PriceSolve { theta: raw, inverse, .. } = solved;
         let mut fit = TiltFit { raw: Some(raw), ..TiltFit::PUBLIC };
         let covariance = sandwich(inverse, statistics.meat);
+        if let Some([x,y]) = solved.axis {
+            // Scalar marginal likelihood on the estimable subspace.
+            let [a,b] = apply(covariance, [x,y]);
+            let variance = x*a + y*b;
+            let square = (x*raw[0] + y*raw[1]).powi(2);
+            if variance.is_finite() && variance > 0. && square.is_finite() {
+                let tau = (square - variance).max(0.);
+                fit.between_variance = Some(tau);
+                fit.tilt = raw.map(|v| v * (tau / (tau + variance)));
+                fit.identified = true;
+            }
+            return fit;
+        }
         let Some((values, vectors)) = symmetric_eigen(covariance) else {
             return fit;
         };
@@ -651,4 +686,24 @@ fn price_fit_changes_only_after_an_accepted_observation() {
     assert!(prices.fitted.get().is_none());
     assert_eq!(prices.labels_per_side(), [1, 0]);
     assert_eq!(prices.fit(), prices.status().fit);
+}
+
+#[test]
+fn roundoff_in_one_exposure_never_manufactures_a_second_direction() {
+    let mut stats = Statistics::default();
+    stats.information[0].value = (2.4848380566162336e-14_f64).powi(2);
+    stats.information[2].value = 16.;
+    stats.vector[0].value = -1e-13;
+    stats.vector[1].value = 8.;
+    stats.meat[2] = 16.;
+    let (solve, fit) = PriceTilt::solve_fit(&stats, [10, 10]);
+    assert_eq!(solve.unwrap().theta, [0., 0.5]);
+    assert_eq!(fit.tilt, [0., 0.375]);
+    assert!(fit.identified);
+    stats.information[0].value = 16.;
+    stats.information[1].value = 16.;
+    stats.vector[0].value = 8.;
+    let rotated = stats.solve().unwrap();
+    assert!((rotated.theta[0] - 0.25).abs() < 1e-14);
+    assert_eq!(rotated.theta[0], rotated.theta[1]);
 }

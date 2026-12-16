@@ -427,6 +427,14 @@ struct Totals {
     unknown_depth_other: u64,
     unknown_settlement: u64,
     unknown_clock_proof: u64,
+    unknown_fifo_entry: u64,
+    unknown_fifo_level: u64,
+    unknown_starting_depth: u64,
+    unknown_fee_construction: u64,
+    unknown_delivery: u64,
+    unknown_horizon: u64,
+    unknown_spread: u64,
+    unknown_surface_cut: u64,
     unknown_path: u64,
     unknown_command_clock: u64,
     unknown_command_outcome: u64,
@@ -761,6 +769,14 @@ impl Totals {
         put("unknown_depth_other", i128::from(self.unknown_depth_other));
         put("unknown_settlement", i128::from(self.unknown_settlement));
         put("unknown_clock_proof", i128::from(self.unknown_clock_proof));
+        put("unknown_fifo_entry", i128::from(self.unknown_fifo_entry));
+        put("unknown_fifo_level", i128::from(self.unknown_fifo_level));
+        put("unknown_starting_depth", i128::from(self.unknown_starting_depth));
+        put("unknown_fee_construction", i128::from(self.unknown_fee_construction));
+        put("unknown_delivery", i128::from(self.unknown_delivery));
+        put("unknown_horizon", i128::from(self.unknown_horizon));
+        put("unknown_spread", i128::from(self.unknown_spread));
+        put("unknown_surface_cut", i128::from(self.unknown_surface_cut));
         put("unknown_path", i128::from(self.unknown_path));
         put("unknown_command_clock", self.unknown_command_clock.into());
         put("unknown_command_outcome", self.unknown_command_outcome.into());
@@ -1085,6 +1101,8 @@ struct Valued {
 }
 
 pub struct OperatingMetrics {
+    touch_log: RunLog,
+    logged_touch: Option<[i64;2]>,
     last_print: Option<u64>,
     last_ns: u64,
     depth_since_ns: u64,
@@ -1154,6 +1172,8 @@ impl OperatingMetrics {
         let (position, open_lots) = Self::anchor(state);
         let wealth = Self::wealth_of(state, position, &open_lots);
         let mut metrics = Self {
+            touch_log: log.clone(),
+            logged_touch: None,
             last_print: state.last_public_trade.as_ref().map(|p| p.trade_id),
             last_ns: now_ns,
             depth_since_ns: now_ns,
@@ -1298,7 +1318,26 @@ impl OperatingMetrics {
             }
             self.inputs_pending = true;
             self.sequence = state.sequence;
+            let before = self.run.economics.fills;
             self.book(state, latency);
+            if self.touch_log.enabled() {
+                // No interpolation across a missing quote. Record price transitions
+                // and booking cuts, including a fill with an unchanged prior touch.
+                let ticker = state.economic_bbo_at(now_ns).ok().flatten();
+                let prices = ticker.map(|t| [t.bid,t.ask]);
+                if prices != self.logged_touch || self.run.economics.fills != before {
+                    self.logged_touch = prices;
+                    self.touch_log.emit(Event::new(Category::Operating, Reason::ObservedTouch)
+                        .state_sequence(state.sequence)
+                        .diagnostic(serde_json::json!({
+                            "observed_ns": now_ns,
+                            "ticker_ns": ticker.map(|t| t.receive_ns),
+                            "bid_ask_atoms": prices,
+                            "booking_through": self.booked_through,
+                            "fills": self.run.economics.fills
+                        })));
+                }
+            }
             if self.position != state.ledger.position || state.operating_ledger.first_unprojected_sequence.is_some() {
                 self.release_window = None;
                 self.release_run = None;
@@ -2107,6 +2146,14 @@ impl OperatingMetrics {
                             &mut totals.unknown_ticker_ahead,
                         "Unknown: execution crosses funding settlement" => &mut totals.unknown_settlement,
                         "Unknown: placement exceeds exchange clock proof" | "Unknown: reference review exceeds exchange clock proof" => &mut totals.unknown_clock_proof,
+                        "Unknown: waiting for FIFO entry evidence" => &mut totals.unknown_fifo_entry,
+                        "Unknown: existing FIFO lacks aligned level" => &mut totals.unknown_fifo_level,
+                        "Unknown: insufficient starting liquidation depth" => &mut totals.unknown_starting_depth,
+                        "Unknown: path fee construction" => &mut totals.unknown_fee_construction,
+                        "Unknown: unresolved delivery or position" => &mut totals.unknown_delivery,
+                        "Unknown: path horizon mismatch" => &mut totals.unknown_horizon,
+                        "Unknown: path spread mismatch" => &mut totals.unknown_spread,
+                        "Unknown: surface lacks active depth cut" => &mut totals.unknown_surface_cut,
                         r if r.starts_with("Unknown: path ") => &mut totals.unknown_path,
                         r if r.starts_with("Unknown: depth ") || r.starts_with("Unknown: surface ") =>
                             &mut totals.unknown_depth_other,

@@ -1335,6 +1335,8 @@ pub struct OpeningEvidence {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanEvidence {
+    #[serde(skip)]
+    pub quote_ticks: Option<[i64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening: Option<OpeningEvidence>,
     /// Decision cut, not the asynchronously sampled operator report.
@@ -1465,6 +1467,8 @@ pub struct CandidateAudit {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
+    #[serde(skip)]
+    pub winner: Option<CandidateAudit>,
     /// [bid grid, bid lots, ask grid, ask lots, outcome]. Grid -1 is
     /// unchanged, 0 cancel, positive values are one-based grid indices.
     pub candidates: Vec<[i64; 5]>,
@@ -1546,6 +1550,7 @@ impl LiveScanCoverage {
             positive_gain: coverage.positive_gain,
             candidates: std::mem::take(&mut coverage.candidates),
             candidate_values_pico: std::mem::take(&mut coverage.candidate_values_pico),
+            winner: coverage.winner.take(),
             positive_audits: std::mem::take(&mut coverage.positive_audits),
             opening_nonpositive: std::mem::take(&mut coverage.opening_nonpositive),
             evidence: ScanEvidence::default(),

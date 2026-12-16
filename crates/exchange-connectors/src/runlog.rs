@@ -308,6 +308,8 @@ pub enum Reason {
     HoldingTime,
     /// The operating measurements of one window.
     OperatingWindow,
+    CommandForecast,
+    ObservedTouch,
     InstalledMarket,
     FeatureCalibration,
     MarketEvidence,
@@ -564,7 +566,7 @@ impl Event {
                 self.reason,
                 Reason::DecisionTaken | Reason::DecisionRefused | Reason::DecisionCandidates
             ))
-            || (self.category == Category::Operating && matches!(self.reason, Reason::OperatingWindow
+            || (self.category == Category::Operating && matches!(self.reason, Reason::OperatingWindow | Reason::CommandForecast | Reason::ObservedTouch
                 | Reason::InstalledMarket | Reason::FeatureCalibration | Reason::MarketEvidence))
         {
             self.diagnostic = Some(value);

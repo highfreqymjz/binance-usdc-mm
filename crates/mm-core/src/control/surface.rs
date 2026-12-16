@@ -644,7 +644,7 @@ impl Surface {
         // Never reserve capacity twice for an identical clock triple.
         let room = ORIGINS.saturating_sub(starts.len() + usize::from(primary));
         let queue = queue.filter(|&c| room > 0 && c != requested && !covered(c));
-        let prior = self.indexed_clocks.filter(|&c| primary && room > usize::from(queue.is_some())
+        let prior = self.indexed_clocks.filter(|&c| room > usize::from(queue.is_some())
             && c != requested && Some(c) != queue && !covered(c));
         if full {
             self.skipped_capacity = self.skipped_capacity.saturating_add(1);
@@ -1160,6 +1160,12 @@ impl Query<'_> {
         let n = initial + self.rows.iter().map(|(r,_)| r.last.level_count()).sum::<usize>();
         (n,n.saturating_mul(std::mem::size_of::<SweepPoint>()))
     }
+    // Diagnose only a failed valuation. Never charge a second depth walk on success.
+    pub fn initial_covered(&self, inventory: i64) -> bool {
+        inventory == 0 || self.b.levels[usize::from(inventory < 0)].iter()
+            .take_while(|&&(p,_)| p > 0)
+            .fold(0u64, |n,&(_,q)| n.saturating_add(q.max(0) as u64)) >= inventory.unsigned_abs()
+    }
     pub fn price_fees(
         &mut self,
         e: Economics,
@@ -1255,6 +1261,7 @@ impl Query<'_> {
         let mut high = [f64::NEG_INFINITY; 4];
         let mut norm = [0.; 4];
         let mut mean = [[0.; 2]; 4];
+        let mut seen = [0.; 4];
         for (idx, &(row, base)) in self.rows.iter().enumerate() {
             if (0..2).any(|s| {
                 ((a[s].cancel_trace || a[s].change && !a[s].termination && a[s].new.is_none())
@@ -1325,14 +1332,22 @@ impl Query<'_> {
             let v = fills.map(|f| f.0);
             let Some(cache) = baseline else {
                 let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
+                // Within a fixed fill class the tilt derivative is its
+                // unnormalised centered scatter. Merge a point with the
+                // running measure; singleton and constant classes are
+                // exactly zero, even with fractional class probability.
+                let prior = seen[g];
+                seen[g] += w;
+                let delta = [f[0] - mean[g][0], f[1] - mean[g][1]];
+                let scatter = w * (prior / seen[g]);
                 for i in 0..2 {
                     result.lots[i] += w * v[i];
                     result.fills[i] += w * f64::from(v[i] > 0.);
                     result.lots2[i] += w * v[i] * v[i];
                     result.mark[i] += w * v[i] * (row.end.mid() - row.start.mid());
-                    mean[g][i] += w * f[i];
+                    mean[g][i] += (w / seen[g]) * delta[i];
                     for j in 0..2 {
-                        result.sensitivity[i][j] += w * f[i] * f[j];
+                        result.sensitivity[i][j] += scatter * (delta[i] * delta[j]);
                         if !a[i].cancel_trace || j == 0 {
                             result.cumulative[i][j] += w * f64::from(a[i].at(row, i, j).0 > 0.);
                         }
@@ -1377,15 +1392,6 @@ impl Query<'_> {
             }
         }
         if baseline.is_none() {
-            for g in 0..4 {
-                if mass[g] > 0. {
-                    for i in 0..2 {
-                        for j in 0..2 {
-                            result.sensitivity[i][j] -= mean[g][i] * mean[g][j] / mass[g];
-                        }
-                    }
-                }
-            }
             if result
                 .sensitivity
                 .iter()
@@ -1808,6 +1814,51 @@ mod tests {
         n: 2,
         fee: 0.25,
     };
+
+    #[test]
+    fn tilt_response_is_centered_within_each_fill_class() {
+        let mut row = sample();
+        row.end.price = [98, 100];
+        let mut next = row.clone();
+        next.start.at += row.h + row.release_ns;
+        let forecast = |other: &Sample| {
+            let mut q = query(&row, other);
+            q.rows[0].1 = 0.3;
+            q.rows[1].1 = 0.7;
+            q.tilted([Action::post(LEG), Action::default()], E, [0.; 2], [0.; 2], None).unwrap()
+        };
+        assert_eq!(forecast(&next).sensitivity, [[0.; 2]; 2]);
+        next.end.price = [100, 102];
+        let measured = forecast(&next);
+        assert!((measured.sensitivity[0][0] - 0.84).abs() < 1e-14);
+        next.leg[0][0].total = Print::default();
+        assert_eq!(forecast(&next).sensitivity, [[0.; 2]; 2]);
+    }
+
+    #[test]
+    fn price_tilt_reweights_cash_without_moving_execution_mass() {
+        let mut a = sample();
+        a.end.price = [98,100];
+        let mut b = a.clone();
+        b.start.at += a.h + a.release_ns;
+        b.end.price = [100,102];
+        // A fully liquidated inventory has the same path ordering as its
+        // price at H when the remaining terminal move is zero.
+        a.last.price = a.end.price;
+        b.last.price = b.end.price;
+        let mut q = query(&a,&b);
+        q.fees.clear();
+        for _ in 0..2 {
+            let mut fees = Fees::default();
+            fees.push(0, 2, 1., 0.);
+            q.fees.push(fees);
+        }
+        let keep = [KeepValue::new(),KeepValue::new()];
+        let price = |x| q.tilted([Action::post(LEG),Action::default()],E,[x,0.],[0.;2],Some(&keep)).unwrap();
+        let (lo,hi) = (price(-1.),price(1.));
+        assert!((lo.fills[0] - hi.fills[0]).abs() < 1e-14);
+        assert!(hi.net_cash > lo.net_cash && hi.gain > lo.gain);
+    }
 
     #[test]
     fn tilt_compensates_subnormal_kernel_mass_before_exponentiation() {
