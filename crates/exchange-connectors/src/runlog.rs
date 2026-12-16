@@ -589,7 +589,7 @@ fn encode_diagnostic(value: &serde_json::Value) -> Option<Box<serde_json::value:
     None
 }
 
-/// Only an over-limit decision needs pages. Move (never clone) the three
+/// Only an over-limit decision needs pages. Move (never clone) the
 /// variable-length arrays. Offsets and the manifest allow a reader to
 /// detect missing pages even if the nonblocking log queue drops a record.
 fn decision_pages(header: &mut serde_json::Value) -> Vec<serde_json::Value> {
@@ -600,8 +600,8 @@ fn decision_pages(header: &mut serde_json::Value) -> Vec<serde_json::Value> {
     let mut pages = Vec::new();
     let mut manifest = serde_json::Map::new();
     // On wire a plan contains five i64s (<=107 bytes), a value three,
-    // and a positive audit fits in 48 integer fields plus keys.
-    for (field, per_page) in [("positive_audits", 10), ("candidates", 128), ("candidate_values_pico", 128)] {
+    // and candidate audits include optional execution and touch ratios.
+    for (field, per_page) in [("positive_audits", 8), ("opening_nonpositive", 8), ("candidates", 128), ("candidate_values_pico", 128)] {
         let Some(Value::Array(rows)) = scan.get_mut(field) else { continue };
         if rows.is_empty() { continue; }
         let count = rows.len();
@@ -636,7 +636,7 @@ fn bounded_diagnostic(mut value: serde_json::Value, shared: &Shared, event: &Eve
 fn large_decision_pages_round_trip_without_losing_the_verdict() {
     use serde_json::{json, Value};
     let mut scan = json!({"verdict":"sampling"});
-    for (field, width) in [("positive_audits", 64), ("candidates", 5), ("candidate_values_pico", 3)] {
+    for (field, width) in [("positive_audits", 64), ("opening_nonpositive", 64), ("candidates", 5), ("candidate_values_pico", 3)] {
         let rows: Vec<_> = (0..147).map(|i| {
             let mut row = vec![i64::MIN; width];
             row[0] = i;

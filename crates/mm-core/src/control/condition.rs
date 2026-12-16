@@ -166,3 +166,25 @@ fn equal_total_flow_changes_passive_exit_exposure() {
     assert!(a[1] > r);
     assert!(ca[2][0] > ca[2][1] && cb[2][0] < cb[2][1]);
 }
+
+/// A second observation scale. Extrapolate the packet windows' *mean* lot
+/// rates to one external queue plus the first tradable lot. This proposes
+/// clocks only. Recompute the actual integrated law at those endpoints.
+/// Both actions share the same cut, even under highly asymmetric flow.
+pub(super) fn queue_label(
+    [lag,h,r]: [u64;3], depth: [i64;2], spread: i64, channels: [usize;2],
+    counts: [[f64;2];3], moments: MarkMoments,
+) -> Option<[u64;3]> {
+    let stretch = |t: u64, phase: usize, side: usize| {
+        let i = channels[side];
+        let lots = counts[phase][i] * moments.lots[i];
+        if depth[side] <= 0 || !lots.is_finite() || lots <= 0. { return None; }
+        let ns = lag as f64 + (t-lag) as f64 * ((depth[side] as f64 + 1.) / lots);
+        (ns.ceil() as u64).checked_next_power_of_two().map(|v| v.max(t))
+    };
+    // Improved quotes have no standing queue at the origin.
+    let hold = if spread == 1 { stretch(h,1,0)?.min(stretch(h,1,1)?) } else { h };
+    let release = stretch(r,2,0)?.max(stretch(r,2,1)?);
+    hold.checked_add(release)?;
+    (hold != h || release != r).then_some([lag,hold,release])
+}

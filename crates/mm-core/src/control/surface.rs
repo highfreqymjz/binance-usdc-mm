@@ -107,6 +107,19 @@ struct Arrival {
     outside: bool,
 }
 impl Arrival {
+    // Missing L2 can only change how much same-price service was ahead.
+    // The complete trade stream bounds any fresh Post by all prints at
+    // or through its price after arrival. Keep prefixes for Amend strict:
+    // unknown acceptance can change the old generation even with no prints.
+    fn identified(&self, end: Print, amend: bool) -> bool {
+        if !self.outside { return true; }
+        if amend { return false; }
+        match self.queue {
+            None => end.at == self.before.at && end.through == self.before.through,
+            Some(rank) => rank == 0 || end.at == self.before.at || self.cleared == Some(self.before.at),
+        }
+    }
+
     fn fill(&self, end: Print) -> f64 {
         let Some(rank) = self.queue else { return 0. };
         let at = end.at - self.before.at;
@@ -137,6 +150,12 @@ struct Release {
     queue: Option<i64>,
     outside: bool,
     observed: Option<i64>,
+}
+impl Release {
+    fn identified(&self) -> bool {
+        !self.outside || (self.late.at == 0. && self.late.through == 0.)
+            || self.queue == Some(0) || (self.late.cleared == Some(0.) && self.queue.is_some())
+    }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct ExitPath {
@@ -356,7 +375,48 @@ fn mismatch(row: &Sample, b: &BookCut, h: u64, lag: u64, release: u64) -> Option
         .iter().position(|different| *different)
 }
 
+impl super::select::OpeningEvidence {
+    fn observe_label(&mut self, row: &Sample, [h,r]: [u64;2]) {
+        if row.h < h || row.release_ns < r { return; }
+        let clocks = [row.h, row.release_ns];
+        let slot = &mut self.windows[usize::from(clocks != [h,r])];
+        // First minimize total elapsed time, then H. Replacing the whole
+        // accumulator makes the result independent of chronological order.
+        let key = |[a,b]: [u64;2]| (u128::from(a) + u128::from(b),a);
+        if let Some(old) = slot {
+            if key(old.hold_release_ns) < key(clocks) { return; }
+            if old.hold_release_ns != clocks { *slot = None; }
+        }
+        let stats = slot.get_or_insert_with(Default::default);
+        stats.hold_release_ns = clocks;
+        stats.rows += 1;
+        for s in 0..2 {
+            let Some(min) = self.minimum_touch_lots[s] else { continue };
+            let level = row.leg[s][0];
+            let post = level.entries[0];
+            if !post.identified(level.total, false) {
+                stats.entry_unknown[s] += 1;
+                continue;
+            }
+            let filled = post.fill(level.total).min(min as f64);
+            if filled <= 0. { continue; }
+            stats.served[s] += 1;
+            let exit = row.release[1-s];
+            if !exit.identified() {
+                stats.reverse_unknown[s] += 1;
+                continue;
+            }
+            let out = exit.queue.map_or(0., |q| exit.late.fill(q as f64));
+            if out >= filled { stats.reverse_full[s] += 1; }
+            else if out > 0. { stats.reverse_partial[s] += 1; }
+        }
+    }
+}
+
 impl Surface {
+    pub(super) fn path_counts(&self) -> [u64; 4] {
+        [self.started, self.matured, self.len() as u64, self.dropped]
+    }
     pub fn metrics(&self, out: &mut Vec<(&'static str, i128)>) {
         out.extend([
             ("surface_additional_labels", i128::from(self.additional_labels)),
@@ -426,10 +486,25 @@ impl Surface {
             a.print(at, side, price, lots as f64)
         }
     }
-    pub fn observe(
+    pub(super) fn has_disjoint_labels(&self, b: &BookCut, h: u64, lag: u64, r: u64) -> bool {
+        let mut previous = None;
+        for row in &self.samples {
+            if !row.projected || mismatch(row,b,h,lag,r).is_some() { continue; }
+            if previous.is_some_and(|t| row.start.at.saturating_sub(t) >= h+r) { return true; }
+            previous = Some(row.start.at);
+        }
+        false
+    }
+    #[cfg(test)]
+    pub fn observe(&mut self, b: BookCut, origin: Option<(u64,u64,u64)>,
+        memory: Vec<Vec<f64>>, law: &super::model::MarketLaw,
+        quantity: impl Fn(usize,i64) -> Option<i64>) {
+        self.observe_clocks(b,origin.map(|t| (t,None)),memory,law,quantity);
+    }
+    pub(crate) fn observe_clocks(
         &mut self,
         b: BookCut,
-        origin: Option<(u64, u64, u64)>,
+        origin: Option<((u64, u64, u64),Option<[u64;3]>)>,
         origin_memory: Vec<Vec<f64>>,
         law: &super::model::MarketLaw,
         quantity: impl Fn(usize, i64) -> Option<i64>,
@@ -477,7 +552,7 @@ impl Surface {
         });
         // A missing forecast prevents opening a new observation. It cannot
         // erase previously frozen paths when the L2 observation itself is sound.
-        let Some((h, lag, release_ns)) = origin.filter(|&(h, lag, release)| {
+        let Some(((h, lag, release_ns),queue)) = origin.filter(|&((h, lag, release),_)| {
             h > lag && release > lag && h.checked_add(release).is_some()
                 && b.qr.iter().all(|v| v.is_finite())
         }) else {
@@ -527,7 +602,7 @@ impl Surface {
             // One additional exact label can share the same initial L2
             // reads. Its queue and terminal cuts evolve separately. No
             // cross-duration interpolation or outcome-dependent admission.
-            let extra = self.indexed_clocks.filter(|&[l,t,r]| {
+            let extra = queue.into_iter().chain(self.indexed_clocks).find(|&[l,t,r]| {
                 starts.len()+1 < ORIGINS && !starts.iter().any(|a| {
                     a.projected && mismatch(a,&b,t,l,r).is_none()
                 })
@@ -546,9 +621,10 @@ impl Surface {
     #[cfg(test)]
     fn window(&self, b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5]) -> Result<Query<'_>, &'static str> {
         let x = Self::coordinates(&b);
-        self.window_at(b, h, lag, release_ns, excluded, x)
+        self.window_at(b, h, lag, release_ns, excluded, x, None)
     }
-    pub(super) fn window_at(&self, b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X) -> Result<Query<'_>, &'static str> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn window_at(&self, b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>) -> Result<Query<'_>, &'static str> {
         let mut rows = Vec::with_capacity(self.len());
         let mut total = 0.;
         *excluded = [0; 5];
@@ -556,6 +632,11 @@ impl Surface {
         let mut invalid_distance = false;
         for row in &self.samples {
             if !row.projected { continue; }
+            if let Some(audit) = opening.as_deref_mut()
+                && row.lag == lag && row.start.price[1]-row.start.price[0] == b.price[1]-b.price[0] {
+                let [_,short_h,short_r] = audit.packet_ns.unwrap_or([lag,h,release_ns]);
+                audit.observe_label(row,[short_h,short_r]);
+            }
             if let Some(i) = mismatch(row, &b, h, lag, release_ns) {
                 excluded[i] += 1;
                 continue;
@@ -716,6 +797,9 @@ pub struct Score {
     pub maker_paid: f64,
     pub movement: f64,
     pub reverse_maker: f64,
+    pub exit_needed: f64,
+    pub reverse_fill: f64,
+    pub reverse_complete: f64,
     pub initial_credit: f64,
     pub gain: f64,
     /// Cash in the same units as Economics::wealth, including the
@@ -916,7 +1000,7 @@ impl Sample {
         if q != 0. {
             let s = usize::from(q > 0.);
             let l = self.release[s];
-            if l.outside {
+            if !l.identified() {
                 return None;
             }
             let out = l.queue.map_or(0., |z| l.late.fill(z as f64).min(q.abs()));
@@ -940,6 +1024,13 @@ impl Sample {
         let after_maker = c;
         c -= stress;
         if let Some((score, w)) = diagnostic {
+            if q != 0. {
+                score.exit_needed += w;
+                if let Some((_, rest)) = occupancy {
+                    if rest < q.abs() { score.reverse_fill += w; }
+                    if rest == 0. { score.reverse_complete += w; }
+                }
+            }
             score.stress += w * stress;
             score.entry_spread += w * (fills[1].1 - fills[0].1) * e.tick;
             score.maker_paid += w * (paid - terminal_fee);
@@ -1095,7 +1186,10 @@ impl Query<'_> {
             if (0..2).any(|s| {
                 ((a[s].cancel_trace || a[s].change && !a[s].termination && a[s].new.is_none())
                     && a[s].old.is_some_and(|(n,_)| row.cancellation(&row.leg[s][n.k], a[s].cancel_ns).is_none()))
-                    || a[s].new.is_some_and(|n| row.leg[s][n.k].entries[row.slot(a[s].amend_ns)].outside)
+                    || a[s].new.is_some_and(|n| {
+                        let level = &row.leg[s][n.k];
+                        !level.entries[row.slot(a[s].amend_ns)].identified(level.total, a[s].old.is_some())
+                    })
                     || a[s].old.is_some_and(|(n, _)| row.leg[s][n.k].outside)
             }) {
                 return Err("Unknown: entry queue coverage");
@@ -1176,6 +1270,8 @@ impl Query<'_> {
             };
             for i in 0..2 {
                 result.fills[i] += w * f64::from(v[i] > 0.);
+                result.lots[i] += w * v[i];
+                result.mark[i] += w * v[i] * (row.end.mid() - row.start.mid());
             }
             result.joint += w * f64::from(g == 3);
             result.maker_notional += w * maker_notional(fills, mid, e.tick);
@@ -1255,7 +1351,9 @@ impl Query<'_> {
         let mut action = [Action::default(); 2];
         action[s] = Action::post(Leg { k: 0, n: 1, fee });
         for (&(r, w), cost) in self.rows.iter().zip(&self.fees) {
-            if w == 0. || r.leg[s][0].entries[0].outside { continue; }
+            if w == 0. { continue; }
+            let level = &r.leg[s][0];
+            if !level.entries[0].identified(level.total, false) { return None; }
             let fills = r.fills(action);
             if fills[s].0 <= 0. { continue; }
             let keep = r.cash(Default::default(),e,cost,None)?.net;
@@ -1371,19 +1469,28 @@ impl Query<'_> {
     // Linear scan at a common price-comparison scale. This first-lot
     // mark is only a reason to refine. Final scoring always includes
     // the actual joint release and the full queue posterior.
-    pub(super) fn service_profile(&self, s: usize, leg: Leg, cap: i64, e: Economics)
+    pub(super) fn service_profile(&self, s: usize, leg: Leg, cap: i64, e: Economics,
+        audit: &mut super::select::ServiceEvidence)
         -> Option<(i64, f64, ServiceProfile)> {
         if self.b.resting[s] && self.b.amend.is_none() { return None; }
         let mut profile = ServiceProfile::default();
         profile.knots.try_reserve_exact(self.rows.len()).ok()?;
         let mut max = 0;
         let mut first = 0.;
+        let (mut unknown, mut positive) = (0., 0.);
         for &(row,w) in &self.rows {
             let level = &row.leg[s][leg.k];
             let entry = level.entries[row.slot(if self.b.resting[s] { self.b.amend } else { None })];
-            if entry.outside { return None; }
+            if !entry.identified(level.total, self.b.resting[s]) {
+                audit.unknown_paths += 1;
+                unknown += w;
+                continue;
+            }
+            audit.resolved_paths += u32::from(entry.outside);
             let d = (entry.fill(level.total) as i64).min(cap);
             if d <= 0 { continue; }
+            audit.positive_paths += 1;
+            positive += w;
             max = max.max(d);
             let y = sign(s) as f64 * (row.end.mid() - row.start.px(s,leg.k) as f64) * e.tick - leg.fee;
             let carry = e.inventory as f64 * (row.end.mid() - row.start.mid()) * e.tick;
@@ -1396,7 +1503,11 @@ impl Query<'_> {
             if d < leg.n { profile.partial = true; }
             else { profile.knots.push((d,w,g,h,cross)); }
         }
-        first.is_finite().then_some((max,first,profile))
+        audit.unknown_pico = (unknown * 1e12).round() as u64;
+        audit.positive_pico = (positive * 1e12).round() as u64;
+        audit.max_lots = max;
+        // Never drop unidentified mass or renormalize the observed paths.
+        (audit.unknown_paths == 0 && first.is_finite()).then_some((max,first,profile))
     }
 }
 impl ServiceProfile {
@@ -1475,6 +1586,18 @@ pub(super) fn fixture_law() -> super::model::MarketLaw {
         features: vec![MarketFeature::Intercept, MarketFeature::DepthImbalance{levels:1}],
         trained_through: cut, qualification: None, memory_initialization: None, prehistory_cut: None,
     }
+}
+
+#[cfg(test)]
+pub(super) fn opening_fixture(run: impl FnOnce(Query<'_>)) {
+    let mut row = tests::sample();
+    row.release[1].queue = Some(0);
+    row.release[1].late.at = 1.;
+    let mut next = row.clone();
+    next.start.at += row.h + row.release_ns;
+    let mut q = tests::query(&row,&next);
+    for fees in &mut q.fees { fees.maker[1] = 0.25; }
+    run(q)
 }
 
 #[cfg(test)]
@@ -1699,6 +1822,54 @@ mod tests {
     }
 
     #[test]
+    fn missing_depth_is_resolved_only_for_invariant_post_service() {
+        let mut row = sample();
+        let mut next = row.clone();
+        next.start.at += row.h + row.release_ns;
+        let level = &mut row.leg[0][0];
+        level.entries[0].outside = true;
+        level.entries[0].queue = None;
+        let check = |row: &Sample, unknown: bool| {
+            let q = query(row, &next);
+            let mut audit = super::super::select::ServiceEvidence::default();
+            let profile = q.service_profile(0, LEG, LEG.n, E, &mut audit);
+            assert_eq!(profile.is_none(), unknown);
+            assert_eq!(audit.unknown_paths, u32::from(unknown));
+            assert_eq!(audit.unknown_pico, if unknown { 500_000_000_000 } else { 0 });
+            assert_eq!(audit.resolved_paths, u32::from(!unknown));
+            assert_eq!(audit.positive_pico, 500_000_000_000);
+            let forecast = q.tilted([Action::post(LEG),Action::default()], E,
+                &mut Mixture::default(), [0.;2], [0.;2], None);
+            if unknown {
+                assert_eq!(forecast.unwrap_err(), "Unknown: entry queue coverage");
+            } else {
+                assert_eq!(forecast.unwrap().fills[0], 0.5);
+            }
+        };
+        check(&row, true);
+        row.leg[0][0].total = Print::default();
+        check(&row, false);
+        assert!(!row.leg[0][0].entries[0].identified(Print::default(), true));
+        row.leg[0][0].total.through = 1.;
+        check(&row, true);
+    }
+
+    #[test]
+    fn unknown_release_can_only_use_proven_service() {
+        let mut row = sample();
+        row.release[1].outside = true;
+        row.release[1].queue = None;
+        let mut fees = Fees::default();
+        fees.push(0, 2, 1.5, 0.5);
+        let price = |r: &Sample| r.cash([(1., -1., 0.), (0., 0., 0.)], E, &fees, None);
+        assert_eq!(price(&row).unwrap().net, -0.5);
+        row.release[1].late.at = 1.;
+        assert!(price(&row).is_none());
+        row.release[1].queue = Some(0);
+        assert_eq!(price(&row).unwrap().net, 2.);
+    }
+
+    #[test]
     fn partial_reverse_maker_release_decomposes_residual_stress_once() {
         let mut row = sample();
         row.release[1].queue = Some(0);
@@ -1717,6 +1888,7 @@ mod tests {
         assert_eq!(score.maker_paid, 0.625);
         assert_eq!(score.movement, -1.);
         assert_eq!(score.reverse_maker, 1.);
+        assert_eq!([score.exit_needed, score.reverse_fill, score.reverse_complete], [1.,1.,0.]);
         assert_eq!(cash.net, score.entry_spread - score.maker_paid + score.movement
             + score.reverse_maker - score.stress);
     }
@@ -1788,7 +1960,7 @@ mod tests {
         later.start.at += row.h + row.release_ns;
         let mut q = query(&row, &later);
         q.b = b;
-        assert!(q.service_profile(0, LEG, LEG.n, E).is_none());
+        assert!(q.service_profile(0, LEG, LEG.n, E, &mut Default::default()).is_none());
     }
 
     #[test]

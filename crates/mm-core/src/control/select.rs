@@ -1273,11 +1273,67 @@ pub(crate) fn optimize_live_quotes(
     Ok(decision)
 }
 
+/// Conditional path mass before command and private calibration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceEvidence {
+    pub minimum_lots: i64,
+    pub max_lots: i64,
+    pub positive_paths: u32,
+    pub positive_pico: u64,
+    pub unknown_paths: u32,
+    pub unknown_pico: u64,
+    pub resolved_paths: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowService {
+    pub hold_release_ns: [u64;2],
+    pub rows: u32,
+    pub entry_unknown: [u32;2],
+    pub served: [u32;2],
+    pub reverse_unknown: [u32;2],
+    pub reverse_partial: [u32;2],
+    pub reverse_full: [u32;2],
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpeningEvidence {
+    pub packet_ns: Option<[u64;3]>,
+    pub queue_ns: Option<[u64;3]>,
+    /// Unweighted realized service at touch for the current and closest
+    /// longer exact labels. No sample pooling or horizon selection by P&L.
+    pub windows: [Option<WindowService>;2],
+    pub min_touch_coverage_pico: [Option<i64>;2],
+    pub post_shift_pico: [Option<i64>;2],
+    pub tilt_pico: [Option<i64>;2],
+    pub tilt_labels: [u64;2],
+    pub path_counts: [u64; 4],
+    pub capacity_lots: [Option<i64>; 2],
+    pub request_headroom: u32,
+    pub fees_millibp: [i64; 2],
+    pub fee_version: u64,
+    pub observed_post_refusal_pico: Option<i64>,
+    pub minimum_touch_lots: [Option<i64>; 2],
+    pub tick_picobp: Option<i64>,
+    pub spread_after_maker_pico: Option<i64>,
+    pub omitted_nonpositive: u64,
+    pub touch_ticks: Option<[i64; 2]>,
+    pub external_lots: Option<[i64; 2]>,
+    // Expected lots consuming bid, ask during [L,H), [H+L,H+R).
+    pub flow_microlots: [[Option<i64>; 2]; 2],
+    pub service: [[Option<ServiceEvidence>; super::surface::GRID]; 2],
+}
+
 /// Operation arrays use Post, Cancel, Amend. Side arrays use bid, ask.
 /// Fixed-point units below are journal diagnostics, never decision inputs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<OpeningEvidence>,
     /// Decision cut, not the asynchronously sampled operator report.
     pub aligned_touch: [bool; 2],
     pub depth_receive_ns: u64,
@@ -1364,6 +1420,14 @@ pub enum EconomicVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateAudit {
+    /// Conditional markout in ticks per filled lot (bid, ask), P(exit needed),
+    /// P(any reverse fill | needed), P(full release | needed), gain/SE,
+    /// stress drag on utility and net cash over Keep. Each scaled by 1e12.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_pico: Option<[Option<i64>; 8]>,
+    /// Touch flow relative to visible external queue plus proposed lots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_coverage_pico: Option<[Option<i64>; 2]>,
     pub index: usize,
     pub plan: [i64;4],
     pub verdict: EconomicVerdict,
@@ -1400,6 +1464,8 @@ pub struct LiveScanCoverage {
     /// Missing for unpriced proposals or values outside the reporting range.
     pub candidate_values_pico: Vec<Option<[i64; 3]>>,
     pub positive_audits: Vec<CandidateAudit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opening_nonpositive: Vec<CandidateAudit>,
     pub pair_nonpositive_leg: u64,
     pub pair_positive_blocked: u64,
     pub pair_crossed: u64,
@@ -1473,6 +1539,7 @@ impl LiveScanCoverage {
             candidates: std::mem::take(&mut coverage.candidates),
             candidate_values_pico: std::mem::take(&mut coverage.candidate_values_pico),
             positive_audits: std::mem::take(&mut coverage.positive_audits),
+            opening_nonpositive: std::mem::take(&mut coverage.opening_nonpositive),
             evidence: ScanEvidence::default(),
             no_service: coverage.no_service,
             mandate_refused: coverage.mandate_refused,
