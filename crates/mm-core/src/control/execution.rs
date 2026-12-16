@@ -444,12 +444,12 @@ impl ExecutionBelief {
                 && previous.remaining_lots == remaining_lots && previous.price_ticks == price_ticks
                 && previous.side == fact.side && previous.filled_lots == filled_lots
                 && let Some((now, depth)) = self.depth_ms.zip(others)
-                && now >= job.window.to_ms
-                && (now > job.window.to_ms || depth == job.closing_depth())
+                && now >= job.latest_ms()
+                && (now > job.latest_ms() || depth == job.closing_depth())
             {
                 // A command preparation, duplicate or checkpoint cache
                 // miss does not supply another public event's budget.
-                if !public_advanced && now == job.window.to_ms {
+                if !public_advanced && now == job.latest_ms() {
                     deferred = Some(Arc::clone(job));
                 } else if job.can_resume(&mut work) {
                     let cursor = job.cursor;
@@ -458,7 +458,9 @@ impl ExecutionBelief {
                     if state.step(&mut work,participants)? {
                         queue_track = state.finish(self.continuous_prints,&work);
                         queue_ahead = queue_track.as_ref().map(|t| t.settled.clone());
-                    } else if now == state.window.to_ms && state.cursor > cursor {
+                    } else if state.cursor > cursor
+                        && state.retain_identity(now, depth, removal_ahead_odds, &mut work)
+                    {
                         deferred = Some(job);
                     }
                 }
@@ -1022,6 +1024,11 @@ impl QueueTrack {
     }
 
     fn advance_window(&mut self, window: QueueWindow, span: Option<(u64, u64)>, work: &FilterWork) -> bool {
+        self.append_window(window, span);
+        self.history_has_room(work)
+    }
+
+    fn append_window(&mut self, window: QueueWindow, span: Option<(u64, u64)>) {
         if let Some(previous) = self.last_window.replace(Arc::new(window)) {
             self.open_windows.push_back(previous);
         }
@@ -1032,7 +1039,6 @@ impl QueueTrack {
         {
             self.open_windows.pop_front();
         }
-        self.history_has_room(work)
     }
 
     /// Recompute only the affected suffix, keeping each cut's original odds.
@@ -1495,6 +1501,9 @@ pub struct QueueWindow {
 struct RemovalReduction {
     track: QueueTrack,
     window: QueueWindow,
+    // Only unchanged depth cuts may follow the unfinished fall. Keep
+    // their boundaries for tied prints; no additional posterior jobs.
+    identities: Vec<(u64, f64)>,
     cursor: usize,
     low: i64,
     mass: Vec<f64>,
@@ -1502,6 +1511,23 @@ struct RemovalReduction {
 }
 
 impl RemovalReduction {
+    fn latest_ms(&self) -> u64 {
+        self.identities.last().map_or(self.window.to_ms, |cut| cut.0)
+    }
+
+    fn retain_identity(&mut self, now: u64, depth: i64, odds: f64, work: &mut FilterWork) -> bool {
+        if depth != self.closing_depth() || now < self.latest_ms() { return false; }
+        if now == self.latest_ms() { return true; }
+        // The completed track charges each retained cut its full rank
+        // support, even though immutable atoms are shared.
+        let records = self.mass.len().saturating_add(1)
+            .saturating_mul(self.identities.len().saturating_add(1));
+        if !work.has_room(records)
+            || self.identities.try_reserve(1).is_err() { return false; }
+        self.identities.push((now, odds));
+        true
+    }
+
     fn closing_depth(&self) -> i64 {
         self.window.level_before_lots - self.window.fall_lots
     }
@@ -1522,14 +1548,14 @@ impl RemovalReduction {
         let mut mass = Vec::new();
         mass.try_reserve_exact(width).ok()?;
         mass.resize(width,0.);
-        Some(Self { track: track.clone(), window, cursor: 0, low, mass, moments: (0.,0.) })
+        Some(Self { track: track.clone(), window, identities: Vec::new(), cursor: 0, low, mass, moments: (0.,0.) })
     }
 
     fn can_resume(&self, work: &mut FilterWork) -> bool {
         // Copy-on-write accumulator, final output and the largest row.
         // A row's support fits inside the union of surviving ranks.
         self.track.history_has_room(work) &&
-            work.admit(self.mass.len().saturating_mul(3)).is_some()
+            work.admit(self.mass.len().saturating_mul(3).saturating_add(self.identities.len()).saturating_add(1)).is_some()
     }
 
     fn step(&mut self, work: &mut FilterWork, participants: u64) -> Result<bool> {
@@ -1574,7 +1600,19 @@ impl RemovalReduction {
         });
         track.others_level_lots = Some(self.closing_depth());
         track.depth_ms = Some(self.window.to_ms);
-        track.advance_window(self.window.clone(),span,work).then_some(track)
+        track.append_window(self.window.clone(), span);
+        for &(to_ms, odds) in &self.identities {
+            let from_ms = track.depth_ms?;
+            if to_ms <= from_ms { return None; }
+            let identity = QueueWindow {
+                frozen_odds: Some(odds), before: track.settled.clone(),
+                removals_before: track.ahead_removals, level_before_lots: self.closing_depth(),
+                fall_lots: 0, from_ms, to_ms, prints: Vec::new(),
+            };
+            track.append_window(identity, span);
+            track.depth_ms = Some(to_ms);
+        }
+        track.history_has_room(work).then_some(track)
     }
 }
 
