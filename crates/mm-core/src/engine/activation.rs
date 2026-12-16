@@ -248,7 +248,7 @@ impl State {
         }
         Ok(())
     }
-    fn check_cancel_target(&self, command: &Command) -> Result<()> {
+    fn check_cancel_target(&self, command: &Command) -> Result<&ManagedOrder> {
         let Action::Cancel { key } = &command.action else {
             return Err("cancel validation requires a pure cancel".into());
         };
@@ -259,14 +259,13 @@ impl State {
         {
             return Err("cancel target no longer matches its live generation".into());
         }
-        Ok(())
+        Ok(order)
     }
     pub(super) fn check_cancel_intent(&self, intent: &Intent, now_ns: u64) -> Result<()> {
-        self.check_cancel_target(&intent.command)?;
+        let order = self.check_cancel_target(&intent.command)?;
         self.check_prepared_working_cut(intent)?;
         if let Some(filled_at_decision) = intent.economic_cancel_filled {
-            let order_id = Self::command_order_id(&intent.command);
-            if self.orders.get(&order_id).is_none_or(|order| order.order.filled != filled_at_decision) {
+            if order.order.filled != filled_at_decision {
                 return Err("economic cancel target filled after valuation".into());
             }
             let certificate = intent.decision_certificate.as_ref()
@@ -293,10 +292,9 @@ impl State {
         }
     }
     pub(super) fn check_current_command_evidence(&self, intent: &Intent) -> Result<()> {
-        let needs_evidence = intent.economic_cancel_filled.is_some()
-            || (matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
-                && intent.decision_certificate.is_some());
         let maker = matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. });
+        let needs_evidence = intent.economic_cancel_filled.is_some()
+            || (maker && intent.decision_certificate.is_some());
         if (maker && !self.model_cuts_verified) || (needs_evidence && !self.control_cuts_verified) {
             return Err("command requires verified installation evidence".into());
         }
@@ -308,7 +306,7 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<&Model> {
+    pub(super) fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<(&Model, ControlAccountCut)> {
         self.check_prepared_working_cut(intent)?;
         if now_ns < intent.created_ns
             || now_ns >= self.feedback_review_deadline_ns(intent.command.id)?
@@ -339,10 +337,10 @@ impl State {
             return Err("missing operating authorization".into());
         }
         // Revalidate the publication of the command's economic evidence.
-        let control = self.current_publication(now_ns)?;
+        let (control, account, _) = self.publication_with_account(now_ns)?;
         if control.sha256()? != certificate.basis_sha256 {
             return Err("operating intent was decided under another control snapshot".into());
         }
-        Ok(model)
+        Ok((model, account))
     }
 }

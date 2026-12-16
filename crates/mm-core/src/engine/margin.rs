@@ -45,6 +45,20 @@ impl State {
         Ok(covered.min(proof.amount))
     }
 
+    fn add_exposure(
+        &self, base: &mut FundedExposureBase, sides: &mut [bool; 2],
+        id: u64, display: &OwnDisplay, quantity: i64,
+    ) -> Result<()> {
+        if self.orders.get(&id).is_some_and(|order| order.reduce_only) {
+            return Err("new exposure awaits settlement of reduce-only obligations".into());
+        }
+        base.add_obligation(self, display, quantity)?;
+        if std::mem::replace(&mut sides[usize::from(display.side > 0)], true) {
+            return Err("more than one executable ordinary order on a side".into());
+        }
+        Ok(())
+    }
+
     fn funded_margin_and_price_from(
         &self,
         health: &AccountHealth,
@@ -60,21 +74,12 @@ impl State {
         let mut worst_price = health.mark_price;
         for (id, display) in obligations.iter() {
             let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
-            let reducing = self.orders.get(&id).is_some_and(|order| order.reduce_only);
             for open_price in display.prices.iter() {
                 worst_price = worst_price.max(open_price);
             }
             if let Some(base) = exposure.as_deref_mut() {
-                exposure_result = exposure_result.and_then(|()| {
-                    if reducing {
-                        return Err("new exposure awaits settlement of reduce-only obligations".into());
-                    }
-                    base.add_obligation(self, display, quantity)?;
-                    if std::mem::replace(&mut sides[usize::from(display.side > 0)], true) {
-                        return Err("more than one executable ordinary order on a side".into());
-                    }
-                    Ok(())
-                });
+                exposure_result = exposure_result.and_then(|()|
+                    self.add_exposure(base, &mut sides, id, display, quantity));
             }
         }
         exposure_result?;
@@ -105,13 +110,8 @@ impl State {
     pub fn check_risk(&self, now: u64) -> Result<()> {
         let obligations = self.execution_obligations()?;
         self.model.as_ref().ok_or("Unknown: no installed model for live risk")?;
-        self.check_risk_from(now, Obligations::of(&obligations))
-    }
-
-    /// Live obligations only. Hypothetical plans supply their own active count.
-    fn check_risk_from(&self, now: u64, obligations: Obligations<'_>) -> Result<()> {
         let cut = self.risk_cut(now, ExitDepth::default())?;
-        self.check_risk_at(&cut, now, obligations, self.active_orders().len()).map(|_| ())
+        self.check_risk_at(&cut, now, Obligations::of(&obligations), self.active_orders().len()).map(|_| ())
     }
 
     /// The candidate-independent part of the risk gate at `now`: the
@@ -133,7 +133,7 @@ impl State {
     pub(super) fn plan_risk_cut(&self, now: u64, depth: ExitDepth, marked: Option<AccountHealth>) -> Result<RiskCut> {
         self.authority_rate_gate(now).map_err(|reason| format!("Unknown: {reason}"))?;
         // Both callers consume the account built by control_account_cut at
-        // this exact time. Dispatch uses risk_cut and reads fresh evidence.
+        // this exact time. Dispatch obtains a fresh publication and account.
         self.check_complete_mandate()?;
         self.check_risk_feeds(now)?;
         self.risk_at_mark(depth, marked.ok_or("Unknown: missing reconciled account facts")?)
@@ -144,7 +144,7 @@ impl State {
     /// with every obligation added (margin, the authorized
     /// stress loss). Reads obligations in place and shares reducing depth across candidates.
     pub(super) fn check_risk_at(&self, cut: &RiskCut, now: u64, obligations: Obligations<'_>, active: usize) -> Result<crate::control::select::FundingAudit> {
-        let (reachable, gross) = self.check_prefix_exposure(now, obligations, active)?;
+        let (reachable, gross) = self.check_prefix_exposure(now, obligations, active, None)?;
         let mut base = cut.base;
         let (funding, price) = self.funded_margin_and_price_from(&cut.health, obligations, Some(&mut base))?;
         base.check(self, cut, reachable, gross, funding, price)
@@ -153,11 +153,24 @@ impl State {
     /// One immutable state per admission. Attempt creation and socket
     /// admission use different states and must each establish this proof.
     pub(super) fn check_maker_send(&self, intent: &Intent, now_ns: u64) -> Result<()> {
-        let model = self.check_maker_commitment(intent, now_ns)?;
+        let (model, account) = self.check_maker_commitment(intent, now_ns)?;
         model.market.prehistory_cut_at(self.model_since_ns, now_ns)?;
-        let orders = self.execution_obligations()?;
-        let obligations = Obligations::of(&orders);
-        self.check_risk_from(now_ns, obligations)?;
+        // This publication already checked the mandate, account lattice and
+        // reconciliation at now_ns. No hypothetical overlay exists at send.
+        self.check_risk_feeds(now_ns)?;
+        let (health, funding, price) = account.funded_account
+            .ok_or("Unknown: missing reconciled account facts")?;
+        let cut = self.risk_at_mark(account.depth, health)?;
+        let obligations = Obligations::of(&account.obligations);
+        let (reachable, gross) = self.check_prefix_exposure(
+            now_ns, obligations, self.active_orders().len(), Some(account.reachable))?;
+        let mut base = cut.base;
+        let mut sides = [false; 2];
+        for (id, display) in obligations.iter() {
+            let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
+            self.add_exposure(&mut base, &mut sides, id, display, quantity)?;
+        }
+        base.check(self, &cut, reachable, gross, funding, price)?;
         self.check_model_available()?;
         self.authority_rate_gate(now_ns)?;
         self.quote_gate_for_model([&intent.command.action], &self.maker_market(now_ns), model, Some(obligations))
