@@ -2159,7 +2159,6 @@ pub(crate) fn select(
     // pairs are sorted by the joint seed value.
     let mut centers = [[None::<[i64; 2]>; GRID]; GRID];
     let mut joint_rank = [[f64::NEG_INFINITY; GRID]; GRID];
-    let mut admitted = [false; TRACE_ROWS];
     let mut priced_rate = [f64::NEG_INFINITY; TRACE_ROWS];
     // Only cache successful legal prefix checks within this immutable cut.
     let mut prefix_checks = [Vec::new(), Vec::new()];
@@ -2731,6 +2730,9 @@ pub(crate) fn select(
                 _ => single.is_some_and(|s| phase == 0 && a[s].and_then(|m| m.new)
                     .is_some_and(|l| l.k < GRID && rate > rank[s][l.k])),
             };
+            let trace_value = || if moments.bounded { None } else {
+                fixed(moments.net_cash).zip(fixed(value)).map(|(cash, gain)| [cash, gain])
+            };
             if !wins && !unresolved && !steers_search && result.valued_count > 1 {
                 if let Some(s) = single {
                     // Pricing survives pruning. A later pair must still prove
@@ -2738,9 +2740,7 @@ pub(crate) fn select(
                     singles[s].last_mut().unwrap().1 = Standalone::Deferred(improves, value);
                 }
                 row.0[4] = 20; // priced, admission not required
-                row.1 = if moments.bounded { None } else {
-                    fixed(moments.net_cash).zip(fixed(value)).map(|(cash, gain)| [cash, gain])
-                };
+                row.1 = trace_value();
                 continue;
             }
             // Admission is downstream of pricing. A refused intention
@@ -2777,7 +2777,6 @@ pub(crate) fn select(
                 continue;
             }
             evidence.legal += 1;
-            if let Some(flag) = admitted.get_mut(index) { *flag = true; }
             // integrate_ranks already prices every positive-mass dispatch,
             // rejection and termination branch. An independent order's
             // forecast is diagnostic. Its legal prefixes remain mandatory,
@@ -2856,9 +2855,7 @@ pub(crate) fn select(
                 o.omitted_nonpositive += 1;
             }
             if let Some(slot) = priced_rate.get_mut(index) { *slot = rate; }
-            row.1 = if moments.bounded { None } else {
-                fixed(moments.net_cash).zip(fixed(value)).map(|(cash, gain)| [cash, gain])
-            };
+            row.1 = trace_value();
             if improves {
                 row.0[4] = 9;
                 result.coverage.positive_gain += 1;
@@ -2990,31 +2987,32 @@ pub(crate) fn select(
             let Some(room) = [c.bid_lots, c.ask_lots][s] else { continue };
             let cap = room.saturating_add(resting[s].map_or(0, |o| o.n));
             let other = 2 * (1-s);
-            let Some(winner) = result.coverage.winner.as_ref() else { continue };
-            let largest = trace.iter().zip(admitted.iter())
-                .filter(|((r,_),ok)| **ok && r[2*s] == winner.plan[2*s]
-                    && r[other..other+2] == winner.plan[other..other+2])
-                .map(|((r,_),_)| r[2*s+1]).max().unwrap_or(leg.n).max(leg.n);
-            let larger_alternative = trace.iter().zip(priced_rate.iter().copied())
-                .take(traced).filter(|((r,_),rate)| rate.is_finite()
-                    && r[2*s] == winner.plan[2*s] && r[2*s+1] > leg.n
-                    && r[other..other+2] == winner.plan[other..other+2])
-                .max_by(|a,b| a.1.total_cmp(&b.1))
-                .map(|((r,values),rate)| super::select::SizeAlternative {
-                    lots: r[2*s+1], verdict: r[4], capital_rate_pico: fixed(rate),
-                    executable_gain_pico: values.map(|v|v[1]), net_cash_pico: values.map(|v|v[0]),
-                });
+            // A finite stored rate means both full admission and independent
+            // prefixes passed. A priced-only row is not a legal size witness.
+            let mut largest = leg.n;
+            let mut best_rate = f64::NEG_INFINITY;
+            let mut larger_alternative = None;
+            let mut near = None;
+            for ((r, values), &rate) in trace.iter().zip(&priced_rate).take(traced) {
+                if !rate.is_finite() || r[2*s] != coords[2*s]
+                    || r[other..other+2] != coords[other..other+2] { continue; }
+                let lots = r[2*s+1];
+                largest = largest.max(lots);
+                if near.is_none() && lots.abs_diff(leg.n) == 1 {
+                    near = values.map(|v| (lots, v));
+                }
+                if lots > leg.n && !rate.total_cmp(&best_rate).is_lt() {
+                    best_rate = rate;
+                    larger_alternative = Some(super::select::SizeAlternative {
+                        lots, verdict: r[4], capital_rate_pico: fixed(rate),
+                        executable_gain_pico: values.map(|v|v[1]), net_cash_pico: values.map(|v|v[0]),
+                    });
+                }
+            }
             let audit = evidence.sizes[s].insert(super::select::SizeAudit {
                 minimum_lots: minimum.n, capacity_lots: cap, refinement_limit_lots: refinement,
                 largest_checked_legal_lots: largest, larger_alternative, adjacent_lots: None,
                 delta_cash_pico: None, delta_utility_pico: None,
-            });
-            // Reuse a valued adjacent row. Never run a solver for logging.
-            let near = trace.iter().take(traced.min(TRACE_ROWS)).find_map(|(r, value)| {
-                let values = (*value)?;
-                (r[2*s] == winner.plan[2*s] && r[2*s+1].abs_diff(leg.n) == 1
-                    && r[other..other+2] == winner.plan[other..other+2])
-                    .then_some((r[2*s+1], values))
             });
             if let Some((n, [cash, gain])) = near {
                 let delta = |v: i64, center: f64| {
