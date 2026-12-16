@@ -2171,6 +2171,7 @@ pub(crate) fn select(
         Unchecked,
         Rejected,
         Admitted,
+        Deferred(bool, f64),
         Priced(bool, f64),
     }
     let mut singles: [Vec<(Move, Standalone)>; 2] = [Vec::new(), Vec::new()];
@@ -2703,11 +2704,44 @@ pub(crate) fn select(
                 continue;
             };
             let objective = (rate, value);
-            let improves = score.lower > 0. && value > 0. && rate > 0.;
+            // arithmetic_bounds encloses gain, including conservative FIFO.
+            // Pending envelopes use the lower endpoint itself. Keep the rate
+            // check because a positive gain can underflow on division.
+            let improves = score.lower > 0. && rate > 0.;
             if improves && objective > economic_objective {
                 economic_objective = objective;
                 result.economic = Some(candidate.clone());
                 evidence.economic_gain_pico = fixed(value);
+            }
+            let turnover = if moments.bounded { 0. } else { moments.maker_notional };
+            let duration = (!moments.unobserved_service.contains(&true)
+                && moments.inventory_lot_seconds.is_finite()).then_some(moments.inventory_lot_seconds);
+            let wins = improves && (objective > best_objective
+                || (objective == best_objective
+                    && (duration.zip(inventory_time).is_some_and(|(t,prev)| t < prev)
+                        || (duration == inventory_time
+                            && c.volume_rate.is_some_and(|v| v > 0.)
+                            && volume.is_finite() && turnover.is_finite() && turnover > volume))));
+            let unresolved = score.lower <= 0. && score.upper > 0.;
+            // Phase zero orders the single-price search. A legal pair can
+            // still move its lattice center until the stencil is generated.
+            // Unresolved rows and the first legal alternative affect LiveStatus.
+            let steers_search = match a.map(|m| m.and_then(|v| v.new)) {
+                [Some(x), Some(y)] => phase < end && rate > joint_rank[x.k][y.k],
+                _ => single.is_some_and(|s| phase == 0 && a[s].and_then(|m| m.new)
+                    .is_some_and(|l| l.k < GRID && rate > rank[s][l.k])),
+            };
+            if !wins && !unresolved && !steers_search && result.valued_count > 1 {
+                if let Some(s) = single {
+                    // Pricing survives pruning. A later pair must still prove
+                    // the prefix legal before using its standalone evidence.
+                    singles[s].last_mut().unwrap().1 = Standalone::Deferred(improves, value);
+                }
+                row.0[4] = 20; // priced, admission not required
+                row.1 = if moments.bounded { None } else {
+                    fixed(moments.net_cash).zip(fixed(value)).map(|(cash, gain)| [cash, gain])
+                };
+                continue;
             }
             // Admission is downstream of pricing. A refused intention
             // cannot displace an already authorized single-side action.
@@ -2749,7 +2783,6 @@ pub(crate) fn select(
             // forecast is diagnostic. Its legal prefixes remain mandatory,
             // even for zero estimated probability.
             let mut legs = [None;2];
-            let mut standalone = [None;2];
             let mut standalone_gain = [None; 2];
             if bid.is_some() && ask.is_some() {
                 let mut safe = true;
@@ -2779,7 +2812,13 @@ pub(crate) fn select(
                             break;
                         }
                         if let Some(entry) = prior {
-                            entry.1 = Standalone::Admitted;
+                            if let Standalone::Deferred(positive, gain) = status {
+                                entry.1 = Standalone::Priced(positive, gain);
+                                legs[s] = Some(positive);
+                                standalone_gain[s] = Some(gain);
+                            } else {
+                                entry.1 = Standalone::Admitted;
+                            }
                             continue;
                         }
                         // Only legs never enumerated alone need separate storage.
@@ -2792,7 +2831,6 @@ pub(crate) fn select(
                         continue;
                     };
                     legs[s] = Some(positive);
-                    standalone[s] = fixed(gain);
                     standalone_gain[s] = Some(gain);
 
                 }
@@ -2803,43 +2841,19 @@ pub(crate) fn select(
                     continue;
                 }
             }
-            let interaction = if !moments.bounded && let [Some(bid_gain), Some(ask_gain)] = standalone_gain {
-                let delta = moments.both_sent_gain - (bid_gain + ask_gain);
+            let interaction = if !moments.bounded && let [Some(left), Some(right)] = standalone_gain {
+                let delta = moments.both_sent_gain - (left + right);
                 if delta.is_finite() {
                     evidence.interaction_counts[if delta < 0. { 0 } else if delta > 0. { 2 } else { 1 }] += 1;
-                }
-                fixed(delta)
+                    Some(delta)
+                } else { None }
             } else { None };
-            let unresolved = score.lower <= 0. && score.upper > 0.;
             evidence.positive_cash += u64::from(!moments.bounded && moments.net_cash > moments.keep_cash);
-            let positive = moments.net_cash > 0. || moments.net_cash > moments.keep_cash || moments.gain > 0.;
-            if positive || evidence.opening.is_some() {
-                let audits = if positive { &mut result.coverage.positive_audits }
-                    else { &mut result.coverage.opening_nonpositive };
-                let room = audits.len() < audits.capacity() || {
-                    let target = (2 * audits.len()).clamp(1, TRACE_ROWS);
-                    let bytes = target * std::mem::size_of::<CandidateAudit>();
-                    target > audits.len() && work.memory_left().is_none_or(|left| bytes as u64 <= left)
-                        && audits.try_reserve_exact(target - audits.len()).is_ok()
-                };
-                if room && audits.len() < TRACE_ROWS {
-                    let mut audit = candidate_audit(index, [bk,bn,ak,an], &moments, score, legs);
-                    audit.standalone_pico = standalone;
-                    audit.interaction_pico = interaction;
-                    if let Some(o) = &evidence.opening {
-                        audit.touch_coverage_pico = Some(std::array::from_fn(|s| {
-                            let leg = a[s]?.new?;
-                            if leg.k != 0 { return None; }
-                            let volume = o.flow_microlots[0][s]? as f64 * 1e-6;
-                            fixed(volume / (b.depth[s] as f64 + leg.n as f64))
-                        }));
-                    }
-                    audits.push(audit);
-                } else if positive {
-                    evidence.omitted_positive_audits += 1;
-                } else if let Some(o) = &mut evidence.opening {
-                    o.omitted_nonpositive += 1;
-                }
+            // Count eligible diagnostic rows. Only the final winner is materialized.
+            if moments.net_cash > 0. || moments.net_cash > moments.keep_cash || value > 0. {
+                evidence.omitted_positive_audits += 1;
+            } else if let Some(o) = &mut evidence.opening {
+                o.omitted_nonpositive += 1;
             }
             if let Some(slot) = priced_rate.get_mut(index) { *slot = rate; }
             row.1 = if moments.bounded { None } else {
@@ -2915,31 +2929,13 @@ pub(crate) fn select(
                 result.coverage.pair_nonpositive_leg += 1;
                 result.coverage.pair_positive_mixed += u64::from(improves);
             }
-            if !improves { continue; }
-            let turnover = if moments.bounded { 0. } else { moments.maker_notional };
-            let duration = (!moments.unobserved_service.contains(&true)
-                && moments.inventory_lot_seconds.is_finite()).then_some(moments.inventory_lot_seconds);
-            let v = Valued { candidate, score };
-            if objective > best_objective
-                || (objective == best_objective
-                    && (duration.zip(inventory_time).is_some_and(|(t,prev)| t < prev)
-                        || (duration == inventory_time
-                            && c.volume_rate.is_some_and(|v| v > 0.)
-                            && volume.is_finite() && turnover.is_finite() && turnover > volume)))
-            {
+            if wins {
+                let v = Valued { candidate, score };
                 best_objective = objective;
-                winning = Some((a, moments));
+                winning = Some((a, moments, index, [bk,bn,ak,an], score, legs, standalone_gain, interaction));
                 evidence.funding = funding.ok().flatten();
                 inventory_time = duration;
                 volume = turnover;
-                // Preserve the winning row even when the bounded trace filled up.
-                result.coverage.winner = Some(result.coverage.positive_audits.last()
-                    .filter(|audit| audit.index == index).cloned().unwrap_or_else(|| {
-                        let mut audit = candidate_audit(index,[bk,bn,ak,an],&moments,score,legs);
-                        audit.standalone_pico = standalone;
-                        audit.interaction_pico = interaction;
-                        audit
-                    }));
                 record_moments(evidence, &moments);
                 result.diagnostics = (!moments.bounded && [
                     turnover,
@@ -2967,7 +2963,27 @@ pub(crate) fn select(
     }
     // Diagnostics are outside the search. Hold price, other leg, FIFO and
     // path law fixed. Do not compare plans that differ in two dimensions.
-    if let Some((plan, chosen)) = winning {
+    if let Some((plan, chosen, index, coords, score, legs, gains, interaction)) = winning {
+        let mut audit = candidate_audit(index, coords, &chosen, score, legs);
+        audit.standalone_pico = gains.map(|gain| gain.and_then(fixed));
+        audit.interaction_pico = interaction.and_then(fixed);
+        if let Some(o) = &evidence.opening {
+            audit.touch_coverage_pico = Some(std::array::from_fn(|s| {
+                let leg = plan[s]?.new?;
+                if leg.k != 0 { return None; }
+                let volume = o.flow_microlots[0][s]? as f64 * 1e-6;
+                fixed(volume / (b.depth[s] as f64 + leg.n as f64))
+            }));
+        }
+        // The decision log consumes winner independently of scan pagination.
+        // Keep the legacy serialized vector readable, with at most one row.
+        if work.memory_left().is_none_or(|left| left >= std::mem::size_of::<CandidateAudit>() as u64)
+            && result.coverage.positive_audits.try_reserve_exact(1).is_ok()
+        {
+            result.coverage.positive_audits.push(audit.clone());
+            evidence.omitted_positive_audits -= 1;
+        }
+        result.coverage.winner = Some(audit);
         for s in 0..2 {
             let Some(leg) = plan[s].and_then(|m| m.new) else { continue };
             let Some((minimum, refinement, _)) = limits[s][leg.k] else { continue };
