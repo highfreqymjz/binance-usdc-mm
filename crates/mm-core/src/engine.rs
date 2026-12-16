@@ -4305,9 +4305,6 @@ impl State {
             previous_quotes: self.quote_seed,
             protective: self.exit_tier() == ExitTier::Reduce,
             ask_first: self.flat_ask_first,
-            pair_handoff: self.pair_handoff.map(|row| row.map(|[miss, sent]| {
-                (sent as f64 + 0.5) / (miss as f64 + sent as f64 + 1.)
-            })),
             volume_rate: self.config.volume_progress.as_ref().and_then(|v| v.required_rate(self, now_ns)),
             now_ns,
             economic_wealth,

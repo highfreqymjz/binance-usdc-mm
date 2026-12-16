@@ -22,7 +22,6 @@ pub struct ControlInputs<'a> {
     pub(crate) previous_quotes: [Option<(i64, i64)>; 2],
     pub(crate) protective: bool,
     pub(crate) ask_first: bool,
-    pub(crate) pair_handoff: [[f64;2];2],
     pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.

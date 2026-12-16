@@ -267,10 +267,10 @@ fn service_demand<'a>(orders: impl Iterator<Item=&'a super::execution::OrderBeli
 }
 
 #[allow(clippy::too_many_arguments)]
-fn condition_cut<'a>(
+fn condition_cut(
     b: &mut BookCut, m: &Model, memory: &[Vec<f64>], features: &[f64],
     clocks: [Option<u64>; 3], mut opening: Option<&mut super::select::OpeningEvidence>,
-    decision: Option<(&'a Surface, &ControlInputs<'_>, Option<u64>)>,
+    decision: Option<(&Surface, &ControlInputs<'_>, Option<u64>)>,
     minimum: [Option<i64>;2], inventory: i64, working: [Option<(i64,i64)>;2],
 ) -> Result<(OriginClocks, Option<(Query, [usize;5])>, [[f64;2];2])> {
     let mut selected = None;
@@ -293,7 +293,7 @@ fn condition_cut<'a>(
         o.queue_ns = queue;
     }
     let [_, imbalance] = features else { return Err("Unknown: QR depth coordinate".into()) };
-    // Only use an alternate supported by exact mature labels.
+    // Use only complete observed intervals with exact event boundaries.
     // No fills, returns or candidate scores enter this choice. Identical
     // selection for valuation and forward forecasts, before scoring Keep.
     if let Some((surface,c,until)) = decision
@@ -418,8 +418,6 @@ fn first_ask(c: &ControlInputs<'_>) -> bool {
 }
 
 struct Cut {
-    first: usize,
-    pair_handoff: [[f64;2];2],
     horizon: u64,
     lag: u64,
     timed: [bool; 3],
@@ -434,8 +432,8 @@ struct Cut {
     baseline: Option<Vec<KeepValue>>,
     branches: BranchValues,
 }
-fn prepare<'a>(
-    surface: &'a Surface,
+fn prepare(
+    surface: &Surface,
     c: &ControlInputs<'_>,
     m: &Model,
     maker: MakerFee,
@@ -790,8 +788,6 @@ fn prepare<'a>(
         .is_some_and(|law| law.evidence.information.information > 0.);
     evidence.robust_fifo = robust_fifo;
     Ok(Cut {
-        first: usize::from(first_ask(c)),
-        pair_handoff: c.pair_handoff,
         robust_fifo,
         branches: BranchValues::default(),
         baseline,
@@ -923,22 +919,18 @@ impl Cut {
             {
                 return Err("Unknown: invalid command outcome probabilities".into());
             }
-            // No handoff and a venue refusal both leave the generation
-            // unchanged. Only dispatched amendments can terminate it.
-            let sent = if s != self.first && let Some(first) = a[self.first] {
-                self.pair_handoff[usize::from(first.new.is_none())][usize::from(p.new.is_none())]
-            } else { 1. };
-            if !(0.0..=1.0).contains(&sent) { return Err("Unknown: invalid joint dispatch law".into()); }
+            // Economic outcomes are conditional on submission. Local
+            // transport failures belong to the execution ledger only.
             Ok([
-                (Some(p), sent * (1. - unavailable)),
-                (None, (1. - sent) + sent * reject),
+                (Some(p), 1. - unavailable),
+                (None, reject),
                 (
                     Some(Move {
                         change: true,
                         termination: true,
                         ..Default::default()
                     }),
-                    sent * stop,
+                    stop,
                 ),
             ])
         };
@@ -2390,7 +2382,6 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
     super::surface::paired_fixture(|q| {
         let e = Economics { wealth: 100., tick: 1., inventory: 0 };
         let mut cut = Cut {
-            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q, e, old: [None;2],
@@ -2426,7 +2417,6 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
 fn opening_post_prices_reverse_service_and_terminal_risk() {
     super::surface::opening_fixture(|q| {
         let mut cut = Cut {
-            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.25),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
@@ -2457,7 +2447,6 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
     super::surface::opening_fixture(|q| {
         let old = Leg { k: 0, n: 1, fee: 0. };
         let mut cut = Cut {
-            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
@@ -2481,7 +2470,6 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
 fn both_posts_one_post_and_neither_are_priced_on_the_same_path() {
     super::surface::two_sided_fixture(|q| {
         let mut cut = Cut {
-            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
