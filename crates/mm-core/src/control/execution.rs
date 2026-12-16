@@ -1237,6 +1237,59 @@ impl QueueEntry {
         }
     }
 
+    // Marginals of a signed sum of independent binomials. Combine equal
+    // factors before convolution. Index the represented support, never
+    // the absolute queue size. No positive probability cutoff.
+    fn rank_sum(
+        base: i64, factors: impl Iterator<Item=(i64, i64, f64)>, work: &mut FilterWork,
+    ) -> Option<QueueBelief> {
+        let mut groups = BTreeMap::<(i64,u64),i64>::new();
+        for (sign,n,p) in factors {
+            if n < 0 || !(0.0..=1.0).contains(&p) { return None; }
+            if n == 0 || p == 0. { continue; }
+            let count = groups.entry((sign,p.to_bits())).or_default();
+            *count = count.checked_add(n)?;
+        }
+        let mut atoms = vec![(base,1.)];
+        for ((sign,bits),n) in groups {
+            let mut law = binomial(n,f64::from_bits(bits),work)?;
+            if sign < 0 {
+                law.reverse();
+                for (k,_) in &mut law { *k = -*k; }
+            }
+            if atoms.len() == 1 {
+                let shift = atoms[0].0;
+                for (k,_) in &mut law { *k = k.checked_add(shift)?; }
+                atoms = law;
+                continue;
+            }
+            if law.len() == 1 {
+                work.admit_cost(0,atoms.len())?;
+                for (k,_) in &mut atoms { *k = k.checked_add(law[0].0)?; }
+                continue;
+            }
+            let lo = atoms.first()?.0.checked_add(law.first()?.0)?;
+            let hi = atoms.last()?.0.checked_add(law.last()?.0)?;
+            let width = usize::try_from(hi.checked_sub(lo)?).ok()?.checked_add(1)?;
+            work.admit_cost(width,atoms.len().checked_mul(law.len())?)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(width).ok()?;
+            out.extend((lo..=hi).map(|k| (k,0.)));
+            for &(a,w) in &atoms {
+                for &(k,p) in &law {
+                    out[(a+k-lo) as usize].1 += w*p;
+                }
+            }
+            out.retain(|&(_,p)| p > 0.);
+            if out.is_empty() { return None; }
+            atoms = out;
+        }
+        if atoms.first()?.0 < 0 { return None; }
+        let mut law = QueueBelief { atoms: atoms.into(), beyond: Default::default() };
+        law.normalize_atoms();
+        Some(law)
+    }
+
     /// Conditional L2 bridge for a net addition in the entry window. Given
     /// the observed addition count, its unobserved times are uniform. Process
     /// each print and the effect in time order. Retain the number of joins
@@ -1411,6 +1464,10 @@ impl QueueEntry {
             let left = base.checked_sub(late)?;
             (left >= 0 && left < after_level).then_some((base,late))
         });
+        let mut marginal_close = None;
+        let maximum = earlier.iter().chain(later).try_fold(0_i64, |sum,&(_,n,p)|
+            (n >= 0 && (0.0..=1.0).contains(&p)).then(||sum.checked_add(if p == 0. {0} else {n})).flatten());
+        let delta = after_level - before_level;
         if let Some((_, unexplained)) = falling {
             if work.admit_cost(0, earlier.len().saturating_add(later.len())).is_none() {
                 return Ok(QueueRest::Unknown);
@@ -1427,6 +1484,43 @@ impl QueueEntry {
             }
             for (n, _) in &mut splits { *n += base; }
             entry.atoms = splits.into();
+        } else if let Some(max) = maximum.filter(|&v| v <= before_level && (delta >= 0 || v <= -delta)) {
+            // The sign of net additions cannot change with service. Thin
+            // each potential service lot independently instead of expanding
+            // (early total, late total, split). Only the two marginals
+            // are consumed; never sample them as independent paths.
+            let count = earlier.len().saturating_add(later.len()).saturating_add(1);
+            if work.admit(count).is_none() { return Ok(QueueRest::Unknown); }
+            let rest = 1. - position;
+            if delta >= 0 {
+                // Every served lot requires one compensating join. Early
+                // service costs a rank iff its join is late. Late service
+                // adds a rank at E iff its join is early.
+                let common = std::iter::once((1,delta,position))
+                    .chain(earlier.iter().map(|&(_,n,q)| (-1,n,q*rest)));
+                let Some(at) = Self::rank_sum(before_level,common.clone()
+                    .chain(later.iter().map(|&(_,n,q)| (1,n,q*position))),work)
+                    else { return Ok(QueueRest::Unknown) };
+                marginal_close = if later.is_empty() { Some(at.clone()) } else {
+                    Self::rank_sum(before_level,common
+                        .chain(later.iter().map(|&(_,n,q)| (-1,n,q*rest))),work)
+                };
+                entry = at;
+            } else {
+                // All potential service fits the observed fall. Each
+                // remaining removal contributes one rank at E iff late.
+                let spare = -delta - max;
+                let factors = std::iter::once((1,spare,rest))
+                    .chain(earlier.iter().filter(|p|p.2>0.).map(|&(_,n,q)| (1,n,(1.-q)*rest)))
+                    .chain(later.iter().filter(|p|p.2>0.).map(|&(_,n,q)| (1,n,q+(1.-q)*rest)));
+                let Some(at) = Self::rank_sum(after_level,factors,work)
+                    else { return Ok(QueueRest::Unknown) };
+                entry = at;
+                marginal_close = Some(QueueBelief::point(after_level));
+                removals.expected_lots = rest * earlier.iter().chain(later)
+                    .filter(|p|p.2>0.).fold(spare as f64, |sum,&(_,n,q)| sum+n as f64*(1.-q));
+            }
+            if marginal_close.is_none() { return Ok(QueueRest::Unknown); }
         } else {
             // The prints' service is random (`Print`): the window's net change
             // is decomposed for each pair of totals served before and after E.
@@ -1492,6 +1586,8 @@ impl QueueEntry {
             let at_effect = (n == 0).then(|| if base == after_level { settled.clone() }
                 else { QueueBelief::point(base) });
             (settled, mean, at_effect)
+        } else if let Some(close) = marginal_close {
+            (close, entry.mean(), Some(entry))
         } else if let Some((_,late)) = rising {
             let mut close = entry.clone();
             if late > 0 {
