@@ -751,6 +751,7 @@ fn prepare(
     q.protection_ns = c.protection_ns.filter(|&delay| delay < h);
     let mut queue = [RankSupport::default(),RankSupport::default()];
     let mut live_side = [false;2];
+    let mut pending_service = [None; 2];
     for pending in &c.pending {
         let s = usize::from(pending.side < 0);
         if pending.waiting {
@@ -782,8 +783,10 @@ fn prepare(
             q.pending_amend_remaining[s] = q.pending_amend_remaining[s]
                 .max(total.saturating_sub(pending.booked_filled_lots));
         }
-        if !q.no_service_at(s, order.price_ticks, e.inventory)
-            || pending.amend.is_some_and(|(px,_)| !q.no_service_at(s, px, e.inventory))
+        let no_service = q.no_service_at(s, order.price_ticks, e.inventory);
+        pending_service[s] = Some((order.price_ticks, no_service));
+        if !no_service || pending.amend.is_some_and(|(px,_)|
+            px != order.price_ticks && !q.no_service_at(s, px, e.inventory))
         {
             if !pricing { return Err("Unknown: unresolved command forecast".into()); }
             evidence.pending_dependency[s] = true;
@@ -815,7 +818,7 @@ fn prepare(
             }
         })?;
         q.bind_trade_sizes(&m.market)?;
-        if !c.protective && c.reductions.is_empty()
+        if !c.protective && c.reductions.is_empty() && evidence.locked_side != [true; 2]
             && let Some(tail) = release.checked_mul(2)
             && validate_clocks(c.now_ns,l,h,tail,c.funding_review_limit_ns,
                 c.earliest_funding_ns).is_ok()
@@ -842,7 +845,10 @@ fn prepare(
             k,
             n: o.remaining_lots,
         });
-        if rank_independent[s] || (evidence.locked_side[s] && q.no_service_at(s, o.price_ticks, e.inventory)) {
+        // Pricing exit depth and renewal does not change the observed prints.
+        if rank_independent[s] || (evidence.locked_side[s] && pending_service[s]
+            .filter(|&(px, _)| px == o.price_ticks)
+            .map_or_else(|| q.no_service_at(s, o.price_ticks, e.inventory), |(_, zero)| zero)) {
             // No future service cannot resolve a possible earlier fill.
             if let Some(belief) = o.queue_ahead.as_ref() {
                 belief.validate()?;
@@ -2211,6 +2217,31 @@ pub(crate) fn select(
                 && pending.amend.is_none_or(|(px,_)| px == price || cut.q.no_hold_service(s, px));
         }
     }
+    // The pending generation and its possible replacement are properties
+    // of the cut. A release-independent candidate never consumes this proof.
+    let has_pending = evidence.conditional_book || evidence.pending_dependency.contains(&true);
+    let dependency = (|| {
+        if evidence.conditional_book { return Err("Unknown: conditional book evidence"); }
+        let mut live = c.pending.iter().filter(|p|
+            !p.waiting && evidence.pending_dependency[usize::from(p.side < 0)]);
+        let pending = live.next().ok_or("Unknown: conditional book evidence")?;
+        if live.next().is_some() { return Err("Unknown: no independently writable side"); }
+        let s = usize::from(pending.side < 0);
+        let old = cut.old[s].ok_or("Unknown: pending generation")?;
+        let successor = match pending.amend {
+            Some((px, total)) if total > pending.booked_filled_lots => {
+                let n = total.saturating_sub(pending.booked_filled_lots);
+                let k = if px == b.px(s, old.k) { old.k } else {
+                    cut.q.supported_anchor(s, px).ok_or("Unknown: pending successor anchor")?
+                };
+                Some(Leg { k, n })
+            }
+            _ => None,
+        };
+        Ok((s, pending, old, successor))
+    })();
+    let envelope_only_when_dependent = pending_law.iter().flatten()
+        .any(|&(op, share)| op == 0 || share == Some(0.));
     let end = 2 + pairs.len();
     'search: for phase in 0.. {
         if phase == 1 {
@@ -2492,8 +2523,8 @@ pub(crate) fn select(
             // legs of joint plans always require a complete valuation.
             let reject_by_rank = single.is_some_and(|s| evidence.locked_side[1-s]
                 && cut.queue[1-s].range_count > 1)
-                && !evidence.conditional_book && !evidence.pending_dependency.contains(&true);
-            let invariant = !evidence.conditional_book && (0..2).all(|s| {
+                && !has_pending;
+            let invariant = !has_pending || !evidence.conditional_book && (0..2).all(|s| {
                 if !evidence.pending_dependency[s] { return true; }
                 let reverse = cut.old[1-s].map_or(0, |v| v.n)
                     .max(a[1-s].and_then(|m| m.new).map_or(0, |v| v.n));
@@ -2502,8 +2533,7 @@ pub(crate) fn select(
             });
             // A pending Post has no predecessor. A Cancel/Amend still
             // requires predecessor ranks unless rejection has zero mass.
-            let envelope_only = !invariant && pending_law.iter().flatten()
-                .any(|&(op, share)| op == 0 || share == Some(0.));
+            let envelope_only = !invariant && envelope_only_when_dependent;
             let ranked = if envelope_only { None } else { Some(match cut.score_candidate(a, work, reject_by_rank) {
                 Ok(Some(v)) => v,
                 Ok(None) => {
@@ -2558,7 +2588,7 @@ pub(crate) fn select(
                 }
             }) };
             let mut priced = ranked;
-            if evidence.conditional_book || evidence.pending_dependency.contains(&true) {
+            if has_pending {
                 // A change confined to release cannot affect the comparison
                 // when neither Keep nor any outcome needs that release side.
                 if invariant {
@@ -2568,28 +2598,8 @@ pub(crate) fn select(
                     // has no exchange service. Only a live dependency
                     // requires conditional outcome integration.
                     let bounds = (|| -> Result<Interval> {
-                        let mut live = c.pending.iter().filter(|p|
-                            !p.waiting && evidence.pending_dependency[usize::from(p.side < 0)]);
-                        let pending = live.next().ok_or("Unknown: conditional book evidence")?;
-                        let s = usize::from(pending.side < 0);
-                        if evidence.conditional_book || live.next().is_some() || a[s].is_some() {
-                            return Err("Unknown: no independently writable side".into());
-                        }
-                        let old = cut.old[s].ok_or("Unknown: pending generation")?;
-                        // Previously booked fills are in inventory. At the same
-                        // price the old and reset FIFO share service, with
-                        // distinct residual caps. An exhausted successor is
-                        // already covered by the absence branch.
-                        let successor = if let Some((px, total)) = pending.amend {
-                            let n = total.saturating_sub(pending.booked_filled_lots).max(0);
-                            if n == 0 { None }
-                            else if px == b.px(s, old.k) { Some(Leg { n, ..old }) }
-                            else {
-                                let k = cut.q.supported_anchor(s,px)
-                                    .ok_or("Unknown: pending successor anchor")?;
-                                Some(Leg { k, n })
-                            }
-                        } else { None };
+                        let (s, pending, old, successor) = dependency?;
+                        if a[s].is_some() { return Err("Unknown: no independently writable side".into()); }
                         let side = 1-s;
                         let change = a[side].ok_or("Unknown: missing sibling action")?;
                         let incumbent = cut.old[side];
