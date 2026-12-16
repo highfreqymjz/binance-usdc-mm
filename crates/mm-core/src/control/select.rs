@@ -86,15 +86,10 @@ pub struct RequestWindow {
     pub costs: [u64; 3],
 }
 
-impl RequestWindow {
-    /// Commands of `operation` the window still admits: n of W(n, τ).
-    pub fn admits(&self, operation: CommandOperation) -> Option<u64> {
-        let cost = self.costs[match operation {
-            CommandOperation::Post => 0,
-            CommandOperation::Cancel => 1,
-            CommandOperation::Amend => 2,
-        }];
-        (cost > 0).then(|| self.state.remaining / cost)
+impl CommandOperation {
+    // Must match the order of the cost columns in State::control_inputs_for_model.
+    pub(super) fn cost_index(self) -> usize {
+        match self { Self::Post => 0, Self::Cancel => 1, Self::Amend => 2 }
     }
 }
 
@@ -152,22 +147,22 @@ pub(crate) struct PendingReduce {
 }
 
 impl ControlInputs<'_> {
-    /// Commands of `operation` the cut's request windows still admit
-    /// before the first of them resets: the fewest over the windows that
-    /// charge it, with the pending-command capacity. Hard legal domain
-    /// (§6.1 request quota). Unknown when a window lacks its server-counter
-    /// baseline: a decision that sends at this cut is then Unknown, never
-    /// one that ignores the windows.
-    pub(crate) fn admitted(&self, operation: CommandOperation) -> Result<u64> {
+    /// The command types share every charged window. A mixed pair must
+    /// fit together, even when each operation separately has capacity.
+    /// No reservation is made before the actual dispatch boundary.
+    pub(super) fn admits_commands(
+        &self, first: CommandOperation, second: Option<CommandOperation>,
+    ) -> Result<bool> {
+        if self.request_headroom < 1 + u32::from(second.is_some()) { return Ok(false); }
         let windows = self.request_windows.as_ref().map_err(|reason| {
             format!("Unknown: request windows unavailable at the decision cut: {reason}")
         })?;
-        Ok(windows
-            .iter()
-            .filter_map(|window| window.admits(operation))
-            .fold(u64::from(self.request_headroom), u64::min))
+        Ok(windows.iter().all(|window| {
+            let cost = u128::from(window.costs[first.cost_index()])
+                + second.map_or(0, |op| u128::from(window.costs[op.cost_index()]));
+            cost <= u128::from(window.state.remaining)
+        }))
     }
-
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1059,8 +1054,7 @@ pub(crate) fn optimize_live_quotes(
         // Loss of support never establishes an economic edge. Withdraw one
         // identified generation while preserving liability through the ACK.
         if inputs.cancel_allowed
-            && inputs.request_headroom > 0
-            && inputs.admitted(CommandOperation::Cancel)? > 0
+            && inputs.admits_commands(CommandOperation::Cancel, None)?
         {
             // A proposal grid is never evidence that a resting generation
             // lost its queue. Only a missing or invalid posterior is.

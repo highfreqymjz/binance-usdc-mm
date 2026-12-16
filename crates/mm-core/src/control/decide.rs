@@ -92,36 +92,34 @@ pub(crate) struct Selection {
     pub numerical_unresolved_posts: [bool; 2],
     pub model_unidentified: bool,
 }
-// Request windows are immutable during selection. Cache only the capacity
-// of each operation, never a reservation or an authorization to dispatch.
+// One immutable decision. Only request costs commute, never the two
+// physical sends or their order-dependent execution and capital checks.
 fn quota_admits(
-    cut: &ControlInputs<'_>,
-    plan: &Plan,
-    capacity: &mut [Option<u64>; 3],
+    cut: &ControlInputs<'_>, plan: &Plan, cache: &mut [[Option<bool>; 4]; 3],
 ) -> Result<bool> {
     use super::model::CommandOperation;
-    let mut counts = [0u64; 3];
-    for command in &plan.commands {
-        let (i, operation) = match &command.action {
-            Action::Post { .. } => (0, CommandOperation::Post),
-            Action::Cancel { .. } => (1, CommandOperation::Cancel),
-            Action::Amend { .. } => (2, CommandOperation::Amend),
-            Action::Reduce { .. } => return Ok(false),
-        };
-        let limit = match capacity[i] {
-            Some(n) => n,
-            None => {
-                let n = cut.admitted(operation)?;
-                capacity[i] = Some(n);
-                n
-            }
-        };
-        counts[i] += 1;
-        if counts[i] > limit {
-            return Ok(false);
+    let operation = |command: &Command| match command.action {
+        Action::Post { .. } => Some(CommandOperation::Post),
+        Action::Cancel { .. } => Some(CommandOperation::Cancel),
+        Action::Amend { .. } => Some(CommandOperation::Amend),
+        Action::Reduce { .. } => None,
+    };
+    let commands = plan.commands.as_slice();
+    let Some(first) = commands.first().and_then(operation) else { return Ok(false) };
+    let (first, second) = match commands {
+        [_] => (first, None),
+        [_, other] => {
+            let Some(next) = operation(other) else { return Ok(false) };
+            (first.min(next), Some(first.max(next)))
         }
-    }
-    Ok(true)
+        _ => return Ok(false),
+    };
+    // Column zero represents a single command.
+    let slot = &mut cache[first.cost_index()][second.map_or(0, |op| 1 + op.cost_index())];
+    if let Some(allowed) = *slot { return Ok(allowed); }
+    let allowed = cut.admits_commands(first, second)?;
+    *slot = Some(allowed);
+    Ok(allowed)
 }
 
 /// Whether the mandate permits a plan's commands: the Amend and Cancel
@@ -2219,7 +2217,7 @@ pub(crate) fn select(
     let mut singles: [Vec<(Move, Standalone)>; 2] = [Vec::new(), Vec::new()];
     let mut volume: f64 = 0.;
     let mut inventory_time = None::<f64>;
-    let mut capacity = [None; 3];
+    let mut capacity = [[None; 4]; 3];
     let mut rank = [[f64::NEG_INFINITY; GRID]; 2];
     let mut best_rejected = f64::NEG_INFINITY;
     result.coverage.visited = 1;
@@ -2728,9 +2726,7 @@ pub(crate) fn select(
             }
             // Admission is downstream of pricing. A refused intention
             // cannot displace an already authorized single-side action.
-            if candidate.plan.commands.len() > c.request_headroom as usize
-                || !quota_admits(c, &candidate.plan, &mut capacity)?
-            {
+            if !quota_admits(c, &candidate.plan, &mut capacity)? {
                 row.0[4] = 2;
                 if let Some(s) = single {
                     evidence.single_illegal[s] += 1;
@@ -2788,7 +2784,6 @@ pub(crate) fn select(
                         one[s] = Some(leg);
                         let plan = proposal(c, one, &b,s)?;
                         let permitted = mandate_permits(c, &plan.plan)
-                            && plan.plan.commands.len() <= c.request_headroom as usize
                             && quota_admits(c, &plan.plan, &mut capacity)?;
                         if !permitted || legal(&plan, work).is_err() {
                             if finish(work, result) { break 'search; }
