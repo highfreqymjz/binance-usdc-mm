@@ -389,7 +389,7 @@ struct Totals {
     depth_reason_ns: BTreeMap<&'static str, u64>,
     depth_ns: [u64; 5],
     scans: [u64; 32],
-    economic_counts: [u64; 8],
+    economic_counts: [u64; 4],
     positive_cuts: PositiveCuts,
     market_cpu: [u64; 3],
     clock_changes: [u64; 3],
@@ -478,17 +478,13 @@ struct Totals {
     scan_pair_crossed: u64,
     scan_terminal_unavailable: u64,
     scan_score_unavailable: u64,
-    scan_insufficient_support: u64,
-    scan_single_block: u64,
-    scan_blocks_sum: u64,
-    scan_block_ess_milli_sum: u64,
     scan_weighted: u64,
     scan_legal_refused: u64,
     scan_positive_gain: u64,
     scan_mandate_refused: u64,
     scan_unsafe_pair: u64,
     scan_nonpositive_gain: u64,
-    scan_uncertain_gain: u64,
+    scan_numerical_gain: u64,
     /// Direct enumeration cost (final design §6.1): plans of the covered
     /// legal domain, plans reached, plans refused by the gates, and the
     /// enumeration's own time; `scan_elapsed_ns / scan_plans_visited` is
@@ -670,12 +666,11 @@ impl Totals {
             "post_outcome_unknown", "cancel_outcome_unknown", "amend_outcome_unknown",
             "depth_omitted_bid", "depth_omitted_ask", "pair_leaders_bid", "pair_leaders_ask",
             "pair_blocked_bid", "pair_blocked_ask", "single_illegal", "single_unknown",
-            "single_nonpositive", "single_uncertain", "scans_with_economics", "scans_with_fills", "weighted_paths_sum"]
+            "single_nonpositive", "single_numerical", "scans_with_economics", "scans_with_fills", "weighted_paths_sum"]
             .into_iter().zip(self.scans) {
             put(name, value.into());
         }
-        for (name, v) in ["scan_positive_cash_over_keep", "scan_positive_utility", "scan_single_block_blocked", "scan_fifo_blocked", "scan_sampling_blocked",
-            "scan_search_blocked", "scan_fifo_atoms", "scan_fifo_classes"].into_iter().zip(self.economic_counts) {
+        for (name, v) in ["scan_positive_cash_over_keep", "scan_positive_utility", "scan_fifo_atoms", "scan_fifo_classes"].into_iter().zip(self.economic_counts) {
             put(name, v.into());
         }
         for (name, v) in ["scan_lag_changes", "scan_hold_changes", "scan_release_changes"].into_iter().zip(self.clock_changes) {
@@ -809,21 +804,17 @@ impl Totals {
         put("scan_pair_crossed", i128::from(self.scan_pair_crossed));
         put("scan_terminal_unavailable", i128::from(self.scan_terminal_unavailable));
         put("scan_score_unavailable", i128::from(self.scan_score_unavailable));
-        put("scan_single_block", self.scan_single_block.into());
-        put("scan_blocks_sum", self.scan_blocks_sum.into());
-        put("scan_block_ess_milli_sum", self.scan_block_ess_milli_sum.into());
         put("scan_weighted", self.scan_weighted.into());
         put("positive_utility_cuts", self.positive_cuts.count.into());
         put("positive_repeated_inputs", self.positive_cuts.repeated_inputs.into());
         put("positive_disjoint_exposures", self.positive_cuts.disjoint.into());
         put("positive_exposure_unknown", self.positive_cuts.unclassified.into());
-        put("scan_insufficient_support", i128::from(self.scan_insufficient_support));
         put("scan_legal_refused", i128::from(self.scan_legal_refused));
         put("scan_positive_gain", i128::from(self.scan_positive_gain));
         put("scan_mandate_refused", i128::from(self.scan_mandate_refused));
         put("scan_unsafe_pair", i128::from(self.scan_unsafe_pair));
         put("scan_nonpositive_gain", i128::from(self.scan_nonpositive_gain));
-        put("scan_uncertain_gain", i128::from(self.scan_uncertain_gain));
+        put("scan_numerical_gain", i128::from(self.scan_numerical_gain));
         put("scan_plans_domain", i128::from(self.scan_plans_domain));
         put("scan_plans_visited", i128::from(self.scan_plans_visited));
         put("scan_plans_refused", i128::from(self.scan_plans_refused));
@@ -2069,21 +2060,17 @@ impl OperatingMetrics {
                     for i in 0..3 { totals.clock_changes[i] += u64::from(previous[i] != clocks[i]); }
                 }
                 for (total, value) in totals.economic_counts.iter_mut().zip([
-                    e.positive_cash, scan.positive_gain.saturating_add(scan.uncertain_gain), e.single_block_blocked, e.fifo_blocked, e.sampling_blocked, e.search_blocked,
+                    e.positive_cash, scan.positive_gain,
                     e.fifo_atoms.iter().sum(), e.fifo_classes.iter().sum(),
                 ]) { *total = total.saturating_add(value); }
-                if scan.positive_gain > 0 || scan.uncertain_gain > 0 {
+                if scan.positive_gain > 0 {
                     totals.positive_cuts.observe([
                         &record.execution_signature, &record.economic_observation,
                         &decision.model_sha256, &decision.basis_sha256,
                     ], decision.now_ns, e.clocks_ns);
                 }
                 totals.latest_scan = Some(e);
-                totals.scan_insufficient_support = totals.scan_insufficient_support.saturating_add(e.insufficient_support);
-                totals.scan_single_block += u64::from(e.time_blocks == 1);
                 totals.scan_weighted += u64::from(e.weighted_paths > 0);
-                totals.scan_blocks_sum = totals.scan_blocks_sum.saturating_add(e.time_blocks);
-                totals.scan_block_ess_milli_sum = totals.scan_block_ess_milli_sum.saturating_add(e.block_effective_milli);
                 let [h, r, l, spread, working] = e.match_excluded;
                 let [post, cancel, amend] = e.operation_missing;
                 let [pt, ct, at] = e.timing_missing.map(u64::from);
@@ -2097,7 +2084,7 @@ impl OperatingMetrics {
                     (e.matched > 0).into(), h, r, l, spread, working, post, cancel, amend, pt, ct, at, po, co, ao,
                     e.depth_omitted[0], e.depth_omitted[1], e.pair_leaders[0], e.pair_leaders[1],
                     e.pair_blocked[0], e.pair_blocked[1], sum(e.single_illegal), sum(e.single_unknown),
-                    sum(e.single_nonpositive), sum(e.single_uncertain),
+                    sum(e.single_nonpositive), sum(e.single_numerical),
                     e.economics.is_some().into(), e.fills_ppm.is_some().into(), e.weighted_paths,
                 ];
                 for (total, value) in totals.scans.iter_mut().zip(values) {
@@ -2120,7 +2107,7 @@ impl OperatingMetrics {
                             &mut totals.unknown_ticker_ahead,
                         "Unknown: execution crosses funding settlement" => &mut totals.unknown_settlement,
                         "Unknown: placement exceeds exchange clock proof" | "Unknown: reference review exceeds exchange clock proof" => &mut totals.unknown_clock_proof,
-                        r if r.starts_with("Unknown: path ") || r.starts_with("Unknown: insufficient effective") => &mut totals.unknown_path,
+                        r if r.starts_with("Unknown: path ") => &mut totals.unknown_path,
                         r if r.starts_with("Unknown: depth ") || r.starts_with("Unknown: surface ") =>
                             &mut totals.unknown_depth_other,
                         _ => &mut totals.unknown_other,
@@ -2162,7 +2149,7 @@ impl OperatingMetrics {
             totals.scan_mandate_refused = totals.scan_mandate_refused.saturating_add(scan.mandate_refused);
             totals.scan_unsafe_pair = totals.scan_unsafe_pair.saturating_add(scan.unsafe_pair);
             totals.scan_nonpositive_gain = totals.scan_nonpositive_gain.saturating_add(scan.nonpositive_gain);
-            totals.scan_uncertain_gain = totals.scan_uncertain_gain.saturating_add(scan.uncertain_gain);
+            totals.scan_numerical_gain = totals.scan_numerical_gain.saturating_add(scan.numerical_gain);
             totals.scan_plans_domain = totals.scan_plans_domain.saturating_add(scan.plans_domain);
             totals.scan_plans_visited = totals.scan_plans_visited.saturating_add(scan.plans_visited);
             totals.scan_plans_refused = totals.scan_plans_refused.saturating_add(scan.plans_refused);
@@ -2444,19 +2431,19 @@ impl OperatingMetrics {
             let scan = record.decision.live_scan.as_ref()?;
             let mut best = [None::<i128>;2];
             for (plan, value) in scan.candidates.iter().zip(&scan.candidate_values_pico) {
-                let Some([_,gain,error]) = value else { continue };
+                let Some([_,gain]) = value else { continue };
                 let side = match (plan[0],plan[2]) {
                     (bid,-1) if bid > 0 => 0,
                     (-1,ask) if ask > 0 => 1,
                     _ => continue,
                 };
-                let lower = i128::from(*gain) - i128::from(*error);
-                best[side] = Some(best[side].map_or(lower, |b| b.max(lower)));
+                let value = i128::from(*gain);
+                best[side] = Some(best[side].map_or(value, |b| b.max(value)));
             }
             Some(serde_json::json!({
-                "sequence": record.sequence, "bid_utility_lower_pico": best[0],
-                "ask_utility_lower_pico": best[1], "positive": scan.positive_gain,
-                "uncertain": scan.uncertain_gain, "nonpositive": scan.nonpositive_gain,
+                "sequence": record.sequence, "bid_utility_pico": best[0],
+                "ask_utility_pico": best[1], "positive": scan.positive_gain,
+                "numerical": scan.numerical_gain, "nonpositive": scan.nonpositive_gain,
                 "illegal": scan.legal_refused, "unpriced": scan.score_unavailable,
                 "no_service": scan.no_service, "quota_refused": scan.plans_quota_refused,
                 "mandate_refused": scan.mandate_refused,

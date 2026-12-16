@@ -292,7 +292,7 @@ impl OmissionCode {
 pub enum OmissionSubject {
     Candidate(CandidateKind),
     /// The enumeration of the cut's plans, ended by the decision's
-    /// resources: the plans valued before it keep their B.
+    /// resources: previously valued plans retain their economic scores.
     Search,
 }
 
@@ -809,7 +809,7 @@ pub struct Decision {
 
 /// A live winner's dimensionless utility difference under the shared declared
 /// model, including local successor support and its numerical enclosure.
-/// The action is admissible only when the lower endpoint is positive.
+/// The endpoints enclose arithmetic rounding in the utility sum.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdvantageBound {
@@ -824,21 +824,16 @@ pub struct AdvantageBound {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveStatus {
-    /// A command was chosen with Â − ε > 0 against a certified ε.
+    /// Positive expected utility with a resolved arithmetic sign.
     pub positive_economic_advantage: bool,
-    /// A winner whose ordering is not proven: the search is incomplete,
-    /// a plan's dependency is unidentified, or another valued plan's
-    /// greatest advantage reaches the winner's lower bound.
+    /// The search is incomplete or a dependency or sign remains unidentified.
     pub ranking_unproven: bool,
     /// The search ended before establishing coverage of every legal
     /// plan of the covered domain, including joint plans.
     pub search_incomplete: bool,
     /// A dependency lacks applicable model support for some candidate.
     pub model_unidentified: bool,
-    /// Some candidate's sign is not known: a possible positive advantage
-    /// within its error, a sign on either side of an error that is an
-    /// empirical estimate and no certificate, or a valuation whose
-    /// arithmetic failed.
+    /// Floating-point accumulation straddled zero for a priced plan.
     pub numerical_unresolved: bool,
     /// Of `numerical_unresolved`, per side (ask 0, bid 1, as the operating
     /// report indexes sides): a valued plan posting on that side whose sign
@@ -1227,10 +1222,7 @@ pub(crate) fn optimize_live_quotes(
                 .iter()
                 .any(|s| s.prices > 0 || s.uncovered > 0)
             || selection.coverage.visited < selection.coverage.plans;
-        let ranking_unproven = selection.choice.is_some_and(|position| {
-            let winner = selection.valued[position].score.lower;
-            search_incomplete || model_unidentified || selection.runner_up_upper >= winner
-        });
+        let ranking_unproven = positive && (search_incomplete || model_unidentified || numerical_unresolved);
         if let Some(position) = selection.choice {
             let valued = &selection.valued[position];
             decision.choice = Choice::Candidate(position);
@@ -1315,6 +1307,9 @@ pub struct OpeningEvidence {
     pub capacity_lots: [Option<i64>; 2],
     pub request_headroom: u32,
     pub fees_millibp: [i64; 2],
+    /// Sample count and exact IEEE bits of the maker-only rate endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_residual: Option<[u64; 3]>,
     pub fee_version: u64,
     pub fee_distance_ticks: Option<u32>,
     pub observed_post_refusal_pico: Option<i64>,
@@ -1361,12 +1356,11 @@ pub struct ScanEvidence {
     pub single_illegal: [u64; 2],
     pub single_unknown: [u64; 2],
     pub single_nonpositive: [u64; 2],
-    pub single_uncertain: [u64; 2],
+    pub single_numerical: [u64; 2],
     pub depth_omitted: [u64; 2],
     /// 0 unavailable, 1 aligned, 2 ticker ahead, 3 service ahead, 4 both.
     pub depth_class: u8,
     pub exit_uncovered: u64,
-    pub insufficient_support: u64,
     /// Midpoint movement under the common path measure before private tilting.
     #[serde(deserialize_with = "Option::deserialize")]
     pub path_move_microticks: Option<i64>,
@@ -1378,13 +1372,11 @@ pub struct ScanEvidence {
     pub fifo_atoms: [u64; 2],
     pub fifo_classes: [u64; 2],
     pub effective_milli: u64,
-    pub time_blocks: u64,
-    pub block_effective_milli: u64,
     pub max_weight_ppm: u64,
-    /// Selected plan or highest lower-bound rejected plan. First four
-    /// coordinates are money (gross, fee, release, net), last is utility error.
+    /// Selected plan or highest-value rejected plan. First four
+    /// coordinates are money (gross, fee, release, net).
     #[serde(deserialize_with = "Option::deserialize")]
-    pub economics: Option<[i64; 5]>,
+    pub economics: Option<[i64; 4]>,
     /// Signed terms sum to net cash before fixed-point rounding.
     #[serde(deserialize_with = "Option::deserialize")]
     pub cash_parts_pico: Option<[i64; 6]>,
@@ -1396,18 +1388,14 @@ pub struct ScanEvidence {
     /// Expected net cash strictly above paired Keep. Independent of utility.
     pub positive_cash: u64,
     pub omitted_positive_audits: u64,
-    pub single_block_blocked: u64,
-    pub fifo_blocked: u64,
-    pub sampling_blocked: u64,
-    pub search_blocked: u64,
-    pub family_bound: u64,
+    pub robust_fifo: bool,
     pub legal: u64,
-    /// Utility gain, sampling, FIFO, search increment, marked gain,
+    /// Utility gain, marked gain,
     /// terminal sweep cash cost and residual lots, each scaled by 1e12.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub attribution_pico: Option<[i64;7]>,
+    pub attribution_pico: Option<[i64;4]>,
     #[serde(deserialize_with = "Option::deserialize")]
-    pub rejected_attribution_pico: Option<[i64;7]>,
+    pub rejected_attribution_pico: Option<[i64;4]>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub fills_ppm: Option<[u64; 3]>,
 }
@@ -1416,27 +1404,26 @@ pub struct ScanEvidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum EconomicVerdict {
-    Nonpositive, SingleBlock, Fifo, Sampling, Search, IndependentLeg, Eligible,
+    Nonpositive, Numerical, IndependentLeg, Eligible,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateAudit {
-    /// Rows supporting a fill with positive / negative paired utility.
-    /// Count each path once per sign. Mass integrates the actual branches.
+    /// Expected taker charge on the remaining terminal sweep alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signed_fill_rows: Option<[u32;2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_paid_pico: Option<i64>,
+    /// Filled probability mass with positive and negative paired utility.
     pub signed_fill_mass_pico: Option<[Option<i64>;2]>,
     /// Bid/ask fresh Post conditional on modeled FIFO fills. Signed edge
     /// at service and service-to-H move (pico ticks/lot), mean age (ns).
     /// Missing when no fill or the complete service trace is unavailable.
     pub service_by_side: [Option<[i64;3]>;2],
     /// Signed origin-to-H move per filled lot (bid, ask), P(exit needed),
-    /// P(any reverse fill | needed), P(full release | needed), gain/SE,
+    /// P(any reverse fill | needed), P(full release | needed),
     /// stress drag on utility and net cash over Keep. Each scaled by 1e12.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_pico: Option<[Option<i64>; 8]>,
+    pub execution_pico: Option<[Option<i64>; 7]>,
     /// Touch flow relative to visible external queue plus proposed lots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touch_coverage_pico: Option<[Option<i64>; 2]>,
@@ -1449,18 +1436,21 @@ pub struct CandidateAudit {
     /// Bid, ask, both. Same posterior mixture used by the valuation.
     pub fills_pico: [Option<i64>;3],
     pub release_pico: [Option<i64>;5],
-    pub fill_blocks: usize,
-    pub gain_blocks: usize,
-    /// Ordered sides. None = no independent check required, zero = nonpositive
-    /// point, one = uncertain, two = independently admissible.
-    pub legs: [Option<u8>;2],
+    /// Standalone economic eligibility of each independently sendable leg.
+    pub legs: [Option<bool>;2],
+    /// Full-window gain when the other leg never arrives, bid and ask.
+    pub standalone_pico: [Option<i64>;2],
+    /// Expected integral of squared inventory through H, in lot² seconds
+    /// scaled by 1e12. Absent if any filled path lacks full service timing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_exposure_pico: Option<i64>,
     /// Raw, fee, release, net, Keep net, initial credit, entry spread,
     /// movement, reverse maker gross, maker fee, terminal stress, residual lots.
     pub cash_pico: [Option<i64>;12],
-    /// Gain, independent, cluster, HAC, joint SE, calibrated search multiplier,
-    /// search increment, rank dispersion, rank ambiguity increment, total,
-    /// lower, upper, gain before terminal stress, equal-variance block SE.
-    pub utility_pico: [Option<i64>;14],
+    /// Paired utility after and before terminal stress.
+    pub utility_pico: [Option<i64>;2],
+    pub fifo_range_pico: Option<[Option<i64>;2]>,
+    pub arithmetic_pico: [Option<i64>;2],
 }
 
 /// Coverage of the live direct enumeration (§6.1: evaluated, eligible and
@@ -1472,9 +1462,9 @@ pub struct LiveScanCoverage {
     /// [bid grid, bid lots, ask grid, ask lots, outcome]. Grid -1 is
     /// unchanged, 0 cancel, positive values are one-based grid indices.
     pub candidates: Vec<[i64; 5]>,
-    /// Same index as candidates. Net cash, utility gain over Keep, error.
+    /// Same index as candidates. Net cash and utility gain over Keep.
     /// Missing for unpriced proposals or values outside the reporting range.
-    pub candidate_values_pico: Vec<Option<[i64; 3]>>,
+    pub candidate_values_pico: Vec<Option<[i64; 2]>>,
     pub positive_audits: Vec<CandidateAudit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opening_nonpositive: Vec<CandidateAudit>,
@@ -1490,10 +1480,10 @@ pub struct LiveScanCoverage {
     pub mandate_refused: u64,
     pub unsafe_pair: u64,
     pub nonpositive_gain: u64,
-    pub uncertain_gain: u64,
-    /// [point gain, lower endpoint] of the rejection with highest lower endpoint.
+    pub numerical_gain: u64,
+    /// Best rejected economic gain.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub best_rejected_pico: Option<[i64; 2]>,
+    pub best_rejected_pico: Option<i64>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub rejected_index: Option<usize>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1557,7 +1547,7 @@ impl LiveScanCoverage {
             mandate_refused: coverage.mandate_refused,
             unsafe_pair: coverage.unsafe_pair,
             nonpositive_gain: coverage.nonpositive_gain,
-            uncertain_gain: coverage.uncertain_gain,
+            numerical_gain: coverage.numerical_gain,
             best_rejected_pico: coverage.best_rejected_pico,
             rejected_index: coverage.rejected_index,
             rejected_opening_nano: coverage.rejected_opening_nano,

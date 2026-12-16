@@ -409,7 +409,7 @@ for unit, folder, emergency in [(real,pathlib.Path(root),False),(guard,pathlib.P
     market = op.get("installed_market") or {}
     emit("market",pick(market,"family has_excitation live_missing"))
     emit("hawkes",pick(market.get("live") or {},"rates_per_second aggregate_excitation_share excitation_share"))
-    emit("scan",pick(op.get("latest_scan") or {},"effective_milli block_effective_milli time_blocks weighted_paths"))
+    emit("scan",pick(op.get("latest_scan") or {},"effective_milli max_weight_ppm weighted_paths robust_fifo"))
     emit("run",pick(op.get("run") or {},"surface_matured surface_retained trading_wealth_change_18 trading_cash_change_18 maker_notional_atoms"))
     emit("latency",[x for x in op.get("segments",[]) if x["segment"] in ("decision_compute","receive_to_decision")])
 if (pathlib.Path(root)/"emergency/core.wal").exists():

@@ -1967,6 +1967,10 @@ impl Driver {
                             | mm_core::joint::control::Action::Amend { .. }
                     )
                 });
+                if increases_risk && crate::session::quote_read_only() {
+                    self.withdraw_command(engine, command_id, checked, None)?;
+                    return Ok(None);
+                }
                 let (timestamp, time) = if increases_risk {
                     let send_clock_ns = self.clock.now_ns()?;
                     let timestamp = crate::rest::system_wall_ms()?;

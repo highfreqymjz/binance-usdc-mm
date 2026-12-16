@@ -5981,11 +5981,13 @@ impl State {
     /// child has no prepared order mutation to undo; exchange eligibility
     /// is checked upon activation, not against an unconfirmed predecessor.
     fn unsent_maker_eligibility(&self, intent: &Intent, now_ns: u64) -> Result<()> {
-        self.check_maker_commitment(intent, now_ns)?;
         if intent.status == CommandStatus::Prepared {
-            self.quote_gate(&intent.command.action, now_ns)?;
+            // A changed margin or exit book must retire the unsent intent
+            // before Attempt. Attempt and socket admission still recheck it.
+            self.check_maker_send(intent, now_ns)
+        } else {
+            self.check_maker_commitment(intent, now_ns).map(|_| ())
         }
-        Ok(())
     }
     fn check_current_command_evidence(&self, intent: &Intent) -> Result<()> {
         let needs_evidence = intent.economic_cancel_filled.is_some()
@@ -11572,6 +11574,15 @@ impl Engine {
         let before = self.journal.appended_bytes();
         let sequence = commit(self)?;
         Ok(WalCommit { sequence, wal_bytes: self.journal.appended_bytes().saturating_sub(before) })
+    }
+    /// Validate a proposal on a disposable cut. No journal event, command
+    /// identity allocation, transport or account mutation on the writer.
+    pub fn inspect_decision(&self, record: &Encoded<DecisionRecord>, now_ns: u64) -> Result<()> {
+        let decision = record.value();
+        check_decision_cut(&self.appended, decision, true)?;
+        self.state.check_new_identities(&decision.plan)?;
+        let mut cut = (*self.state).clone();
+        cut.apply_decision(decision, now_ns)
     }
     /// Commit the decision record its evaluator encoded.
     pub fn commit_decision(&mut self, record: &Encoded<DecisionRecord>, now_ns: u64) -> Result<()> {

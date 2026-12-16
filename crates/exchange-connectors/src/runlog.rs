@@ -599,7 +599,7 @@ fn decision_pages(header: &mut serde_json::Value) -> Vec<serde_json::Value> {
     };
     let mut pages = Vec::new();
     let mut manifest = serde_json::Map::new();
-    // On wire a plan contains five i64s (<=107 bytes), a value three,
+    // On wire a plan contains five i64s (<=107 bytes), a value two,
     // and candidate audits include optional execution and touch ratios.
     for (field, per_page) in [("positive_audits", 8), ("opening_nonpositive", 8), ("candidates", 128), ("candidate_values_pico", 128)] {
         let Some(Value::Array(rows)) = scan.get_mut(field) else { continue };
@@ -635,8 +635,8 @@ fn bounded_diagnostic(mut value: serde_json::Value, shared: &Shared, event: &Eve
 #[test]
 fn large_decision_pages_round_trip_without_losing_the_verdict() {
     use serde_json::{json, Value};
-    let mut scan = json!({"verdict":"sampling"});
-    for (field, width) in [("positive_audits", 64), ("opening_nonpositive", 64), ("candidates", 5), ("candidate_values_pico", 3)] {
+    let mut scan = json!({"verdict":"eligible"});
+    for (field, width) in [("positive_audits", 64), ("opening_nonpositive", 64), ("candidates", 5), ("candidate_values_pico", 2)] {
         let rows: Vec<_> = (0..147).map(|i| {
             let mut row = vec![i64::MIN; width];
             row[0] = i;
@@ -648,7 +648,7 @@ fn large_decision_pages_round_trip_without_losing_the_verdict() {
     assert!(encode_diagnostic(&header).is_none());
     let pages = decision_pages(&mut header);
     assert!(encode_diagnostic(&header).is_some());
-    assert_eq!(header["live_scan"]["verdict"], "sampling");
+    assert_eq!(header["live_scan"]["verdict"], "eligible");
     let manifest = header["live_scan"].as_object_mut().unwrap().remove("candidate_pages").unwrap();
     for mut page in pages {
         assert!(encode_diagnostic(&page).is_some());

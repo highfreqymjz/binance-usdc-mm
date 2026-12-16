@@ -308,7 +308,7 @@ impl FeeCut {
         if self.taker_rate < 0 {
             return Err("terminal protective taker execution cannot receive a fee rebate".into());
         }
-        let taker = MakerFee { rate_millibp: self.taker_rate, ..self.maker };
+        let taker = MakerFee { rate_millibp: self.taker_rate, fee_residual_rate: Interval::point(0.), ..self.maker };
         Ok((self.maker.with_fee_residual_law(residual)?, taker))
     }
 }
@@ -372,6 +372,10 @@ impl MakerFee {
         self.official_notional(notional_atoms)
     }
 
+    pub(super) fn is_free(&self) -> bool {
+        self.rate_millibp == 0 && self.fee_residual_rate == Interval::point(0.)
+    }
+
     fn official_notional(&self, notional_atoms: i128) -> Option<Interval> {
         let numerator = notional_atoms.checked_mul(i128::from(self.rate_millibp))?
             .checked_mul(self.finer)?;
@@ -410,7 +414,10 @@ impl MakerFee {
     /// every execution partition, plus the same historical mean correction.
     /// floor(mx) >= m floor(x) and ceil(mx) <= m ceil(x) for integer m.
     pub fn split_lot(&self, price_ticks: i64) -> Option<Interval> {
-        self.fee_per_atom(price_ticks.checked_mul(self.tick_atoms)?)?
+        if price_ticks <= 0 { return None; }
+        let price_atoms = price_ticks.checked_mul(self.tick_atoms)?;
+        if self.is_free() { return Some(Interval::point(0.)); }
+        self.fee_per_atom(price_atoms)?
             .mul(Interval::from_integer(i128::from(self.lot_atoms))).ok()
     }
 }
@@ -470,4 +477,28 @@ fn fee_calibration_requires_the_frozen_identity() {
     let mut old = serde_json::to_value(fee.schedule_identity()).unwrap();
     old.as_object_mut().unwrap().remove("version");
     assert!(serde_json::from_value::<MakerFeeScheduleIdentity>(old).is_err());
+}
+
+#[test]
+fn zero_official_maker_and_booked_zero_do_not_change_terminal_charges() {
+    use super::model::FeeResidualLaw;
+    let maker = MakerFee {
+        schedule_version: 2, rate_millibp: 0, notional_multiplier: 1,
+        tick_atoms: 1, lot_atoms: 1, finer: 1, coarser: 1, units_per_money: 100_000_000,
+        fee_residual_rate: Interval::point(0.),
+    };
+    let cut = FeeCut { maker, until_ns: None, taker_rate: 4000 };
+    let mut law = FeeResidualLaw {
+        schedule: Some(maker.schedule_identity()), observations: 1, ..FeeResidualLaw::ZERO
+    };
+    let (free, terminal) = cut.valuation(&law).unwrap();
+    let px = 100_000_000;
+    assert_eq!(free.split_lot(px), Some(Interval::point(0.)));
+    assert_eq!(free.official_execution(px, 4), Some(Interval::point(0.)));
+    assert!(free.split_lot(0).is_none());
+    assert!(terminal.split_lot(px).unwrap().lower > 0.);
+    law.observed_mean_rate = Interval::point(0.00001);
+    let (corrected, same_terminal) = cut.valuation(&law).unwrap();
+    assert!(corrected.split_lot(px).unwrap().lower > 0.);
+    assert_eq!(same_terminal, terminal);
 }

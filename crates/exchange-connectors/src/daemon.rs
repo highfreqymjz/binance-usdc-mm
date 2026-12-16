@@ -218,8 +218,10 @@ fn emit_decision_notes(
                         .collect::<Vec<_>>(),
                     "horizon_seconds": record.decision.review_ns.saturating_sub(record.decision.now_ns) as f64 / 1e9,
                     "review_ns": record.review_ns,
-                    "prepared_commands": record.plan.commands.len(),
-                    "prepared_command_ids": record.plan.commands.iter().map(|command| command.id).collect::<Vec<_>>(),
+                    "quote_read_only": crate::session::quote_read_only(),
+                    "proposed_commands": record.plan.commands.len(),
+                    "prepared_commands": if crate::session::quote_read_only() { 0 } else { record.plan.commands.len() },
+                    "prepared_command_ids": record.plan.commands.iter().filter(|_| !crate::session::quote_read_only()).map(|command| command.id).collect::<Vec<_>>(),
                     "certificate": record.certificate,
                 });
                 runlog.emit(

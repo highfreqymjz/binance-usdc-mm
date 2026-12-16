@@ -16,6 +16,14 @@ use mm_core::{
 };
 use serde::Serialize;
 use std::cell::RefCell;
+
+/// Process-scoped, one-way inhibition of strategy orders. Recovery, cancellation,
+/// independent protection and reconciliation must remain available.
+pub(crate) fn quote_read_only() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("MM_QUOTE_READ_ONLY").is_some())
+}
+
 #[derive(Clone)]
 pub struct Session {
     binding: Binding,
@@ -794,10 +802,15 @@ impl Session {
         // raised by the current writer still belongs to the current state.
         let obsolete_worker_error = evaluated_sequence < sequence && evaluated.is_err();
         let result = evaluated.and_then(|evaluated| {
-            engine.commit_decision(&evaluated, now_ns)?;
+            if quote_read_only() && !evaluated.value().plan.commands.is_empty() {
+                engine.inspect_decision(&evaluated, now_ns)?;
+            } else {
+                engine.commit_decision(&evaluated, now_ns)?;
+            }
             Ok(std::sync::Arc::clone(evaluated.value()))
         });
-        let applied_at_ns = if result.is_ok() {
+        let preview = quote_read_only() && result.as_ref().is_ok_and(|r| !r.plan.commands.is_empty());
+        let applied_at_ns = if result.is_ok() && !preview {
             self.service_clock.and_then(DecisionClock::now_ns)
         } else {
             None
@@ -836,6 +849,9 @@ impl Session {
         // search leaves the current cut still to be valued since `due_ns`.
         self.decision_due_ns.set(result.is_err().then_some(due_ns));
         match result {
+            Ok(record) if preview => {
+                note.record = Some(record);
+            }
             Ok(record) => {
                 let mut origins = self.command_receive_ns.borrow_mut();
                 origins.retain(|id, _| engine.state().commands.get(id).is_some_and(|intent| {
@@ -888,7 +904,7 @@ impl Session {
         }
         // A refusal on the unchanged cut must not wake itself forever.
         // New ingress, a superseding cut or a normal scheduler turn retries.
-        let resubmit = note.record.is_some() || superseded || engine.state().sequence != evaluated_sequence;
+        let resubmit = (!preview && note.record.is_some()) || superseded || engine.state().sequence != evaluated_sequence;
         self.decision_notes.borrow_mut().push(note);
         if !resubmit { return Ok(()); }
         // Refill (#407 K7): when the applied record no longer binds the

@@ -2520,7 +2520,7 @@ struct SideEvidence {
     filled_lots: u64,
     spread_lots: u64,
     spread_lot_ticks: f64,
-    markout_lot_ticks: f64,
+    origin_move_lot_ticks: f64,
     maker_fees_money: f64,
     maker_fees_observed: u64,
     markout: MatchedMarkout,
@@ -2869,7 +2869,7 @@ impl DecisionLabels {
         let evidence = &mut self.sides[side];
         evidence.scored = evidence.scored.saturating_add(1);
         evidence.filled_lots = evidence.filled_lots.saturating_add(filled_lots);
-        evidence.markout_lot_ticks += if side == 0 { realized } else { -realized };
+        evidence.origin_move_lot_ticks += if side == 0 { realized } else { -realized };
         if evidence.pending.is_some() { return; }
         let (order_id, generation) = if side == usize::from(label.side < 0) {
             (label.order_id, label.generation)
@@ -4110,8 +4110,8 @@ impl DecisionLabels {
             realized_spread_ticks: self.sides.each_ref().map(|side| (side.spread_lots > 0)
                 .then(|| side.spread_lot_ticks / side.spread_lots as f64)),
             maker_mid_exit_touch_bp: self.sides.each_ref().map(|s| s.markout.bp()),
-            conditional_signed_ticks: self.sides.each_ref().map(|side| (side.filled_lots > 0)
-                .then(|| side.markout_lot_ticks / side.filled_lots as f64)),
+            conditional_origin_to_hold_ticks: self.sides.each_ref().map(|side| (side.filled_lots > 0)
+                .then(|| side.origin_move_lot_ticks / side.filled_lots as f64)),
             immature: self.labels.len(),
             placed_identity_bytes: self.labels.iter().fold(0usize, |n,l| n.saturating_add(l.fill_id_bytes())),
             pending_fill_bytes: self.unplaced_fills.capacity().saturating_mul(size_of::<UnplacedFill>()),
@@ -4248,7 +4248,7 @@ pub(super) struct DecisionLabelStatus<'a> {
     bid_ask: &'a [SideEvidence; 2],
     realized_spread_ticks: [Option<f64>; 2],
     maker_mid_exit_touch_bp: [Option<[Interval;2]>;2],
-    conditional_signed_ticks: [Option<f64>; 2],
+    conditional_origin_to_hold_ticks: [Option<f64>; 2],
     immature: usize,
     placed_identity_bytes: usize,
     pending_fill_bytes: usize,

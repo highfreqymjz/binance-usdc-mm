@@ -261,7 +261,7 @@ impl PairedLoss {
     }
 }
 
-/// Fill-conditional markout of one side's matured labels, paired with
+/// Fill-weighted origin-to-hold midpoint change of one side's matured labels, paired with
 /// their frozen forecasts (the report's data; its format is the execution's): sums of
 /// the realized F·ΔM (lots × ticks), of the corrected (installed law) and
 /// base (public law) forecasts of the same labels, and the filled lots.
