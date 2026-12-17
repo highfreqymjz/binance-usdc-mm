@@ -119,6 +119,9 @@ pub struct DesiredState {
 }
 
 impl DesiredState {
+    pub(crate) fn resting_key(&self,s:usize)->Option<OrderKey>{
+        self.orders.iter().find(|o| usize::from(o.side<0)==s).map(|o|o.key)
+    }
     pub fn dual(&self) -> bool {
         self.quote_coordinates().iter().all(Option::is_some)
     }

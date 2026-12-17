@@ -10,6 +10,8 @@ pub(crate) use calibration::Calibration;
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceRisk {
+    /// Upper cross contribution for unidentified dependence across estimators.
+    pub dependence_upper: f64,
     pub parameter: f64,
     /// Online weights and excitation, mark law, multiplicity, joint batch shape.
     pub parameter_parts: [f64; 4],
@@ -44,12 +46,15 @@ pub struct LevelForecast {
     pub lag_increase: [f64; 2],
     pub lag_decrease: [f64; 2],
     pub service: [Option<f64>; 2],
+    /// Fraction of total mark volume with identified service contributions.
+    pub service_coverage: [Option<f64>; 2],
     pub projected_depth: [Option<f64>; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fair {
+    pub amend: Option<[bool; 2]>,
     pub risk: PriceRisk,
     pub excitation_dominant: bool,
     /// Empty for public as-of pricing. Execution requires measured command clocks.
@@ -96,52 +101,101 @@ pub struct Fair {
     pub ordinary_fraction: [Option<f64>; 2],
 }
 
-pub(crate) fn level_service(
+/// Mix the observed joint marks within each ordinary class, then apply
+/// exactly the same frozen class probabilities as conditional price impact.
+fn level_service(
     model: &Model,
-    level: &LevelForecast,
+    features: &[f64],
     d: usize,
     s: usize,
-) -> Result<Option<(f64, f64)>> {
-    let direction: i8 = if s == 0 { -1 } else { 1 };
+) -> Result<(Option<(f64, f64)>, Option<f64>)> {
     let response = model.public_response.as_deref().map_err(Clone::clone)?;
-    let channel = 2 * d + (1 - s);
-    let classes = response
+    let row = 2 * d + 1 - s;
+    let joint = response
         .joint_classes
-        .get(channel)
+        .get(row)
         .ok_or("missing joint mark classes")?;
+    let classes = response.classes.get(row).ok_or("missing impact classes")?;
+    let Some(law) = model.execution.service.as_ref() else {
+        return Ok((None, None));
+    };
+    if joint
+        .iter()
+        .any(|c| c.ordinary_lower_lots.is_none() || c.unresolved_quantity_weight > 0.)
+    {
+        return Ok((None, None));
+    }
+    let weights: Vec<_> = classes.iter().map(|c| c.weight).collect();
+    let logits: Vec<_> = classes
+        .iter()
+        .map(|c| c.tilt.iter().zip(features).map(|(a, b)| a * b).sum())
+        .collect();
+    let mut probabilities = Vec::new();
+    crate::joint::online::tilted_probabilities(&weights, &logits, &mut probabilities)
+        .ok_or("unidentified conditional service mix")?;
     let mut total = 0.;
     let mut ordinary = 0.;
     let mut served = 0.;
-    for (mark, w) in classes.iter().flat_map(|class| &class.aligned_marks) {
-        if mark.price_offset_ticks != i64::from(direction) * d as i64 {
-            return Err("misaligned service price level".into());
+    let mut supported = 0.;
+    let mut complete = true;
+    let offset = if s == 0 { -(d as i64) } else { d as i64 };
+    for (class, p) in classes.iter().zip(probabilities) {
+        let mut mass = 0.;
+        let mut volume = 0.;
+        let mut normal = 0.;
+        let mut allocated = 0.;
+        let mut covered = 0.;
+        for cell in joint
+            .iter()
+            .filter(|j| j.ordinary_lower_lots == Some(class.lower_lots))
+        {
+            if cell.aligned_marks.is_empty() {
+                return Ok((None, None));
+            }
+            for (mark, w) in &cell.aligned_marks {
+                if mark.price_offset_ticks != offset {
+                    return Err("misaligned service price level".into());
+                }
+                let Some(n) = mark.ordinary_lots else {
+                    return Ok((None, None));
+                };
+                let v = *w * mark.total_lots as f64;
+                mass += *w;
+                volume += v;
+                normal += *w * n as f64;
+                if n == 0 {
+                    covered += v;
+                    continue;
+                }
+                if let Some(probability) = law.public_print(s, d as i64, n as u64) {
+                    allocated += *w * n as f64 * probability;
+                    covered += v;
+                } else {
+                    complete = false;
+                }
+            }
         }
-        let Some(n) = mark.ordinary_lots else {
-            return Ok(None);
-        };
-        total += *w * mark.total_lots as f64;
-        if n <= 0 {
-            continue;
+        if !(mass > 0.) {
+            return Ok((None, None));
         }
-        ordinary += *w * n as f64;
-        let Some(p) = model
-            .execution
-            .service
-            .as_ref()
-            .and_then(|law| law.public_print(s, d as i64, n as u64))
-        else {
-            return Ok(None);
-        };
-        served += *w * n as f64 * p;
+        total += p * volume / mass;
+        ordinary += p * normal / mass;
+        served += p * allocated / mass;
+        supported += p * covered / mass;
     }
-    if total > 0. {
-        let lots = level.trade_lots[s] * (served / total);
-        if !lots.is_finite() || !(0.0..=1.0).contains(&(served / total)) {
-            return Err("invalid measured ordinary allocation".into());
-        }
-        return Ok(Some((lots, ordinary / total)));
+    if !(total.is_finite() && total > 0.) {
+        return Ok((None, None));
     }
-    Ok(None)
+    if !complete {
+        return Ok((None, Some(supported / total)));
+    }
+    if !(0.0..=1.0).contains(&(served / total)) || !(0.0..=1.0).contains(&(ordinary / total)) {
+        return Err("invalid conditional service moments".into());
+    }
+    Ok((
+        Some((served / total, ordinary / total)),
+        Some(supported / total),
+    ))
 }
 
 pub(crate) fn project(i: &ControlInputs<'_>, model: &Model, c: &LocalContinuation) -> Result<Fair> {
@@ -179,12 +233,6 @@ pub(crate) fn project(i: &ControlInputs<'_>, model: &Model, c: &LocalContinuatio
                 continue;
             }
             level.projected_depth[s] = Some(ahead);
-            if let Some((lots, fraction)) = level_service(model, level, d, s)? {
-                level.service[s] = Some(lots);
-                if d == 0 {
-                    f.ordinary_fraction[s] = Some(fraction);
-                }
-            }
         }
     }
     Ok(f)
@@ -297,7 +345,7 @@ pub(crate) fn projection(
     }
     let lag_ns = side_lag_ns[0].max(side_lag_ns[1]);
     let upper = limit.min((response.maximum_seconds * 1e9) as u64);
-    let (horizon_ns, scores) = calibration.select(model, &base, &rates, lower, upper)?;
+    let (horizon_ns, scores) = calibration.select(model, &base, &rates, lower, upper, amend)?;
     let total = op.conditional_marks(memory, &base, horizon_ns)?;
     let delta: Vec<_> = total.iter().zip(&early).map(|(x, y)| x - y).collect();
     if delta.iter().any(|x| !x.is_finite() || *x < 0.) {
@@ -315,6 +363,7 @@ pub(crate) fn projection(
         }
         sums
     };
+    let mut ordinary_fraction = [None; 2];
     let mut ladder = Vec::new();
     for level in 0..law.parameters.channels.len() / 6 {
         let mut row = LevelForecast {
@@ -322,6 +371,7 @@ pub(crate) fn projection(
             lag_increase: [0.; 2],
             lag_decrease: [0.; 2],
             service: [None; 2],
+            service_coverage: [None; 2],
             projected_depth: [None; 2],
         };
         for j in level * 6..level * 6 + 6 {
@@ -338,6 +388,18 @@ pub(crate) fn projection(
                     &mut row.lag_decrease
                 };
                 target[usize::from(!bid)] = early[j] * lots;
+            }
+        }
+        if amend.is_some() {
+            for s in 0..2 {
+                let (fractions, coverage) = level_service(model, features, level, s)?;
+                row.service_coverage[s] = coverage;
+                if let Some((served, ordinary)) = fractions {
+                    row.service[s] = Some(row.trade_lots[s] * served);
+                    if level == 0 {
+                        ordinary_fraction[s] = Some(ordinary);
+                    }
+                }
             }
         }
         ladder.push(row);
@@ -400,6 +462,7 @@ pub(crate) fn projection(
         return Err("invalid conditional price moments".into());
     }
     let mut f = Fair {
+        amend,
         risk: PriceRisk::default(),
         timing,
         side_lag_ns,
@@ -439,7 +502,7 @@ pub(crate) fn projection(
         class_adjustment_ticks,
         jump_second_moment: channels.map(|j| second[j] / total[j]),
         flow_lots,
-        ordinary_fraction: [None; 2],
+        ordinary_fraction,
     };
     scores.apply(&mut f, parameter)?;
     f.risk.impact_diagonal = impact_diagonal;

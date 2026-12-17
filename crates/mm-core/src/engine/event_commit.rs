@@ -48,6 +48,7 @@ impl State {
         let before=self.ledger.position;
         self.apply_inner(event)?;
         if matches!(event,Event::ClockDiscontinuity {..}) {
+            self.maker_valid_until_ns=[None;2];
             self.holding=Default::default();
             self.realized=Default::default();
         } else {

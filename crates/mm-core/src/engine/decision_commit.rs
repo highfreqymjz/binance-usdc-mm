@@ -80,6 +80,8 @@ impl State {
         match &record.certificate {
             Some(certificate) => {
                 if record.decision.intent_plan()? != record.plan
+                    || certificate.pricing != MakerPricing::of(&record.decision)
+                    || (certificate.risk_increasing && certificate.pricing.is_none())
                     || certificate.checked_ns != evaluated_ns
                     || certificate.expires_ns != record.review_ns
                     || certificate.model_sha256 != record.decision.model_sha256
@@ -135,6 +137,13 @@ impl State {
                     return Err("missing operating authorization".into());
                 }
                 let deadline = record.review_ns;
+                let maker_deadline=if certificate.risk_increasing {
+                    let proof=certificate.pricing.as_ref().ok_or("missing pricing evidence")?;
+                    let end=deadline.min(evaluated_ns.saturating_add(proof.horizon_ns))
+                        .saturating_sub(proof.cancel_ns);
+                    if end<=now_ns {return Err("maker no longer has time to withdraw".into());}
+                    Some(end)
+                } else {None};
                 self.prepare(&record.plan, now_ns, deadline, CommandOrigin::Economic, Some(record.sequence))?;
                 // An economic certificate above requires a working cut.
                 self.refresh_execution(false)?;
@@ -161,7 +170,11 @@ impl State {
                     };
                     let intent = self.commands.get_mut(&command.id).ok_or("missing decided intent")?;
                     intent.economic_cancel_filled = filled;
-                    intent.expires_ns = intent.expires_ns.min(deadline);
+                    if matches!(command.action,Action::Post{..}|Action::Amend{..}) {
+                        intent.expires_ns=intent.expires_ns.min(maker_deadline.ok_or("missing maker expiry")?);
+                    } else {
+                        intent.expires_ns=intent.expires_ns.min(deadline);
+                    }
                     intent.decision_certificate = Some(certificate.clone());
                     intent.prepared_working_cut = Some(cut);
                 }
@@ -182,6 +195,26 @@ impl State {
                 };
                 self.protective_cancel_ttl_ns = failure.as_ref().map(|_| self.feedback_cancel_ttl_ns);
                 self.protection_reason = failure;
+            }
+        }
+        if matches!(record.decision.choice, Choice::Quote { .. })
+            && let Some(t)=record.decision.target.as_deref()
+        {
+            use crate::control::quote::{Eligibility,Side};
+            let deadline=record.review_ns.min(evaluated_ns.saturating_add(t.fair.horizon_ns));
+            if deadline>now_ns
+                && let (Ok(basis),Ok(response),Some(ms),Ok(view))=(model.market_basis_sha256(),
+                    model.public_response.as_deref(),self.execution.depth_ms,self.public_mid(now_ns)) {
+                let live=self.live_quality_keys();
+                self.realized.feedback.advance(Some(&basis),now_ns,Some(view),live);
+                self.realized.feedback.observe_decision(&record.decision,record.sequence,now_ns,ms,
+                    view.1,response.forgetting_per_second);
+            }
+            for s in 0..2 {
+                if deadline>now_ns && t.deferred[s].is_none() && (matches!(t.sides[s], Side::Quote{..})
+                    || matches!(t.eligibility[s], Eligibility::RetainPriority)) {
+                    self.maker_valid_until_ns[s]=Some(deadline);
+                }
             }
         }
         self.last_decision = Some(Arc::clone(record));

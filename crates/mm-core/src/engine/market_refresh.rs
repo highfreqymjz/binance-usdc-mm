@@ -79,12 +79,15 @@ impl State {
     }
 
     pub(super) fn project_fair_at(&self,now:u64,amend:Option<[bool;2]>)->Result<crate::control::fair::Fair>{
+        self.project_fair_until(now,amend,u64::MAX)
+    }
+    pub(super) fn project_fair_until(&self,now:u64,amend:Option<[bool;2]>,limit:u64)->Result<crate::control::fair::Fair>{
         let model=self.model.as_deref().filter(|_|self.model_unavailable.is_none()).ok_or("market model unavailable")?;
         let (mid,_)=self.public_mid(now)?;
         let m=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("market degraded")?;
         let memory=Self::decayed_memory(model,m,now)?;
         crate::control::fair::projection(model,mid,&memory,m.features.as_deref().ok_or("missing market features")?,
-            &m.calibration,amend,u64::MAX)
+            &m.calibration,amend,limit)
     }
 
     /// Run after transport health advances, even on trades without an L2 change.
@@ -137,7 +140,7 @@ impl State {
 
     /// The cold-start throughput probe (`ExecutionBelief::queue_filter_probe`):
     /// the real book and the real prints received since its last depth
-    /// update (the most recent print alone when none), at `allocation`,
+    /// update with identified allocation,
     /// bounded by the caller's `states` and `stop`. Reads the state only.
     pub fn queue_filter_probe(&self, service: &crate::control::model::PublicServiceLaw, states: u64, stop: &mut dyn FnMut() -> bool) -> Result<(u64, bool)> {
         let units = *self.config.contract.units();
@@ -156,7 +159,8 @@ impl State {
             }
         }
         prints.reverse();
-        crate::control::execution::ExecutionBelief::queue_filter_probe(&self.book, units.lot, &prints, states, stop)
+        let odds=self.model.as_ref().and_then(|m|m.execution.queue_removal.as_ref()).map(|law|law.ahead_odds);
+        crate::control::execution::ExecutionBelief::queue_filter_probe(&self.book, units.lot, &prints, odds, states, stop)
     }
 
     pub(super) fn refresh_execution(&mut self, public_advanced: bool) -> Result<()> {

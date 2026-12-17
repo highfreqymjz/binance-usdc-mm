@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 258;
+pub const STATE_VERSION: u32 = 260;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -543,12 +543,52 @@ fn required_decision_certificate<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<DecisionCertificate>, D::Error> {
     Option::<DecisionCertificate>::deserialize(deserializer)
 }
+/// Bind both measured operation clocks before Prepare creates local orders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MakerPricing {
+    horizon_ns: u64,
+    amend: [bool;2],
+    endogenous: bool,
+    fair_bits: u64,
+    uncertainty_bits: u64,
+    boundary_bits: [u64;2],
+    volume_factor_bits:[u64;2],
+    other_exposure_lots:[i64;2],
+    planned_prices:[i64;2],
+    previous_ticks:[Option<i64>;2],
+    external_depth_lots:[Option<i64>;2],
+    observed_ahead_bits:[Option<u64>;2],
+    cancel_ns:u64,
+}
+impl MakerPricing {
+    fn of(decision: &crate::control::select::Decision) -> Option<Self> {
+        let target=decision.target.as_deref()?;
+        let fair=&target.fair;
+        Some(Self {
+            horizon_ns:fair.horizon_ns, amend:fair.amend?, endogenous:fair.excitation_dominant,
+            cancel_ns:fair.timing.iter().find(|t|t.operation==1)?.last_ns,
+            volume_factor_bits:[0,1].map(|s| (target.risk[s].size_factor*
+                [1.-target.inventory_fraction,1.+target.inventory_fraction][s]).to_bits()),
+            other_exposure_lots:target.other_exposure_lots,
+            planned_prices:target.price_ticks,
+            previous_ticks:target.previous_ticks,
+            external_depth_lots:target.external_depth_lots,
+            observed_ahead_bits:target.risk.map(|r|r.queue_ahead.map(f64::to_bits)),
+            fair_bits:fair.price.to_bits(), uncertainty_bits:fair.uncertainty_ticks.to_bits(),
+            boundary_bits:[(target.center-target.risk[0].half_width).to_bits(),
+                           (target.center+target.risk[1].half_width).to_bits()],
+        })
+    }
+}
+
 /// The decision evidence a risk-increasing intent was prepared under: the
 /// installed model, the control snapshot, the
 /// decision record, and its review deadline. Checked again before every send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionCertificate {
+    pub pricing: Option<MakerPricing>,
     pub model_sha256: String,
     pub basis_sha256: String,
     /// Binds the selected action and its full advantage interval in the Decision WAL event.
@@ -1571,6 +1611,8 @@ pub struct State {
     control_withdrawn_through_ns: Option<u64>,
     /// The last committed decision and the review it is held to.
     pub last_decision: Option<Arc<DecisionRecord>>,
+    /// Last positively reviewed maker validity, independent of worker and cache invalidations.
+    pub maker_valid_until_ns: [Option<u64>;2],
     // Process-local empirical write clocks, including the WAL barrier.
     delivery: Arc<Delivery>,
     pair_withdrawals: BTreeMap<String,u64>,
@@ -3224,17 +3266,24 @@ impl Engine {
             },
             exit: exit.unwrap_or_default(),
         };
-        if let Some(cancel_ttl_ns) = self.state.protective_cancel_ttl_ns {
+        let expired = |side:i64| self.state.maker_valid_until_ns[usize::from(side<0)]
+            .is_none_or(|end| now_ns>=end);
+        let stale = self.state.active_orders().any(|(_,o)|!o.reduce_only && expired(o.order.side));
+        if stale || self.state.protective_cancel_ttl_ns.is_some() {
+            let cancel_ttl_ns=self.state.protective_cancel_ttl_ns.unwrap_or(self.state.feedback_cancel_ttl_ns);
+            let global=self.state.protective_cancel_ttl_ns.is_some();
             // Withdraw dependent unsent Maker children even when their parent
             // still awaits reconciliation. Venue obligations remain live.
             if let Some((id, _)) = self.state.pending_commands().find(|(_, intent)| {
                 matches!(
                     intent.status,
                     CommandStatus::Waiting | CommandStatus::Prepared
-                ) && matches!(
-                    intent.command.action,
-                    Action::Post { .. } | Action::Amend { .. }
-                )
+                ) && match &intent.command.action {
+                    Action::Post {side,..} => global || expired(i64::from(*side)),
+                    Action::Amend {key,..} => global || self.state.orders.get(&key.id)
+                        .is_none_or(|o|expired(o.order.side)),
+                    _=>false,
+                }
             }) {
                 return Ok(Work::Withdraw { command_id: id });
             }
@@ -3246,7 +3295,14 @@ impl Engine {
             }) {
                 return Ok(Work::Submit { command_id });
             }
-            let commands = self.state.resting_cancels(next_command_id)?;
+            let mut commands = self.state.resting_cancels(next_command_id)?;
+            if !global {
+                commands.retain(|cmd| matches!(&cmd.action,Action::Cancel{key}
+                    if self.state.orders.get(&key.id).is_some_and(|o|!o.reduce_only && expired(o.order.side))));
+                for (k,cmd) in commands.iter_mut().enumerate() {
+                    cmd.id=next_command_id.checked_add(k as u64).ok_or("cancel identity overflow")?;
+                }
+            }
             if !commands.is_empty() {
                 return Ok(Work::ProtectiveCancel {
                     plan: Plan { commands },
@@ -3336,7 +3392,12 @@ impl Engine {
             return renewal_work(&safety);
         }
         if self.state.model.is_some() && self.state.control.is_some() {
-            let at_ns = self.state.decision_review_at(now_ns)?;
+            let mut at_ns = self.state.decision_review_at(now_ns)?;
+            for (_,o) in self.state.active_orders().filter(|(_,o)| !o.reduce_only) {
+                if let Some(end)=self.state.maker_valid_until_ns[usize::from(o.order.side<0)] {
+                    if end>now_ns { at_ns=at_ns.min(end); }
+                }
+            }
             return Ok(if now_ns >= at_ns {
                 Work::Decide { at_ns: now_ns }
             } else {

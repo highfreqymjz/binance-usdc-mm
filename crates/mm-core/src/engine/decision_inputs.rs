@@ -296,6 +296,7 @@ impl State {
         }
         if !plan.commands.is_empty() {
             certificate = Some(DecisionCertificate {
+                pricing: MakerPricing::of(&decision),
                 model_sha256: decision.model_sha256.clone(),
                 basis_sha256: decision.basis_sha256.clone(),
                 decision_sha256: crate::joint::controller::fingerprint(&decision)?,
@@ -308,8 +309,19 @@ impl State {
         let working_transition_cut = (!plan.commands.is_empty())
             .then(|| self.working_transition_cut_from(&execution_signature, &economic_observation))
             .transpose()?;
-        let reevaluate_ns = Self::next_window_reset_ns(&inputs, now_ns)
+        // Start a fresh review while there is still measured time to cancel.
+        let mut reevaluate_ns = Self::next_window_reset_ns(&inputs, now_ns)
             .map_or(review_ns, |reset| reset.min(review_ns));
+        if let Some(target)=decision.target.as_ref()
+            && matches!(decision.choice,Choice::Quote{..}) {
+            let cancel=target.fair.timing.iter().find(|t|t.operation==1)
+                .ok_or("quote without measured cancellation time")?;
+            let expiry=review_ns.min(now_ns.saturating_add(target.fair.horizon_ns));
+            if expiry.saturating_sub(now_ns)<=cancel.last_ns && certificate.as_ref().is_some_and(|c|c.risk_increasing) {
+                return Err("insufficient review time for measured withdrawal".into());
+            }
+            reevaluate_ns=reevaluate_ns.min(expiry.saturating_sub(cancel.last_ns).max(now_ns.saturating_add(1)));
+        }
         Ok(DecisionRecord {
             reevaluate_ns,
             sequence: self.sequence,

@@ -970,7 +970,7 @@ impl ExecutionBelief {
     /// formed and whether the expansion completed; writes nothing. Entries
     /// over the measured time give the throughput, complete or not.
     pub fn queue_filter_probe(
-        book: &Book, lot: i64, prints: &[(u64, i64, usize, f64)],
+        book: &Book, lot: i64, prints: &[(u64, i64, usize, f64)], odds: Option<f64>,
         states: u64, stop: &mut dyn FnMut() -> bool,
     ) -> Result<(u64, bool)> {
         if lot <= 0 || prints.iter().any(|p| !(0.0..=1.0).contains(&p.3)) {
@@ -993,10 +993,12 @@ impl ExecutionBelief {
             // Two lots exercise the general tilted removal recurrence
             // (one lot has its own fast path) with linear total work.
             let mut placed = QueueBelief { atoms: split.into(), beyond: Default::default() };
-            if !placed.admit_removals(2, level, &mut work) {
-                return Ok((work.charged, false));
+            if let Some(observed)=odds && level>=2 {
+                if !placed.admit_removals(2, level, &mut work) {
+                    return Ok((work.charged, false));
+                }
+                std::hint::black_box(placed.remove(2, level, observed)?);
             }
-            std::hint::black_box(placed.remove(2, level, 1.)?);
             std::hint::black_box(placed);
             if side_prints.is_empty() {
                 continue;
@@ -1010,11 +1012,11 @@ impl ExecutionBelief {
             let from = side_prints.first().map_or(0, |print| print.0.saturating_sub(1));
             let to = side_prints.last().map_or(0, |print| print.0);
             let window = QueueWindow {
-                frozen_odds: Some(1.0), before: QueueBelief::point(level), removals_before: AheadRemovals::default(),
+                frozen_odds: odds, before: QueueBelief::point(level), removals_before: AheadRemovals::default(),
                 level_before_lots: level, fall_lots: side_prints.iter().map(|print| print.1).sum::<i64>().min(level),
                 from_ms: from, to_ms: to, prints: side_prints,
             };
-            if window.settle(Some(1.0), &mut work)?.is_none() {
+            if window.settle(odds, &mut work)?.is_none() {
                 return Ok((work.charged, false));
             }
         }

@@ -175,6 +175,7 @@ impl Scores {
             std::array::from_fn(|j| self.products[i][j] - self.components[i] * self.components[j])
         });
         f.risk = PriceRisk {
+            dependence_upper: 0.,
             parameter,
             parameter_parts,
             impact,
@@ -202,8 +203,13 @@ impl Scores {
         f.price = f.mid + weight * x + bias;
         // Forecast uncertainty is epistemic. The paired future return
         // variance is market risk and is never added to it as a second MSE.
-        f.uncertainty_ticks =
-            (weight.powi(2) * (parameter + impact) + calibration + bias_variance).sqrt();
+        // The separate learners do not identify their mutual correlations.
+        // The sharp supremum over all PSD correlation matrices is attained
+        // when the signed forecast perturbations are perfectly aligned.
+        let sigma = parameter_parts.map(f64::sqrt).iter().sum::<f64>() + impact.sqrt();
+        f.uncertainty_ticks = weight.abs() * sigma + calibration.sqrt() + bias_variance.sqrt();
+        let diagonal = weight.powi(2) * (parameter + impact) + calibration + bias_variance;
+        f.risk.dependence_upper = (f.uncertainty_ticks.powi(2) - diagonal).max(0.);
         f.volatility_scale = (self.yy - self.y.powi(2)) / self.qv;
         f.horizon_qv *= f.volatility_scale;
         for v in &mut f.side_lag_qv {
@@ -235,7 +241,9 @@ impl Calibration {
     pub(crate) fn trade(&mut self, row: usize, now: u64) -> Result<()> {
         for o in self.pending.values_mut().filter(|o| now <= o.end) {
             let jump = o.jumps.get(row).ok_or("missing frozen trade impact")?;
-            *o.errors.get_mut(row).ok_or("missing frozen count exposure")? += jump;
+            *o.errors
+                .get_mut(row)
+                .ok_or("missing frozen count exposure")? += jump;
         }
         Ok(())
     }
@@ -247,16 +255,58 @@ impl Calibration {
         rates: &[f64],
         lower: u64,
         upper: u64,
+        amend: Option<[bool; 2]>,
     ) -> Result<(u64, &Scores)> {
         if self.basis != model.market_basis_sha256()? {
             return Err("Fair Value basis warming".into());
         }
+        // Execution earns predictive improvement only while exposure can
+        // be live. Charge the full forecast error through confirmation.
+        let active = if let Some(ops) = amend {
+            let residence = model
+                .execution
+                .evidence
+                .closed_residence()
+                .filter(|r| r.is_finite() && *r > 0.)
+                .ok_or("unidentified resting lifetime")?;
+            let clocks = model
+                .execution
+                .confirmation_latency
+                .as_ref()
+                .ok_or("missing execution clocks")?;
+            Some((
+                residence,
+                ops.map(|a| &clocks.observed_seconds[if a { 2 } else { 0 }]),
+            ))
+        } else {
+            None
+        };
         self.scores[regime(base, rates)]
             .iter()
             .filter(|(h, _)| {
                 **h > lower && **h <= upper && (lower > 0 || self.public_ns.contains(h))
             })
-            .filter_map(|(&h, s)| Some((h, s, s.rank(h)?)))
+            .filter_map(|(&h, s)| {
+                let mut score = s.rank(h)?;
+                if let Some((residence, clocks)) = active {
+                    let seconds = h as f64 * 1e-9;
+                    let mut exposure = 1_f64;
+                    for atoms in clocks {
+                        let mass = atoms.iter().map(|a| a.1).sum::<f64>();
+                        let covered = atoms
+                            .iter()
+                            .map(|&(lag, w)| w * (seconds - lag).max(0.).min(residence))
+                            .sum::<f64>();
+                        let share = covered / (mass * seconds);
+                        if !share.is_finite() || share <= 0. {
+                            return None;
+                        }
+                        exposure = exposure.min(share);
+                    }
+                    score -= (1. - exposure) * s.mid_loss / seconds;
+                }
+                score.is_finite().then_some((h, s, score))
+            })
             .max_by(|a, b| a.2.total_cmp(&b.2))
             .map(|(h, s, _)| (h, s))
             .ok_or_else(|| "no identified forward Fair Value horizon in this regime".into())
@@ -306,6 +356,7 @@ impl Calibration {
         {
             for (slot, atoms) in self.execution_ns.iter_mut().zip(&clocks.observed_seconds) {
                 let Some(&(last, _)) = atoms.last() else {
+                    *slot=None;
                     continue;
                 };
                 let ns = ((last + residence) * 1e9).ceil();
@@ -316,6 +367,8 @@ impl Calibration {
                     *slot = Some(ns as u64);
                 }
             }
+        } else {
+            self.execution_ns=[None;3];
         }
         let mut horizons = self.public_ns.clone();
         horizons.extend(self.execution_ns.iter().flatten().copied());
@@ -366,6 +419,7 @@ impl Calibration {
                 &rates,
                 0,
                 (response.maximum_seconds * 1e9) as u64,
+                None,
             )
             .ok()
             .map(|v| v.0);
@@ -430,7 +484,10 @@ impl Calibration {
             })
             .collect();
         serde_json::json!({"public_ns":self.public_ns,"execution_ns":self.execution_ns,
-            "open_windows":self.pending.len(),"failure":self.last_failure,"scores":rows})
+        "open_windows":self.pending.len(),"failure":self.last_failure,"scores":rows,
+        "latest_public_prediction":self.opened.map(|(origin,horizon,price)|serde_json::json!({
+            "origin_ns":origin,"horizon_ns":horizon,"price_ticks":price
+        }))})
     }
     pub(crate) fn opened(&self, now: u64) -> Option<(u64, u64, f64)> {
         self.opened

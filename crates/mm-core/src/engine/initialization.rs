@@ -92,6 +92,7 @@ impl State {
             previous_market_cut_receipt: None,
             control_withdrawn_through_ns: None,
             last_decision: None,
+            maker_valid_until_ns: [None;2],
             delivery: Default::default(),
             pair_withdrawals: Default::default(),
             feedback_cancel_ttl_ns,

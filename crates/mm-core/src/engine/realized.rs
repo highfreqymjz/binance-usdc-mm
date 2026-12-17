@@ -14,6 +14,8 @@ pub struct SideQuality {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Quality {
+    pub matched_generation_windows: u64,
+    pub unmatched_maker_reports: u64,
     pub maker_by_horizon_ns: BTreeMap<u64, [SideQuality; 2]>,
     pub censored_endpoints: u64,
     pub pending_endpoints: usize,
@@ -67,25 +69,37 @@ impl Realized {
             if now < last {
                 self.censor();
             }
-            while self.pending.first_key_value().is_some_and(|(&end, _)| end <= now) {
+            while self
+                .pending
+                .first_key_value()
+                .is_some_and(|(&end, _)| end <= now)
+            {
                 let Some((end, rows)) = self.pending.pop_first() else {
                     break;
                 };
                 self.report.pending_endpoints -= rows.len();
                 if end >= expires {
-                    self.report.censored_endpoints =
-                        self.report.censored_endpoints.saturating_add(rows.len() as u64);
+                    self.report.censored_endpoints = self
+                        .report
+                        .censored_endpoints
+                        .saturating_add(rows.len() as u64);
                     continue;
                 }
                 let terminal = if end == now { mid } else { previous };
                 for r in rows {
-                    let s = &mut self.report.maker_by_horizon_ns.entry(r.horizon).or_default()[r.side];
+                    let s = &mut self
+                        .report
+                        .maker_by_horizon_ns
+                        .entry(r.horizon)
+                        .or_default()[r.side];
                     let sign = if r.side == 0 { 1. } else { -1. };
                     s.fills = s.fills.saturating_add(1);
                     s.quantity_atoms += r.qty;
                     let w = r.qty / s.quantity_atoms;
-                    s.mean_markout_ticks += w * (sign * (terminal - r.price) - s.mean_markout_ticks);
-                    s.mean_mid_move_ticks += w * (sign * (terminal - r.mid) - s.mean_mid_move_ticks);
+                    s.mean_markout_ticks +=
+                        w * (sign * (terminal - r.price) - s.mean_markout_ticks);
+                    s.mean_mid_move_ticks +=
+                        w * (sign * (terminal - r.mid) - s.mean_mid_move_ticks);
                     if let Some(f) = r.fair {
                         s.fair_quantity_atoms += r.qty;
                         let avg = s.mean_fair_edge_ticks.get_or_insert(0.);
@@ -136,6 +150,15 @@ impl Realized {
     }
 }
 impl State {
+    pub(super) fn live_quality_keys(&self) -> [Option<crate::joint::control::OrderKey>; 2] {
+        let mut keys = [None, None];
+        for (&key, o) in self.execution.orders.iter() {
+            if o.resting && !o.reduce_only && !o.command_pending && o.remaining_lots > 0 {
+                keys[usize::from(o.side < 0)] = Some(key);
+            }
+        }
+        keys
+    }
     pub(super) fn observe_quality(
         &mut self,
         before: Option<(Ledger, u64, Option<crate::control::fair::Fair>)>,
@@ -143,34 +166,67 @@ impl State {
         let now = self.clock_ns;
         let cut = self.public_mid(now).ok();
         self.realized.mark(now, cut);
-        let basis = self.model.as_ref().and_then(|m| m.market_basis_sha256().ok());
-        self.realized.feedback.advance(basis.as_deref(), now, cut);
-        let Some((ledger, origin, forecast)) = before else {
+        let basis = self
+            .model
+            .as_ref()
+            .and_then(|m| m.market_basis_sha256().ok());
+        let tick = self.config.contract.units().tick;
+        // Only the first transition to a fully attributed real maker fill
+        // qualifies. Role enrichment cannot duplicate a previously scored fill.
+        if let Some((ledger, origin, _)) = before.as_ref()
+            && tick > 0
+            && *origin <= now
+        {
+            let identified = |t: &crate::ledger::Trade| {
+                (t.maker == Some(true)
+                    && t.forced_close_reason.is_none()
+                    && t.managed_order_id.is_some()
+                    && t.managed_order_generation.is_some()
+                    && t.execution_ms.is_some())
+            };
+            for (prev, t) in ledger.trade_changes(&self.ledger) {
+                if !identified(t) || prev.is_some_and(identified) {
+                    continue;
+                }
+                let (Some(id), Some(generation), Some(ms)) = (
+                    t.managed_order_id,
+                    t.managed_order_generation,
+                    t.execution_ms,
+                ) else {
+                    continue;
+                };
+                let key = crate::joint::control::OrderKey { id, generation };
+                let matched = self.realized.feedback.fill(
+                    usize::from(t.side < 0),
+                    key,
+                    *origin,
+                    ms,
+                    t.price as f64 / tick as f64,
+                    t.quantity,
+                );
+                let n = if matched {
+                    &mut self.realized.report.matched_generation_windows
+                } else {
+                    &mut self.realized.report.unmatched_maker_reports
+                };
+                *n = n.saturating_add(1);
+            }
+        }
+        let live = self.live_quality_keys();
+        self.realized
+            .feedback
+            .advance(basis.as_deref(), now, cut, live);
+        let Some((ledger, _, forecast)) = before else {
             return;
         };
         let fair = forecast.as_ref().map(|f| f.price);
-        let response = self
-            .model
-            .as_ref()
-            .and_then(|m| m.public_response.as_deref().ok());
-        let tick = self.config.contract.units().tick;
         // Bounded by the existing Core index memory budget. Refused samples
         // count as censored and never affect the ledger.
-        let cap = self.calibration_index_budget_bytes() as usize / std::mem::size_of::<FillOrigin>();
-        for (_, trade) in ledger
-            .trade_changes(&self.ledger)
-            .filter(|(prev, t)| prev.is_none() && t.maker == Some(true) && t.forced_close_reason.is_none())
-        {
-            if let (Some(f), Some(view), Some(r)) = (forecast.as_ref(), cut, response) {
-                self.realized.feedback.start(
-                    usize::from(trade.side < 0),
-                    origin,
-                    now,
-                    f,
-                    view,
-                    r.forgetting_per_second,
-                );
-            }
+        let cap =
+            self.calibration_index_budget_bytes() as usize / std::mem::size_of::<FillOrigin>();
+        for (_, trade) in ledger.trade_changes(&self.ledger).filter(|(prev, t)| {
+            prev.is_none() && t.maker == Some(true) && t.forced_close_reason.is_none()
+        }) {
             for horizon in [100_000_000, 1_000_000_000] {
                 let Some(((mid, _), end)) = cut
                     .zip(now.checked_add(horizon))
@@ -180,14 +236,18 @@ impl State {
                         self.realized.report.censored_endpoints.saturating_add(1);
                     continue;
                 };
-                self.realized.pending.entry(end).or_default().push(FillOrigin {
-                    side: usize::from(trade.side < 0),
-                    price: trade.price as f64 / tick as f64,
-                    qty: trade.quantity as f64,
-                    mid,
-                    fair,
-                    horizon,
-                });
+                self.realized
+                    .pending
+                    .entry(end)
+                    .or_default()
+                    .push(FillOrigin {
+                        side: usize::from(trade.side < 0),
+                        price: trade.price as f64 / tick as f64,
+                        qty: trade.quantity as f64,
+                        mid,
+                        fair,
+                        horizon,
+                    });
                 self.realized.report.pending_endpoints += 1;
             }
         }

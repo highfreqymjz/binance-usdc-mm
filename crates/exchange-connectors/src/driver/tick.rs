@@ -315,6 +315,19 @@ impl Driver {
             Some(kind)
         } else {
             match engine.next_work(now, next_id)? {
+                // Protective work must progress even with an account read
+                // pending or the ordinary quote worker blocked.
+                Work::ProtectiveCancel { plan, expires_ns } => {
+                    engine.apply(mm_core::engine::Event::Prepare {
+                        origin:mm_core::engine::CommandOrigin::Protective,
+                        plan, now_ns:now, expires_ns,
+                    })?;
+                    return Ok(None);
+                }
+                Work::Withdraw {command_id} => {
+                    self.withdraw_command(engine,command_id,now)?;
+                    return Ok(None);
+                }
                 Work::RenewDeadman
                     if watchdog_ready
                         && now >= self.renewal_deferred_until_ns

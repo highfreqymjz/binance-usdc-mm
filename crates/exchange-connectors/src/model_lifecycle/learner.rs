@@ -7,6 +7,7 @@ mod depth_statistics;
 use depth_statistics::DepthLevelStatistics;
 mod private_calibration;
 mod queue_entry;
+mod removal_observations;
 mod funding;
 use funding::{FundingForecastCalibration, FundingForecastPair};
 
@@ -1271,6 +1272,7 @@ const QUEUE_ODDS_MEMBER: u64 = 0;
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct QueueRemovalCalibration {
+    pure: removal_observations::PureQueues,
     open: Vec<QueueLabelTrack>,
     #[serde(with = "queue_entry::generation_index")]
     pending_unreached: BTreeMap<mm_core::joint::control::OrderKey, PendingQueueLabel>,
@@ -1298,6 +1300,7 @@ struct QueueRemovalCalibration {
 /// the base law (ω = 1) and the calibrated ω on the same matured labels.
 #[derive(Serialize)]
 struct QueueRemovalStatus {
+    pure_pairs: u64,
     ahead_odds: Option<f64>,
     open_generations: usize,
     pending_unreached_generations: usize,
@@ -1334,15 +1337,12 @@ impl QueueRemovalCalibration {
             <= budget_bytes
     }
 
-    /// (I₀, h₀) of θ = ln ω: one generation of average information at θ = 0.
-    fn prior(&self) -> (f64, f64) {
-        let generations = self.informative_generations as f64;
-        (if generations > 0.0 { self.odds_information / generations } else { 0.0 }, 0.0)
-    }
+    // No pseudo-generation at uniform cancellation odds.
+    const NO_ODDS_PRIOR: (f64,f64) = (0.,0.);
 
     fn log_odds(&self) -> Option<f64> {
-        self.information.estimate(self.prior(), &self.forgetting, QUEUE_ODDS_MEMBER)
-            .filter(|v| v.is_finite() && self.informative_generations>0)
+        self.information.estimate(Self::NO_ODDS_PRIOR, &self.forgetting, QUEUE_ODDS_MEMBER)
+            .filter(|v| v.is_finite() && (self.informative_generations>0 || self.pure.pairs>0))
     }
 
     fn odds(&self) -> Option<f64> {
@@ -1363,7 +1363,7 @@ impl QueueRemovalCalibration {
         if !(served_ahead > 0 && served_ahead <= prior_upper && mean > 0.0 && slope > 0.0) {
             return;
         }
-        let prior = self.prior();
+        let prior = Self::NO_ODDS_PRIOR;
         let log_odds = self.log_odds();
         let scale = prior_upper as f64;
         let upper = (prior_upper - served_ahead) as f64 / scale;
@@ -1403,6 +1403,7 @@ impl QueueRemovalCalibration {
 
     fn status(&self, budget_bytes: usize) -> QueueRemovalStatus {
         QueueRemovalStatus {
+            pure_pairs: self.pure.pairs,
             ahead_odds: self.odds(),
             open_generations: self.open.len(),
             pending_unreached_generations: self.pending_unreached.len(),
@@ -1413,7 +1414,7 @@ impl QueueRemovalCalibration {
             unreached_generations: self.unreached_generations,
             informative_generations: self.informative_generations,
             interrupted_generations: self.interrupted_generations,
-            information: self.information.published(self.prior(), &self.forgetting, QUEUE_ODDS_MEMBER),
+            information: self.information.published(Self::NO_ODDS_PRIOR, &self.forgetting, QUEUE_ODDS_MEMBER),
             forward_labels: self.forward_labels,
             forward_interval_loss_base: self.forward_interval_loss_base,
             forward_interval_loss_corrected: self.forward_interval_loss_corrected,
@@ -1964,6 +1965,7 @@ impl ExecutionStatistics {
             let held = installed.evidence.reached_generations
                 .saturating_add(installed.evidence.unreached_generations);
             if current < held
+                || self.queue_removal.pure.pairs < installed.evidence.pure_pairs
                 || self.queue_removal.informative_generations < installed.evidence.informative_generations
                 || self.queue_removal.information.labels() < installed.evidence.information.labels
             {
@@ -1999,11 +2001,12 @@ impl ExecutionStatistics {
                     depth: market.depth_levels.published(spread),
                     reached_generations: self.queue_removal.reached_generations,
                     unreached_generations: self.queue_removal.unreached_generations,
+                    pure_pairs: self.queue_removal.pure.pairs,
                     informative_generations: self.queue_removal.informative_generations,
                     odds_score: self.queue_removal.odds_score,
                     odds_information: self.queue_removal.odds_information,
                     information: self.queue_removal.information.published(
-                        self.queue_removal.prior(), &self.queue_removal.forgetting, QUEUE_ODDS_MEMBER,
+                        QueueRemovalCalibration::NO_ODDS_PRIOR, &self.queue_removal.forgetting, QUEUE_ODDS_MEMBER,
                     ),
                 },
             }
@@ -2877,6 +2880,7 @@ impl LearnerState {
         execution.entry.observe(before, event, after, cut.as_deref(), &fills, &zero_fill_terminals);
         execution.entry.observe_censored_fills(after, &repeated_history_fills);
         execution.observe_execution(before, event, after);
+        execution.queue_removal.observe_pure(before, after, event, public_continuous && !clock_interrupted);
         execution.queue_removal.observe_pending_fills(&repeated_history_fills);
         execution.queue_removal.observe(
             before, event, after, &execution.entry, public_continuous, &fills, &zero_fill_terminals,
@@ -3782,7 +3786,7 @@ impl QuotePublisher {
             // no continuation, no reference rows (K5: the reference is
             // updated on its actual dependencies, not at every cut).
             // A cold market model may start accumulating memory before
-            // ws-fapi answers. Publication still requires observed Post and Cancel clocks.
+            // ws-fapi answers. Execution requires observed Post and Cancel clocks and closed residence.
             let timed = m.measured_placement();
             let still_applicable = timed && authorization.is_some()
                 && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {

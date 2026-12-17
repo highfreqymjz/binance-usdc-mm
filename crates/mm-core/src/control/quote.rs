@@ -15,6 +15,10 @@ pub struct Target {
     pub price_ticks: [i64; 2],
     pub size_lots: [i64; 2],
     pub headroom_lots: [i64; 2],
+    /// Exposure before replacing this side, excluding its own prior generation.
+    pub other_exposure_lots: [i64; 2],
+    pub external_depth_lots: [Option<i64>; 2],
+    pub previous_ticks: [Option<i64>; 2],
     pub joint_extra_lots: i64,
     pub inventory_lots: i64,
     pub inventory_fraction: f64,
@@ -45,6 +49,7 @@ pub enum Eligibility {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Priority {
+    pub measured_wait_ratios: Option<[f64; 2]>,
     pub keep_seconds: f64,
     pub replace_seconds: f64,
 }
@@ -66,7 +71,9 @@ fn priority(
         } else {
             o.price_ticks <= price
         })
-        || !i.depth.permits(s, o.price_ticks.checked_mul(i.tick_atoms)?, top)
+        || !i
+            .depth
+            .permits(s, o.price_ticks.checked_mul(i.tick_atoms)?, top)
     {
         return None;
     }
@@ -86,6 +93,7 @@ fn priority(
     let keep_seconds = (o.queue_ahead_lots.as_ref()?.upper + 1.) * cycle / flow;
     let replace_seconds = lag + (new.projected_depth[s]? + 1.) * cycle / replacement;
     (keep_seconds.is_finite() && replace_seconds.is_finite()).then_some(Priority {
+        measured_wait_ratios: i.feedback.wait_ratios(s, f),
         keep_seconds,
         replace_seconds,
     })
@@ -98,7 +106,8 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
     let lot = i.contract.units().lot;
     let tick = i.tick_atoms;
     let wealth = i.economic_wealth.ok_or("missing reconciled wealth")?.lower;
-    let cash = i.contract.notional(tick, lot)? as f64 / 10_f64.powi(i32::from(i.contract.money_decimals));
+    let cash =
+        i.contract.notional(tick, lot)? as f64 / 10_f64.powi(i32::from(i.contract.money_decimals));
     if !(cash > 0. && wealth > 0. && wealth.is_finite()) {
         return Err("invalid quote units".into());
     }
@@ -112,7 +121,10 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
     }
     let mut old = [None, None];
     for o in i.orders.iter().filter(|o| o.remaining_lots > 0) {
-        if o.reduce_only || !matches!(o.side, -1 | 1) || old[usize::from(o.side < 0)].replace(o).is_some() {
+        if o.reduce_only
+            || !matches!(o.side, -1 | 1)
+            || old[usize::from(o.side < 0)].replace(o).is_some()
+        {
             return Err("ambiguous working order".into());
         }
     }
@@ -120,7 +132,10 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
     let lo = i.lattice[0].max(*domain.start());
     let hi = i.lattice[1].min(*domain.end());
     let [low, high] = i.reachable_inventory_lots;
-    let cap = [hi.saturating_sub(high).max(0), low.saturating_sub(lo).max(0)];
+    let cap = [
+        hi.saturating_sub(high).max(0),
+        low.saturating_sub(lo).max(0),
+    ];
     let bound = if q >= 0 {
         hi.max(0)
     } else {
@@ -128,7 +143,8 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
     };
     let x = (q as f64 / bound.max(1) as f64).clamp(-1., 1.);
     let held = old.map(|o| o.map_or(0, |o| o.remaining_lots));
-    let (center, mut risk) = super::risk::assess(i, c, &fair, old, [hi, lo.saturating_neg()], cash, wealth)?;
+    let (center, mut risk) =
+        super::risk::assess(i, c, &fair, old, [hi, lo.saturating_neg()], cash, wealth)?;
     // Round each reservation boundary separately. Preserve the external
     // spread even if the two independent roundings land on adjacent ticks.
     let bid = (center - risk[0].half_width).round();
@@ -151,7 +167,9 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
     let mut sides = [Side::Hold; 2];
     let mut eligibility = [Eligibility::Ready; 2];
     for s in 0..2 {
-        if i.locked[s] || old[s].is_some_and(|o| !o.resting || o.command_pending || o.awaiting_rank()) {
+        if i.locked[s]
+            || old[s].is_some_and(|o| !o.resting || o.command_pending || o.awaiting_rank())
+        {
             eligibility[s] = Eligibility::Pending;
             continue;
         }
@@ -190,7 +208,10 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
         } else {
             prices[s] - i.touch.ask_ticks
         };
-        let Some(row) = usize::try_from(distance).ok().and_then(|d| fair.ladder.get(d)) else {
+        let Some(row) = usize::try_from(distance)
+            .ok()
+            .and_then(|d| fair.ladder.get(d))
+        else {
             eligibility[s] = Eligibility::DepthUnavailable;
             continue;
         };
@@ -199,7 +220,8 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
             continue;
         };
         let base = service.min(projected_depth) * risk[s].size_factor;
-        size[s] = ((base * [1. - x, 1. + x][s]).floor() as i64).clamp(0, limit.min(risk[s].exit_limit_lots));
+        size[s] = ((base * [1. - x, 1. + x][s]).floor() as i64)
+            .clamp(0, limit.min(risk[s].exit_limit_lots));
     }
     // A known excessive resting obligation must not survive a failed
     // repricing or missing new entry evidence. Pending commands stay locked.
@@ -222,7 +244,8 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
                         .and_then(|row| row.service[s].zip(row.projected_depth[s]))
                         .is_some_and(|(flow, depth)| {
                             held[s] as f64
-                                <= (flow.min(depth) * risk[s].size_factor * [1. - x, 1. + x][s]).floor()
+                                <= (flow.min(depth) * risk[s].size_factor * [1. - x, 1. + x][s])
+                                    .floor()
                         });
                     !safe_price || !covered || !supported
                 }))
@@ -232,9 +255,10 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
         }
     }
     // No offsetting cancellations, even if both sides change together.
-    let free = (i128::from(c.maximum_gross_lots) - i128::from(q).abs() - i128::from(high) + i128::from(low))
-        .min(i128::from(i.joint_extra_lots))
-        .max(0) as i64;
+    let free = (i128::from(c.maximum_gross_lots) - i128::from(q).abs() - i128::from(high)
+        + i128::from(low))
+    .min(i128::from(i.joint_extra_lots))
+    .max(0) as i64;
     let add = [0, 1].map(|s| (size[s] - held[s]).max(0));
     let total = i128::from(add[0]) + i128::from(add[1]);
     for s in 0..2 {
@@ -260,8 +284,13 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
             });
         }
         sides[s] = if old[s].is_some_and(|o| o.price_ticks == price && o.remaining_lots <= size[s])
-            || priority_checks[s].is_some_and(|p| p.keep_seconds <= p.replace_seconds)
-        {
+            || priority_checks[s].is_some_and(|p| match p.measured_wait_ratios {
+                Some([a, b]) => {
+                    p.keep_seconds.min(fair.horizon_ns as f64 * 1e-9) * a
+                        <= p.replace_seconds.min(fair.horizon_ns as f64 * 1e-9) * b
+                }
+                None => p.keep_seconds <= p.replace_seconds,
+            }) {
             eligibility[s] = Eligibility::RetainPriority;
             size[s] = held[s];
             Side::Hold
@@ -274,7 +303,10 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
             size[s] = 0;
             Side::Withdraw
         } else {
-            Side::Quote { price, lots: size[s] }
+            Side::Quote {
+                price,
+                lots: size[s],
+            }
         };
     }
     Ok(Target {
@@ -283,6 +315,16 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
         price_ticks: prices,
         size_lots: size,
         headroom_lots: cap,
+        external_depth_lots: [0, 1].map(|s| {
+            super::risk::distance(i, s, prices[s])
+                .and_then(|d| i.external_ladder.get(d))
+                .and_then(|row| row[s])
+        }),
+        previous_ticks: old.map(|order| order.map(|o| o.price_ticks)),
+        other_exposure_lots: [
+            high.saturating_sub(held[0]),
+            low.saturating_neg().saturating_sub(held[1]),
+        ],
         joint_extra_lots: free,
         inventory_lots: q,
         inventory_fraction: x,
@@ -321,6 +363,7 @@ impl Holding {
     }
     pub(crate) fn seconds(&self, q: i64) -> Option<f64> {
         let s = usize::from(q > 0);
-        (q != 0 && self.completed[s] > 0).then(|| self.elapsed[s] as f64 * 1e-9 / self.completed[s] as f64)
+        (q != 0 && self.completed[s] > 0)
+            .then(|| self.elapsed[s] as f64 * 1e-9 / self.completed[s] as f64)
     }
 }

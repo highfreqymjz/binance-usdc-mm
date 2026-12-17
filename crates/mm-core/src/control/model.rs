@@ -10,7 +10,7 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 89;
+pub const MODEL_SCHEMA_VERSION: u32 = 91;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,8 +573,7 @@ impl ExecutionEvidence {
 /// the forward law (a lot of a ahead in a level of L leaves at
 /// ωκL/(ωa + L − a)) and the parameter the labels estimate
 /// (`AheadRemovals`), from the removals ahead of own resting generations
-/// that their fills and the prints identify. ω = 1 without own evidence:
-/// the base law itself.
+/// that their fills and the prints identify. Without informative private evidence the allocation is unknown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueRemovalLaw {
@@ -590,6 +589,7 @@ pub struct QueueRemovalLaw {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueRemovalEvidence {
+    pub pure_pairs: u64,
     /// Exact-context prospective cohort, accumulated on actual accepted
     /// generations. Its mixture is the L2 structural prediction; censored
     /// generations and hidden intra-frame turnover keep separate support.
@@ -704,7 +704,8 @@ impl QueueRemovalLaw {
             previous = Some(key);
         }
         if self.per_lot_second.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
-            || evidence.informative_generations == 0 || !(evidence.information.information > 0.)
+            || (evidence.informative_generations == 0 && evidence.pure_pairs == 0) || !(evidence.information.information > 0.)
+            || evidence.information.prior_information != 0. || evidence.information.prior_vector != 0.
             || !(self.ahead_odds.is_finite() && self.ahead_odds > 0.0)
             || evidence.removed_lots.iter().chain(&evidence.lot_seconds)
                 .chain(&evidence.added_lots).chain(&evidence.level_seconds)
@@ -1766,7 +1767,8 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
 impl Model {
     /// The initial quote and its protective cancellation must both have own timings.
     pub fn measured_placement(&self) -> bool {
-        self.execution.confirmation_latency.as_ref().is_some_and(|law|
-            [0,1].into_iter().all(|i| !law.observed_seconds[i].is_empty()))
+        self.execution.evidence.closed_residence().is_some_and(|v|v.is_finite() && v>0.)
+            && self.execution.confirmation_latency.as_ref().is_some_and(|law|
+                [0,1].into_iter().all(|i| !law.observed_seconds[i].is_empty()))
     }
 }

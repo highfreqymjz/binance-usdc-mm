@@ -168,14 +168,73 @@ impl State {
         let distance = if s == 0 { touch.bid_ticks.checked_sub(ticks) }
             else { ticks.checked_sub(touch.ask_ticks) };
         let d = distance.and_then(|v| usize::try_from(v).ok()).ok_or("outside joint ladder")?;
-        let mut amend=[0,1].map(|side|self.execution.orders.values()
-            .any(|o|o.remaining_lots>0 && usize::from(o.side<0)==side));
-        amend[s]=matches!(intent.command.action,Action::Amend{..});
-        let fair = self.project_fair_at(now_ns,Some(amend))?;
+        let pricing=intent.decision_certificate.as_ref().and_then(|c|c.pricing.as_ref())
+            .ok_or("missing maker pricing certificate")?;
+        if pricing.amend[s]!=matches!(intent.command.action,Action::Amend{..})
+            || self.maker_valid_until_ns[s].is_none_or(|end|end.saturating_sub(now_ns)<=pricing.cancel_ns) {
+            return Err("expired or mismatched maker operation".into());
+        }
+        let (_,_,(funding,_))=self.current_inventory_funding(now_ns)?;
+        let c=&self.control.as_ref().ok_or("missing active control")?.continuation;
+        let limit=c.operating_end_ns.saturating_sub(c.table_ns(now_ns))
+            .min(funding.saturating_sub(now_ns).saturating_sub(1));
+        let fair=self.project_fair_until(now_ns,Some(pricing.amend),limit)?;
+        if fair.horizon_ns!=pricing.horizon_ns || fair.excitation_dominant!=pricing.endogenous {
+            return Err("maker pricing horizon or regime changed".into());
+        }
+        let widening=(fair.uncertainty_ticks-f64::from_bits(pricing.uncertainty_bits)).max(0.);
+        let boundary=f64::from_bits(pricing.boundary_bits[s])
+            + (fair.price-f64::from_bits(pricing.fair_bits))-side as f64*widening;
+        if !boundary.is_finite() || (ticks as f64-boundary.round())*side as f64>0. {
+            return Err("maker price exceeds current risk boundary".into());
+        }
         let level = fair.ladder.get(d).ok_or("missing joint Hawkes level")?;
         if lots <= 0 { return Err("empty maker size".into()); }
-        if !crate::control::fair::level_service(model, level, d, s)?.is_some_and(|(v, _)| v > 0.) {
-            return Err("Unknown: missing target-level Hawkes service".into());
+        let service=|row:&crate::control::fair::LevelForecast,side:usize| -> Result<f64> {
+            row.service[side].filter(|v|v.is_finite() && *v>0. && row.service_coverage[side]==Some(1.))
+                .ok_or_else(||"missing complete target-level Hawkes service".into())
+        };
+        let depth=|row:&crate::control::fair::LevelForecast,side:usize| -> Result<f64> {
+            let start=pricing.external_depth_lots[side].ok_or("missing certified external depth")?;
+            let ahead=start as f64+row.lag_increase[side]-row.lag_decrease[side];
+            if !(ahead.is_finite() && ahead>=0.) {return Err("invalid projected maker depth".into());}
+            Ok(ahead)
+        };
+        let flow=service(level,s)?.min(depth(level,s)?);
+        let volume_factor=f64::from_bits(pricing.volume_factor_bits[s]);
+        if ticks!=pricing.planned_prices[s] || !volume_factor.is_finite()
+            || (flow*volume_factor).floor()<lots as f64 {
+            return Err("maker size exceeds current risk-adjusted service".into());
+        }
+        let other=pricing.other_exposure_lots[s];
+        let added=lots.saturating_sub(other.saturating_neg().max(0));
+        if added>0 {
+            let r=1-s;
+            let elapsed=fair.horizon_ns.checked_sub(fair.side_lag_ns[r]).filter(|v|*v>0)
+                .ok_or("missing reverse service interval")?;
+            let previous=pricing.previous_ticks[r];
+            let observed=f64::from_bits(pricing.observed_ahead_bits[s].ok_or("missing reverse rank")?);
+            for planned in [false,true] {
+                let index=if !planned && previous.is_none() {
+                    0 // The current external touch, with no own resting order.
+                } else {
+                    let opposite=if planned { pricing.planned_prices[r] }
+                        else { previous.ok_or("missing reverse generation")? };
+                    let distance=if r==0 {touch.bid_ticks.checked_sub(opposite)}
+                        else {opposite.checked_sub(touch.ask_ticks)};
+                    distance.and_then(|v|usize::try_from(v).ok()).ok_or("reverse price outside ladder")?
+                };
+                let row=fair.ladder.get(index).ok_or("missing reverse ladder")?;
+                let reverse=service(row,r)?;
+                let ahead=if planned && previous!=Some(pricing.planned_prices[r]) {
+                    depth(row,r)?
+                } else {observed};
+                let clear=reverse*(limit.saturating_sub(fair.side_lag_ns[r]) as f64/elapsed as f64)-ahead;
+                if !clear.is_finite() || reverse.floor()<added as f64
+                    || clear.floor()<other.saturating_add(lots) as f64 {
+                    return Err("reverse release no longer covers maker exposure".into());
+                }
+            }
         }
         model.market.prehistory_cut_at(self.model_since_ns, now_ns)?;
         self.check_risk_feeds(now_ns)?;
