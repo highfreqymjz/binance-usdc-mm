@@ -79,6 +79,18 @@ daemon.rs、engine.rs、runlog.rs 中提到 durability worker 的注释改为实
 
 同一次运行（服务 2187643，授权 2267.5 秒）的经营计数：两侧确认 6.5285%，单侧 41.4711%，无单 52.0002%。持仓授权 1599.3 秒，其中反向确认 34.2693%。68622 次应用决策中 Baseline 33874、PendingEntry 15381、Unknown 19177、Candidate 190，条件估值截止 14855 次。买卖两侧生成报价价位 62683 和 61762 个，进入估值 1388 和 2144 个。扫描时最优价行情领先深度 48979 次，对齐 18592 次。psi_io_full 237.4 秒。66 笔 Maker 成交，gross_cash +0.0983 USDC。日志中 recovery cycle expired 89 次，account refresh required: held ACCOUNT_UPDATE does not match the booked fill 5 次，account_gap_ns 279.2 秒。
 
+### 2026-12-17 02:35 至 02:56 UTC 第二次部署与当前停机状态
+
+9d340bd2（样本库修复加控制套接字修复）02:35:52 启动，02:40:42 停机，运行 4 分 50 秒。期间 7 笔 Maker 成交，gross_cash +0.0471 USDC，权益从 45.9247 升到 45.9718 USDC。样本库在约 4.8 分钟时达到 2082400 字节并开始淘汰，没有出现段错误。运行时间短于上次崩溃前的 38 分钟，不能据此认定样本库修复有效。
+
+停机日志为 `scheduler driver failed: post-only quote at or through opposite touch`。决策是一组双腿报价，卖 207 手 @5530 加买 10 手 @5529。一次轻量账户刷新占用 0.48 秒，期间触价从 5529/5530 移到 5528/5529。`start_dispatch` 已写入首腿 Attempt，次腿 Attempt 被报价资格检查拒绝，该拒绝作为致命错误返回。#952 只覆盖被选中的命令仍为 Prepared 的情形，#953 补上成对发送的次腿：仍为 Prepared 且资格检查拒绝的 Maker 命令走已有的 WithdrawUnsent，其余失败仍然致命。
+
+停机后 Watchdog 接管，持仓 0，交易所没有挂单。每轮恢复都完成（约 0.9 秒，19 个请求），结论始终是 `missing_known_order:531` 和 `unresolved_command:638`，随后进入 recovery_not_converging。638 是首腿 Post，Attempt 已落盘，请求从未写出。原实现把按订单标识查询得到的「订单不存在」一律视为无证据，这类命令没有任何收口路径。#954 增加证明规则：Binance 只在 serverTime − timestamp ≤ recvWindow 且 timestamp < serverTime + 1000 时接受签名请求，恢复周期开始时间晚于 Attempt 超过两者之和、订单无已入账成交、命令状态为 Unknown、查询应答为 −2013 时，按未送达拒绝收口。Attempted 状态不适用，因为本进程的写入者可能仍在。
+
+部署流程在这种状态下无法前进。`mm-release-install.sh` 要求全部 mm 单元已停且不存在 emergency/core.wal，`mm-deploy.sh stop` 要求 Watchdog 证明干净停机，而运行中的 Watchdog 是 a53f37d0 发布包（9d340bd2），没有 #954 的规则。a54d6a44 的发布包 c57ba41b 已构建并上传到 /var/tmp/mm-upload.lCYn0P3hm8，清单校验通过，服务单元和 live.json 与现装版本逐字节相同，尚未安装。把 /opt/mm/current 改指新发布包并重启 Watchdog 需要维护者批准。
+
+a1b1fcd8 那次运行里账户文件每次发布的耗时在空载 Watchdog 上为 p50 14.7 至 15.7 ms、最大 23.2 ms（core.wal 约 1.08 MB），Trader 负载下出现过 298 ms 的单次提交。
+
 ### 下一步
 
 1. 恢复东京主机访问，读取当前部署版本的决策日志，按 `robust_fifo`、`fifo_classes`、`posts[].uncovered`、`pending_deferred`、`surface_reset_*` 和 `Stage::WalCommit` 分布给上表各项定量。
