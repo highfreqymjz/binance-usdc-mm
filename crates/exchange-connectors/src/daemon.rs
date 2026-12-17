@@ -395,9 +395,7 @@ pub(crate) fn run_claimed(
     let file_interval = Duration::from_millis(config.runlog.maximum_file_age_ms);
     let status_interval = file_interval.min(delivery);
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
-    // A resumed WAL's deployment binding is part of its persisted identity.
-    // Inspect it read-only before recovery can repair a torn tail, quarantine
-    // account files, initialize the ledger, or arm egress.
+    // Validate the same locked account image that will start this session.
     if execution.emergency_only != claimed.is_some() {
         return Err("only a fenced watchdog may resume the emergency ledger".into());
     }
@@ -413,10 +411,15 @@ pub(crate) fn run_claimed(
     if config.stop_file.exists() && !(execution.emergency_only && claimed.is_some()) {
         return Err("remove existing stop file before starting service".into());
     }
-    // Before WALs are created and before any worker can resolve or connect.
-    crate::network::arm(&state_dir(&config))?;
     let (mut engine, observed, handback) = if let Some((lease, handback)) = inspected {
-        let engine = Engine::start_account(&config.core_wal, config.maximum_record_bytes, handback.as_ref())?;
+        let engine = Engine::start_account_checked(
+            &config.core_wal, config.maximum_record_bytes, handback.as_ref(),
+            |state| {
+                config.check_account(state, &lease, handback.is_some())?;
+                crate::network::arm(&state_dir(&config))?;
+                Ok(())
+            },
+        )?;
         (engine, lease, handback)
     } else {
         // Only a newly initialized primary may establish term zero. Both
@@ -424,6 +427,7 @@ pub(crate) fn run_claimed(
         if execution.emergency_only || claimed.is_some() {
             return Err("watchdog cannot initialize an authority".into());
         }
+        crate::network::arm(&state_dir(&config))?;
         let observed = mm_core::fencing::Authority::create(
             &execution.authority, execution.clock_epoch.clone(), config.maximum_record_bytes,
         )?.inspect()?;

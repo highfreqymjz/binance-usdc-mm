@@ -3148,14 +3148,26 @@ impl Engine {
         Ok(state)
     }
     pub fn start_account(path:&Path,max_record:usize,marker:Option<&crate::control::model::Watermark>)->Result<Self> {
+        Self::start_account_checked(path, max_record, marker, |_| Ok(()))
+    }
+
+    /// Check deployment bindings on the locked account before any session write.
+    pub fn start_account_checked(
+        path: &Path,
+        max_record: usize,
+        marker: Option<&crate::control::model::Watermark>,
+        check: impl FnOnce(&State) -> Result<()>,
+    ) -> Result<Self> {
         let (journal,bytes)=Journal::open(path,max_record)?;
         let (next,hash)=journal.head();
         let seq=next-1;
         let (state,proof)=account::open(&bytes,seq,hash)?;
+        if let Some(cut) = marker {
+            Self::check_handback(&state, (seq, hash), proof.as_ref(), cut)?;
+        }
+        check(&state)?;
         let mut engine=Self::assemble(state,journal,proof);
         if let Some(cut)=marker {
-            let (next,hash)=engine.journal.head();
-            Self::check_handback(engine.state(),(next-1,hash),engine.handback.as_ref(),cut)?;
             if engine.state().handback_sequence.is_none() {
                 engine.handback=Some(cut.clone());
                 engine.commit(Event::AuthorizeHandback {promoted_sequence:cut.sequence})?;

@@ -318,7 +318,9 @@ impl ConfigFile {
     }
 
     pub fn inspect_account(&self) -> Result<()> {
-        self.account_inputs().map(|_| ())
+        let (lease, marker) = self.account_inputs()?;
+        let state = Engine::inspect_start(&self.core_wal, marker.as_ref())?;
+        self.check_account(&state, &lease, marker.is_some())
     }
 
     pub(super) fn account_inputs(&self) -> Result<(mm_core::fencing::Lease, Option<mm_core::control::model::Watermark>)> {
@@ -327,9 +329,16 @@ impl ConfigFile {
         if lease.epoch != self.execution.clock_epoch {
             return Err("authority epoch differs from the configured clock".into());
         }
-        let marker = handback_cut(self)?;
-        let state = Engine::inspect_start(&self.core_wal,marker.as_ref())?;
-        self.binding.check_state(&state)?;
+        Ok((lease, handback_cut(self)?))
+    }
+
+    pub(super) fn check_account(
+        &self,
+        state: &mm_core::engine::State,
+        lease: &mm_core::fencing::Lease,
+        has_handback: bool,
+    ) -> Result<()> {
+        self.binding.check_state(state)?;
         if !self.execution.emergency_only {
             // Until the primary owns the successor term, the handback
             // must remain on disk, even after a partial restart.
@@ -342,7 +351,7 @@ impl ConfigFile {
                 }
             }
             if lease.term != 0 && lease.owner != self.execution.owner
-                && (lease.owner != format!("{}/watchdog", self.execution.owner) || marker.is_none())
+                && (lease.owner != format!("{}/watchdog", self.execution.owner) || !has_handback)
             {
                 return Err("primary lease requires verified watchdog handback".into());
             }
@@ -352,12 +361,12 @@ impl ConfigFile {
                 return Err("configured mandate differs from the recovered ledger".into());
             }
             if state.service_identity.as_ref().is_none_or(|id| id.source_commit != crate::SOURCE_COMMIT)
-                && !state.certified_stop() && !state.awaiting_identity_after_stop() && marker.is_none()
+                && !state.certified_stop() && !state.awaiting_identity_after_stop() && !has_handback
             {
                 return Err("stop the previous Trader cleanly before changing the executable".into());
             }
         }
-        Ok((lease, marker))
+        Ok(())
     }
 
     /// (soft, reserved) distances below `maximum_core_wal_bytes`.

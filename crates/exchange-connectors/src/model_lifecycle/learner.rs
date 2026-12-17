@@ -3785,10 +3785,9 @@ impl QuotePublisher {
             // of its inputs changed, so nothing is rebuilt or re-evaluated:
             // no continuation, no reference rows (K5: the reference is
             // updated on its actual dependencies, not at every cut).
-            // A cold market model may start accumulating memory before
-            // ws-fapi answers. Execution requires observed Post and Cancel clocks and closed residence.
-            let timed = m.measured_placement();
-            let still_applicable = timed && authorization.is_some()
+            // The funded reference binds market and account facts. Operation
+            // clocks and residence are consumed by execution pricing, not here.
+            let still_applicable = authorization.is_some()
                 && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {
                     let now_ns = state.clock_ns;
                     // Both sources of last_snapshot already checked the
@@ -3817,10 +3816,7 @@ impl QuotePublisher {
                 snapshot = None;
                 current.last_refusal = Some("Unknown: awaiting installation of the market memory basis".into());
             }
-            if same_epoch && !timed {
-                current.last_refusal = Some("Unknown: awaiting observed Post and Cancel resolution clocks".into());
-            }
-            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| timed && same_epoch && !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
+            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| same_epoch && !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
                 let elapsed_ns = || u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
