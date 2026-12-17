@@ -158,6 +158,7 @@ pub struct Status {
     /// the same records. The smaller of throughput room and ceiling
     /// minus P99 governs the expansion, with no work at zero room.
     pub queue_filter_throughput_room_ns: Option<u64>,
+    pub queue_filter_transport_cpu_p99_ns: Option<u64>,
     pub queue_filter_other_cpu_p99_ns: Option<u64>,
     pub queue_filter_other_apply_p99_ns: Option<u64>,
     pub queue_filter_share_ns: Option<u64>,
@@ -411,6 +412,7 @@ impl Lifecycle {
                 queue_filter_ns_per_entry: None,
                 queue_filter_throughput_room_ns: None,
                 queue_filter_other_apply_p99_ns: None,
+                queue_filter_transport_cpu_p99_ns: None,
                 queue_filter_other_cpu_p99_ns: None,
                 queue_filter_share_ns: None,
                 queue_filter_refusals: 0,
@@ -1069,6 +1071,7 @@ impl Lifecycle {
         self.status.queue_filter_ns_per_entry = resource_pressure::queue_filter_ns_per_unit();
         let window = crate::runlog::application_window();
         self.status.queue_filter_throughput_room_ns = window.map(|w| w.throughput_room_ns);
+        self.status.queue_filter_transport_cpu_p99_ns = window.and_then(|w| w.transport_cpu_p99_ns);
         self.status.queue_filter_other_cpu_p99_ns = window.map(|w| w.other_cpu_p99_ns);
         self.status.queue_filter_other_apply_p99_ns = window.map(|w| w.other_p99_ns);
         self.status.queue_filter_share_ns = resource_pressure::queue_filter_share_ns(window);

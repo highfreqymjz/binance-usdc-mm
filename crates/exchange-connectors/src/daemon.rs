@@ -1290,7 +1290,15 @@ pub(crate) fn run_claimed(
                         let used = cpu.saturating_sub(cpu_before);
                         let measured = used > 0 && used <= apply_ns && units > units_before;
                         let cpu = elapsed_cpu.unwrap_or(apply_ns);
-                        latency.record_other_cpu(if measured && used <= cpu { cpu - used } else { cpu });
+                        // Transport probes have neither book updates nor private
+                        // reports. They consume throughput, but their durability
+                        // cost does not share a frame with queue expansion.
+                        // Include any unexpected expansion regardless of source.
+                        if is_market || private_frame || units > units_before || used != 0 {
+                            latency.record_other_cpu(if measured && used <= cpu { cpu - used } else { cpu });
+                        } else {
+                            latency.record_transport_cpu(cpu);
+                        }
                         if measured {
                             crate::model_lifecycle::resource_pressure::record_live_filter(units-units_before,used);
                             latency.record(Stage::ApplyBesidesQueueFilter, apply_ns-used);
