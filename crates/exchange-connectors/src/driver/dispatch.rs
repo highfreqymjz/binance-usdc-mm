@@ -35,6 +35,18 @@ impl Driver {
             .then_some(pending.command.id)
     }
 
+    /// A Maker command no Attempt was recorded for, which the venue gate
+    /// refuses at `now`: Attempt checks it at a later clock than the
+    /// scheduler that selected it, and a ticker received in between can put
+    /// the quote at or through the opposite touch.
+    pub(super) fn quote_refused(state: &mm_core::engine::State, command_id: u64, now: u64) -> bool {
+        use mm_core::joint::control::Action;
+        state.commands.get(&command_id).is_some_and(|intent|
+            intent.status == mm_core::engine::CommandStatus::Prepared
+                && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+                && state.quote_gate(&intent.command.action, now).is_err())
+    }
+
     pub(super) fn withdraw_command(
         &self, engine: &mut Engine, command_id: u64, now: u64,
     ) -> Result<()> {
@@ -107,7 +119,17 @@ impl Driver {
                     self.staged_leg=Some(peer);
                 }
                 Err(reason) if reason==crate::execution::WRITE_NOT_COVERED || budget_refused(&reason)=>{}
-                Err(reason)=>return Err(reason),
+                // The first leg is already admitted. A sibling the venue
+                // gate now refuses was never written: withdraw it and let
+                // the first leg go alone (Tokyo 2026-12-17 02:40 UTC: the
+                // touch moved under the second leg of a pair while an
+                // account refresh held both back, and this stopped the
+                // Trader).
+                Err(reason)=>{
+                    let now=self.clock.now_ns()?;
+                    if !Self::quote_refused(engine.state(),next,now) { return Err(reason); }
+                    self.withdraw_command(engine,next,now)?;
+                }
             }
         }
         Ok(())
