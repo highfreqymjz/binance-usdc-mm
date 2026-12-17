@@ -142,6 +142,7 @@ impl OperatingMetrics {
                 "sequence": record.sequence, "bid_utility_pico": best[0],
                 "ask_utility_pico": best[1], "positive": scan.positive_gain,
                 "numerical": scan.numerical_gain, "nonpositive": scan.nonpositive_gain,
+                "first_refusal": scan.first_refusal,
                 "illegal": scan.legal_refused, "unpriced": scan.score_unavailable,
                 "no_service": scan.no_service, "quota_refused": scan.plans_quota_refused,
                 "mandate_refused": scan.mandate_refused,

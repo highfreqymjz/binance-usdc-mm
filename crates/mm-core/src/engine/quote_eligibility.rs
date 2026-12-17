@@ -46,12 +46,17 @@ impl State {
         // An entry needs a pre-effect cut, continuous prints and space
         // for the initial depth, its odds and the first closing update.
         // Without these a successful ACK leads straight to protective Cancel.
-        if !self.execution.can_start_entry(model.queue_filter_budget, self.service_through_ms[usize::from(side < 0)])
-            || crate::control::execution::covered_depth_lots(
+        let service = self.service_through_ms[usize::from(side < 0)];
+        if !self.execution.can_start_entry(model.queue_filter_budget, service) {
+            return Err(format!("Unknown: FIFO entry span {:?}, depth {:?}, rebased {}, service {:?}, budget {:?}",
+                self.execution.continuous_prints, self.execution.depth_ms, self.execution.depth_rebased,
+                service, model.queue_filter_budget));
+        }
+        if crate::control::execution::covered_depth_lots(
                 &self.book, i8::try_from(side).map_err(|_| "invalid order side")?, price, self.config.contract.units().lot,
             ).is_none()
         {
-            return Err("Unknown: FIFO entry cannot be recorded at this cut".into());
+            return Err("Unknown: FIFO entry lacks covered depth".into());
         }
         let post = post.filter(|_| model.queue_filter_budget.is_some_and(|budget| budget.states >= 4));
         self.passive_quote_eligibility_from(side, price, market, obligations, post)?;

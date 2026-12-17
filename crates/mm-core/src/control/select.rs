@@ -1545,6 +1545,9 @@ pub struct LiveScanCoverage {
     pub terminal_unavailable: u64,
     pub score_unavailable: u64,
     pub legal_refused: u64,
+    /// Bid, ask and joint. Local checks only, before any transport.
+    #[serde(default)]
+    pub first_refusal: [Option<String>; 3],
     pub positive_gain: u64,
     pub evidence: ScanEvidence,
     pub no_service: u64,
@@ -1608,6 +1611,7 @@ impl LiveScanCoverage {
             terminal_unavailable: coverage.terminal_unavailable,
             score_unavailable: coverage.score_unavailable,
             legal_refused: coverage.legal_refused,
+            first_refusal: std::mem::take(&mut coverage.first_refusal),
             positive_gain: coverage.positive_gain,
             candidates: std::mem::take(&mut coverage.candidates),
             candidate_values_pico: std::mem::take(&mut coverage.candidate_values_pico),

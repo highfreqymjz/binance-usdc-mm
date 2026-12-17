@@ -42,6 +42,7 @@ pub(crate) struct Coverage {
     pub terminal_unavailable: u64,
     pub score_unavailable: u64,
     pub legal_refused: u64,
+    pub first_refusal: [Option<String>; 3],
     pub positive_gain: u64,
     pub no_service: u64,
     pub mandate_refused: u64,
@@ -2813,6 +2814,9 @@ pub(crate) fn select(
                     else { evidence.pair_funding_refused += 1; }
                 }
                 result.coverage.legal_refused += 1;
+                // Preserve the first actual admission failure for each shape.
+                // Keep missing evidence separate from exchange rejections.
+                result.coverage.first_refusal[single.unwrap_or(2)].get_or_insert(reason);
                 if let Some(s) = single {
                     evidence.single_illegal[s] += 1;
                     singles[s].last_mut().unwrap().1 = Standalone::Rejected;
