@@ -5,11 +5,18 @@
 #   bash mm-deploy.sh start   HOST
 #   bash mm-deploy.sh status  HOST
 #   bash mm-deploy.sh stop    HOST
+#   bash mm-deploy.sh upgrade-watchdog HOST
 #
 # install prepares the host once. Only start builds and launches the Trader.
+# upgrade-watchdog puts a new release under a watchdog that holds an
+# unfinished takeover; it never hands back and never starts the Trader.
+#
+# Every operation except status runs to its end on HOST even if this
+# connection drops: its output is also appended to /var/log/mm-deploy-mm.log
+# there. After a dropped connection run status, then the same operation again.
 set -euo pipefail
 usage() {
-  sed -n '4,7p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
+  sed -n '4,8p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
   exit 64
 }
 (( $# == 2 )) || usage
@@ -29,19 +36,76 @@ real=mm-real@$instance.service
 watchdog=mm-watchdog@$instance.service
 bin=/opt/mm/current/bin
 
-# Serialize maintenance (including handback) on the target. Only the Rust
-# authority grants a send permit. This lock just excludes another operator.
+# An operation that changes the instance must not depend on the operator's
+# connection. Without this, the first write after the connection closed
+# killed the flow (SIGPIPE) wherever it stood, possibly before the exit
+# handler restarted the watchdog. Output goes through relays that outlive the
+# connection: each appends to a log on this host and forwards to the operator
+# for as long as somebody is listening.
+log=/var/log/mm-deploy-$instance.log
 if [[ $1 != status ]]; then
+  trap '' PIPE
+  relay='
+import os, signal, sys
+for number in (signal.SIGPIPE, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(number, signal.SIG_IGN)
+def put(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+try:
+    log = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+except OSError:
+    log = None
+listening = True
+while True:
+    chunk = os.read(0, 65536)
+    if not chunk:
+        break
+    if log is not None:
+        try:
+            put(log, chunk)
+        except OSError:
+            log = None
+    if listening:
+        try:
+            put(1, chunk)
+        except OSError:
+            listening = False
+'
+  exec 7>&1 8>&2
+  exec > >(exec python3 -I -c "$relay" "$log" >&7 7>&- 8>&-)
+  exec 2> >(exec python3 -I -c "$relay" "$log" >&8 7>&- 8>&-)
+  exec 7>&- 8>&-
+  echo "== $(date -u +%Y-%m-%dT%H:%M:%SZ) mm-deploy $1 on $(hostname) (log: $log)" >&2
+  # Serialize maintenance (including handback) on the target. Only the Rust
+  # authority grants a send permit. This lock just excludes another operator.
   exec 9>/run/lock/mm-deploy-$instance.lock
-  flock -n 9 || { echo "another mm operation is in progress" >&2; exit 75; }
+  flock -n 9 || {
+    echo "another mm operation is in progress on this host (one whose operator lost the connection still runs to its end): follow $log or run status, then repeat" >&2
+    exit 75
+  }
 fi
 protect_on_exit=0
+# Set only while a watchdog switch is unconfirmed: the release to go back to
+# and the published installer that repoints current.
+rollback_release=
+rollback_installer=
 restore_protection() {
   local rc=$?
   trap - EXIT
+  # Restoring protection is not interruptible.
+  trap '' HUP INT TERM
+  if [[ -n $rollback_release ]]; then
+    echo "watchdog switch not confirmed; going back to releases/$rollback_release" >&2 || true
+    systemctl stop "$watchdog" || echo "could not stop the unconfirmed watchdog" >&2 || true
+    bash "$rollback_installer" takeover-activate "$rollback_release" >&2 ||
+      echo "could not repoint current to releases/$rollback_release; it names $(readlink /opt/mm/current)" >&2 || true
+    protect_on_exit=1
+  fi
   if (( protect_on_exit )); then
-    echo "operation interrupted or refused; requesting independent watchdog" >&2
-    systemctl start "$watchdog" || { echo "watchdog start failed" >&2; exit 3; }
+    echo "operation interrupted or refused; requesting independent watchdog" >&2 || true
+    systemctl start "$watchdog" || { echo "watchdog start failed: no watchdog is running; run status" >&2 || true; exit 3; }
+    echo "watchdog requested on $(readlink /opt/mm/current); run status to see it renew" >&2 || true
   fi
   exit "$rc"
 }
@@ -93,18 +157,36 @@ verify_marker() {
 }
 
 handback_fail() {
-  echo "$1: handback incomplete; run stop again to resume" >&2
+  echo "$1: handback incomplete; the watchdog is restarted and keeps its ledger. Run stop again to resume. If the watchdog's release can never certify this ledger, put a fixed release under it with upgrade-watchdog first" >&2
   exit 3
 }
 
 # Release the shared lock before sleeping. Neither a torn read nor a
 # previous boot's later monotonic sample can serve as a lease receipt.
 start_primary() {
-  python3 -I - "$dir/config.json" "$real" "$1" <<'PY_LEASE'
+  confirm_writer "$real" primary "$1"
+}
+
+# confirm_writer UNIT primary|watchdog start|verify
+# Start the unit if asked, then observe its own lease writes after this
+# request. The primary must have let the previous lease expire first. A
+# watchdog resuming its emergency ledger takes the expired term itself, then
+# loads the ledger and reclaims the term: one write proves only the first
+# step, so two distinct writes are required of it.
+# Exit 1: the unit failed or the lease is unusable. Watchdog only, exit 4:
+# still active when the unit's start budget ran out, no renewal seen yet;
+# exit 5: it ended by itself with a successful result.
+confirm_writer() {
+  python3 -I - "$dir/config.json" "$1" "$3" "$2" <<'PY_LEASE'
 import fcntl, hashlib, json, os, subprocess, sys, time
-config, unit, action = sys.argv[1:]
+config, unit, action, role = sys.argv[1:]
 execution = json.load(open(config))["execution"]
+owner = execution["owner"] + ("/watchdog" if role == "watchdog" else "")
+required = 2 if role == "watchdog" else 1
 clock = time.monotonic_ns
+def leave(code, message):
+    print(message, file=sys.stderr)
+    sys.exit(code)
 def systemd(*args):
     data = json.loads(subprocess.check_output(["busctl", "--json=short", *args]))["data"]
     return data[0] if isinstance(data, list) else data
@@ -137,28 +219,36 @@ def read_lease():
     if lease["last_lower_ns"] > clock():
         sys.exit("fencing clock regressed; cannot establish lease expiry")
     return lease
-def active():
-    return subprocess.check_output(["systemctl", "show", "--value", "-p", "ActiveState", unit], text=True).strip()
+def active(field="ActiveState"):
+    return subprocess.check_output(["systemctl", "show", "--value", "-p", field, unit], text=True).strip()
 def wait_for(mode, since):
     deadline = since + timeout * 1000
+    writes = set()
     while clock() < deadline:
         try:
             lease = read_lease()
             if mode == "expired":
                 if lease is None or lease["valid_until_ns"] <= clock():
                     return
-            elif (lease and lease["owner"] == execution["owner"] and lease["term"] > 0
+            elif (lease and lease["owner"] == owner and lease["term"] > 0
                   and since <= lease["last_lower_ns"] and clock() < lease["valid_until_ns"]):
-                return
+                writes.add((lease["term"], lease["last_lower_ns"]))
+                if len(writes) >= required:
+                    return
         except (BlockingIOError, json.JSONDecodeError):
             pass
-        if mode == "primary" and active() != "active":
-            sys.exit("Trader stopped before confirming its writer lease")
+        if mode == "held" and active() != "active":
+            if role == "watchdog" and active() == "inactive" and active("Result") == "success":
+                leave(5, unit + " ended by itself with a successful result before a lease renewal was seen")
+            sys.exit(unit + " stopped before confirming its writer lease")
         time.sleep(0.2)
+    if mode == "held" and role == "watchdog":
+        leave(4, unit + " is active but no lease renewal was seen within its systemd start budget")
     sys.exit("systemd startup budget expired waiting for " + mode + " lease")
 state = active()
 if state in ("inactive", "failed") and action == "start":
-    wait_for("expired", clock())
+    if role == "primary":
+        wait_for("expired", clock())
     since = clock()
     subprocess.run(["systemctl", "start", unit], check=True)
 elif state == "active":
@@ -166,9 +256,89 @@ elif state == "active":
     # previous instance's unexpired lease cannot satisfy this check.
     since = clock()
 else:
-    sys.exit("Trader changing state: " + state)
-wait_for("primary", since)
+    sys.exit(unit + " changing state: " + state)
+wait_for("held", since)
 PY_LEASE
+}
+
+# The release whose exchange-connectors each process of a unit really
+# executes, one id per line. The launcher starts the binary by its resolved
+# path, so this is independent of where current points now.
+running_release() {
+  python3 -I - "$1" <<'PY_RUNNING'
+import os, pathlib, re, sys
+found = set()
+for process in pathlib.Path("/proc").iterdir():
+    if not process.name.isdecimal():
+        continue
+    try:
+        groups = [part for line in (process / "cgroup").read_text().splitlines()
+                  for part in line.split(":", 2)[-1].split("/")]
+        if sys.argv[1] in groups:
+            match = re.fullmatch("/opt/mm/releases/([0-9a-f]{64})/bin/exchange-connectors", os.readlink(process / "exe"))
+            if match:
+                found.add(match.group(1))
+    except OSError:
+        continue
+print("\n".join(sorted(found)))
+PY_RUNNING
+}
+
+# Put the uploaded release under a watchdog that holds an unfinished
+# takeover. Everything is checked and the release directory published while
+# the running watchdog still protects; the time without one is its own stop,
+# one symlink replacement and the start. No handback, no Trader, no deletion:
+# the previous release stays where it is as the way back.
+do_upgrade_watchdog() {
+  local upload=$1 id=${1##*/} previous target installer running rc=0
+  [[ ! -L $dir && ! -L $dir/config.json && -f $dir/config.json ]] || { echo "no initialized instance" >&2; exit 78; }
+  [[ -L /opt/mm/current ]] || { echo "no installed release: use start" >&2; exit 78; }
+  previous=$(realpath -e /opt/mm/current)
+  [[ $previous =~ ^/opt/mm/releases/[0-9a-f]{64}$ ]] || exit 78
+  target=/opt/mm/releases/$id
+  bash "$upload/bin/mm-release-install.sh" takeover-stage
+  # From here use the published, root-owned copy: the upload may disappear
+  # with the operator's connection.
+  installer=$target/bin/mm-release-install.sh
+  running=$(running_release "$watchdog")
+  if [[ $previous == "$target" && $running == "$id" ]] && systemctl is-active --quiet "$watchdog"; then
+    echo "watchdog already runs releases/$id; nothing switched"
+    do_status
+    return 0
+  fi
+  echo "switching the watchdog from ${previous#/opt/mm/} to releases/$id; the previous release stays for rollback"
+  protect_on_exit=1
+  if [[ $previous != "$target" ]]; then
+    rollback_installer=$installer
+    rollback_release=${previous##*/}
+  fi
+  systemctl stop "$watchdog"
+  bash "$installer" takeover-activate "$id"
+  confirm_writer "$watchdog" watchdog start || rc=$?
+  running=$(running_release "$watchdog")
+  if (( rc == 5 )); then
+    # A clean end by itself is not a failure of the new release: no way back
+    # is taken. The exit handler requests the watchdog again.
+    rollback_release=
+    echo "the watchdog on releases/$id ended by itself; it is requested again. Run status, then stop" >&2
+    exit 5
+  fi
+  if (( rc == 4 )) && [[ $running == "$id" ]]; then
+    # It protects on the new release and may still be loading its ledger.
+    # Stopping a live watchdog to start another proves nothing.
+    rollback_release=
+    protect_on_exit=0
+    echo "the watchdog runs releases/$id but its lease renewal is not confirmed yet: run status until it renews, then stop. Previous release kept: $previous" >&2
+    exit 4
+  fi
+  if (( rc != 0 )) || [[ $running != "$id" ]]; then
+    echo "the watchdog did not come up on releases/$id (running: ${running:-nothing})" >&2
+    exit 1
+  fi
+  rollback_release=
+  protect_on_exit=0
+  echo "watchdog upgraded: it runs releases/$id and renews its lease. Nothing was handed back and no Trader was started; run stop when status shows it reconciled. Previous release kept: $previous"
+  do_status
 }
 
 handback() {
@@ -331,7 +501,7 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
     fi
     protect_on_exit=0
   else
-    echo "stop not certified flat; requesting independent protection ($watchdog)" >&2
+    echo "stop not certified flat; requesting independent protection ($watchdog). Once status shows the watchdog took over and reconciled, run stop again to hand back" >&2
     [[ -f $report ]] && python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print({k: r.get(k) for k in ("clean_shutdown","position","halted")})' "$report" >&2
     exit 1
   fi
@@ -357,8 +527,27 @@ PYCACHE
 
 do_status() {
   sudo -n -u mm python3 -I - "$dir" "$real" "$watchdog" <<'PYSTATUS'
-import json, os, pathlib, subprocess, sys, time
+import json, os, pathlib, re, subprocess, sys, time
 root, real, guard = sys.argv[1:]
+def processes(unit):
+    """Every process in the unit's cgroup with the file it really executes."""
+    found = []
+    for process in pathlib.Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            groups = [part for line in (process/"cgroup").read_text().splitlines()
+                      for part in line.split(":",2)[-1].split("/")]
+            if unit not in groups:
+                continue
+            try:
+                executable = os.readlink(process/"exe")
+            except OSError:
+                executable = None
+            found.append({"pid":int(process.name),"exe":executable})
+        except OSError:
+            continue
+    return sorted(found,key=lambda item:item["pid"])
 def show(unit):
     fields = "ActiveState,SubState,MainPID,InvocationID,Result,MemoryCurrent,CPUUsageNSec"
     lines = subprocess.check_output(["systemctl","show","-p",fields,unit], text=True)
@@ -371,9 +560,22 @@ if not pathlib.Path("/opt/mm/current").is_symlink():
     sys.exit("no installed release; run start")
 release = pathlib.Path("/opt/mm/current").resolve(strict=True)
 emit("installed_git",json.loads((release/"manifest.json").read_bytes())["source_commit"])
+emit("installed_release",release.name)
+differing = []
 for unit, folder, emergency in [(real,pathlib.Path(root),False),(guard,pathlib.Path(root)/"emergency",True)]:
     before = show(unit)
     emit(unit,before)
+    # What the unit executes was fixed when it started. It follows a later
+    # change of the installed release only after a restart.
+    members = processes(unit)
+    running = sorted({match.group(1) for item in members if item["exe"] for match in
+                      [re.fullmatch(r"/opt/mm/releases/([0-9a-f]{64})/bin/exchange-connectors(?: \(deleted\))?",item["exe"])] if match})
+    emit(unit+" processes",members)
+    emit(unit+" running_release",running)
+    if running and running != [release.name]:
+        differing.append(unit)
+    elif members and not running:
+        print(unit+": executable of its processes not identified (see processes)")
     if before["ActiveState"] != "active":
         continue
     try:
@@ -404,8 +606,19 @@ for unit, folder, emergency in [(real,pathlib.Path(root),False),(guard,pathlib.P
     emit("scan",pick(op.get("latest_scan") or {},"effective_milli max_weight_ppm weighted_paths robust_fifo"))
     emit("run",pick(op.get("run") or {},"surface_matured surface_retained trading_wealth_change_18 trading_cash_change_18 maker_notional_atoms"))
     emit("latency",[x for x in op.get("segments",[]) if x["segment"] in ("decision_compute","receive_to_decision")])
-if (pathlib.Path(root)/"emergency/core.wal").exists():
-    print("emergency ledger present")
+state = {name:os.path.lexists(os.path.join(root,path)) for name,path in
+         [("emergency_ledger","emergency/core.wal"),("handback_pending","handback.pending"),("handback_ready","handback.json")]}
+emit("takeover",state)
+if state["emergency_ledger"]:
+    print("TAKEOVER UNFINISHED: emergency ledger present. The watchdog owns protection and no Trader can start. Run stop to hand back"
+          + (" (a handback was interrupted; stop resumes it)" if state["handback_pending"] else ""))
+elif state["handback_pending"]:
+    print("HANDBACK UNFINISHED: the emergency ledger is archived but the handback is not closed. Run stop to resume it")
+elif state["handback_ready"]:
+    print("handback complete: the next Trader start consumes it")
+for unit in differing:
+    print("RELEASE MISMATCH: "+unit+" does not execute the installed release "+release.name
+          +"; see its running_release and processes above")
 PYSTATUS
 }
 
@@ -425,6 +638,10 @@ case $1 in
   stop) do_stop; clear_learning ;;
   install) install_first ;;
   status) do_status ;;
+  upgrade-watchdog)
+    check_env
+    [[ $(as_mm printenv ENVIRONMENT) == live && $(as_mm printenv VENUE) == binance ]] || exit 78
+    do_upgrade_watchdog "$2" ;;
   start)
     check_env
     [[ $(as_mm printenv ENVIRONMENT) == live && $(as_mm printenv VENUE) == binance ]] || exit 78
@@ -466,15 +683,31 @@ PYPRUNE
 esac
 SERVER_SH
 
+connection_lost=0
 server() {
   # All arguments are validated host operations or restricted upload paths.
-  ssh -o BatchMode=yes "$host" "sudo -n bash -s -- $(printf '%q ' "$@")" <<<"$SERVER"
+  local rc=0
+  ssh -o BatchMode=yes "$host" "sudo -n bash -s -- $(printf '%q ' "$@")" <<<"$SERVER" || rc=$?
+  # 255 is ssh's own failure: the connection, not the operation.
+  if (( rc == 255 )) && [[ $1 != status ]]; then
+    connection_lost=1
+    detached_notice "$1"
+  fi
+  return "$rc"
 }
+detached_notice() {
+  echo "mm-deploy: lost the connection to $host during $1. If the operation had started it keeps running on the host under its lock and ends by itself, restoring the watchdog on any failure. Its output is in /var/log/mm-deploy-mm.log there. Run status; while it still runs every other operation answers 'another mm operation is in progress'. Then run $1 again: it resumes or reports that nothing is left to do." >&2
+}
+case $operation in stop|start|upgrade-watchdog)
+  trap 'connection_lost=1; detached_notice "$operation"; exit 129' HUP
+  trap 'connection_lost=1; detached_notice "$operation"; exit 130' INT
+  trap 'connection_lost=1; detached_notice "$operation"; exit 143' TERM ;;
+esac
 
 case $operation in
   status|stop|install)
     server "$operation" ;;
-  start)
+  start|upgrade-watchdog)
     platform=$(ssh -o BatchMode=yes "$host" 'set -eu
       test "$(uname -s)" = Linux
       test -d /run/systemd/system
@@ -520,7 +753,9 @@ shutil.rmtree(path)
 path.parent.rmdir()
 PYCLEAN
     }
-    trap 'cleanup_upload || echo "upload cleanup failed" >&2' EXIT
+    # A server-side flow that outlived this connection may still read the
+    # upload: leave it then.
+    trap 'if (( connection_lost )); then echo "upload left on $host: $dest" >&2; else cleanup_upload || echo "upload cleanup failed" >&2; fi' EXIT
     server "$operation" "$dest"
     ;;
   *) usage ;;
