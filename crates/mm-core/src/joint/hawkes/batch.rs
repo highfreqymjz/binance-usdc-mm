@@ -154,7 +154,7 @@ impl Memory {
         };
         // Differentiate before advancing or applying right-endpoint marks.
         if let Some(score) = score {
-            score.observe(law, self, features, baseline, dt, counts, rates, independent, decay[0], integral[0]);
+            score.observe(law, self, features, baseline, dt, counts, rates, independent, decay, integral);
         }
         self.apply_decay(end, decay.iter().copied());
         for (&(channel, quantity, _), &count) in counts {
@@ -227,7 +227,7 @@ pub(in crate::joint) fn nll(
         memory.excite(law, event.channel, &event.mark)?;
     }
     if let Some(s) = score.as_deref_mut() {
-        if law.beta.len() != 1 { return Err("batch score requires one exponential kernel".into()); }
+        if law.beta.len() != s.bases { return Err("batch Fisher basis mismatch".into()); }
         s.begin_window(law, model_start, warmup, origin_events);
     }
     let context = MarkContext { bounds: vec![None; law.channels.len()] };
@@ -282,6 +282,7 @@ pub(in crate::joint) fn nll(
 #[test]
 fn empty_batches_preserve_hazard_memory_and_predictable_features() {
     let law = Parameters {
+        book_exposure_seconds: 1., book_refresh_hz: 1., mean_baseline: vec![1.],
         packet_sizes: vec![(1, 1)], shared_direction: 0.,
         beta: vec![2.], excitation: vec![vec![vec![0.25]]],
         channels: vec![super::Channel {

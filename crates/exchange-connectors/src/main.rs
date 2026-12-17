@@ -590,8 +590,8 @@ fn print_monitor_panel(status: &mm_core::status::Status) {
     );
     if let Some(decision) = &status.last_decision {
         println!(
-            "  Decision       : seq={}  choice={}  chosen={:?}  candidates={}  current={}",
-            decision.sequence, decision.choice, decision.chosen, decision.candidates, decision.current
+            "  Decision       : seq={}  choice={}  prepared_commands={}  current={}",
+            decision.sequence, decision.choice, decision.prepared_commands, decision.current
         );
     } else {
         println!("  Decision       : none");

@@ -6,10 +6,7 @@ mod exit_value;
 mod depth_statistics;
 use depth_statistics::DepthLevelStatistics;
 mod private_calibration;
-pub(crate) use private_calibration::ForecastCounts;
-mod service;
 mod queue_entry;
-mod price_tilt;
 mod funding;
 use funding::{FundingForecastCalibration, FundingForecastPair};
 
@@ -159,7 +156,7 @@ struct MarketStatistics {
 enum StayInput<'a> {
     Idle,
     Interrupt,
-    Receipt { at: u64, trade: Option<&'a mm_core::facts::PublicTrade> },
+    Receipt { at: u64, trade: Option<&'a mm_core::facts::PublicTrade>, depth: bool },
 }
 
 impl<'a> StayInput<'a> {
@@ -196,7 +193,8 @@ impl<'a> StayInput<'a> {
         {
             return Self::Interrupt;
         }
-        Self::Receipt { at, trade }
+        Self::Receipt { at, trade, depth: before.book.sequence != after.book.sequence
+            && after.public_prints.depth_packet.as_ref().is_some_and(|(_, seq, _)| *seq == after.book.sequence) }
     }
 }
 
@@ -276,15 +274,15 @@ impl ConditionExposureStatistics {
             self.left = None;
             return;
         };
-        let StayInput::Receipt { at, trade } = input else { return };
-        let channel = trade.and_then(|trade| law.channel_for_aggressor(trade.side).ok());
+        let StayInput::Receipt { at, trade, depth } = input else { return };
+        let channel = trade.and_then(|t| after.public_prints.trade_distance.and_then(|d|
+            law.parameters.channel_index(mm_core::joint::hawkes::EventKind::trade(t.side < 0, d))));
         let mut memory = next_market.memory.clone();
         let Ok(time) = law.model_time(at) else {
             *self = Self::default();
             return;
         };
-        if channel.is_some() != trade.is_some()
-            || market.trades.checked_add(u64::from(trade.is_some())) != Some(next_market.trades)
+        if market.trades.checked_add(u64::from(trade.is_some())) != Some(next_market.trades)
             || time < memory.time || (time > memory.time && memory.advance(&law.parameters, time).is_err())
             || features.iter().any(|value| !value.is_finite())
         {
@@ -296,6 +294,16 @@ impl ConditionExposureStatistics {
             return;
         }
         self.receipt(law, after, sequence, at, memory.h, features.clone(), channel);
+        if depth { self.count_depth(law, after, at); }
+    }
+
+    fn count_depth(&mut self, law: &MarketLaw, state: &State, at: u64) {
+        if !self.left.as_ref().is_some_and(|left| left.at == at && left.has_interval) { return; }
+        if let Some((_, _, marks)) = &state.public_prints.depth_packet {
+            for &(kind, _) in marks.iter() {
+                if let Some(index) = law.parameters.channel_index(kind) { self.count_same_instant(index); }
+            }
+        }
     }
 
     fn receipt(
@@ -479,7 +487,7 @@ struct ObservedMemory {
 
 impl ObservedMemory {
     fn append(&mut self, law: &MarketLaw, state: &State, sequence: u64,
-        trade: &mm_core::facts::PublicTrade) -> Result<usize> {
+        trade: &mm_core::facts::PublicTrade) -> Result<Option<usize>> {
         let lot = state.config.contract.units().lot;
         if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0 {
             return Err("public trade is outside the market memory lot lattice".into());
@@ -487,10 +495,13 @@ impl ObservedMemory {
         if self.trades != 0 && (sequence <= self.last_sequence || trade.receive_ns < self.last_ns) {
             return Err("market memory trade sequence or receipt regressed".into());
         }
-        let channel = law.channel_for_aggressor(trade.side)?;
+        let channel = state.public_prints.trade_distance.and_then(|d|
+            law.parameters.channel_index(mm_core::joint::hawkes::EventKind::trade(trade.side < 0, d)));
         self.raw.advance(&law.parameters, law.model_time(trade.receive_ns)?)?;
-        self.raw.excite(&law.parameters, channel,
-            &mm_core::joint::hawkes::Mark { quantity: trade.quantity / lot, offset: 0 })?;
+        if let Some(index) = channel {
+            self.raw.excite(&law.parameters, index,
+                &mm_core::joint::hawkes::Mark { quantity: trade.quantity / lot, offset: 0 })?;
+        }
         self.trades = self.trades.checked_add(1).ok_or("market memory trade count overflow")?;
         self.last_sequence = sequence;
         self.last_ns = trade.receive_ns;
@@ -566,7 +577,7 @@ impl CandidateExposure {
 
     fn update(&mut self, after: &State, input: StayInput<'_>, sequence: u64) -> Result<()> {
         let Some(law) = &self.law else { return Ok(()) };
-        let StayInput::Receipt { at, trade } = input else {
+        let StayInput::Receipt { at, trade, depth } = input else {
             if self.memory.as_ref().is_some_and(|m| !m.matches_head(after)) {
                 return Err("market memory origin or trade changed without a receipt".into());
             }
@@ -586,10 +597,17 @@ impl CandidateExposure {
         if let Some(trade) = trade {
             let (seq, accepted) = after.public_prints.trades.back().ok_or("missing accepted trade")?;
             if accepted != trade { return Err("market memory receipt differs from Core".into()); }
-            channel = Some(memory.append(law, after, *seq, trade)?);
+            channel = memory.append(law, after, *seq, trade)?;
         }
         if !memory.matches_head(after) { return Err("market memory missed a trade".into()); }
         memory.raw.advance(&law.parameters, law.model_time(at)?)?;
+        if depth && let Some((_, _, marks)) = &after.public_prints.depth_packet {
+            for &(kind, quantity) in marks.iter() {
+                if let Some(index) = law.parameters.channel_index(kind) {
+                    memory.raw.excite(&law.parameters, index, &mm_core::joint::hawkes::Mark { quantity, offset: 0 })?;
+                }
+            }
+        }
         let Some(features) = Self::features(law, after) else {
             self.exposure.left = None;
             return Ok(());
@@ -600,6 +618,7 @@ impl CandidateExposure {
         let prior = self.prior.as_deref().ok_or("missing stationary market memory")?;
         let h = memory.raw.with_decayed_prior(&law.parameters, law.model_time(memory.origin_ns)?, prior)?;
         self.exposure.receipt(law, after, sequence, at, h.h, features, channel);
+        if depth { self.exposure.count_depth(law, after, at); }
         Ok(())
     }
 
@@ -1177,55 +1196,19 @@ impl TouchEvidence {
         Self { shifts: evidence.touch_shifts, up: evidence.touch_shift_up, exposure_seconds: evidence.touch_exposure_seconds }
     }
 
-    /// Whether what has been counted since this evidence (`current`)
-    /// refutes the touch laws estimated from it: the score
-    /// test of the published laws on the later counts alone, predicted
-    /// before they were observed. Per side the shift count over the later
-    /// exposure ΔE is Poisson with mean r ΔE, r = n/E, and its improving
-    /// shifts are binomial with share u = up/n; the statistic
-    /// Σ (Δn − r ΔE)²/(r ΔE) + Σ (Δup − u Δn)²/(Δn u (1 − u)) is
-    /// a sum of squared standardized departures on the terms with data,
-    /// refuting when it exceeds their number (the moment estimate of a
-    /// positive between-law variance, `statistics::departure_identified`).
-    /// A count the published
-    /// laws give no probability (r = 0 or u ∈ {0, 1} contradicted), or
-    /// counts that restarted below the published ones, refute them outright.
+    /// Invalidate a cached observation when its empirical rate or
+    /// direction mix changes. No distributional variance assumption.
     pub(super) fn refuted_by(&self, current: &Self) -> Result<bool> {
-        let elapsed = current.exposure_seconds - self.exposure_seconds;
-        if !(elapsed >= 0.0) || !(self.exposure_seconds > 0.0) {
+        if current.exposure_seconds < self.exposure_seconds || self.exposure_seconds <= 0. {
             return Ok(true);
         }
-        let mut statistic = 0.0;
-        let mut degrees = 0;
-        for side in 0..2 {
-            let (Some(shifts), Some(up)) = (
-                current.shifts[side].checked_sub(self.shifts[side]),
-                current.up[side].checked_sub(self.up[side]),
-            ) else {
-                return Ok(true);
-            };
-            if elapsed > 0.0 {
-                let mean = self.shifts[side] as f64 / self.exposure_seconds * elapsed;
-                if mean > 0.0 {
-                    statistic += (shifts as f64 - mean).powi(2) / mean;
-                    degrees += 1;
-                } else if shifts > 0 {
-                    return Ok(true);
-                }
-            }
-            if shifts > 0 && self.shifts[side] > 0 {
-                let share = self.up[side] as f64 / self.shifts[side] as f64;
-                let expected = share * shifts as f64;
-                let variance = expected * (1.0 - share);
-                if variance > 0.0 {
-                    statistic += (up as f64 - expected).powi(2) / variance;
-                    degrees += 1;
-                } else if up as f64 != expected {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(mm_core::joint::statistics::departure_identified(statistic, degrees))
+        Ok((0..2).any(|i| {
+            current.shifts[i] < self.shifts[i] || current.up[i] < self.up[i]
+                || current.shifts[i] as f64 / current.exposure_seconds
+                    != self.shifts[i] as f64 / self.exposure_seconds
+                || u128::from(current.up[i]) * u128::from(self.shifts[i])
+                    != u128::from(self.up[i]) * u128::from(current.shifts[i])
+        }))
     }
 }
 
@@ -1280,29 +1263,9 @@ fn served_before(service: Option<(u64, i64)>, terminal_ms: u64) -> i64 {
 /// lots can leave from ahead. No positive lower bound follows from L2.
 /// Exposure before that anchor is excluded from the likelihood.
 ///
-/// Quasi-likelihood: K has mean μ + sθ − b and Poisson variance μ on that
-/// support. The lots of one removal leave together, so counts are
-/// over-dispersed against Poisson; the weighted least-squares estimate
-/// θ̂ = Σ s·y/μ / Σ s²/μ with y = K − μ + b does not depend on the
-/// dispersion where K is exact, and the censored labels enter by their
-/// conditional mean at the current θ̂ (one online EM step per label, no
-/// history kept). Prior: one generation of average information showing
-/// exactly the base law (θ = 0), so θ̂ = Σ s·y/μ / (Σ s²/μ · (1 + 1/G)) over
-/// the G generations with information: ω = 1 without labels and the
-/// private correction grows with their number (final design §12).
-///
-/// Information (final design §12, #409 M4): the state is that weighted
-/// least-squares information and vector of θ, kept as
-/// I′ = I₀ + ρ(I − I₀) + J, h′ = h₀ + ρ(h − h₀) + h_obs with
-/// θ̂ = (h₀ + h)/(I₀ + I), ρ = exp(−η Δt) and η from these labels' own
-/// forward error (`private_calibration::Information`); I₀ = (Σ J)/G and
-/// h₀ = 0 are the prior above, so with η = 0 θ̂ is the estimate above. A
-/// censored label adds its observed information only:
-/// J = (s²/μ)(1 − Var(K | support)/μ) and
-/// h_obs = θ̂·J + s(E[K | support] − E[K](θ̂))/μ, which are s²/μ and s·y/μ
-/// when K is exact and nothing when the support excludes nothing.
-/// The removal odds' member key in the queue block; the service cohorts
-/// take the others (`service::member_key`).
+/// Censored labels identify only an interval. Score the squared distance
+/// of the frozen removal prediction to that interval in units of the
+/// initial queue bound. A prediction inside it supplies no curvature.
 const QUEUE_ODDS_MEMBER: u64 = 0;
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
@@ -1324,13 +1287,10 @@ struct QueueRemovalCalibration {
     /// Generations whose label was open at a restart, a clock
     /// discontinuity or a public coverage gap: no label.
     interrupted_generations: u64,
-    /// Forward log likelihood of the matured labels under the base law
-    /// (ω = 1) and under the ω held before each label, on the same labels;
-    /// labels outside both laws' numerical support are counted apart.
+    /// Paired interval loss before each update.
     forward_labels: u64,
-    forward_log_likelihood_base: f64,
-    forward_log_likelihood_corrected: f64,
-    forward_outside_support: u64,
+    forward_interval_loss_base: f64,
+    forward_interval_loss_corrected: f64,
     memory_paused_generations: u64,
 }
 
@@ -1338,7 +1298,7 @@ struct QueueRemovalCalibration {
 /// the base law (ω = 1) and the calibrated ω on the same matured labels.
 #[derive(Serialize)]
 struct QueueRemovalStatus {
-    ahead_odds: f64,
+    ahead_odds: Option<f64>,
     open_generations: usize,
     pending_unreached_generations: usize,
     retained_index_bytes: usize,
@@ -1350,9 +1310,8 @@ struct QueueRemovalStatus {
     interrupted_generations: u64,
     information: mm_core::control::model::CalibrationInformation,
     forward_labels: u64,
-    forward_log_likelihood_base: f64,
-    forward_log_likelihood_corrected: f64,
-    forward_outside_support: u64,
+    forward_interval_loss_base: f64,
+    forward_interval_loss_corrected: f64,
 }
 
 impl QueueRemovalCalibration {
@@ -1381,57 +1340,15 @@ impl QueueRemovalCalibration {
         (if generations > 0.0 { self.odds_information / generations } else { 0.0 }, 0.0)
     }
 
-    /// θ̂ = ln ω at the matured labels; 0 without removal information.
-    fn log_odds(&self) -> f64 {
-        self.information.estimate(self.prior(), &self.forgetting, QUEUE_ODDS_MEMBER).unwrap_or(0.0)
+    fn log_odds(&self) -> Option<f64> {
+        self.information.estimate(self.prior(), &self.forgetting, QUEUE_ODDS_MEMBER)
+            .filter(|v| v.is_finite() && self.informative_generations>0)
     }
 
-    /// ω at the matured labels; 1 without removal information.
-    fn odds(&self) -> f64 {
-        let odds = self.log_odds().exp();
-        if odds.is_finite() && odds > 0.0 { odds } else { 1.0 }
+    fn odds(&self) -> Option<f64> {
+        self.log_odds().map(f64::exp).filter(|v|v.is_finite() && *v>0.)
     }
 
-    /// For K ~ Poisson(mean) on least ≤ K ≤ most: ln P(least ≤ K ≤ most),
-    /// E[K | ·] and Var(K | ·), by the terms from the largest one outward
-    /// until they are below binary64 precision of it. None where the law
-    /// has no mass on the support.
-    fn conditional(mean: f64, least: i64, most: i64) -> Option<(f64, f64, f64)> {
-        let (least, most) = (least.max(0), most.max(least.max(0)));
-        if !(mean.is_finite() && mean > 0.0) {
-            return (least == 0).then_some((0.0, 0.0, 0.0));
-        }
-        let mode = (mean.floor() as i64).clamp(least, most);
-        let (mut mass, mut first, mut second) = (1.0, mode as f64, (mode as f64) * (mode as f64));
-        let mut term = 1.0;
-        let mut k = mode;
-        while k < most {
-            k += 1;
-            term *= mean / k as f64;
-            if term <= f64::EPSILON { break; }
-            mass += term;
-            first += term * k as f64;
-            second += term * (k as f64) * (k as f64);
-        }
-        term = 1.0;
-        k = mode;
-        while k > least {
-            term *= k as f64 / mean;
-            k -= 1;
-            if term <= f64::EPSILON { break; }
-            mass += term;
-            first += term * k as f64;
-            second += term * (k as f64) * (k as f64);
-        }
-        // ln P(K = mode) = mode·ln(mean) − mean − ln(mode!).
-        let log_mode = mode as f64 * mean.ln() - mean - (2..=mode).map(|j| (j as f64).ln()).sum::<f64>();
-        let expected = first / mass;
-        let log_mass = log_mode + mass.ln();
-        log_mass.is_finite().then_some((log_mass, expected, (second / mass - expected * expected).max(0.0)))
-    }
-
-    /// Mature one label at `now_ns`, once: K removed ahead within
-    /// [least, most], its belief's expected removals ahead `removals`.
     fn close_unreached(
         &mut self, now_ns: u64, prior_upper: i64, served_ahead: i64,
         removals: &mm_core::control::execution::AheadRemovals,
@@ -1446,47 +1363,40 @@ impl QueueRemovalCalibration {
         if !(served_ahead > 0 && served_ahead <= prior_upper && mean > 0.0 && slope > 0.0) {
             return;
         }
-        let (prior, log_odds) = (self.prior(), self.log_odds());
-        let now = (mean + slope * log_odds - offset).max(0.0);
-        let base = (mean - offset).max(0.0);
-        // Condition both likelihoods on the hard support already known at the anchor.
-        let update = |rate| {
-            let prior = Self::conditional(rate, 0, prior_upper)?;
-            let after = Self::conditional(rate, 0, prior_upper - served_ahead)?;
-            Some((after.0 - prior.0, after.1 - prior.1, prior.2 - after.2))
+        let prior = self.prior();
+        let log_odds = self.log_odds();
+        let scale = prior_upper as f64;
+        let upper = (prior_upper - served_ahead) as f64 / scale;
+        let residual = move |theta: f64| {
+            let value = (mean + slope * theta - offset) / scale;
+            value - value.clamp(0., upper)
         };
-        let corrected = update(now);
-        match corrected.zip(update(base)) {
-            Some((corrected, base)) => {
-                self.forward_labels = self.forward_labels.saturating_add(1);
-                self.forward_log_likelihood_corrected += corrected.0;
-                self.forward_log_likelihood_base += base.0;
-            }
-            None => self.forward_outside_support = self.forward_outside_support.saturating_add(1),
+        let loss = move |theta: f64| 0.5 * residual(theta).powi(2);
+        // Score the first observation at its own recorded linearization point.
+        let observed = offset/slope;
+        let theta = log_odds.unwrap_or(observed);
+        let error = residual(theta);
+        if !error.is_finite() || !loss(0.).is_finite() { return; }
+        if let Some(predicted)=log_odds {
+            self.forward_labels = self.forward_labels.saturating_add(1);
+            self.forward_interval_loss_base += loss(0.);
+            self.forward_interval_loss_corrected += loss(predicted);
         }
-        // The label linearized at an estimate θ of ln ω: its score, Fisher
-        // information, observed information and vector.
-        let fisher = slope * slope / mean;
-        let linearized = |log_odds: f64| {
-            let (_, innovation, variance_reduction) = update((mean + slope * log_odds - offset).max(0.0))?;
-            let observed = fisher * (variance_reduction / mean).clamp(0.0, 1.0);
-            let vector = log_odds * observed + slope * innovation / mean;
-            (observed.is_finite() && vector.is_finite()).then_some((slope * innovation / mean, observed, vector))
-        };
-        let Some((_, observed, vector)) = corrected.and_then(|_| linearized(log_odds)) else { return };
-        self.informative_generations = self.informative_generations.saturating_add(1);
-        self.odds_score += vector;
-        self.odds_information += observed;
-        // Each copy of the block takes the label linearized at its own
-        // estimate, scored by the label's weighted least-squares
-        // quasi-likelihood in θ: ½ J (θ − θ̂ − s/J)², J = s²/μ, s the score
-        // at θ̂.
+        let derivative = slope / scale;
+        let fisher = derivative * derivative;
+        if !fisher.is_finite() || fisher <= 0. { return; }
+        if error != 0. {
+            self.informative_generations = self.informative_generations.saturating_add(1);
+            self.odds_score += theta * fisher - derivative * error;
+            self.odds_information += fisher;
+        }
         self.information.consume(now_ns, &mut self.forgetting, QUEUE_ODDS_MEMBER, prior, |estimate| {
-            let held = estimate.unwrap_or(0.0);
-            let (score, observed, vector) = linearized(held)?;
+            let held = estimate.unwrap_or(observed);
+            let innovation = residual(held);
+            let score = -derivative * innovation;
+            let information = if innovation == 0. { 0. } else { fisher };
             Some(private_calibration::ScalarLabel {
-                score, fisher, information: observed, vector,
-                loss: move |theta: f64| 0.5 * fisher * (theta - held - score / fisher).powi(2),
+                score, fisher, information, vector: held * information + score, loss,
             })
         });
     }
@@ -1505,9 +1415,8 @@ impl QueueRemovalCalibration {
             interrupted_generations: self.interrupted_generations,
             information: self.information.published(self.prior(), &self.forgetting, QUEUE_ODDS_MEMBER),
             forward_labels: self.forward_labels,
-            forward_log_likelihood_base: self.forward_log_likelihood_base,
-            forward_log_likelihood_corrected: self.forward_log_likelihood_corrected,
-            forward_outside_support: self.forward_outside_support,
+            forward_interval_loss_base: self.forward_interval_loss_base,
+            forward_interval_loss_corrected: self.forward_interval_loss_corrected,
         }
     }
 
@@ -1746,13 +1655,9 @@ pub(super) struct ExecutionInputs {
     queue_removal: (u64, u64, u64, u64, u64),
     /// The command law's samples (`CommandCalibration::inputs`).
     commands: [u64; 5],
-    service_revision: u64,
     disposal_depth_revision: u64,
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
-    /// Matured window labels of the fill price tilt, per side.
-    placement_revision: u64,
-    price_residual_labels: [u64; 2],
 
 }
 
@@ -2053,14 +1958,6 @@ impl ExecutionStatistics {
     /// The outcome counts are not compared:
     /// they come from the Core's retained commands.
     fn missing_from(&self, law: &ExecutionLaw) -> Option<String> {
-        if !self.labels.placement_risk.covers(&law.placement_risk) {
-            return Some("missing placement competing-risk observations".into());
-        }
-        if law.service.rows.iter().any(|installed| {
-            self.labels.service_observations_for(installed.condition) < installed.observations
-        }) {
-            return Some("service condition holds fewer observations than the law in force".into());
-        }
         if let Some(installed) = &law.queue_removal {
             let current = self.queue_removal.reached_generations
                 .saturating_add(self.queue_removal.unreached_generations);
@@ -2072,10 +1969,6 @@ impl ExecutionStatistics {
             {
                 return Some("queue-removal calibration holds fewer matured generations than the law in force".into());
             }
-        }
-        let labels = self.labels.price_label_counts();
-        if (0..2).any(|side| labels[side] < law.price_residual.labels[side]) {
-            return Some("price-tilt calibration holds fewer side-specific labels than the law in force".into());
         }
         law.confirmation_latency.as_ref().and_then(|latency| {
             ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
@@ -2093,10 +1986,10 @@ impl ExecutionStatistics {
         // The public base law needs displayed exposure on both sides; until
         // then the queue ahead has no removal law (Unknown, never a default).
         let removal = &market.level_removal;
-        let queue_removal = removal.lot_seconds.iter().all(|exposure| exposure.is_finite() && *exposure > 0.0).then(|| {
+        let queue_removal = self.queue_removal.odds().filter(|_| removal.lot_seconds.iter().all(|exposure| exposure.is_finite() && *exposure > 0.0)).map(|ahead_odds| {
             mm_core::control::model::QueueRemovalLaw {
                 per_lot_second: [0, 1].map(|side| (removal.removed_lots[side] / removal.lot_seconds[side]).max(0.0)),
-                ahead_odds: self.queue_removal.odds(),
+                ahead_odds,
                 evidence: mm_core::control::model::QueueRemovalEvidence {
                     entry_cohorts: self.entry.cohorts.clone().into(),
                     removed_lots: removal.removed_lots,
@@ -2120,10 +2013,8 @@ impl ExecutionStatistics {
             return Err("touch statistics lack covered BBO exposure".into());
         }
         Ok(ExecutionLaw {
-            placement_risk: self.labels.placement_risk.clone(),
-            service: self.labels.service_law(&self.queue_removal.forgetting),
+            service: None,
             queue_removal,
-            price_residual: self.labels.price_tilt_reading().0,
             confirmation_latency: Some(self.commands.law()?),
             // Attached by the host from the disposal depth statistics.
             disposal_depth: None,
@@ -2542,7 +2433,7 @@ struct OperatingWindows {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct WindowBoundary {
     model_epoch: u64,
-    value_through_sequence: Option<u64>,
+    control_through_sequence: Option<u64>,
     latest_regular_funding_ms: Option<u64>,
 }
 
@@ -2550,7 +2441,7 @@ impl WindowBoundary {
     fn of(state: &State) -> Self {
         Self {
             model_epoch: state.model_epoch,
-            value_through_sequence: state.control.as_ref().map(|control| control.evidence_through.sequence),
+            control_through_sequence: state.control.as_ref().map(|control| control.evidence_through.sequence),
             latest_regular_funding_ms: state.funding_history.as_ref()
                 .and_then(|history| history.latest_regular)
                 .map(|settlement| settlement.settlement_ms),
@@ -2747,62 +2638,37 @@ impl OperatingWindows {
 
 // ---------------------------------------------------------------- learner state
 
+fn public_response(
+    learner: &super::public_learner::official_mark::Learning,
+    market: &mm_core::control::model::MarketLaw,
+    prior: Option<&mm_core::joint::response::PriceResponse>,
+) -> Result<Arc<mm_core::joint::response::PriceResponse>> {
+    // Do not extrapolate beyond the measured public exposure. The actual
+    // quote horizon is selected by out-of-sample error within this coverage.
+    let mut response=learner.trade_impacts().response(
+        market,&market.basis_sha256()?,market.parameters.book_exposure_seconds)?;
+    if let Some(previous) = prior {
+        response.reuse_integrals(previous);
+        // Receipt-clock scores alone must not force an economic revision.
+        response.prospective.clone_from(&previous.prospective);
+        if &response == previous {
+            return Ok(Arc::new(response));
+        }
+    }
+    response.prospective = learner.response_scores(&market.parameters_sha256);
+    response.validate()?;
+    response.operator(&market.parameters)?;
+    Ok(Arc::new(response))
+}
+
 fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
     state: &State, model: &Model, through: &Watermark, end: u64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::OfficialMarkRiskEvidence;
     let law = official_mark.coverage_at_cut(state, &model.market, through)?;
-    // The response of the installed law at the learned event marks (#407
-    // K1), over the operating horizon, or why none applies. The operator is
-    // built here, on the Learner thread, and carried in memory with the
-    // evidence. A response that cannot be formed, or whose forecast its own
-    // prospective score rejects at some interval length, leaves the rest of
-    // the Official Mark evidence standing and the point rows Unknown.
-    let horizon_seconds = end.saturating_sub(state.clock_ns) as f64 / 1e9;
-    let scores = official_mark.response_scores(&model.market.parameters_sha256);
-    let formed = official_mark.trade_impacts()
-        .response(&model.market, &model.market_basis_sha256()?, horizon_seconds)
-        .and_then(|mut response| {
-            let operator = response.operator(&model.market.parameters)
-                .map_err(|reason| format!("conditional price response operator: {reason}"))?;
-            if !operator.defect.is_finite() {
-                return Err("conditional price response operator has no finite defect".into());
-            }
-            response.prospective = scores.clone();
-            if let Some(score) = scores.iter().find(|score| score.rejects()) {
-                return Ok((response, Some(format!(
-                    "prospective score prefers the zero forecast to the conditional price response over {} Official Mark receipts ({:.3} s): squared error exceeds it by {:e} ticks² (mean squared excess {:e}) over {:.1} effective intervals, {} lengths scored",
-                    score.receipts, score.seconds, score.excess_ticks_squared, score.excess_second_moment,
-                    score.effective_intervals, scores.len(),
-                ))));
-            }
-            // The numerical value at this cut's memory, against its own
-            // sampling error.
-            let numerical = state.market.as_ref().filter(|market| market.degraded.is_none())
-                .ok_or_else(|| -> String { "market coordinates unavailable".into() })
-                .and_then(|market| {
-                    if !state.model.as_ref().is_some_and(|installed| installed.market.shares_memory_basis(&model.market)) {
-                        return Err("candidate needs its own market memory".into());
-                    }
-                    let mut memory = market.memory.clone();
-                    memory.advance(&model.market.parameters, model.market.model_time(state.clock_ns)?)?;
-                    response.numerical_check(&model.market.parameters, &memory.h)
-                });
-            if let Err(reason) = numerical {
-                return Ok((response, Some(format!("conditional price response not numerically identified: {reason}"))));
-            }
-            Ok((response, None))
-        });
-    let (price_response, price_response_unavailable) = match formed {
-        Ok((response, rejected)) => (Some(response), rejected),
-        Err(reason) => (None, Some(reason)),
-    };
     let mark_updates = official_mark.mark_update_statistics(state, through.sequence)?;
-    let law = fingerprint(&(
-        "local-conditional-price-response-v8", &law, &price_response,
-        &price_response_unavailable, &mark_updates,
-    ))?;
+    let law = fingerprint(&("official-mark-risk-v1", &law, &mark_updates))?;
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,
@@ -2814,8 +2680,6 @@ fn local_mark_risk(
         valid_from_ns: state.clock_ns,
         operating_end_ns: end,
         mark_updates,
-        price_response,
-        price_response_unavailable,
     })
 }
 
@@ -2852,19 +2716,10 @@ impl LearnerState {
     pub(super) fn track_candidate(&mut self, candidate: Option<&super::public_learner::MarketCandidate>, state: &State) {
         self.statistics.candidate_exposure.track(candidate, state.model.as_deref().map(|model| &model.market));
     }
-    /// The fill forecast counts of the decision labels (by cause and exact
-    /// queue leaves), for the run log's per-window deltas.
-    pub(super) fn forecast_counts(&self) -> ForecastCounts {
-        self.execution.labels.forecast_counts()
-    }
-    pub(super) fn price_tilt_reading(&self) -> (mm_core::control::model::FillPriceResidualLaw, Option<[f64; 2]>) {
-        self.execution.labels.price_tilt_reading()
-    }
     fn restore_index_budgets(&mut self, state: &State) {
         let budget = state.calibration_index_budget_bytes() as usize;
         self.statistics.trim_market_indexes(budget);
         self.exit_depth.trim(budget);
-        self.execution.entry.trim_depth_fit(budget);
         self.statistics.condition_exposure.restore_budget(budget);
         self.statistics.candidate_exposure.exposure.restore_budget(budget);
     }
@@ -2913,13 +2768,10 @@ impl LearnerState {
                 execution.queue_removal.odds_score.to_bits(), execution.queue_removal.odds_information.to_bits(),
             ),
             commands: execution.commands.inputs(),
-            service_revision: execution.labels.service_revision(),
             disposal_depth_revision: self.exit_depth.revision(),
             depth_levels_revision: self.statistics.depth_levels.revision,
             best_level_evidence: [removal.removed_lots, removal.lot_seconds,
                 removal.added_lots, removal.level_seconds].map(|values| values.map(f64::to_bits)),
-            placement_revision: execution.labels.placement_risk.revision(),
-            price_residual_labels: execution.labels.price_label_counts(),
         }
     }
 
@@ -3031,7 +2883,7 @@ impl LearnerState {
         );
         execution.labels.observe(
             (sequence, hash), before, event, after, &rows, clock_interrupted, public_continuous,
-            cut.as_deref(), &execution.entry, &mut execution.queue_removal.forgetting,
+            cut.as_deref(), &execution.entry,
         )?;
         execution.commands.observe_channel(event);
         let recent = &mut execution.decision_cuts;
@@ -3090,10 +2942,10 @@ fn market_law(
     conditional_exposure: mm_core::control::model::ConditionalExposureEvidence,
 ) -> MarketLaw {
     let qualification = candidate.prospective.as_ref().map(|p| MarketQualification {
+        channel_events: p.channel_events.clone(),
         events: p.events,
         exposure_seconds: p.exposure_seconds,
         log_likelihood: p.log_likelihood,
-        poisson_log_likelihood: p.poisson_log_likelihood,
         scored_through: Watermark {
             sequence: p.scored_through.sequence,
             chain_sha256: p.scored_through.chain_hash.clone(),
@@ -3111,6 +2963,18 @@ fn market_law(
             chain_sha256: candidate.trained_through.chain_hash.clone(),
         },
         qualification,
+        shape_covariance: match &candidate.evidence {
+            super::public_learner::CandidateEvidence::Online(e)=>e.shape_covariance.clone(),
+            super::public_learner::CandidateEvidence::Warmup(e)=>e.shape_covariance.clone(),
+        },
+        information: match &candidate.evidence {
+            super::public_learner::CandidateEvidence::Online(e) => e.information.clone(),
+            super::public_learner::CandidateEvidence::Warmup(_) => Vec::new(),
+        },
+        adaptive_updates: match &candidate.evidence {
+            super::public_learner::CandidateEvidence::Online(e) => e.updates,
+            super::public_learner::CandidateEvidence::Warmup(_) => 0,
+        },
         memory_initialization: None,
         prehistory_cut: None,
     }
@@ -3259,7 +3123,7 @@ struct Status<'a> {
 fn public_base<'a>(
     published: Option<&'a ExecutionLaw>, installed: Option<&'a ExecutionLaw>,
 ) -> Option<&'a mm_core::control::model::PublicServiceLaw> {
-    published.or(installed).and_then(|law| law.service.public.as_ref())
+    published.or(installed).and_then(|law| law.service.as_ref())
 }
 
 /// Measure the queue filter's CPU time per entry with the Core's probe on
@@ -3268,7 +3132,7 @@ fn public_base<'a>(
 /// missing (cold start): the Core then rejects every expansion and the
 /// queue law is Unknown.
 fn queue_filter_budget_at(
-    state: &State, published: Option<mm_core::control::model::QueueFilterBudget>,
+    state: &State, service: &mm_core::control::model::PublicServiceLaw, published: Option<mm_core::control::model::QueueFilterBudget>,
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::inventory::thread_cpu_ns;
     use super::resource_pressure;
@@ -3293,16 +3157,10 @@ fn queue_filter_budget_at(
     // One CPU slice covers live tracks plus an entry at current BBO
     // scale. A cheap identity cut alone cannot calibrate a new order.
     let measured = states.and_then(|states| {
-        let allocation = state.model.as_ref()
-            .and_then(|model| model.execution.service.public.as_ref())
-            .and_then(|law| law.probability(mm_core::control::model::ServiceCondition {
-                side: 0, distance_ticks: 0, order_lots: 1, ordinary_lots: 1,
-            }))
-            .unwrap_or(mm_core::control::model::PUBLIC_FIFO_ALLOCATION);
         timed(&mut |stop| {
             let (live, complete) = state.execution.queue_filter_work(states, stop)?;
             if !complete || stop() { return Ok((live, false)); }
-            let (entry, done) = state.queue_filter_probe(allocation, states, stop)?;
+            let (entry, done) = state.queue_filter_probe(service, states, stop)?;
             Ok((live.saturating_add(entry), done))
         })
             .map(|(units, cpu_ns, _)| (units, cpu_ns))
@@ -3793,39 +3651,29 @@ impl QuotePublisher {
             }
                 .and_then(|mut law| {
                     law.disposal_depth = current.exit_depth.published();
-                    // The public FIFO service layer the private rows are
-                    // the exceptions to (`ConditionalServiceLaw::public`),
-                    // read with the Official Mark snapshot of this job.
-                    law.service.public = Some(public_service.clone());
+                    law.service = Some(public_service.clone());
                     Ok(law)
                 });
             match refreshed {
                 Ok(execution) => {
-                    // Every touch law is an anytime enclosure (its threshold
-                    // spends the coverage over all counts at once), so an
-                    // earlier law stays a valid enclosure and a refreshed one
-                    // only tightens it. The private calibration (the command
-                    // law, queue removal odds, and fill-price
-                    // residuals) changes only when an own label matures and
-                    // is taken at once (final design §12: the update
-                    // reaches the next valuation, not only a report);
-                    // the touch laws, which move with every ticker, are
-                    // re-estimated when the counts since refute the ones in
-                    // force (`TouchEvidence::refuted_by`).
+                    // Public service and the real command and queue clocks are
+                    // versioned independently of the touch confidence bounds.
                     // The Core's queue filter budget (#819), from what this
                     // host measures now: the probe's CPU time per entry
                     // at this cut, the memory headroom and the rest of an
                     // event's application within its time share.
                     let queue_filter_budget = queue_filter_budget_at(
-                        state, previous_model.and_then(|previous| previous.queue_filter_budget),
+                        state, &public_service, previous_model.and_then(|previous| previous.queue_filter_budget),
                     );
+                    let response = public_response(official_mark, market,
+                        previous_model.and_then(|m| m.public_response.as_deref().ok()));
                     let unchanged = revised_market.is_none() && match previous_model {
                         Some(previous) => {
                             let prior = &previous.execution;
                             // The budget is kept until the measurements since
                             // its publication refute it (`queue_filter_budget`):
                             // only a refuted or first budget rebuilds.
-                            previous.queue_filter_budget == queue_filter_budget &&
+                            previous.public_response == response && previous.queue_filter_budget == queue_filter_budget &&
                             previous.supported_schema()
                                 && execution.same_command_parameters(prior)
                                 && (execution.same_public_rates(prior)
@@ -3840,6 +3688,7 @@ impl QuotePublisher {
                         execution_evaluated_cut = Some((*seq, *hash));
                     } else {
                         let mut rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, mm_core::control::model::MarketSupport::of_limits(&config.core.contract.limits)?, review_at_ns, through);
+                        rebuilt.public_response=response;
                         rebuilt.queue_filter_budget = queue_filter_budget;
                         match rebuilt.validate() {
                             Ok(()) => {
@@ -3933,9 +3782,8 @@ impl QuotePublisher {
             // no continuation, no reference rows (K5: the reference is
             // updated on its actual dependencies, not at every cut).
             // A cold market model may start accumulating memory before
-            // ws-fapi answers. It cannot supply a priced control until the
-            // exact same Post clock used by origin_clocks is identified.
-            let timed = m.command_clocks_ns()[0].is_some();
+            // ws-fapi answers. Publication still requires observed Post and Cancel clocks.
+            let timed = m.measured_placement();
             let still_applicable = timed && authorization.is_some()
                 && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {
                     let now_ns = state.clock_ns;
@@ -3966,7 +3814,7 @@ impl QuotePublisher {
                 current.last_refusal = Some("Unknown: awaiting installation of the market memory basis".into());
             }
             if same_epoch && !timed {
-                current.last_refusal = Some("Unknown: awaiting measured Post response clock".into());
+                current.last_refusal = Some("Unknown: awaiting observed Post and Cancel resolution clocks".into());
             }
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| timed && same_epoch && !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };

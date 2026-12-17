@@ -265,16 +265,9 @@ impl OperatingMetrics {
         let live = last.filter(|r| r.review_ns > now_ns
             && state.protective_cancel_ttl_ns.is_none() && state.halted.is_empty());
         self.held = Held {
-            // A Keep seed alone is not a completed valuation. Record
-            // pre-admission intent only after a real comparison.
-            economic_dual: live
-                .and_then(|r| r.decision.live_scan.as_ref())
-                .filter(|scan| scan.evidence.economic_valued > 0)
-                .and_then(|scan| scan.evidence.economic_quotes)
-                .map(|quotes| quotes.iter().all(Option::is_some)),
             desired_until_ns: last.map_or(0, |r| r.review_ns),
             desired_dual: live
-                .filter(|r| matches!(r.decision.choice, Choice::Baseline | Choice::Candidate(_)))
+                .filter(|r| matches!(r.decision.choice, Choice::Quote { .. }))
                 .and_then(|r| r.decision.desired_state.as_ref()).map(|target| target.dual()),
             authorized,
             quotes: [seen[ASK].0, seen[BID].0],
@@ -288,8 +281,6 @@ impl OperatingMetrics {
             reduce_order,
             unknown_command,
             // Closed gates end both: no decision stands while they hold.
-            positive_b: open && self.positive_b,
-            valued: open && self.valued_decision,
         };
     }
 }

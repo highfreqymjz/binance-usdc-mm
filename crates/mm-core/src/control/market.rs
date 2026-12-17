@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarketState {
+    pub(crate) evaluation: super::evaluation::Evaluation,
+    pub(crate) calibration: super::fair::Calibration,
     pub model_sha256: String,
     /// Hawkes memory on the model clock (seconds since its origin).
     pub memory: Memory,
@@ -46,6 +48,8 @@ impl MarketState {
     pub fn new(model: &Model, model_sha256: String, now_ns: u64) -> Result<Self> {
         let time = model.model_time(now_ns)?;
         Ok(Self {
+            evaluation: Default::default(),
+            calibration: Default::default(),
             model_sha256,
             memory: Memory::empty(&model.market.parameters, time)?,
             features: None,
@@ -85,7 +89,7 @@ impl MarketState {
     /// One received aggregate trade excites its aggressor channel with its
     /// full aggregate quantity in lots (the law was fitted on `q`; `nq`
     /// serves the own queue, not the public intensity).
-    pub fn observe_trade(&mut self, law: &MarketLaw, trade: &PublicTrade, lot: i64) -> Result<()> {
+    pub fn observe_trade(&mut self, law: &MarketLaw, trade: &PublicTrade, lot: i64, distance: Option<u64>) -> Result<()> {
         if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0 {
             return Err("aggregate trade quantity is not a lot multiple".into());
         }
@@ -96,15 +100,20 @@ impl MarketState {
             return Err("aggregate trade receipt precedes the memory clock".into());
         }
         self.advance(law, trade.receive_ns)?;
-        let channel = law.channel_for_aggressor(trade.side)?;
-        self.memory.excite(
-            &law.parameters,
-            channel,
-            &Mark {
-                quantity: trade.quantity / lot,
-                offset: 0,
-            },
-        )?;
+        if distance.is_none() {
+            self.calibration.interrupt();
+            self.evaluation.interrupt();
+            self.features=None;
+            self.degraded=Some("unidentified trade distance".into());
+        }
+        if let Some(distance) = distance {
+            let kind = crate::joint::hawkes::EventKind::trade(trade.side < 0, distance);
+            if let Some(channel) = law.parameters.channel_index(kind) {
+                self.calibration.trade(kind.impact_index().ok_or("invalid trade impact row")?,trade.receive_ns)?;
+                self.evaluation.trade(trade.side);
+                self.memory.excite(&law.parameters, channel, &Mark { quantity: trade.quantity / lot, offset: 0 })?;
+            }
+        }
         self.last_trade_receive_ns = Some(trade.receive_ns);
         self.trades = self.trades.saturating_add(1);
         Ok(())
@@ -150,6 +159,8 @@ impl MarketState {
     }
     pub fn degrade(&mut self, reason: impl Into<String>) {
         self.features = None;
+        self.calibration = Default::default();
+        self.evaluation = Default::default();
         self.degraded = Some(reason.into());
     }
 }

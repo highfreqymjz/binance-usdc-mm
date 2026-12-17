@@ -71,7 +71,6 @@ impl OperatingMetrics {
         if let Some(unpaired) = wealth.unpaired_18 {
             levels.push(("unpaired_mtm_18", unpaired));
         }
-        state.surface_metrics(&mut levels);
         let required_atoms_per_second = state.config.volume_progress.as_ref()
             .and_then(|v| v.required_rate(state, self.last_ns))
             .map(|rate| rate * 10_f64.powi(i32::from(state.config.contract.money_decimals)))
@@ -123,35 +122,6 @@ impl OperatingMetrics {
     /// The current window and the run so far.
     pub fn status(&self, state: &State, latency: &Latency, log: &RunLog, emergency: bool) -> OperatingStatus {
         let now = self.now(state, log);
-        // Use only already priced single legs. Endpoint units are utility,
-        // not basis points. Unpriced or omitted actions have no estimate.
-        let quote = state.last_decision.as_ref().filter(|_| !emergency).and_then(|record| {
-            let scan = record.decision.live_scan.as_ref()?;
-            let mut best = [None::<i128>;2];
-            for (plan, value) in scan.candidates.iter().zip(&scan.candidate_values_pico) {
-                let Some([_,gain]) = value else { continue };
-                let side = match (plan[0],plan[2]) {
-                    (bid,-1) if bid > 0 => 0,
-                    (-1,ask) if ask > 0 => 1,
-                    _ => continue,
-                };
-                let value = i128::from(*gain);
-                best[side] = Some(best[side].map_or(value, |b| b.max(value)));
-            }
-            Some(serde_json::json!({
-                "sequence": record.sequence, "bid_utility_pico": best[0],
-                "ask_utility_pico": best[1], "positive": scan.positive_gain,
-                "numerical": scan.numerical_gain, "nonpositive": scan.nonpositive_gain,
-                "first_refusal": scan.first_refusal,
-                "fifo_unavailable": scan.evidence.fifo_unavailable,
-                "preserve_reserve": scan.evidence.preserve_reserve,
-                "joint_principal_excluded": scan.evidence.joint_principal_excluded,
-                "price_capacity_reduced": scan.evidence.price_capacity_reduced,
-                "illegal": scan.legal_refused, "unpriced": scan.score_unavailable,
-                "no_service": scan.no_service, "quota_refused": scan.plans_quota_refused,
-                "mandate_refused": scan.mandate_refused,
-            }))
-        });
         OperatingStatus {
             sequence: state.sequence,
             as_of_ns: self.last_ns,
@@ -164,7 +134,6 @@ impl OperatingMetrics {
                     "reconciled_position":h.reconciled_position,
                 })),
             }),
-            quote,
             installed_market: if emergency { serde_json::Value::Null } else { state.hawkes_diagnostics(self.last_ns) },
             depth_evidence: state.depth_diagnostics(self.last_ns),
             window_depth_unknown_ns: self.window.depth_reason_ns.clone(),
@@ -172,9 +141,6 @@ impl OperatingMetrics {
             peer_delivery:state.peer_delivery_metrics(),
             run_dual_by_position: self.run.dual_by_position.iter()
                 .map(|(&(held,b,a,d),&ns)| (held,b,a,d,ns)).collect(),
-            run_joint_quotes: self.run.joint_quotes.iter().map(|(&(b,a,p),&ns)|(b,a,p,ns)).collect(),
-            feature_calibration: if emergency { serde_json::Value::Null } else { state.scale_metrics() },
-            latest_scan: self.run.latest_scan,
             window_inventory_release: self.release_window.clone()
                 .and_then(|clock| clock.finish(self.last_ns, state.ledger.position).ok()),
             run_inventory_release: self.release_run.clone()
@@ -197,10 +163,9 @@ impl OperatingMetrics {
         // Separate payloads retain independent runlog size bounds.
         for (reason, value) in [
             (Reason::InstalledMarket, state.hawkes_diagnostics(self.last_ns)),
-            (Reason::FeatureCalibration, state.scale_metrics()),
             (Reason::MarketEvidence, serde_json::json!({
                 "unknown_ns_by_reason": self.window.depth_reason_ns,
-                "depth": state.depth_diagnostics(self.last_ns), "last_scan": self.window.latest_scan,
+                "depth": state.depth_diagnostics(self.last_ns),
             })),
         ] {
             log.emit(Event::new(Category::Operating, reason).state_sequence(state.sequence).diagnostic(value));
@@ -230,11 +195,6 @@ impl OperatingMetrics {
             "model_sha256": decision.map(|record| &record.decision.model_sha256),
             "basis_sha256": decision.map(|record| &record.decision.basis_sha256),
             "decision_sequence": decision.map(|record| record.sequence),
-            // The installed release's reduction readings (§5.0): its
-            // refusals by name, rows, nonzeros, structural bound and work.
-            "execution_surface": state.control.as_ref()
-                .and_then(|control| control.continuation.released.as_ref())
-                .map(|table| table.surface_summary()),
         }));
         if let Some(identity) = &state.service_identity {
             event = event.value("service_identity_sequence", identity.sequence);

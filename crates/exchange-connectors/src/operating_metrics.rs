@@ -51,7 +51,7 @@ use crate::{
     session::DecisionNote,
 };
 use mm_core::{
-    control::select::{Choice, OmissionCode},
+    control::select::Choice,
     engine::{CommandStatus, State},
     joint::control::Action,
     orders::Pending,
@@ -244,13 +244,6 @@ const REFILL_FIELDS: [[&str; 3]; 2] = [
     ["ask_refills_after_fill", "ask_refills_after_cancel", "ask_refill_open_ns"],
     ["bid_refills_after_fill", "bid_refills_after_cancel", "bid_refill_open_ns"],
 ];
-/// Per side: post prices generated, valued, out of reach, without a legal
-/// quantity and left uncovered (`PostSideCoverage`).
-const POST_FIELDS: [[&str; 4]; 2] = [
-    ["ask_post_prices", "ask_post_valued", "ask_post_no_legal_quantity", "ask_post_uncovered"],
-    ["bid_post_prices", "bid_post_valued", "bid_post_no_legal_quantity", "bid_post_uncovered"],
-];
-
 const _: () = assert!(GAP_COUNT <= u32::BITS as usize);
 const CONDITIONAL_DEADLINE: &str = "Unknown: conditional execution deadline";
 const QUEUE_BUDGET: &str = "Unknown: decision queue consumed the compute budget";
@@ -272,33 +265,9 @@ fn unknown_gap(reason: &str) -> Gap {
 fn bit(gap: Gap) -> u32 {
     1 << gap as usize
 }
-
-// A pending generation on the opposite side does not erase this
-// side's actual scan. Preserve the wait as a concurrent cause and never
-// infer a failed price search solely from the sibling's uncovered prices.
-fn scan_gap_mask(scan: &mm_core::control::select::LiveScanCoverage, side: usize, pending: bool) -> u32 {
-    let post = &scan.posts[side];
-    let mut mask = if pending { bit(Gap::PendingEntry) } else { 0 };
-    let s = 1 - side;
-    let e = &scan.evidence;
-    if e.no_service_by_side[s] > 0 { mask |= bit(Gap::NoService); }
-    if e.funding_refused[s] > 0 { mask |= bit(Gap::FundingRefused); }
-    if e.depth_omitted[s] > 0 { mask |= bit(Gap::DepthMissing); }
-    if (!pending && e.locked_side[s]) || (pending && (e.conditional_book || e.pending_deferred != 0)) {
-        mask |= bit(Gap::CommandInFlight);
-    }
-    if pending && e.locked_side[s] { return mask; }
-    // The scan can stop before it reaches a side's prices.
-    if post.uncovered > 0 || (!pending && post.prices == 0 && scan.prices_uncovered > 0) {
-        mask |= bit(Gap::SearchUncovered);
-    }
-    mask
-}
-
 /// What held between two observations.
 #[derive(Clone, Copy, Default)]
 struct Held {
-    economic_dual: Option<bool>,
     desired_dual: Option<bool>,
     desired_until_ns: u64,
     authorized: bool,
@@ -318,22 +287,12 @@ struct Held {
     halted_with_position: bool,
     reduce_order: bool,
     unknown_command: bool,
-    /// The gates are open and the last applied decision chose a positive
-    /// B, until the next decision note.
-    positive_b: bool,
-    /// The gates are open and the last applied decision either chose a
-    /// positive B or valued the legal domain (it carries a live status) and
-    /// kept the incumbent orders: the resting orders are those an
-    /// estimated comparison left in place.
-    valued: bool,
 }
 
 #[derive(Clone, Default)]
 struct SideTotals {
     /// By `Quote`: empty, placing, changing, unverified, resting.
     quote_ns: [u64; 5],
-    /// By `POST_FIELDS`.
-    posts: [u64; 4],
     primary_ns: [u64; GAP_COUNT],
     concurrent_ns: [u64; GAP_COUNT],
     /// Empty time inside the authorized period with no cause set.
@@ -388,61 +347,6 @@ impl Economics {
     }
 }
 
-/// Each positive decision cut contributes once regardless of the number
-/// of correlated price/size proposals. Disjoint exposure is observable,
-/// statistical independence is not.
-#[derive(Clone, Default)]
-struct PositiveCuts {
-    previous: Option<[String;4]>,
-    latest_start: Option<u64>,
-    last_end: u64,
-    count: u64,
-    repeated_inputs: u64,
-    disjoint: u64,
-    unclassified: u64,
-}
-impl PositiveCuts {
-    fn observe(&mut self, key: [&str;4], start: u64, clocks: Option<[u64;3]>) {
-        self.count += 1;
-        if let Some(previous) = &mut self.previous {
-            if previous.each_ref().map(String::as_str) == key {
-                self.repeated_inputs += 1;
-            } else {
-                for (v, text) in previous.iter_mut().zip(key) { text.clone_into(v); }
-            }
-        } else {
-            self.previous = Some(key.map(str::to_owned));
-        }
-        let end = clocks.and_then(|[_,h,r]| start.checked_add(h)?.checked_add(r));
-        let Some(end) = end.filter(|&end| end > start && self.latest_start.is_none_or(|t| t <= start)) else {
-            self.unclassified += 1;
-            return;
-        };
-        self.latest_start = Some(start);
-        // Earliest finish on ordered starts. An overlapping, shorter
-        // exposure replaces the last choice, freeing the next start.
-        if start >= self.last_end {
-            self.disjoint += 1;
-            self.last_end = end;
-        } else {
-            self.last_end = self.last_end.min(end);
-        }
-    }
-}
-
-#[test]
-fn repeated_inputs_are_distinct_from_overlapping_exposure() {
-    let mut cuts = PositiveCuts::default();
-    let a = ["orders","facts","model","value"];
-    let b = ["orders","facts","revised","value"];
-    cuts.observe(a, 1, Some([1,10,10]));
-    cuts.observe(a, 2, Some([1,2,2]));
-    cuts.observe(b, 6, Some([1,3,3]));
-    cuts.observe(a, 7, None);
-    cuts.observe(b, 5, Some([1,2,2]));
-    assert_eq!((cuts.count,cuts.repeated_inputs,cuts.disjoint,cuts.unclassified), (5,1,2,2));
-}
-
 #[derive(Clone, Default)]
 struct Totals {
     frames: [u64; 7],
@@ -454,15 +358,7 @@ struct Totals {
     responses: [u64; 5],
     depth_reason_ns: BTreeMap<&'static str, u64>,
     depth_ns: [u64; 5],
-    scans: [u64; 32],
-    economic_counts: [u64; 4],
-    positive_cuts: PositiveCuts,
     market_cpu: [u64; 3],
-    clock_changes: [u64; 3],
-    previous_clocks: Option<[u64; 3]>,
-    depth_scans: [u64; 5],
-    peak_weight_ppm: u64,
-    latest_scan: Option<mm_core::control::select::ScanEvidence>,
     elapsed_ns: u64,
     authorized_ns: u64,
     /// Authorized time with the book feed and the private/account facts
@@ -470,33 +366,15 @@ struct Totals {
     /// which the last applied decision had chosen a positive B command (from
     /// that note to the next; a Keep of resting orders is not counted here).
     observable_authorized_ns: u64,
-    positive_b_ns: u64,
-    positive_b_observable_ns: u64,
-    /// Authorized (and observable) time with an order of either side
-    /// resting under a valued decision (`Held::valued`): a positive B
-    /// command or an estimated Keep of the incumbent. With the above, the
-    /// §6 有正 B 的可估覆盖 in time: the quotes the model chose and keeps.
-    valued_quote_ns: u64,
-    valued_quote_observable_ns: u64,
     sides: [SideTotals; 2],
     /// Both sides resting; both sides with an order in any state; neither.
     single_resting_ns: u64,
     no_resting_ns: u64,
     // Disjoint wall-time cells (bid, ask, positive applied decision).
     dual_by_position: BTreeMap<(bool, &'static str, &'static str, Option<bool>), u64>,
-    economic_known_ns: u64,
-    economic_dual_ns: u64,
-    economic_dual_without_desired_ns: u64,
     desired_dual_without_resting_ns: u64,
     desired_dual_ns: u64,
     desired_known_ns: u64,
-    joint_quotes: BTreeMap<(&'static str,&'static str,bool),u64>,
-    positive_no_resting_ns: u64,
-    interval_views: u64,
-    renewal_paths: u64,
-    renewal_query_ns: u64,
-    duplicate_origins: u64,
-    interval_query_ns: u64,
     flat_authorized_ns: u64,
     flat_both_resting_ns: u64,
     inventory_both_resting_ns: u64,
@@ -512,38 +390,14 @@ struct Totals {
     reverse_refill_ns: u64,
     reverse_refill_count: u64,
     reverse_closed_before_refill: u64,
-    pair_funding_refused: u64,
     both_resting_ns: u64,
     both_present_ns: u64,
     none_present_ns: u64,
     /// |position| integrated over all observed time (lots × ns).
     position_abs_lot_ns: u128,
     decisions: u64,
-    decisions_candidate: u64,
-    decisions_baseline: u64,
+    decisions_protective_cancel: u64,
     decisions_unknown: u64,
-    unknown_ticker_ahead: u64,
-    unknown_depth_other: u64,
-    unknown_settlement: u64,
-    unknown_clock_proof: u64,
-    decisions_pending_entry: u64,
-    unknown_immature: u64,
-    unknown_fifo_level: u64,
-    unknown_starting_depth: u64,
-    unknown_delivery: u64,
-    unknown_horizon: u64,
-    unknown_spread: u64,
-    unknown_surface_cut: u64,
-    unknown_pre_transition_touch: u64,
-    unknown_path: u64,
-    unknown_command_clock: u64,
-    unknown_command_outcome: u64,
-    unknown_conditional_deadline: u64,
-    unknown_queue_budget: u64,
-    unknown_solver_budget: u64,
-    unknown_entry_queue: u64,
-    unknown_stale_cut: u64,
-    unknown_other: u64,
 
     decisions_refused: u64,
     decisions_superseded: u64,
@@ -551,10 +405,6 @@ struct Totals {
     decisions_missing_apply_clock: u64,
     decisions_inverted_ingress_clock: u64,
     decisions_blocked: u64,
-    decisions_uncovered: u64,
-    decision_peak_reserved_bytes: u64,
-    local_reads: u64,
-    local_rows: u64,
     observed_print_atoms: i128,
     ordinary_print_atoms: i128,
     available_print_atoms: i128,
@@ -564,58 +414,8 @@ struct Totals {
     paired_entry_atom_ns: i128,
     paired_entry_atoms: i128,
     holding_clock_errors: u64,
-    /// The decisions' live status (`LiveStatus`, final design §2/§6): a
-    /// positive B was chosen; the chosen one with the whole legal domain
-    /// valued and its ranking proven; ranking unproven; search incomplete;
-    /// a model dependency unidentified; a sign the error cannot fix; the
-    /// whole domain valued with no possible positive B; and decisions
-    /// recorded without a live status. Counts of decisions, whose rate
-    /// follows the market's activity: the §6 coverage is the time-weighted
-    /// `positive_b_ns` over `authorized_ns` / `observable_authorized_ns`.
-    decisions_positive_b: u64,
-    decisions_positive_b_proven: u64,
-    decisions_ranking_unproven: u64,
-    decisions_search_incomplete: u64,
-    decisions_model_unidentified: u64,
-    decisions_numerically_unresolved: u64,
-    decisions_no_positive_edge: u64,
-    decisions_without_live_status: u64,
-    scan_prices_valued: u64,
-    scan_prices_uncovered: u64,
-    scan_quantities_valued: u64,
-    scan_no_service: u64,
-    scan_pair_quantities_domain: u64,
-    scan_pair_quantities_valued: u64,
-    scan_pair_nonpositive_leg: u64,
-    scan_pair_positive_mixed: u64,
-    scan_pair_crossed: u64,
-    scan_invalid_terminal_price: u64,
-    scan_reverse_queue_missing: u64,
-    scan_terminal_unavailable: u64,
-    scan_score_unavailable: u64,
-    scan_weighted: u64,
-    scan_legal_refused: u64,
-    all_priced: mm_core::control::select::PricedTotals,
-    scan_positive_gain: u64,
-    scan_mandate_refused: u64,
-    scan_unsafe_pair: u64,
-    scan_nonpositive_gain: u64,
-    scan_numerical_gain: u64,
-    /// Direct enumeration cost (final design §6.1): plans of the covered
-    /// legal domain, plans reached, plans refused by the gates, and the
-    /// enumeration's own time; `scan_elapsed_ns / scan_plans_visited` is
-    /// the measured cost of one stage + project + lookup.
-    scan_plans_domain: u64,
-    scan_plans_visited: u64,
-    scan_plans_refused: u64,
-    /// Of `scan_plans_refused`, those the request windows (the current
-    /// quota) refused: a plan-level count of live decisions, not by side.
-    scan_plans_quota_refused: u64,
     cut_to_diff_samples: u64,
     cut_to_diff_missing: u64,
-    scan_positive_ended: u64,
-    scan_elapsed_ns: u64,
-    omissions: u64,
     sends: u64,
     sends_without_response: u64,
     certified_sends_without_ingress: u64,
@@ -704,8 +504,6 @@ impl Totals {
         let key = (held.position_abs != 0, bid, ask, held.desired_dual);
         let duration = self.dual_by_position.entry(key).or_default();
         *duration = duration.saturating_add(dt);
-        let cell = self.joint_quotes.entry((bid, ask, held.positive_b)).or_default();
-        *cell = cell.saturating_add(dt);
     }
 
     fn inventory_authorized_ns(&self) -> u64 {
@@ -736,18 +534,6 @@ impl Totals {
         self.authorized_ns = self.authorized_ns.saturating_add(dt);
         if !held.feed_gap && !held.account_gap {
             self.observable_authorized_ns = self.observable_authorized_ns.saturating_add(dt);
-            if held.positive_b {
-                self.positive_b_observable_ns = self.positive_b_observable_ns.saturating_add(dt);
-            }
-        }
-        if held.positive_b {
-            self.positive_b_ns = self.positive_b_ns.saturating_add(dt);
-        }
-        if held.valued && held.quotes.contains(&Quote::Resting) {
-            self.valued_quote_ns = self.valued_quote_ns.saturating_add(dt);
-            if !held.feed_gap && !held.account_gap {
-                self.valued_quote_observable_ns = self.valued_quote_observable_ns.saturating_add(dt);
-            }
         }
         for side in [ASK, BID] {
             let totals = &mut self.sides[side];
@@ -772,15 +558,6 @@ impl Totals {
             }
         }
         if dt > 0 {
-            if held.economic_dual.is_some() {
-                self.economic_known_ns = self.economic_known_ns.saturating_add(dt);
-            }
-            if held.economic_dual == Some(true) {
-                self.economic_dual_ns = self.economic_dual_ns.saturating_add(dt);
-                if held.desired_dual != Some(true) {
-                    self.economic_dual_without_desired_ns = self.economic_dual_without_desired_ns.saturating_add(dt);
-                }
-            }
             if held.desired_dual == Some(true) && held.quotes != [Quote::Resting;2] {
                 self.desired_dual_without_resting_ns = self.desired_dual_without_resting_ns.saturating_add(dt);
             }
@@ -796,9 +573,6 @@ impl Totals {
             self.single_resting_ns = self.single_resting_ns.saturating_add(dt);
         } else {
             self.no_resting_ns = self.no_resting_ns.saturating_add(dt);
-            if held.positive_b {
-                self.positive_no_resting_ns=self.positive_no_resting_ns.saturating_add(dt);
-            }
         }
         if held.position_abs == 0 {
             self.flat_authorized_ns = self.flat_authorized_ns.saturating_add(dt);
@@ -840,8 +614,6 @@ impl Totals {
         let inventory = self.inventory_authorized_ns();
         let any = both.saturating_add(self.single_resting_ns);
         for (key,n,d) in [
-            ("economic_known_authorized_ppm",self.economic_known_ns,self.authorized_ns),
-            ("economic_dual_authorized_ppm",self.economic_dual_ns,self.authorized_ns),
             ("desired_known_authorized_ppm",self.desired_known_ns,self.authorized_ns),
             ("desired_dual_authorized_ppm",self.desired_dual_ns,self.authorized_ns),
             ("desired_dual_ppm",self.desired_dual_ns,self.desired_known_ns),
@@ -894,32 +666,9 @@ impl Totals {
             "depth_service_lead_ns", "depth_both_lead_ns"].into_iter().zip(self.depth_ns) {
             put(name, ns.into());
         }
-        for (name, value) in ["depth_unavailable_scans", "depth_aligned_scans",
-            "depth_ticker_lead_scans", "depth_service_lead_scans", "depth_both_lead_scans"]
-            .into_iter().zip(self.depth_scans) {
-            put(name, value.into());
-        }
-        for (name, value) in ["partial_depth_scans", "exit_uncovered", "matched_paths_sum",
-            "ess_milli_sum", "scans_with_matches", "excluded_horizon", "excluded_release",
-            "excluded_lag", "excluded_spread", "excluded_working_price", "missing_post", "missing_cancel", "missing_amend",
-            "post_time_unknown", "cancel_time_unknown", "amend_time_unknown",
-            "post_outcome_unknown", "cancel_outcome_unknown", "amend_outcome_unknown",
-            "depth_omitted_bid", "depth_omitted_ask", "joint_prices_bid", "joint_prices_ask",
-            "pair_blocked_bid", "pair_blocked_ask", "single_illegal", "single_unknown",
-            "single_nonpositive", "single_numerical", "scans_with_economics", "scans_with_fills", "weighted_paths_sum"]
-            .into_iter().zip(self.scans) {
-            put(name, value.into());
-        }
-        for (name, v) in ["scan_positive_cash_over_keep", "scan_positive_utility", "scan_fifo_atoms", "scan_fifo_classes"].into_iter().zip(self.economic_counts) {
-            put(name, v.into());
-        }
-        for (name, v) in ["scan_lag_changes", "scan_hold_changes", "scan_release_changes"].into_iter().zip(self.clock_changes) {
-            put(name, v.into());
-        }
         for (name, v) in ["market_cpu_samples", "market_apply_cpu_ns", "market_max_apply_cpu_ns"].into_iter().zip(self.market_cpu) {
             put(name, v.into());
         }
-        put("scan_peak_weight_ppm", self.peak_weight_ppm.into());
         put("proposals_ready", self.proposals_ready.into());
         put("decisions_applied", self.decisions_applied.into());
         put("committed_commands", self.committed_commands.into());
@@ -936,10 +685,6 @@ impl Totals {
         }
         put("unauthorized_ns", i128::from(self.elapsed_ns - self.authorized_ns));
         put("observable_authorized_ns", i128::from(self.observable_authorized_ns));
-        put("positive_b_ns", i128::from(self.positive_b_ns));
-        put("positive_b_observable_ns", i128::from(self.positive_b_observable_ns));
-        put("valued_quote_ns", i128::from(self.valued_quote_ns));
-        put("valued_quote_observable_ns", i128::from(self.valued_quote_observable_ns));
         for side in [ASK, BID] {
             let totals = &self.sides[side];
             for (name, ns) in QUOTE_FIELDS[side].iter().zip(totals.quote_ns) {
@@ -960,9 +705,6 @@ impl Totals {
             put(if side == ASK { "ask_fill_to_resting_count" } else { "bid_fill_to_resting_count" }, totals.filled_refill_completed.into());
             put(REFILL_FIELDS[side][0], i128::from(totals.refills_after_fill));
             put(REFILL_FIELDS[side][1], i128::from(totals.refills_after_cancel));
-            for (name, count) in POST_FIELDS[side].iter().zip(totals.posts) {
-                put(name, i128::from(count));
-            }
         }
         put("backlog_ns", i128::from(self.backlog_ns));
         put("backlog_episodes", i128::from(self.backlog_episodes));
@@ -993,12 +735,6 @@ impl Totals {
         put("change_episodes_dropped", i128::from(self.change_episodes_dropped));
         put("single_resting_ns", i128::from(self.single_resting_ns));
         put("no_resting_ns", i128::from(self.no_resting_ns));
-        put("positive_no_resting_ns",i128::from(self.positive_no_resting_ns));
-        put("renewal_paths",self.renewal_paths.into());
-        put("renewal_query_ns",self.renewal_query_ns.into());
-        put("interval_views",i128::from(self.interval_views));
-        put("duplicate_origins",i128::from(self.duplicate_origins));
-        put("interval_query_ns",i128::from(self.interval_query_ns));
         put("flat_authorized_ns", i128::from(self.flat_authorized_ns));
         put("inventory_authorized_ns", i128::from(self.inventory_authorized_ns()));
         put("flat_both_resting_ns", i128::from(self.flat_both_resting_ns));
@@ -1017,10 +753,6 @@ impl Totals {
         put("reverse_refill_ns", i128::from(self.reverse_refill_ns));
         put("reverse_refill_count", i128::from(self.reverse_refill_count));
         put("reverse_closed_before_refill", i128::from(self.reverse_closed_before_refill));
-        put("pair_funding_refused", i128::from(self.pair_funding_refused));
-        put("economic_known_ns",i128::from(self.economic_known_ns));
-        put("economic_dual_ns",i128::from(self.economic_dual_ns));
-        put("economic_dual_without_desired_ns",i128::from(self.economic_dual_without_desired_ns));
         put("desired_dual_without_resting_ns",i128::from(self.desired_dual_without_resting_ns));
         put("desired_dual_ns",i128::from(self.desired_dual_ns));
         put("desired_known_ns",i128::from(self.desired_known_ns));
@@ -1029,38 +761,12 @@ impl Totals {
         put("none_present_ns", i128::from(self.none_present_ns));
         put("position_abs_lot_ns", i128::try_from(self.position_abs_lot_ns).unwrap_or(i128::MAX));
         put("decisions", i128::from(self.decisions));
-        put("decisions_candidate", i128::from(self.decisions_candidate));
-        put("decisions_baseline", i128::from(self.decisions_baseline));
+        put("decisions_protective_cancel", i128::from(self.decisions_protective_cancel));
         put("decisions_unknown", i128::from(self.decisions_unknown));
-        put("unknown_ticker_ahead", i128::from(self.unknown_ticker_ahead));
-        put("unknown_depth_other", i128::from(self.unknown_depth_other));
-        put("unknown_settlement", i128::from(self.unknown_settlement));
-        put("unknown_clock_proof", i128::from(self.unknown_clock_proof));
-        put("decisions_pending_entry", i128::from(self.decisions_pending_entry));
-        put("unknown_immature", i128::from(self.unknown_immature));
-        put("unknown_fifo_level", i128::from(self.unknown_fifo_level));
-        put("unknown_starting_depth", i128::from(self.unknown_starting_depth));
-        put("unknown_delivery", i128::from(self.unknown_delivery));
-        put("unknown_horizon", i128::from(self.unknown_horizon));
-        put("unknown_spread", i128::from(self.unknown_spread));
-        put("unknown_surface_cut", i128::from(self.unknown_surface_cut));
-        put("unknown_pre_transition_touch", i128::from(self.unknown_pre_transition_touch));
-        put("unknown_path", i128::from(self.unknown_path));
-        put("unknown_command_clock", self.unknown_command_clock.into());
-        put("unknown_command_outcome", self.unknown_command_outcome.into());
-        put("unknown_conditional_deadline", self.unknown_conditional_deadline.into());
-        put("unknown_queue_budget", self.unknown_queue_budget.into());
-        put("unknown_solver_budget", self.unknown_solver_budget.into());
-        put("unknown_entry_queue", self.unknown_entry_queue.into());
-        put("unknown_stale_cut", self.unknown_stale_cut.into());
-        put("unknown_other", i128::from(self.unknown_other));
 
         put("decisions_refused", i128::from(self.decisions_refused));
         put("decisions_superseded", i128::from(self.decisions_superseded));
         put("decisions_blocked", i128::from(self.decisions_blocked));
-        put("decision_peak_reserved_bytes", i128::from(self.decision_peak_reserved_bytes));
-        put("local_reads", i128::from(self.local_reads));
-        put("local_rows", i128::from(self.local_rows));
         put("observed_print_atoms", self.observed_print_atoms);
         put("ordinary_print_atoms", self.ordinary_print_atoms);
         put("available_print_atoms", self.available_print_atoms);
@@ -1073,86 +779,8 @@ impl Totals {
             put("paired_notional_weighted_holding_ns", self.paired_entry_atom_ns / self.paired_entry_atoms);
         }
         put("holding_clock_errors", i128::from(self.holding_clock_errors));
-        put("decisions_uncovered", i128::from(self.decisions_uncovered));
-        put("decisions_positive_b", i128::from(self.decisions_positive_b));
-        put("decisions_positive_b_proven", i128::from(self.decisions_positive_b_proven));
-        put("decisions_ranking_unproven", i128::from(self.decisions_ranking_unproven));
-        put("decisions_search_incomplete", i128::from(self.decisions_search_incomplete));
-        put("decisions_model_unidentified", i128::from(self.decisions_model_unidentified));
-        put("decisions_numerically_unresolved", i128::from(self.decisions_numerically_unresolved));
-        put("decisions_no_positive_edge", i128::from(self.decisions_no_positive_edge));
-        put("decisions_without_live_status", i128::from(self.decisions_without_live_status));
-        put("scan_prices_valued", i128::from(self.scan_prices_valued));
-        put("scan_prices_uncovered", i128::from(self.scan_prices_uncovered));
-        put("scan_quantities_valued", i128::from(self.scan_quantities_valued));
-        put("scan_no_service", i128::from(self.scan_no_service));
-        put("scan_pair_quantities_domain", i128::from(self.scan_pair_quantities_domain));
-        put("scan_pair_quantities_valued", i128::from(self.scan_pair_quantities_valued));
-        put("scan_pair_nonpositive_leg", i128::from(self.scan_pair_nonpositive_leg));
-        put("scan_pair_positive_mixed", i128::from(self.scan_pair_positive_mixed));
-        put("scan_pair_crossed", i128::from(self.scan_pair_crossed));
-        put("scan_invalid_terminal_price", i128::from(self.scan_invalid_terminal_price));
-        put("scan_reverse_queue_missing", i128::from(self.scan_reverse_queue_missing));
-        put("scan_terminal_unavailable", i128::from(self.scan_terminal_unavailable));
-        put("scan_score_unavailable", i128::from(self.scan_score_unavailable));
-        put("scan_weighted", self.scan_weighted.into());
-        put("positive_utility_cuts", self.positive_cuts.count.into());
-        put("positive_repeated_inputs", self.positive_cuts.repeated_inputs.into());
-        put("positive_disjoint_exposures", self.positive_cuts.disjoint.into());
-        put("positive_exposure_unknown", self.positive_cuts.unclassified.into());
-        put("scan_legal_refused", i128::from(self.scan_legal_refused));
-        put("priced_rows",self.all_priced.rows.into());
-        put("priced_pairs",self.all_priced.pairs.into());
-        put("priced_incomplete_service",self.all_priced.incomplete_service.into());
-        put("priced_positive_hold",self.all_priced.positive_hold.into());
-        put("priced_positive_marked",self.all_priced.positive_marked.into());
-        put("priced_positive_final",self.all_priced.positive_final.into());
-        put("priced_lost_to_terminal",self.all_priced.lost_to_terminal.into());
-        put("priced_lost_to_dispatch",self.all_priced.lost_to_dispatch.into());
-        for (i, (sum, missing)) in [
-            ("priced_entry_pico","priced_entry_missing"),
-            ("priced_move_pico","priced_move_missing"),
-            ("priced_fresh_reverse_pico","priced_fresh_reverse_missing"),
-            ("priced_inherited_reverse_pico","priced_inherited_reverse_missing"),
-            ("priced_stress_pico","priced_stress_missing"),
-            ("priced_cash_over_keep_pico","priced_cash_over_keep_missing"),
-            ("priced_hold_gain_pico","priced_hold_gain_missing"),
-            ("priced_marked_gain_pico","priced_marked_gain_missing"),
-            ("priced_gain_pico","priced_gain_missing"),
-            ("priced_second_write_pico","priced_second_write_missing"),
-            ("priced_both_sent_gain_pico","priced_both_sent_gain_missing"),
-            ("priced_dispatch_delta_pico","priced_dispatch_delta_missing"),
-            ("priced_service_edge_pico","priced_service_edge_missing"),
-            ("priced_service_move_pico","priced_service_move_missing"),
-            ("priced_lot_seconds_pico","priced_lot_seconds_missing"),
-            ("priced_residual_pico","priced_residual_missing"),
-            ("priced_avoided_sweep_pico","priced_avoided_sweep_missing"),
-            ("priced_renewal_loss_pico","priced_renewal_loss_missing"),
-            ("priced_renewal_lot_seconds_pico","priced_renewal_lot_seconds_missing"),
-            ("priced_capital_rate_pico","priced_capital_rate_missing"),
-            ("priced_renewal_gain_pico","priced_renewal_gain_missing"),
-        ].into_iter().enumerate() {
-            put(sum, self.all_priced.sums_pico[i]);
-            put(missing, self.all_priced.missing[i].into());
-        }
-        put("scan_positive_gain", i128::from(self.scan_positive_gain));
-        put("scan_mandate_refused", i128::from(self.scan_mandate_refused));
-        put("scan_unsafe_pair", i128::from(self.scan_unsafe_pair));
-        put("scan_nonpositive_gain", i128::from(self.scan_nonpositive_gain));
-        put("scan_numerical_gain", i128::from(self.scan_numerical_gain));
-        put("scan_plans_domain", i128::from(self.scan_plans_domain));
-        put("scan_plans_visited", i128::from(self.scan_plans_visited));
-        put("scan_plans_refused", i128::from(self.scan_plans_refused));
-        put("scan_plans_quota_refused", i128::from(self.scan_plans_quota_refused));
-        put("scan_positive_ended", i128::from(self.scan_positive_ended));
         put("cut_to_diff_samples", i128::from(self.cut_to_diff_samples));
         put("cut_to_diff_missing", i128::from(self.cut_to_diff_missing));
-        if self.elapsed_ns > 0 {
-            put("valuations_per_second_milli", i128::from(self.scan_quantities_valued)
-                * 1_000_000_000_000 / i128::from(self.elapsed_ns));
-        }
-        put("scan_elapsed_ns", i128::from(self.scan_elapsed_ns));
-        put("omissions", i128::from(self.omissions));
         put("sends", i128::from(self.sends));
         put("sends_without_response", i128::from(self.sends_without_response));
         put("decisions_without_ingress", i128::from(self.decisions_without_ingress));
@@ -1255,7 +883,6 @@ impl Wealth {
 struct Resources {
     sample: Option<ResourceSample>,
     event_thread_cpu_ns: Option<u64>,
-    flow: [u64; 5],
 }
 use crate::model_lifecycle::resource_pressure::thread_cpu_ns;
 impl Resources {
@@ -1263,7 +890,6 @@ impl Resources {
         Self {
             sample: log.resources(),
             event_thread_cpu_ns: thread_cpu_ns(),
-            flow: mm_core::joint::response::flow_metrics(),
         }
     }
     /// The change since `open`. CPU steal and memory pressure are separate
@@ -1272,10 +898,6 @@ impl Resources {
     /// time tasks stalled on memory. `resource_sources` says which the host
     /// offered (`ResourceSample::*` bits); a source not offered has no field.
     fn change(&self, open: &Self, out: &mut Vec<(&'static str, i128)>) {
-        for (i, name) in ["flow_cache_hits", "flow_operator_builds", "flow_build_errors", "flow_build_ns"].into_iter().enumerate() {
-            out.push((name, i128::from(self.flow[i].saturating_sub(open.flow[i]))));
-        }
-        out.push(("flow_process_max_build_ns", self.flow[4].into()));
         if let (Some(now), Some(then)) = (self.event_thread_cpu_ns, open.event_thread_cpu_ns) {
             out.push(("event_thread_cpu_ns", i128::from(now.saturating_sub(then))));
         }
@@ -1373,7 +995,6 @@ pub struct OperatingStatus {
     pub sequence: u64,
     pub as_of_ns: u64,
     pub account: serde_json::Value,
-    pub quote: Option<serde_json::Value>,
     pub installed_market: serde_json::Value,
     pub depth_evidence: serde_json::Value,
     pub window_depth_unknown_ns: BTreeMap<&'static str, u64>,
@@ -1382,10 +1003,7 @@ pub struct OperatingStatus {
     pub peer_delivery: serde_json::Value,
     /// Inventory held, bid, ask, identified dual intent, elapsed ns.
     pub run_dual_by_position: Vec<(bool, &'static str, &'static str, Option<bool>, u64)>,
-    pub run_joint_quotes: Vec<(&'static str,&'static str,bool,u64)>,
     pub run_depth_unknown_ns: BTreeMap<&'static str, u64>,
-    pub feature_calibration: serde_json::Value,
-    pub latest_scan: Option<mm_core::control::select::ScanEvidence>,
     pub window_inventory_release: Option<InventoryRelease>,
     pub run_inventory_release: Option<InventoryRelease>,
     /// Totals of the current window so far, by the field names of the
@@ -1437,8 +1055,6 @@ pub struct OperatingMetrics {
     command_in_flight: bool,
     /// The last decision note was an applied record that chose a positive
     /// B, or one that valued the domain and kept the incumbent.
-    positive_b: bool,
-    valued_decision: bool,
     /// The gates were open at the last `read`.
     gates_open: bool,
     /// What the last applied decision that sent nothing says of each side,
@@ -1507,8 +1123,6 @@ impl OperatingMetrics {
             run_open_ns: now_ns,
             sides: [SideTrack::default(); 2],
             command_in_flight: false,
-            positive_b: false,
-            valued_decision: false,
             gates_open: false,
             valuation: None,
             sequence: state.sequence,
@@ -1614,9 +1228,9 @@ impl OperatingMetrics {
             self.window.accrue_interval(interval, duration);
             self.run.accrue(interval, duration);
         };
-        if (held.desired_dual.is_some() || held.economic_dual.is_some()) && valid < dt {
+        if held.desired_dual.is_some() && valid < dt {
             accrue(&held, valid);
-            accrue(&Held { economic_dual: None, desired_dual: None, ..held }, dt - valid);
+            accrue(&Held { desired_dual: None, ..held }, dt - valid);
         } else {
             accrue(&held, dt);
         }
@@ -1646,7 +1260,7 @@ impl OperatingMetrics {
                     t.ordinary_print_atoms = t.ordinary_print_atoms.saturating_add(ordinary);
                     if !gap && held.authorized && !held.feed_gap && !held.account_gap {
                         t.available_print_atoms = t.available_print_atoms.saturating_add(ordinary);
-                        if held.valued && held.quotes[resting] == Quote::Resting {
+                        if held.quotes[resting] == Quote::Resting {
                             t.resting_print_atoms = t.resting_print_atoms.saturating_add(ordinary);
                         }
                     }
@@ -1741,7 +1355,7 @@ fn continuous_coverage_and_economics_use_matching_units() {
 #[test]
 fn dual_time_partitions_authorized_intervals_once() {
     let mut t = Totals::default();
-    let mut h = Held { economic_dual: Some(true), desired_dual: Some(true), quotes: [Quote::Resting, Quote::Changing],
+    let mut h = Held { desired_dual: Some(true), quotes: [Quote::Resting, Quote::Changing],
         ..Held::default() };
     t.accrue(&h, 17);
     h.authorized = true;
@@ -1752,8 +1366,6 @@ fn dual_time_partitions_authorized_intervals_once() {
     h.desired_dual = None;
     h.quotes = [Quote::Empty;2];
     t.accrue(&h, 7);
-    assert_eq!((t.economic_known_ns,t.economic_dual_ns), (15,15));
-    assert_eq!(t.economic_dual_without_desired_ns,7);
     assert_eq!(t.desired_dual_without_resting_ns,5);
     assert_eq!(t.dual_by_position.values().sum::<u64>(), 15);
     assert_eq!(t.dual_by_position[&(false, "changing", "resting", Some(true))], 5);
@@ -1786,24 +1398,6 @@ fn reverse_compute_gaps_follow_primary_cause_and_preserve_missing_time() {
     assert_eq!(bit(unknown_gap("Unknown: other")), bit(Gap::DecisionUnknown));
 }
 
-#[test]
-fn pending_entry_preserves_the_unlocked_sides_scan() {
-    let mut scan = mm_core::control::select::LiveScanCoverage::default();
-    scan.evidence.locked_side[0] = true; // bid in controller order
-    scan.prices_uncovered = 1;
-    scan.posts[BID].uncovered = 1;
-    assert_eq!(scan_gap_mask(&scan, ASK, true), bit(Gap::PendingEntry));
-    scan.posts[ASK].prices = 2;
-    scan.posts[ASK].uncovered = 1;
-    scan.evidence.depth_omitted[1] = 1;
-    let expected = bit(Gap::DepthMissing) | bit(Gap::SearchUncovered);
-    assert_eq!(scan_gap_mask(&scan, ASK, true), expected | bit(Gap::PendingEntry));
-    assert_eq!(scan_gap_mask(&scan, ASK, false), expected);
-    assert_eq!(scan_gap_mask(&scan, BID, true), bit(Gap::PendingEntry));
-    scan.evidence.conditional_book = true;
-    assert_eq!(scan_gap_mask(&scan, ASK, true), expected | bit(Gap::CommandInFlight) | bit(Gap::PendingEntry));
-    assert_eq!(scan_gap_mask(&scan, BID, true), bit(Gap::CommandInFlight) | bit(Gap::PendingEntry));
-}
 
 mod inputs;
 

@@ -66,7 +66,7 @@ impl State {
             funding_scope.through.validate()?;
             if !through.covers(&funding_scope.through) || funding_scope.model_sha256 != model_sha
                 || funding_scope.authorization_sha256 != authorization_sha
-                || funding_scope.valuation_cut_sha256 != cut_sha || funding_scope.operating_end_ns != end
+                || funding_scope.operating_cut_sha256 != cut_sha || funding_scope.operating_end_ns != end
                 || !crate::control::model::is_sha256(&funding_scope.schedule_sha256)
             {
                 return Err("Unknown: horizon Funding evidence does not match the valuation or operating horizon".into());
@@ -189,7 +189,7 @@ impl State {
             work.reserve_memory(crate::joint::controller::FINGERPRINT_BUFFER_BYTES)?;
             let solve_bytes_per_state = work.peak_bytes() as f64 / states as f64;
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
-                "continuation-facts-v9", through, &cut_sha, &mark,
+                "continuation-facts-v11", through, &cut_sha, &mark,
                 &funding_scope, &boundary, now_ns, valid_until_ns,
             ))?;
             let continuation = LocalContinuation {
@@ -237,7 +237,7 @@ impl State {
         funded: (&ControlAccountCut, &std::ops::RangeInclusive<i64>),
         valid_until_ns:u64,rolling:bool,
         work:&mut dyn crate::control::inventory::SolverWork,
-    )->Result<(crate::control::publication::SurfaceBinding, ReleaseMetrics)>{
+    )->Result<(crate::control::publication::MarketBinding, ReleaseMetrics)>{
         use crate::control::publication;
         work.charge(1)?;
         let market=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("Unknown: market unavailable")?;
@@ -246,12 +246,13 @@ impl State {
         let (cut, _)=self.control_inputs_at_lattice(model,market,now_ns,funded,None)?;
         if cut.economic_wealth.is_none_or(|v|v.lower<=0.) {return Err("Unknown: operating wealth".into())}
         let bridge_ns=valid_until_ns.min(operating_end_ns);
-        let observations=self.surface.len();
-        let table=publication::SurfaceBinding{rolling,start_ns:now_ns,operating_end_ns,bridge_ns,
-            valuation_touch:cut.touch.clone(),parameters:model.market.parameters_sha256.clone(),observations};
+        let matured = market.calibration.paired(&model.market_basis_sha256()?);
+        let observations = usize::try_from(matured).unwrap_or(usize::MAX);
+        let table=publication::MarketBinding{rolling,start_ns:now_ns,operating_end_ns,bridge_ns,
+            external_touch:cut.touch.clone(),parameters:model.market.parameters_sha256.clone(),observations};
         table.validate()?;
         let bytes=std::mem::size_of_val(&table)+table.parameters.len();
         work.reserve_memory(bytes)?;
-        Ok((table,ReleaseMetrics{observations,parameter_bytes:bytes,matured:self.surface.matured,interrupted:self.surface.dropped}))
+        Ok((table,ReleaseMetrics{observations,parameter_bytes:bytes,matured}))
     }
 }

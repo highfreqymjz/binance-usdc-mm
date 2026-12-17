@@ -26,7 +26,35 @@ impl State {
             )),
             _ => None,
         };
+        let from=self.clock_ns;
+        let mut resting=[false;2];
+        for o in self.execution.orders.values().filter(|o|o.resting && !o.reduce_only && o.remaining_lots>0) {
+            resting[usize::from(o.side<0)]=true;
+        }
+        // Price at receipt with only the pre-frame book and memory. A
+        // delayed commit cannot move this origin or its forecast deadline.
+        let receipt=match event {
+            Event::EvidenceApplied{frame,..}|Event::EvidenceFrame(frame)
+                if matches!(frame.source.as_str(),"private/ORDER_TRADE_UPDATE"|"private/TRADE_LITE")
+                && frame.facts.iter().any(|f|matches!(f,crate::input::Fact::Fill{..})) => {
+                    let origin=frame.receive_ns;
+                    let amend=[0,1].map(|s|self.execution.orders.values().any(|o|
+                        o.remaining_lots>0 && usize::from(o.side<0)==s));
+                    let fair=(origin>=from).then(|| self.project_fair_at(origin,Some(amend)).ok()).flatten();
+                    Some((self.ledger.clone(),origin,fair))
+                }
+            _=>None,
+        };
+        let before=self.ledger.position;
         self.apply_inner(event)?;
+        if matches!(event,Event::ClockDiscontinuity {..}) {
+            self.holding=Default::default();
+            self.realized=Default::default();
+        } else {
+            self.holding.record(before,self.ledger.position,self.clock_ns);
+            self.realized.interval(from,self.clock_ns,before,self.ledger.position,
+                self.config.contract.units().lot,resting);
+        }
         let advanced = public_frame.filter(|(frame, _, before)|
             self.source_sequences.get(&frame.source).map(|(sequence, _)| *sequence) != *before);
         self.derive_committed(advanced.is_some())?;
@@ -38,6 +66,8 @@ impl State {
         {
             self.system_health = Some(health);
         }
+        if advanced.is_some() { self.observe_public_fair(); }
+        if advanced.is_some() || receipt.is_some() {self.observe_quality(receipt);}
         Ok(())
     }
     /// One event's transitions, with the frames of its ledger rows. Nested
@@ -430,7 +460,6 @@ impl State {
     /// Only after execution settles. Retain command certificates, ledger,
     /// exposure, identity high-water marks and protective obligations.
     pub(super) fn retire_quote_state(&mut self) {
-        self.quote_seed = [None; 2];
         self.execution = Default::default();
         self.execution_inputs = None;
         self.calibration_index_budget = None;
@@ -444,7 +473,6 @@ impl State {
         self.carried_memory = None;
         self.delivery = Default::default();
         self.pair_withdrawals.clear();
-        self.surface = Default::default();
         self.public_prints.restart(self.sequence.saturating_add(1));
     }
 }

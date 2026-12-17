@@ -86,14 +86,12 @@ pub struct HawkesRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HawkesFit {
+    pub shape_covariance: Vec<Vec<f64>>,
     pub status: String,
     pub parameters: Option<Parameters>,
     pub fit: Option<Fit>,
     pub train_events: usize,
     pub train_packets: usize,
-    /// Packet rate times each channel's conditional mark share: the homogeneous
-    /// Poisson law the fitted law is tested against prospectively.
-    pub poisson_rates: Vec<f64>,
     pub note: String,
 }
 /// The mark law of `quantities` on the bins `edges` define: Jeffreys
@@ -292,7 +290,7 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
 /// and include every covered empty interval. Observations and covariate
 /// changes inside a covered window must lie on batch endpoints.
 /// Iterated projected empirical Fisher, with one score per covered interval.
-/// A full trial rebuilds the single-kernel memory and tangents at its own
+/// A full trial rebuilds all memory coordinates and tangents at its own
 /// decay and scales. Only a stable, strictly improved regularized likelihood
 /// replaces the incumbent. A stalled line search is not convergence.
 /// `between_evaluations` is called before each evaluation of the training
@@ -364,12 +362,12 @@ pub fn fit_hawkes_batches(
         }
     }
     let empty = |note: &str| HawkesFit {
+        shape_covariance: Vec::new(),
         status: NO_DATA.into(),
         parameters: None,
         fit: None,
         train_events: 0,
         train_packets: 0,
-        poisson_rates: Vec::new(),
         note: note.into(),
     };
     struct Part<'a> {
@@ -433,10 +431,10 @@ pub fn fit_hawkes_batches(
     // with degenerate channels. It is kept within each channel's observed
     // quantity range: scale = q_min (q_max/q_min)^σ(y).
     let scale_support: Vec<(f64, f64)> = quantities.iter().map(|q| {
-        let low = q.iter().copied().min().unwrap_or(1).max(1) as f64;
-        let high = (q.iter().copied().max().unwrap_or(1).max(1) as f64).max(low);
-        (low, high)
-    }).collect();
+        let low = q.iter().copied().min().ok_or("empty mark support")? as f64;
+        let high = q.iter().copied().max().ok_or("empty mark support")? as f64;
+        Ok((low, high))
+    }).collect::<Result<_>>()?;
     let scale_at = |c: usize, y: f64| {
         let (low, high) = scale_support[c];
         low * (high / low).powf(super::numeric::sigmoid(y))
@@ -456,20 +454,38 @@ pub fn fit_hawkes_batches(
             .map(|p| p.iter().map(|x| x.1).collect())
     }), &rates)?;
     let wn = n * k;
-    let caps = wn + 1 + n * n + n;
+    // Centre the fast mode on packet cadence, the slow mode on the
+    // geometric midpoint between that cadence and the exposure scale.
+    // Both log decays are estimated jointly with all directed edges.
+    let fast = (packets as f64 / exposure).min(decay_cap).ln().min(decay_cap.ln().next_down());
+    let slow = (fast - exposure.ln()) * 0.5;
+    if !slow.is_finite() || slow >= fast {
+        return Ok(empty("covered exposure cannot resolve distinct decay scales"));
+    }
+    let log_decay = [slow, fast];
+    let bases = log_decay.len();
+    let edges = wn + bases;
+    let scales = edges + n * n * bases;
+    let caps = scales + n;
     let decode = |x: &[f64]| -> Result<Parameters> {
-        let beta = x[wn].exp();
-        if beta > decay_cap {
-            return Err("decay faster than the time resolution or the latency".into());
+        let beta: Vec<_> = x[wn..edges].iter().map(|v| v.exp()).collect();
+        if beta.iter().any(|&v| v > decay_cap) || beta.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("unresolved or unordered decay basis".into());
         }
         let p = Parameters {
+            book_exposure_seconds: exposure,
+            book_refresh_hz: 0.,
+            mean_baseline: rates.clone(),
             shared_direction,
             packet_sizes: packet_sizes.clone(),
-            beta: vec![beta],
+            beta,
             excitation: (0..n)
                 .map(|e| {
                     (0..n)
-                        .map(|j| vec![x[wn + 1 + e * n + j].powi(2)])
+                        .map(|j| {
+                            let offset = edges + (e * n + j) * bases;
+                            x[offset..offset + bases].iter().map(|a| a.powi(2)).collect()
+                        })
                         .collect()
                 })
                 .collect(),
@@ -478,7 +494,7 @@ pub fn fit_hawkes_batches(
                     kind: request.kinds[c],
                     cap: x[caps + c].exp(),
                     weights: x[c * k..(c + 1) * k].to_vec(),
-                    mark_scale: scale_at(c, x[wn + 1 + n * n + c]),
+                    mark_scale: scale_at(c, x[scales + c]),
                     marks: laws[c].clone(),
                 })
                 .collect(),
@@ -511,9 +527,11 @@ pub fn fit_hawkes_batches(
     // Start every channel at its empirical rate at the sigmoid's centre:
     // cap 2r, weights zero (the start does not constrain the optimum).
     let mut start: Vec<f64> = std::iter::repeat_n(0.0, n * k).collect();
-    let log_decay = (packets as f64 / exposure).min(decay_cap).ln();
-    start.push(log_decay.min(decay_cap.ln().next_down()));
-    start.extend(std::iter::repeat_n((0.1 / n as f64).sqrt(), n * n));
+    start.extend(log_decay);
+    // Split the initial branching mass across bases and account for
+    // multiplicity in the dominating kernel.
+    let initial_edge = (0.1 / (n * bases) as f64 * (packets as f64 / marks as f64)).sqrt();
+    start.extend(std::iter::repeat_n(initial_edge, n * n * bases));
     // Start each scale at the geometric midpoint of its observed quantities.
     start.extend(std::iter::repeat_n(0.0, n));
     start.extend(rates.iter().map(|rate| (2.0 * rate).ln()));
@@ -530,7 +548,7 @@ pub fn fit_hawkes_batches(
         let penalty = law.channels.iter().zip(&rates).map(|(channel, rate)| {
             (channel.cap.ln() - (2. * rate).ln()).powi(2)
                 + channel.weights.iter().map(|w| w * w).sum::<f64>()
-        }).sum::<f64>() + (x[wn] - log_decay).powi(2)
+        }).sum::<f64>() + x[wn..edges].iter().zip(log_decay).map(|(v, prior)| (v - prior).powi(2)).sum::<f64>()
             + law.excitation.iter().flatten().flatten().map(|a| a * a).sum::<f64>();
         score.reset(x, &scale_support);
         Ok((nll(&law, score)? + 0.5 * penalty, law))
@@ -538,8 +556,9 @@ pub fn fit_hawkes_batches(
     // Each candidate is scored at its own memory basis. An accepted trial
     // already has the next Fisher factor; rejected trials cannot change the
     // incumbent or the search ray. No in-sample factor enters online learning.
-    let mut score = BatchScore::new(start.len(), n)
+    let mut score = BatchScore::new(start.len(), n, bases)
         .ok_or("Unknown: Fisher factor allocation failed")?;
+    let mut current_factor=true;
     let (mut best, mut parameters) = evaluate(&start, &mut score)?;
     if !best.is_finite() { return Err("non-finite initial objective".into()); }
     let mut evaluations = 1;
@@ -547,7 +566,7 @@ pub fn fit_hawkes_batches(
     let mut trial = start.clone();
     let max_log_beta = decay_cap.ln().next_down();
     let termination = 'fisher: loop {
-        let delta = score.direction(&start, &rates, log_decay, max_log_beta)
+        let delta = score.direction(&start, &rates, &log_decay, max_log_beta)
             .ok_or("Unknown: projected Fisher solve failed")?;
         let gain = score.ascent(&delta);
         if !gain.is_finite() || gain < 0. { return Err("Unknown: invalid Fisher gain".into()); }
@@ -559,7 +578,7 @@ pub fn fit_hawkes_batches(
         let mut step = 1.;
         loop {
             for (j, value) in trial.iter_mut().enumerate() {
-                *value = if (wn + 1..caps - n).contains(&j) {
+                *value = if (edges..scales).contains(&j) {
                     let a = start[j].powi(2);
                     let next = a + step * delta[j];
                     if next == a { start[j] } else { next.max(0.).sqrt() }
@@ -577,10 +596,12 @@ pub fn fit_hawkes_batches(
                 break 'fisher reason;
             }
             evaluations += 1;
+            current_factor=false;
             if let Ok((value, law)) = evaluate(&trial, &mut score)
                 && value.is_finite() && value < best - resolution * best.abs()
             {
                 std::mem::swap(&mut start, &mut trial);
+                current_factor=true;
                 parameters = law;
                 best = value;
                 continue 'fisher;
@@ -588,13 +609,38 @@ pub fn fit_hawkes_batches(
             step *= 0.5;
         }
     };
+    // Integrate only covered left limits. A new run never contributes
+    // either a fictitious book change or exposure across the gap.
+    let mut changes = 0usize;
+    let mut mass = vec![0.; n];
+    for w in &request.windows {
+        let mut left = w.start;
+        let mut held = w.features_at(left);
+        for (at, next) in w.changes(left, w.end).into_iter()
+            .chain(std::iter::once((w.end, w.features_at(w.end))))
+        {
+            if at > left {
+                for (sum, rate) in mass.iter_mut().zip(parameters.baseline(&held)?) {
+                    *sum += rate * (at - left);
+                }
+            }
+            if next != held { changes += 1; }
+            held = next;
+            left = at;
+        }
+    }
+    parameters.book_refresh_hz = changes as f64 / exposure;
+    parameters.mean_baseline = mass.into_iter().map(|v| v / exposure).collect();
+    parameters.validate(0., 10_000)?;
+    if !current_factor { evaluate(&start,&mut score)?; evaluations+=1; }
+    let shape_covariance=score.shape_covariance(n*k)?;
     let fit = Fit { parameters: start, objective: best, evaluations, termination };
     Ok(HawkesFit {
+        shape_covariance,
         status: FITTED.into(),
         fit: Some(fit),
         train_events: marks,
         train_packets: packets,
-        poisson_rates: rates,
         note: "visible packet likelihood conditional on multiplicity with integrated exposure".into(),
         parameters: Some(parameters),
     })
@@ -637,9 +683,9 @@ fn iterative_fisher_preserves_the_best_certified_point_on_interruption() {
     for budget in 2..=16 {
         let next = run(budget, Termination::Deadline);
         assert!(next.objective <= previous.objective);
-        assert_eq!(&next.parameters[9..11], &seed.parameters[9..11]); // singleton scales
+        assert_eq!(&next.parameters[14..16], &seed.parameters[14..16]); // singleton scales
         if next.objective < previous.objective {
-            assert_ne!(next.parameters[4], previous.parameters[4]); // log decay
+            assert_ne!(&next.parameters[4..6], &previous.parameters[4..6]); // log decay
             assert_ne!(next.parameters[1], previous.parameters[1]);
             assert_ne!(next.parameters[3], previous.parameters[3]);
             accepted += 1;

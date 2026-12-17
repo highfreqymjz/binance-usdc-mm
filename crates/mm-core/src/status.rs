@@ -161,12 +161,7 @@ pub struct DecisionSummary {
     pub now_ns: u64,
     pub review_ns: u64,
     pub choice: String,
-    pub chosen: Option<String>,
-    pub candidates: usize,
-    pub omissions: usize,
     pub prepared_commands: usize,
-    pub economic_qualification: crate::control::select::EconomicQualification,
-    pub quote_diagnostics: Option<crate::control::select::QuoteDiagnostics>,
     pub current: bool,
 }
 
@@ -191,6 +186,9 @@ pub enum OperatingPhase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
     pub phase: OperatingPhase,
+    pub execution_quality: crate::engine::realized::Quality,
+    pub online_evaluation: Option<crate::control::evaluation::Report>,
+    pub public_fair: Result<crate::control::fair::Fair>,
     pub model_sha256: Option<String>,
     pub model_epoch: u64,
     pub model_fault: Option<String>,
@@ -264,20 +262,11 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                 now_ns: record.decision.now_ns,
                 review_ns: record.review_ns,
                 choice: match &record.decision.choice {
-                    Choice::PendingEntry => "pending_entry".into(),
-                    Choice::Baseline => "baseline".into(),
-                    Choice::Candidate(_) => "candidate".into(),
+                    Choice::Quote { .. } => "continuous_quote".into(),
+                    Choice::Cancel { .. } => "protective_cancel".into(),
                     Choice::Unknown(reason) => format!("unknown: {reason}"),
                 },
-                chosen: record
-                    .decision
-                    .chosen()
-                    .map(|evaluated| evaluated.candidate.label()),
-                candidates: record.decision.candidate_count(),
-                omissions: record.decision.omitted_count(),
                 prepared_commands: record.plan.commands.len(),
-                economic_qualification: record.decision.economic_qualification,
-                quote_diagnostics: record.decision.quote_diagnostics,
                 current: decision_current(state, record, now_ns)?,
             })
         })
@@ -291,6 +280,9 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
     };
     Ok(Status {
         phase,
+        execution_quality: state.quality(),
+        online_evaluation: state.market.as_ref().map(|m|m.evaluation.report()),
+        public_fair: state.public_fair_at(now_ns),
         model_sha256: state.model.as_ref().map(|model| model.sha256()).transpose()?,
         model_epoch: state.model_epoch,
         model_fault: state.model_fault.clone(),

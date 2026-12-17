@@ -134,12 +134,6 @@ impl State {
         Ok(proof)
     }
 
-    pub fn surface_metrics(&self, out: &mut Vec<(&'static str, i128)>) {
-        self.surface.metrics(out);
-    }
-
-    pub fn scale_metrics(&self) -> serde_json::Value { self.surface.scale_metrics() }
-
     pub fn depth_diagnostics(&self, now: u64) -> serde_json::Value {
         let evidence = self.depth_evidence(now);
         let cursor = |stream: PublicStream| self.public_sources.get(stream.source()).map(|c| {

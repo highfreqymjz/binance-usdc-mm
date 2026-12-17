@@ -1,9 +1,10 @@
-//! Joint empirical Fisher for the single-exponential batch law.
+//! Joint empirical Fisher for the multi-exponential batch law.
 //! Fit layout, except that the excitation block uses physical A, not sqrt(A).
 use super::{ExactEvent, MarkCounts, Memory, Parameters};
 use crate::joint::{numeric::sigmoid_pair, online::ProjectedNaturalGradient as Qr};
 
 pub(in crate::joint) struct BatchScore {
+    pub(super) bases: usize,
     gradient: Vec<f64>,
     factor: Vec<f64>,
     row: Vec<f64>,
@@ -17,19 +18,38 @@ pub(in crate::joint) struct BatchScore {
 }
 
 impl BatchScore {
-    pub(in crate::joint) fn new(d: usize, n: usize) -> Option<Self> {
+    // Project the accepted joint Fisher onto log scales, log caps and log decays.
+    pub(in crate::joint) fn shape_covariance(&self, weights:usize)->crate::Result<Vec<Vec<f64>>> {
+        let d=self.gradient.len();
+        let n=self.jacobian.len();
+        let mut rows=Vec::new();
+        for i in 0..2*n+self.bases {
+            let mut z=vec![0.;d];
+            z[weights+i]=if i<n {self.jacobian[i]} else if i<2*n {1.} else {-1.};
+            for j in weights+i..d {
+                z[j]=(z[j]-(weights+i..j).map(|k|self.factor[k*d+j]*z[k]).sum::<f64>())/self.factor[j*d+j];
+                if !z[j].is_finite(){return Err("singular shape information".into());}
+            }
+            rows.push(z);
+        }
+        Ok(rows.iter().map(|a|rows.iter().map(|b|a.iter().zip(b).map(|(x,y)|x*y).sum()).collect()).collect())
+    }
+
+    pub(in crate::joint) fn new(d: usize, n: usize, bases: usize) -> Option<Self> {
         let len = d.checked_mul(d)?;
         let mut factor = Vec::new();
         factor.try_reserve_exact(len).ok()?;
         factor.resize(len, 0.);
+        let coordinates = n.checked_mul(bases)?;
         Some(Self {
+            bases,
             gradient: vec![0.; d],
             factor,
             row: vec![0.; d],
             counts: vec![0; n],
             slopes: vec![0.; n],
-            age: vec![0.; n],
-            scale: vec![0.; n],
+            age: vec![0.; coordinates],
+            scale: vec![0.; coordinates],
             jacobian: vec![0.; n],
         })
     }
@@ -50,7 +70,7 @@ impl BatchScore {
             self.jacobian[j] = jac;
             // Singleton or completely saturated scales have zero score.
             // The factor puts the constrained coordinates last.
-            let col = i - 1 - support.len() * support.len();
+            let col = i - self.bases * (1 + support.len() * support.len());
             if jac > 0. {
                 self.factor[col * d + col] = jac;
             }
@@ -67,15 +87,15 @@ impl BatchScore {
         self.age.fill(0.);
         self.scale.fill(0.);
         for e in warmup.iter().chain(origin) {
-            let z = law.beta[0] * (start - e.time);
-            let j = e.channel;
             let q = e.mark.quantity as f64;
-            let s = law.channels[j].mark_scale;
-            let h = law.beta[0] * (q / (q + s)) * (-z).exp();
-            if h != 0. {
-                self.age[j] += z * h;
+            let s = law.channels[e.channel].mark_scale;
+            for (r, &beta) in law.beta.iter().enumerate() {
+                let index = e.channel * self.bases + r;
+                let z = beta * (start - e.time);
+                let h = beta * (q / (q + s)) * (-z).exp();
+                if h != 0. { self.age[index] += z * h; }
+                self.scale[index] -= h * (s / (q + s));
             }
-            self.scale[j] -= h * (s / (q + s));
         }
     }
 
@@ -90,8 +110,8 @@ impl BatchScore {
         marks: &MarkCounts,
         rates: &[f64],
         independent: f64,
-        decay: f64,
-        integral: f64,
+        decay: &[f64],
+        integral: &[f64],
     ) {
         self.counts.fill(0);
         for (&(i, _, _), &count) in marks {
@@ -109,9 +129,8 @@ impl BatchScore {
         let n = self.counts.len();
         let k = features.len();
         let b = n * k;
-        let y = b + 1 + n * n;
-        let z = law.beta[0] * dt;
-        let zd = if decay == 0. { 0. } else { z * decay };
+        let constrained = self.bases * (1 + n * n);
+        let y = b + constrained;
         self.row.fill(0.);
         for i in 0..n {
             let count = self.counts[i];
@@ -131,16 +150,20 @@ impl BatchScore {
                 self.row[i * k + j] = self.slopes[i] * (m - dt) * x;
             }
             for j in 0..n {
-                let h = memory.h[j][0];
-                let a = law.excitation[i][j][0];
-                let exposure = m * decay - integral;
-                self.row[b + 1 + i * n + j] = h * exposure;
-                // d(h D)/d log beta = (h-age)D - h z D
-                // d(h I)/d log beta = h dt D - age I, I=(1-D)/beta.
-                let endpoint = (h - self.age[j]) * decay - h * zd;
-                let compensator = h * (dt * decay) - self.age[j] * integral;
-                self.row[b] += a * (m * endpoint - compensator);
-                self.row[y + j] += a * self.scale[j] * self.jacobian[j] * exposure;
+                for (r, &beta) in law.beta.iter().enumerate() {
+                    let index = j * self.bases + r;
+                    let h = memory.h[j][r];
+                    let a = law.excitation[i][j][r];
+                    let d = decay[r];
+                    let area = integral[r];
+                    let zd = if d == 0. { 0. } else { beta * dt * d };
+                    let exposure = m * d - area;
+                    self.row[b + self.bases + i * n * self.bases + index] = h * exposure;
+                    let endpoint = (h - self.age[index]) * d - h * zd;
+                    let compensator = h * (dt * d) - self.age[index] * area;
+                    self.row[b + r] += a * (m * endpoint - compensator);
+                    self.row[y + j] += a * self.scale[index] * self.jacobian[j] * exposure;
+                }
             }
         }
         // One row for the entire packet, including the silent compensator.
@@ -149,18 +172,25 @@ impl BatchScore {
         }
         // Factor order: weights, y, log caps, log(beta_max/beta), A.
         // The latter two blocks are constrained to the nonnegative orthant.
-        self.row[b] = -self.row[b];
-        self.row[b..].rotate_left(1 + n * n);
+        for v in &mut self.row[b..b + self.bases] { *v = -*v; }
+        self.row[b..].rotate_left(constrained);
         Qr::rank_one(&mut self.factor, &mut self.row);
         for j in 0..n {
-            self.age[j] = self.age[j] * decay + memory.h[j][0] * zd;
-            self.scale[j] *= decay;
+            for (r, &beta) in law.beta.iter().enumerate() {
+                let index = j * self.bases + r;
+                let d = decay[r];
+                let zd = if d == 0. { 0. } else { beta * dt * d };
+                self.age[index] = self.age[index] * d + memory.h[j][r] * zd;
+                self.scale[index] *= d;
+            }
         }
         // New marks have age zero. Apply only after scoring the left limit.
         for (&(j, lots, _), &count) in marks {
             let q = lots as f64;
             let s = law.channels[j].mark_scale;
-            self.scale[j] -= law.beta[0] * (q / (q + s)) * (s / (q + s)) * count as f64;
+            for (r, &beta) in law.beta.iter().enumerate() {
+                self.scale[j * self.bases + r] -= beta * (q / (q + s)) * (s / (q + s)) * count as f64;
+            }
         }
     }
 
@@ -168,42 +198,40 @@ impl BatchScore {
         &mut self,
         x: &[f64],
         rates: &[f64],
-        log_decay: f64,
+        log_decay: &[f64],
         max_log_beta: f64,
     ) -> Option<Vec<f64>> {
         let n = rates.len();
         let caps = x.len() - n;
-        let b = caps - n - n * n - 1;
+        let constrained = self.bases * (1 + n * n);
+        let b = caps - n - constrained;
+        if log_decay.len() != self.bases { return None; }
         let g = &mut self.gradient;
         for j in 0..b {
             g[j] -= x[j];
         }
-        g[b] -= x[b] - log_decay;
-        for j in b + 1..caps - n {
+        for (r, &prior) in log_decay.iter().enumerate() { g[b + r] -= x[b + r] - prior; }
+        for j in b + self.bases..caps - n {
             g[j] -= x[j].powi(2);
         }
         for i in 0..n {
             g[caps + i] -= x[caps + i] - (2. * rates[i]).ln();
         }
         let mut delta = g.clone();
-        delta[b] = -delta[b];
-        delta[b..].rotate_left(1 + n * n);
+        for v in &mut delta[b..b + self.bases] { *v = -*v; }
+        delta[b..].rotate_left(constrained);
         Qr::solve(&self.factor, &mut delta).ok()?;
         let free = b + 2 * n;
-        let gap = max_log_beta - x[b];
-        // Do not add and subtract a potentially large gap or excitation
-        // when no face binds. That loses small representable directions,
-        // including a log-beta update at beta=1 with a distant upper bound.
-        if !gap.is_finite() || gap < 0. {
+        let distance = |j: usize| if j < self.bases {
+            max_log_beta - x[b + j]
+        } else {
+            x[b + j].powi(2)
+        };
+        if (0..constrained).any(|j| !distance(j).is_finite() || distance(j) < 0.) {
             return None;
         }
-        let violates =
-            delta[free] < -gap || (0..n * n).any(|j| delta[free + 1 + j] < -x[b + 1 + j].powi(2));
-        if violates {
-            delta[free] += gap;
-            for j in 0..n * n {
-                delta[free + 1 + j] += x[b + 1 + j].powi(2);
-            }
+        if (0..constrained).any(|j| delta[free + j] < -distance(j)) {
+            for j in 0..constrained { delta[free + j] += distance(j); }
             let mut projected = Vec::new();
             Qr::project(
                 &self.factor,
@@ -217,14 +245,11 @@ impl BatchScore {
                 &mut Vec::new(),
             )
             .ok()?;
-            projected[free] -= gap;
-            for j in 0..n * n {
-                projected[free + 1 + j] -= x[b + 1 + j].powi(2);
-            }
+            for j in 0..constrained { projected[free + j] -= distance(j); }
             delta = projected;
         }
-        delta[b..].rotate_right(1 + n * n);
-        delta[b] = -delta[b];
+        delta[b..].rotate_right(constrained);
+        for v in &mut delta[b..b + self.bases] { *v = -*v; }
         Some(delta)
     }
 
@@ -290,7 +315,7 @@ fn all_packet_derivatives_match_central_differences_across_windows() {
         .unwrap();
         first + nll(p, 5., &[1., 0.2], &[], &[], &next, s).unwrap()
     };
-    let mut score = BatchScore::new(13, 2).unwrap();
+    let mut score = BatchScore::new(13, 2, 1).unwrap();
     score.reset(&x, &support);
     let observed = value(&law, Some(&mut score));
     assert_eq!(observed, value(&law, None));
@@ -323,10 +348,10 @@ fn all_packet_derivatives_match_central_differences_across_windows() {
 fn fisher_projection_respects_cap_and_excitation_boundary() {
     // One channel, one weight: [w, ln beta, sqrt A, y, log cap].
     let x = [0., 0., 0.5, 0., 0.];
-    let mut score = BatchScore::new(5, 1).unwrap();
+    let mut score = BatchScore::new(5, 1, 1).unwrap();
     score.reset(&x, &[(2., 2.)]);
     score.gradient.copy_from_slice(&[1., 2., -1., 0., -0.5]);
-    let delta = score.direction(&x, &[0.5], 0., 0.).unwrap();
+    let delta = score.direction(&x, &[0.5], &[0.], 0.).unwrap();
     assert_eq!(delta, [1., 0., -0.25, 0., -0.5]);
     assert!(score.ascent(&delta) > 0.);
 }
@@ -334,10 +359,10 @@ fn fisher_projection_respects_cap_and_excitation_boundary() {
 #[test]
 fn feasible_small_decay_step_survives_distant_upper_bound() {
     let x = [0., 0., 0., 0., 0.];
-    let mut score = BatchScore::new(5, 1).unwrap();
+    let mut score = BatchScore::new(5, 1, 1).unwrap();
     score.reset(&x, &[(1., 1.)]);
     score.gradient[1] = f64::EPSILON;
-    let delta = score.direction(&x, &[0.5], 0., 32.).unwrap();
+    let delta = score.direction(&x, &[0.5], &[0.], 32.).unwrap();
     assert_eq!(delta[1], f64::EPSILON);
     assert!(score.ascent(&delta) > 0.);
 }
@@ -348,12 +373,12 @@ fn coupled_projection_solves_free_curvature_and_bound_kkt() {
     // is [[1,1],[1,2]]. With score (1,-1), A=0 is binding and
     // the free optimum has dw=1. Coordinate clipping would give 3.
     let x = [0.; 5];
-    let mut score = BatchScore::new(5, 1).unwrap();
+    let mut score = BatchScore::new(5, 1, 1).unwrap();
     score.reset(&x, &[(1., 1.)]);
     score.factor[4] = 1.;
     score.gradient[0] = 1.;
     score.gradient[2] = -1.;
-    let d = score.direction(&x, &[0.5], 0., 1.).unwrap();
+    let d = score.direction(&x, &[0.5], &[0.], 1.).unwrap();
     assert_eq!(d, [1., 0., 0., 0., 0.]);
     assert_eq!(d[0] + d[2] - score.gradient[0], 0.);
     assert!(d[0] + 2. * d[2] - score.gradient[2] >= 0.);
@@ -389,7 +414,7 @@ fn direct_history_sum_checks_packet_law_penalty_gradient_and_information() {
     let batches = prepare(0., &events[2..], &cuts[1..], vec![]).unwrap();
     let support = [(1., 3.), (1., 2.)];
     let rates = [1., 1.5];
-    let mut score = BatchScore::new(13, 2).unwrap();
+    let mut score = BatchScore::new(13, 2, 1).unwrap();
     let mut worst_grad = 0_f64;
     let mut worst_metric = 0_f64;
     let mut worst_nll = 0_f64;
@@ -488,7 +513,7 @@ fn direct_history_sum_checks_packet_law_penalty_gradient_and_information() {
             for a in &mut internal[5..9] {
                 *a = a.sqrt();
             }
-            let delta = score.direction(&internal, &rates, 0., 5.).unwrap();
+            let delta = score.direction(&internal, &rates, &[0.], 5.).unwrap();
             assert!(score.ascent(&delta) >= 0.);
             let mut reg = x;
             reg[9] = 0.;

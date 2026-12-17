@@ -71,6 +71,13 @@ impl State {
         }
         let model: Arc<Model> = Arc::clone(model);
         let mut market = MarketState::new(&model, model.sha256()?, now_ns)?;
+        if let Some(previous)=self.market.as_deref().filter(|m| m.degraded.is_none())
+            && !self.has_model_input_gap() && !self.has_depth_gap()
+            && let Some(old)=self.model.as_ref()
+            && old.market_basis_sha256()? == model.market_basis_sha256()? {
+            market.calibration=previous.calibration.clone();
+            market.evaluation=previous.evaluation.clone();
+        }
         let mut formed_ns = now_ns;
         if let Some(carried) = self.carried_memory.take()
             && carried.matches(&model.market)
@@ -148,9 +155,6 @@ impl State {
             if market.degraded.is_some() || market.features.is_none() {
                 return Err("replacement memory lacks identified features at installation".into());
             }
-            // A path opened under the old observation basis cannot
-            // mature on the new one. Await a genuinely new book.
-            self.surface.interrupt("model");
             self.market_inputs = None;
         }
         self.model_epoch = self

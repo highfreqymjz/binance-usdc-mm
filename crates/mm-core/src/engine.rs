@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 250;
+pub const STATE_VERSION: u32 = 258;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -95,17 +95,6 @@ pub struct IsolatedAccountCut {
 }
 
 impl IsolatedAccountCut {
-    fn margin_basis(&self, contract: &crate::contracts::Contract, position: i64) -> Result<[i128; 2]> {
-        let equity = self.position_equity()?;
-        let quantity = position.checked_abs().ok_or("isolated quantity overflow")?;
-        let endpoint = |index: usize| -> Result<i128> {
-            let price = self.position_mark[if position > 0 { 1 - index } else { index }];
-            let value = contract.notional(price, quantity)? * i128::from(position.signum());
-            equity[index].checked_sub(value).ok_or_else(|| "isolated basis overflow".into())
-        };
-        Ok([endpoint(0)?, endpoint(1)?])
-    }
-
     pub fn position_equity(&self) -> Result<[i128; 2]> {
         for bounds in [self.wallet, self.unrealized, self.other_equity] {
             if bounds[0] > bounds[1] {
@@ -252,7 +241,6 @@ pub struct ReleaseMetrics {
     pub observations: usize,
     pub parameter_bytes: usize,
     pub matured: u64,
-    pub interrupted: u64,
 }
 
 /// The compatible Model+Value release of one decision (`State::compatible_release`).
@@ -285,12 +273,6 @@ struct ControlAccountCut {
     obligations: BTreeMap<u64, OwnDisplay>,
     reachable: (i64, i64),
     funded_account: Option<(AccountHealth, AccountMargin, i64)>,
-}
-
-impl ControlAccountCut {
-    fn margin(&self) -> Option<(AccountMargin, i64)> {
-        self.funded_account.as_ref().map(|(_, margin, price)| (*margin, *price))
-    }
 }
 
 /// Every reachable prefix must stay between the held position and flat.
@@ -511,20 +493,6 @@ impl Delivery {
         let median = *sample[..n].select_nth_unstable(n / 2).1;
         self.protection_ns = (median != u64::MAX).then_some(median);
     }
-    fn predict(&self, room: u64) -> [[f64;3];3] {
-        // Conditional on first handoff. In the shared-WAL path the second
-        // write has no second fsync. Its standalone total latency serves
-        // as a conservative proxy until paired writes are observed.
-        let hits = |samples: &std::collections::VecDeque<Option<u64>>| samples.iter()
-            .filter(|t| t.is_some_and(|d| d < room)).count() as f64;
-        let pooled_n = self.single.iter().map(|v|v.len()).sum::<usize>();
-        let pooled = (self.single.iter().map(hits).sum::<f64>() + 0.5)/(pooled_n as f64+1.);
-        let prior = self.single.each_ref().map(|v| (hits(v)+pooled)/(v.len() as f64+1.));
-        std::array::from_fn(|i| std::array::from_fn(|j| {
-            let v = &self.paired[i][j];
-            (hits(v)+prior[j])/(v.len() as f64+1.)
-        }))
-    }
 }
 fn delivery_op(intent: &Intent) -> usize {
     crate::control::model::CommandOperation::from_action(&intent.command.action)
@@ -640,6 +608,9 @@ impl DecisionRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicPrints {
+    /// Latest accepted depth packet, keyed by canonical book sequence.
+    pub depth_packet: Option<(u64, u64, std::sync::Arc<Vec<(crate::joint::hawkes::EventKind, i64)>>)>,
+    pub trade_distance: Option<u64>,
     pub from_sequence: u64,
     /// (state sequence when applied, trade), oldest first.
     pub trades: imbl::Vector<(u64, crate::facts::PublicTrade)>,
@@ -650,13 +621,15 @@ impl PublicPrints {
     fn restart(&mut self, from_sequence: u64) {
         self.from_sequence = from_sequence;
         self.trades.clear();
+        self.depth_packet = None;
+        self.trade_distance = None;
     }
     fn record(&mut self, sequence: u64, trade: &crate::facts::PublicTrade) {
         if self.trades.len() >= Self::CAPACITY { self.trades.pop_front(); }
         self.trades.push_back((sequence, trade.clone()));
     }
     pub fn unchanged_since(&self, cut: u64) -> bool {
-        self.from_sequence <= cut && self.trades.back().is_none_or(|(seq, _)| *seq < cut)
+        self.from_sequence <= cut && self.depth_packet.as_ref().is_none_or(|(seq, _, _)| *seq < cut) && self.trades.back().is_none_or(|(seq, _)| *seq < cut)
     }
 }
 /// A retired epoch's public memory and the basis it is bound to.
@@ -1579,6 +1552,8 @@ pub struct State {
     /// The public market state under the installed model: analytic Hawkes
     /// memory, covariates and coverage (`MarketState::apply`).
     pub market: Option<Arc<MarketState>>,
+    holding: crate::control::quote::Holding,
+    realized: realized::Realized,
     market_inputs: Option<MarketInputs>,
     /// The conditional execution belief over own orders (`ExecutionBelief::condition`).
     pub execution: ExecutionBelief,
@@ -1596,7 +1571,6 @@ pub struct State {
     control_withdrawn_through_ns: Option<u64>,
     /// The last committed decision and the review it is held to.
     pub last_decision: Option<Arc<DecisionRecord>>,
-    quote_seed: [Option<(i64, i64)>; 2],
     // Process-local empirical write clocks, including the WAL barrier.
     delivery: Arc<Delivery>,
     pair_withdrawals: BTreeMap<String,u64>,
@@ -1652,7 +1626,6 @@ pub struct State {
     // Independent high-water marks for non-RPI (or unclassified) prints.
     // An unrelated later print must not clear an earlier side's uncertainty.
     service_through_ms: [Option<u64>; 2],
-    pub(crate) surface: crate::control::surface::Surface,
 }
 /// The release and approved configuration a service run declared at start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2050,6 +2023,7 @@ mod margin;
 mod plan_preparation;
 mod model_contract;
 mod market_refresh;
+pub mod realized;
 mod external_depth;
 mod decision_inputs;
 mod applicability;
@@ -3195,7 +3169,7 @@ pub enum Work {
 }
 impl Engine {
     /// Scheduler is deliberately independent of network I/O. It emits work
-    /// from durable facts and the QVI's timer; an adapter never chooses prices,
+    /// from durable facts and the review timer; an adapter never chooses prices,
     /// quantities, TTL or recovery authority.
     pub fn next_work(&self, now_ns: u64, next_command_id: u64) -> Result<Work> {
         if now_ns < self.state.clock_ns {

@@ -604,24 +604,19 @@ impl State {
                 // Trade feed evidence only: account health is unaffected.
                 // Every accepted print goes into the same bounded suffix.
                 // Alternative kernels require their own decay and marks.
+                self.public_prints.trade_distance = self.external_touch().ok().and_then(|top| {
+                    let tick = self.book.units.tick;
+                    if tick <= 0 || trade.price % tick != 0 { return None; }
+                    let price = trade.price / tick;
+                    let distance = if trade.side > 0 { price - top.ask_ticks } else { top.bid_ticks - price };
+                    u64::try_from(distance).ok()
+                });
                 self.public_prints.record(self.sequence, trade);
                 let units = *self.config.contract.units();
                 let price_ticks = (trade.price % units.tick == 0).then(|| trade.price / units.tick);
                 let ordinary = trade.normal_quantity
                     .filter(|q| q % units.lot == 0)
                     .map(|q| q / units.lot);
-                if let (Some(lots), Some(px)) = (ordinary, price_ticks)
-                    && matches!(trade.side, -1 | 1)
-                {
-                    let ordered = self.market_inputs.as_ref()
-                        .filter(|m| m.book.receive_ns == self.surface.current_ns())
-                        .and(self.execution.depth_ms).zip(self.execution.continuous_prints.map(|(_,t)| t))
-                        .is_some_and(|(depth,print)| depth < print);
-                    self.surface.print(trade.receive_ns, usize::from(trade.side > 0),
-                        px, lots, ordered);
-                } else {
-                    self.surface.interrupt("print");
-                }
                 if ordinary != Some(0) && let Some(ms) = self.execution.print_ms {
                     for (side, through) in self.service_through_ms.iter_mut().enumerate() {
                         if !matches!(trade.side, -1 | 1) || side == usize::from(trade.side > 0) {
@@ -639,7 +634,7 @@ impl State {
                         // The allocation law in force at the print and the
                         // resting side's best then (`ExecutionBelief::observe_trade`).
                         let installed = self.model.as_ref().filter(|_| self.model_unavailable.is_none());
-                        let service = installed.map(|model| &model.execution.service);
+                        let service = installed.and_then(|model| model.execution.service.as_ref());
                         // A newer native touch can precede this print even
                         // when the corresponding depth has not arrived.
                         // Never infer within-millisecond matching order.
@@ -673,7 +668,7 @@ impl State {
                     && self.model_unavailable.is_none()
                 {
                     let lot = self.config.contract.units().lot;
-                    Arc::make_mut(market).observe_trade(&model.market, trade, lot)?;
+                    Arc::make_mut(market).observe_trade(&model.market, trade, lot, self.public_prints.trade_distance)?;
                 }
             }
             Event::HistoricalPublicTrade(trade) => {
@@ -701,15 +696,18 @@ impl State {
             }
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
-                self.surface.interrupt("book");
                 self.book.snapshot(snapshot)?;
+                self.public_prints.depth_packet = None;
                 self.health = None;
                 self.booked = None;
                 self.safety.health = None;
             }
             Event::BookDelta(delta) => {
                 self.clock(delta.receive_ns)?;
+                let old = self.book.clone();
+                let prior = self.external_touch().ok();
                 if self.book.delta(delta).is_err() {
+                    self.public_prints.depth_packet = None;
                     self.interrupt_observation("canonical depth discontinuity")?;
                     self.health = None;
                     self.booked = None;
@@ -719,6 +717,46 @@ impl State {
                             "canonical depth discontinuity".to_string(),
                         );
                     }
+                } else {
+                    let mut marks = Vec::new();
+                    if let (Some(prior), Ok(next)) = (prior, self.external_touch()) {
+                        let own = self.own_displayed_bounds()?;
+                        let certain = self.own_displayed_certain()?;
+                        let units = self.book.units;
+                        for (bid, changes) in [(true, &delta.bids), (false, &delta.asks)] {
+                            let sign = if bid { 1 } else { -1 };
+                            let mut seen = std::collections::BTreeSet::new();
+                            for level in changes {
+                                let px = level.price;
+                                if !seen.insert(px) || px % units.tick != 0 { continue; }
+                                let key = (i64::from(sign), px);
+                                if own.contains_key(&key) || certain.contains_key(&key) { continue; }
+                                let at = |book| crate::control::execution::covered_depth_lots(book, sign, px, units.lot);
+                                let (Some(left), Some(right)) = (at(&old), at(&self.book)) else { continue };
+                                if left == right { continue; }
+                                // A rise is located on the arriving ladder, a fall on
+                                // the departing one. A fall can include executions.
+                                let increase = right > left;
+                                let anchor = if increase { &next } else { &prior };
+                                let d = if bid { anchor.bid_ticks - px / units.tick } else { px / units.tick - anchor.ask_ticks };
+                                let Ok(ticks) = u64::try_from(d) else { continue };
+                                marks.push((crate::joint::hawkes::EventKind::NetDepth { bid, ticks, increase }, (right-left).abs()));
+                            }
+                        }
+                    }
+                    if let (Some(model), Some(market)) = (self.model.as_ref(), self.market.as_mut())
+                        && self.model_unavailable.is_none() && !marks.is_empty()
+                    {
+                        let market = Arc::make_mut(market);
+                        market.advance(&model.market, delta.receive_ns)?;
+                        let law = &model.market.parameters;
+                        for &(kind, quantity) in &marks {
+                            if let Some(channel) = law.channel_index(kind) {
+                                market.memory.excite(law, channel, &crate::joint::hawkes::Mark { quantity, offset: 0 })?;
+                            }
+                        }
+                    }
+                    self.public_prints.depth_packet = Some((self.sequence, delta.sequence, Arc::new(marks)));
                 }
             }
             Event::BookInvalid { reason } => {

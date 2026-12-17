@@ -20,9 +20,9 @@
 
 ## 学习、决策和执行
 
-1. **行情与学习**　facts::Book 接收深度，State::refresh_market 扣除自身展示并更新 Surface。Event::PublicTrade 更新真实订单的 FIFO 信念及条件服务样本。实际成交只入私有账务。成熟标签由 model_lifecycle/learner/private_calibration.rs 计分。
-2. **模型发布**　QuotePublisher 经 State::release_from_facts 生成 SurfaceBinding。ControlSnapshot 绑定实际模型、水位、授权和经济适用窗口。
-3. **报价决策**　Session::tick_model → submit_cut → State::decide → control/select::optimize_live_quotes → decide::select → Query::tilted。DesiredState 生成的计划须与候选一致，Engine::commit_decision 复验模型、价格、代际、风险和可达库存。State::decision_fill_forecasts 冻结实际订单的前瞻预测。
+1. **行情与学习**　facts::Book 接收深度，State::refresh_market 扣除自身展示并更新市场特征。Event::PublicTrade 更新真实订单的 FIFO 信念及条件服务样本。实际成交只入私有账务。成熟标签由 model_lifecycle/learner/private_calibration.rs 计分。
+2. **模型发布**　QuotePublisher 经 State::release_from_facts 生成 MarketBinding。ControlSnapshot 绑定实际模型、水位、授权和经济适用窗口。
+3. **决策**　Session → State::decide → continuous_decision → fair::project → quote::target → reconcile → check_live_plan。普通命令在 inspect_decision 中检查副本，保护撤单优先。
 4. **命令发送**　`Driver::start_dispatch → AsyncDispatch::start`。在 `execution.rs` 查看引擎绑定、意图、发送许可与 `Driver::revalidate_pending → AsyncDispatch::revalidate`、`send_permitted`，在 `network/command.rs` 查看 `CommandIo::send_validated`。普通写命令走 WS。
 5. **结果回流**　`CommandChannel::answer → command_link::response_of → AsyncDispatch::poll`。命令响应、私有订单事件和后续对账分别见 `outcome.rs`、`private.rs`、`reconcile.rs`。查未决责任时需同时追踪三条路径。
 6. **退出与接管**　正常退出见 `daemon::exit_before_stop` 与 `Driver::safe_exit`。独立服务 `mm-service watchdog start mm` 从 Watchdog 进入 `watchdog::run → run_claimed`。这两条路径处理实际订单和账户责任。
@@ -55,8 +55,8 @@
 
 ## QR-Hawkes 参数交接与排查
 
-- 初始拟合由 `fit_hawkes_batches` 在每个候选的历史记忆上重算似然。单核双通道下，`hawkes/batch/scoring.rs` 累积 13 维联合得分，按完整数据包更新平方根经验 Fisher。跨窗口仅累计得分和信息，记忆和导数分别重建。先投影非负激励和衰减上界，再以实际正则化目标和稳定性认证接受步长。预算中断保留最佳合法点。
-- 查看 `public-learner.json` 时，用 `trainer_parameters_sha256` 定位初始拟合，用 `estimated_parameters_sha256` 定位当前递推估计，用 `candidate.parameters_sha256` 定位候选。Wald 距离、自由度与 `estimated_departure` 描述估计相对当前候选的偏离。仅获得前瞻资格时，保留原训练水位，单列 `qualification_only_publications`。旧运行累计数不能由此反推。
+- 初始拟合由 `fit_hawkes_batches` 在每个候选的历史记忆上重算似然。每个距离包含买卖两侧的成交、净增、净减六个通道。双核、每通道两个基线权重、总计 n 个通道时，`hawkes/batch/scoring.rs` 累积 2(n+1)² 维联合得分，按完整数据包更新平方根经验 Fisher。跨窗口仅累计得分和信息，记忆和导数分别重建。先投影非负激励和衰减上界，再以实际正则化目标和稳定性认证接受步长。预算中断保留最佳合法点。
+- 查看 `public-learner.json` 时，用 `trainer_parameters_sha256` 定位初始拟合，用 `estimated_parameters_sha256` 定位当前递推估计，用 `candidate.parameters_sha256` 定位候选。Wald 距离、自由度与 `estimated_departure` 描述估计相对当前候选的偏离。检查 `missing_prospective_channels`、`trainer_accepted_updates`、`trainer_connected` 和 `trainer_adapting`。首个候选必须在后续时间戳闭合评分包，且激励系数已实际更新。
 - 用 `model_lifecycle.json` 的 `published_hawkes` 与 `installed_hawkes` 比较已交付和已安装版本。模型 SHA 还覆盖执行参数等内容。参数 SHA、训练序号和验证序号分别可查。决策日志的 `hawkes` 来自搜索线程读取的不可变状态。拒绝日志的 `evaluated_hawkes` 为空时，不能认定已运行求解。
 - 同基候选复用连续记忆和已识别的条件停留。换基候选优先使用已逐笔递推的观测记忆，核对 Core 成交状态序号、接收时间和记忆基底。新基底从保留的真实成交初始化，绑定已认证的 Core 切面。Trader 复验结清、费用、核账、桥接覆盖、盘口和参数后，以单条 `InstallModel` 记录追平并替换模型及记忆。拒绝时继续保留旧状态。换基后清除旧控制快照，等待匹配新模型的控制发布，通过复验前不能据新模型报价。
 - 当前版本只读取单一永久账本。切换前核清全部交易义务并归档旧账本。
@@ -68,6 +68,6 @@
 - 没有候选或已安装模型时等待市场律。空仓且执行结清时，已交付的模型在最新成交位置、WAL 切点和复核时间仍有效期间等待安装。切点失效、模型安装、基底或执行证据变化可触发重新求解。
 
 
-## 双侧报价与成交后继承
+## 旧订单与发送边界
 
-订单和市场切面 → prepare → reservations / project_prices → service_profile → ServiceProfile::target → prioritize_edge → 双侧局部组合 → prioritize_inherited_queue / promote_cover → 同路径联合估值 → DesiredState::plan_from → 提交复验。持单终点通过 Sample::exit_order 和 Action::survivor 计算存续余量与 FIFO。真实成交由 Session 在入账前取得 State::funded_remainder，入账后通过 resting_risk 复核原代际。该证明只覆盖已有责任。
+**2026-12-17 本地源码**　Hawkes 与公共价格响应已接通双侧目标及命令差分。普通报价计划仅在副本检查，未部署。保护与账务独立保留。

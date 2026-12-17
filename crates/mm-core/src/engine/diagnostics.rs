@@ -13,15 +13,8 @@ impl super::State {
         };
         let law = &model.market;
         let p = &law.parameters;
-        let excited = p.excitation.iter().flatten().flatten().any(|&v| v != 0.);
+        let excited = p.has_excitation();
         let covariates = p.channels.iter().any(|c| c.weights.iter().skip(1).any(|&w| w != 0.));
-        // Identify mathematical behavior from the installed parameters.
-        // An estimated zero excitation is reported as such, even for a Hawkes fit.
-        let family = match (excited, covariates) {
-            (true, _) => "hawkes",
-            (false, true) => "covariate_only",
-            (false, false) => "constant_poisson",
-        };
         let channels: Vec<_> = p.channels.iter().map(|c| json!({
             "mean_lots": c.marks.mean_lots().ok(),
             "kind": c.kind, "cap": c.cap, "weights": c.weights, "mark_scale": c.mark_scale,
@@ -61,11 +54,14 @@ impl super::State {
             }))
         })();
         let score = law.qualification.as_ref().map(|q| json!({
-            "online_log_likelihood": q.log_likelihood, "poisson_log_likelihood": q.poisson_log_likelihood,
-            "log_likelihood_gain": q.log_likelihood - q.poisson_log_likelihood,
+            "online_log_likelihood": q.log_likelihood,
             "events": q.events, "exposure_seconds": q.exposure_seconds, "through": q.scored_through,
         }));
         json!({
+            "fair_calibration": self.market.as_deref().map(|m|m.calibration.diagnostics()),
+            "measured_placement": model.measured_placement(),
+            "adaptive_joint": law.adaptive_joint(), "adaptive_updates": law.adaptive_updates,
+            "ladder_levels": p.channels.len() / 6,
             "installed": true, "as_of_ns": now_ns, "installed_ns": self.model_since_ns,
             "model_epoch": self.model_epoch, "model_sha256": digest.ok(),
             "model_install": self.model_install, "model_cuts_verified": self.model_cuts_verified(),
@@ -74,8 +70,9 @@ impl super::State {
                 "model_sha256": c.model_sha256, "published_at_ns": c.published_at_ns,
                 "valid_until_ns": c.valid_until_ns, "covers_clock": c.covers(now_ns),
             })),
-            "family": family, "has_excitation": excited, "has_covariate_effect": covariates,
+            "family": "hawkes", "has_excitation": excited, "has_covariate_effect": covariates,
             "channel_count": channels.len(), "channels": channels, "feature_schema": law.features,
+            "book_refresh_hz": p.book_refresh_hz, "mean_baseline_per_second": p.mean_baseline,
             "beta_per_second": p.beta, "excitation_target_source_decay": p.excitation,
             "prospective": score,
             "score_missing": law.qualification.is_none().then_some("installed law has no prospective score"),

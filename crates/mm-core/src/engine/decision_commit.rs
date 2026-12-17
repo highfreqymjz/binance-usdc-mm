@@ -7,11 +7,6 @@ impl State {
     /// Apply a committed decision record at `now_ns`.
     pub(super) fn apply_decision(&mut self, record: &Arc<DecisionRecord>, now_ns: u64) -> Result<()> {
         self.clock(now_ns)?;
-        // Public path facts of the evaluated cut. They hold whether or not
-        // this record still binds the current account and orders.
-        if let Some(scan) = &record.decision.live_scan {
-            self.surface.record_prospects(scan.evidence.prospect, &scan.evidence.prospect_outcomes);
-        }
         let model = self.model.clone().ok_or("decision without an installed model")?;
         let execution_signature = self.execution_signature()?;
         // A decision evaluated off the event thread binds the earlier cut it
@@ -69,7 +64,7 @@ impl State {
         record.epochs.validate()?;
         let model_install = self.model_install.as_ref().ok_or("decision without a bound model installation")?;
         if record.epochs.model_sha256 != record.decision.model_sha256
-            || record.epochs.value_sha256 != record.decision.basis_sha256
+            || record.epochs.control_sha256 != record.decision.basis_sha256
             || !record.epochs.binds(model_install, &record.decision.model_sha256, control)?
             || control.authorization_sha256 != self.authorization_identity()?
         {
@@ -84,18 +79,14 @@ impl State {
         }
         match &record.certificate {
             Some(certificate) => {
-                let Choice::Candidate(index) = record.decision.choice else {
-                    return Err("certificate without a chosen candidate".into());
-                };
-                let chosen = record.decision.evaluated.get(index).ok_or("decision candidate index is invalid")?;
-                if chosen.candidate.plan != record.plan
+                if record.decision.intent_plan()? != record.plan
                     || certificate.checked_ns != evaluated_ns
                     || certificate.expires_ns != record.review_ns
                     || certificate.model_sha256 != record.decision.model_sha256
                     || certificate.basis_sha256 != record.decision.basis_sha256
                     || certificate.decision_sha256
                         != crate::joint::controller::fingerprint(&record.decision)?
-                    || certificate.risk_increasing != chosen.candidate.risk_increasing
+                    || record.plan.commands.is_empty()
                     || certificate.core_cut != record.epochs.core_cut
                 {
                     return Err("decision certificate does not describe its plan".into());
@@ -111,6 +102,13 @@ impl State {
                         if record.review_ns > Self::economic_review_deadline(control, inputs.funding_review_limit_ns) {
                             return Err("economic decision exceeds its review deadline".into());
                         }
+                        if matches!(record.decision.choice,Choice::Quote{..}) {
+                            let current=crate::control::fair::project(&inputs,&model,&control.continuation)?;
+                            let next=crate::control::quote::target(&inputs,&control.continuation,current)?;
+                            if record.decision.target.as_ref().is_none_or(|t|t.sides!=next.sides) {
+                                return Err("deferred quote target changed".into());
+                            }
+                        }
                         if record.decision.selected_plan(&inputs)? != record.plan {
                             return Err("economic plan does not match the committed desired state".into());
                         }
@@ -122,19 +120,15 @@ impl State {
                         return Err("economic certificate misclassifies command risk".into());
                     }
                     self.check_economic_sides(&record.plan)?;
-                    let protective = record.plan.commands.len() == 1
-                        && matches!(record.plan.commands[0].action, Action::Cancel { .. })
-                        && record.decision.protective_cancel_matches(chosen);
                     let Some(bound) = record.working_transition_cut.as_ref() else {
-                        return Err("economic command lacks a positive live advantage estimate".into());
+                        return Err("economic plan lacks a matching working cut".into());
                     };
                     let current = observation.as_ref().map(|economic|
                         self.working_transition_cut_from(&execution_signature, economic)
                     ).transpose()?;
                     if current.as_ref().is_some_and(|cut| cut != bound)
-                        || !(record.decision.economic_admission_matches(chosen) || protective)
                     {
-                        return Err("economic command lacks a positive live advantage estimate".into());
+                        return Err("economic plan lacks a matching working cut".into());
                     }
                 }
                 if certificate.risk_increasing && self.config.mandate.operating.is_none() {
@@ -175,7 +169,7 @@ impl State {
                 self.protection_reason = None;
             }
             None => {
-                if !record.plan.commands.is_empty() {
+                if !record.plan.commands.is_empty() || record.decision.intent_plan().is_ok_and(|p| !p.commands.is_empty()) {
                     return Err("a plan without a certificate cannot be prepared".into());
                 }
                 // Keep or Unknown: resting orders stay
@@ -189,9 +183,6 @@ impl State {
                 self.protective_cancel_ttl_ns = failure.as_ref().map(|_| self.feedback_cancel_ttl_ns);
                 self.protection_reason = failure;
             }
-        }
-        if let Some(scan) = &record.decision.live_scan {
-            self.quote_seed = scan.evidence.economic_quotes.unwrap_or([None; 2]);
         }
         self.last_decision = Some(Arc::clone(record));
         Ok(())

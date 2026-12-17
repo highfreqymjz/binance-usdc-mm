@@ -1,4 +1,4 @@
-//! Immutable operating evidence and current conditional surface binding.
+//! Immutable operating evidence and current market binding.
 use super::interval::Interval;
 use super::inventory::InventoryBoundary;
 use super::mark_risk::OfficialMarkRiskEvidence;
@@ -7,7 +7,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Only the current binding may authorize new commands.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 149;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 151;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -47,7 +47,7 @@ pub struct HorizonFundingEvidence {
     /// Earliest possible start of the first settlement omitted from the
     /// complete calendar. Its lower bound must be after the operating end.
     pub first_excluded_earliest_ns: u64,
-    pub valuation_cut_sha256: String,
+    pub operating_cut_sha256: String,
     pub operating_end_ns: u64,
     pub valid_until_ns: u64,
     pub settlements: Vec<HorizonFundingSettlement>,
@@ -106,15 +106,12 @@ impl ContinuationSolverSettings {
 #[serde(deny_unknown_fields)]
 pub enum ContinuationApproximation {
     ExactSettledFlat,
-    /// The one value release solved at the source cut
+    /// The one control publication solved at the source cut
     /// (`LocalContinuation::released`).
     Released,
 }
 
-/// Conditional evidence for keeping outstanding orders through the operating
-/// end, followed by the authorized disposal policy. Bounds cover joint fills,
-/// Funding, risk, capital, disposal, approximation error and uncovered paths.
-/// Order bounds enclose residual value relative to inventory continuation.
+/// Account risk and funding evidence bound to one cut.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalContinuation {
@@ -131,11 +128,9 @@ pub struct LocalContinuation {
     #[serde(deserialize_with = "Option::deserialize")]
     pub funding_evidence: Option<HorizonFundingEvidence>,
     pub inventory_boundary: InventoryBoundary,
-    /// The one released value table: every live decision reads
-    /// it (`decide`). Its last piece ends at the operating end and it
-    /// covers the continuation's validity.
+    /// Market and calendar binding for the funded inventory domain.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub released: Option<super::publication::SurfaceBinding>,
+    pub released: Option<super::publication::MarketBinding>,
     /// Peak simultaneous solver reservations per delivered row. Includes
     /// transient work, excludes independent resident state. Diagnostic
     /// only, never a substitute for host admission or an RSS bound.
@@ -144,14 +139,14 @@ pub struct LocalContinuation {
 }
 
 impl LocalContinuation {
-    /// Whether the release is time-homogeneous (`SurfaceBinding::rolling`):
+    /// Whether the release is time-homogeneous (`MarketBinding::rolling`):
     /// solved in remaining economic time at `valid_from_ns`, and read by
     /// every cut in [valid_from, valid_until) at that table time.
     pub fn rolling(&self) -> bool {
         self.released.as_ref().is_some_and(|table| table.rolling)
     }
 
-    /// The table time of a cut at `now_ns` (`SurfaceBinding::table_ns`).
+    /// The table time of a cut at `now_ns` (`MarketBinding::table_ns`).
     pub fn table_ns(&self, now_ns: u64) -> u64 {
         if self.rolling() { self.valid_from_ns.min(now_ns) } else { now_ns }
     }
@@ -188,20 +183,12 @@ impl LocalContinuation {
         let flat = |continuation: &Self| {
             matches!(&continuation.approximation, ContinuationApproximation::ExactSettledFlat)
         };
-        #[allow(clippy::type_complexity)]
-        fn mark(continuation: &LocalContinuation)
-            -> Option<(i64, &Option<crate::joint::response::PriceResponse>, &Option<String>)>
-        {
-            continuation.official_mark_risk.as_ref()
-                .map(|mark| (mark.tick_atoms, &mark.price_response, &mark.price_response_unavailable))
-        }
         let boundary = &self.inventory_boundary;
         let next_boundary = &fresh.inventory_boundary;
         flat(self) == flat(fresh)
             && self.market_parameters_sha256 == fresh.market_parameters_sha256
             && self.operating_end_ns == fresh.operating_end_ns
             && self.maximum_gross_lots == fresh.maximum_gross_lots
-            && mark(self) == mark(fresh)
             && self.funding_evidence.as_ref().map(|funding| funding.disposal_cutoff_ns)
                 == fresh.funding_evidence.as_ref().map(|funding| funding.disposal_cutoff_ns)
             && boundary.same_cash_boundary(next_boundary)
@@ -214,9 +201,9 @@ impl LocalContinuation {
         self.validate_inputs()?;
         match &self.approximation {
             ContinuationApproximation::Released if self.released.is_some() => Ok(()),
-            ContinuationApproximation::Released => Err("Unknown: a nonflat continuation lacks its value release".into()),
+            ContinuationApproximation::Released => Err("Unknown: a nonflat continuation lacks its control publication".into()),
             ContinuationApproximation::ExactSettledFlat if self.released.is_none() => Ok(()),
-            ContinuationApproximation::ExactSettledFlat => Err("the exact settled flat policy has no value release".into()),
+            ContinuationApproximation::ExactSettledFlat => Err("the exact settled flat policy has no control publication".into()),
         }
     }
 
@@ -230,7 +217,7 @@ impl LocalContinuation {
             table.validate()?;
             let earliest = Some(table.start_ns);
             if table.operating_end_ns != self.operating_end_ns || earliest.is_none_or(|start| start > self.valid_from_ns) {
-                return Err("released value table does not cover the continuation".into());
+                return Err("market binding does not cover the continuation".into());
             }
         }
         if !is_sha256(&self.evidence_sha256)
@@ -303,7 +290,7 @@ impl LocalContinuation {
                 return Err("exact flat continuation has nonzero gross support".into());
             }
             ContinuationApproximation::Released if self.maximum_gross_lots == 0 => {
-                return Err("a value release must use a nonzero gross domain".into());
+                return Err("a control publication must use a nonzero gross domain".into());
             }
             _ => {}
         }
@@ -338,25 +325,6 @@ impl LocalContinuation {
             && self.operating_end_ns.checked_sub(self.table_ns(now_ns)).is_some_and(|left| left as f64 / 1e9 <= self.maximum_remaining_seconds)
     }
 
-    /// The conditional price response published with the Official Mark
-    /// evidence (K1); None: the point rows have no price law.
-    pub fn price_response(&self) -> Option<&crate::joint::response::PriceResponse> {
-        self.official_mark_risk.as_ref().filter(|evidence| evidence.price_response_unavailable.is_none())
-            .and_then(|evidence| evidence.price_response.as_ref())
-    }
-
-    /// The published response whether or not it applies to valuation: what
-    /// the prospective score keeps scoring.
-    pub fn scored_price_response(&self) -> Option<&crate::joint::response::PriceResponse> {
-        self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response.as_ref())
-    }
-
-
-    /// Check if price response is unavailable
-    pub fn price_response_unavailable(&self) -> Option<&str> {
-        self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response_unavailable.as_deref())
-    }
-
 
 }
 
@@ -377,10 +345,9 @@ impl LocalContinuation {
 ///   `SwitchModel` that installed the model (`State::model_install`), and
 ///   `model_sha256`, the digest of the frozen conditional laws and
 ///   projection.
-/// - **Value**: `value_sha256`, the digest of the immutable
-///   `ControlSnapshot` (the Model-compatible value release: π, V, economic
-///   weights, terminal/calendar, coverage, numerical error);
-///   `value_through`, the Core WAL watermark its evidence was cut at; and
+/// - **Control**: `control_sha256`, the digest of the immutable
+///   `ControlSnapshot` (inventory limits, funding calendar and validity);
+///   `control_through`, the Core WAL watermark its evidence was cut at; and
 ///   `authorization_sha256`, the mandate it was solved under, which is the
 ///   Core's current one when the decision is taken.
 ///
@@ -392,13 +359,13 @@ pub struct EpochTrace {
     pub core_cut: Watermark,
     pub model_install: Watermark,
     pub model_sha256: String,
-    pub value_sha256: String,
-    pub value_through: Watermark,
+    pub control_sha256: String,
+    pub control_through: Watermark,
     pub authorization_sha256: String,
 }
 
 impl EpochTrace {
-    /// The Model and Value epochs of the one compatible release `control`
+    /// The Model and Control epochs of the one compatible release `control`
     /// of the model `model_sha256` installed by record `model_install`,
     /// read at Core cut `core_cut`.
     pub fn of(core_cut: Watermark, model_install: Watermark, model_sha256: String, control: &ControlSnapshot) -> Result<Self> {
@@ -406,8 +373,8 @@ impl EpochTrace {
             core_cut,
             model_install,
             model_sha256,
-            value_sha256: control.sha256()?,
-            value_through: control.evidence_through.clone(),
+            control_sha256: control.sha256()?,
+            control_through: control.evidence_through.clone(),
             authorization_sha256: control.authorization_sha256.clone(),
         };
         trace.validate()?;
@@ -417,14 +384,14 @@ impl EpochTrace {
     pub fn validate(&self) -> Result<()> {
         self.core_cut.validate()?;
         self.model_install.validate()?;
-        self.value_through.validate()?;
-        if !is_sha256(&self.model_sha256) || !is_sha256(&self.value_sha256) || !is_sha256(&self.authorization_sha256) {
+        self.control_through.validate()?;
+        if !is_sha256(&self.model_sha256) || !is_sha256(&self.control_sha256) || !is_sha256(&self.authorization_sha256) {
             return Err("decision epoch trace lacks a model, value or authorization digest".into());
         }
-        // The model installation and the value release's evidence are
+        // The model installation and the control publication's evidence are
         // committed Core records that precede the decision's own cut.
-        if !self.core_cut.covers(&self.model_install) || !self.core_cut.covers(&self.value_through) {
-            return Err("decision reads a model or value release cut after its own Core cut".into());
+        if !self.core_cut.covers(&self.model_install) || !self.core_cut.covers(&self.control_through) {
+            return Err("decision reads a model or control publication cut after its own Core cut".into());
         }
         Ok(())
     }
@@ -434,8 +401,8 @@ impl EpochTrace {
     pub fn binds(&self, model_install: &Watermark, model_sha256: &str, control: &ControlSnapshot) -> Result<bool> {
         Ok(&self.model_install == model_install
             && self.model_sha256 == model_sha256
-            && self.value_sha256 == control.sha256()?
-            && self.value_through == control.evidence_through
+            && self.control_sha256 == control.sha256()?
+            && self.control_through == control.evidence_through
             && self.authorization_sha256 == control.authorization_sha256)
     }
 }
@@ -451,7 +418,7 @@ pub enum RefusalUpdate {
     Set(String),
 }
 
-/// The Learner's Value-release decision at one operating cut (final
+/// The Learner's control publication decision at one operating cut (final
 /// design §6.2), apart from its solve: build a new release when the
 /// one in force no longer applies or its renewal is due
 /// (`ControlSnapshot::renewal_due`); a built release replaces it and clears
@@ -483,7 +450,7 @@ pub struct ControlSnapshot {
     pub market_scope_sha256: String,
     pub authorization_sha256: String,
     /// Committed valuation cut used by this publication.
-    pub valuation_cut_sha256: String,
+    pub operating_cut_sha256: String,
     pub published_at_ns: u64,
     pub valid_until_ns: u64,
     /// Bound to the model for audit, independent of release validity.
@@ -517,7 +484,7 @@ impl ControlSnapshot {
         if !is_sha256(&self.model_sha256)
             || !is_sha256(&self.market_scope_sha256)
             || !is_sha256(&self.authorization_sha256)
-            || !is_sha256(&self.valuation_cut_sha256)
+            || !is_sha256(&self.operating_cut_sha256)
             || self.valid_until_ns <= self.published_at_ns
         {
             return Err("invalid control snapshot identity or validity".into());
@@ -527,11 +494,11 @@ impl ControlSnapshot {
             return Err("Unknown: Official Mark risk evidence follows the committed snapshot cut".into());
         }
         if self.continuation.released.is_some() && self.published_at_ns != self.continuation.valid_from_ns {
-            return Err("Unknown: the value release was solved at another cut".into());
+            return Err("Unknown: the control publication was solved at another cut".into());
         }
         if self.continuation.funding_evidence.as_ref().is_some_and(|funding| {
             !self.evidence_through.covers(&funding.through) || funding.authorization_sha256 != self.authorization_sha256
-                || funding.model_sha256 != self.model_sha256 || funding.valuation_cut_sha256 != self.valuation_cut_sha256
+                || funding.model_sha256 != self.model_sha256 || funding.operating_cut_sha256 != self.operating_cut_sha256
         }) {
             return Err("Unknown: Funding evidence belongs to another model, authorization or evidence cut".into());
         }

@@ -4,7 +4,6 @@
 use super::Parameters;
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 impl Parameters {
     /// One unit of evidence per multi-label packet. Compare the observed
@@ -92,15 +91,13 @@ fn log_pair(shared: f64, independent: f64) -> (f64, f64, f64) {
     if shared >= independent { (log, large, small) } else { (log, small, large) }
 }
 
-/// Sufficient statistics for rescoring the constant-rate reference.
+/// Shared-direction correction to the marked packet log likelihood.
 /// The open packet replaces its prior prefix, including across records.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectionScore {
     pub rho: f64,
     pub log: f64,
-    same: Vec<BTreeMap<u64, u64>>,
-    mixed: u64,
 }
 
 impl DirectionScore {
@@ -108,25 +105,6 @@ impl DirectionScore {
         Self {
             rho: law.shared_direction,
             log: 0.,
-            same: vec![BTreeMap::new(); law.channels.len()],
-            mixed: 0,
-        }
-    }
-    pub fn reference(&self, rates: &[f64]) -> Result<f64> {
-        if self.same.len() != rates.len() {
-            return Err("packet reference dimension".into());
-        }
-        let total = rates.iter().sum();
-        let mut value = self.mixed as f64 * (-self.rho).ln_1p();
-        for (counts, &rate) in self.same.iter().zip(rates) {
-            for (&k, &n) in counts {
-                value += n as f64 * adjustment(self.rho, k, Some(rate), total).0;
-            }
-        }
-        if value.is_finite() {
-            Ok(value)
-        } else {
-            Err("invalid packet reference".into())
         }
     }
     pub(crate) fn extend(
@@ -150,24 +128,7 @@ impl DirectionScore {
         let next = mono.filter(|&i| i == side);
         let weight = |n, i: Option<usize>| adjustment(self.rho, n, i.map(|i| rates[i]), total).0;
         self.log += weight(k, next) - weight(k - 1, mono);
-        if k > 2 {
-            if let Some(i) = mono {
-                let entry = self.same[i]
-                    .get_mut(&(k - 1))
-                    .ok_or("missing packet prefix")?;
-                *entry = entry.checked_sub(1).ok_or("packet prefix underflow")?;
-                if *entry == 0 {
-                    self.same[i].remove(&(k - 1));
-                }
-            } else {
-                return Ok(());
-            } // still one mixed packet
-        }
-        let n = match next {
-            Some(i) => self.same[i].entry(k).or_default(),
-            None => &mut self.mixed,
-        };
-        *n = n.checked_add(1).ok_or("direction count overflow")?;
+        if !self.log.is_finite() { return Err("nonfinite packet direction likelihood".into()); }
         Ok(())
     }
 }

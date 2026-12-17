@@ -11,3 +11,5 @@ pub mod online;
 pub mod response;
 pub mod service_base;
 pub mod statistics;
+
+pub mod comparison;

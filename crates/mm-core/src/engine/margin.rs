@@ -153,6 +153,30 @@ impl State {
 
     pub(super) fn check_maker_send(&self, intent: &Intent, now_ns: u64) -> Result<()> {
         let model = self.check_maker_commitment(intent, now_ns)?;
+        let (side, ticks, lots) = match &intent.command.action {
+            Action::Post { side, price, lots, .. } => (i64::from(*side), *price, *lots),
+            Action::Amend { key, price, total_lots, .. } => {
+                let order = &self.orders.get(&key.id).ok_or("unknown amend order")?.order;
+                let lot = self.config.contract.units().lot;
+                if order.filled % lot != 0 { return Err("fractional fill at amend".into()); }
+                (order.side, *price, total_lots.checked_sub(order.filled / lot).ok_or("invalid amend size")?)
+            }
+            _ => return Err("expected maker action".into()),
+        };
+        let touch = self.external_touch()?;
+        let s = usize::from(side < 0);
+        let distance = if s == 0 { touch.bid_ticks.checked_sub(ticks) }
+            else { ticks.checked_sub(touch.ask_ticks) };
+        let d = distance.and_then(|v| usize::try_from(v).ok()).ok_or("outside joint ladder")?;
+        let mut amend=[0,1].map(|side|self.execution.orders.values()
+            .any(|o|o.remaining_lots>0 && usize::from(o.side<0)==side));
+        amend[s]=matches!(intent.command.action,Action::Amend{..});
+        let fair = self.project_fair_at(now_ns,Some(amend))?;
+        let level = fair.ladder.get(d).ok_or("missing joint Hawkes level")?;
+        if lots <= 0 { return Err("empty maker size".into()); }
+        if !crate::control::fair::level_service(model, level, d, s)?.is_some_and(|(v, _)| v > 0.) {
+            return Err("Unknown: missing target-level Hawkes service".into());
+        }
         model.market.prehistory_cut_at(self.model_since_ns, now_ns)?;
         self.check_risk_feeds(now_ns)?;
         // Time can advance without a ledger event. Recheck every deadline,

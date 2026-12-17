@@ -683,10 +683,8 @@ impl DepthLevelStatistics {
     }
 }
 
-/// A cached generator cannot represent a new support point, a censored
-/// point or an intensity whose zero prediction has been contradicted.
-/// For unchanged support, compare only exposure since publication, using
-/// the same moment criterion as the touch clocks, separately per side.
+/// Rebuild when observed support, exposure continuity or an empirical
+/// addition or removal rate differs from the published evidence.
 pub(super) fn rates_refuted(installed: &ExecutionLaw, current: &ExecutionLaw) -> bool {
     let (a, b) = match (&installed.queue_removal, &current.queue_removal) {
         (None, None) => return false,
@@ -697,20 +695,8 @@ pub(super) fn rates_refuted(installed: &ExecutionLaw, current: &ExecutionLaw) ->
         if a.depth[side].len() != b.depth[side].len() {
             return true;
         }
-        let mut statistic = 0.0;
-        let mut degrees = 0usize;
-        let mut changed = |x: f64, t: f64, y: f64, u: f64| {
-            if t <= 0.0 || u < t || y < x || (y == 0.0) != (x == 0.0) {
-                return true;
-            }
-            let expected = (x / t) * (u - t);
-            let observed = y - x;
-            if expected == 0.0 {
-                return observed != 0.0;
-            }
-            statistic += (observed - expected).powi(2) / expected;
-            degrees += 1;
-            !statistic.is_finite()
+        let changed = |x: f64, t: f64, y: f64, u: f64| {
+            t <= 0. || u < t || y < x || x / t != y / u
         };
         if changed(
             a.removed_lots[side],
@@ -742,9 +728,6 @@ pub(super) fn rates_refuted(installed: &ExecutionLaw, current: &ExecutionLaw) ->
             {
                 return true;
             }
-        }
-        if mm_core::joint::statistics::departure_identified(statistic, degrees) {
-            return true;
         }
     }
     false

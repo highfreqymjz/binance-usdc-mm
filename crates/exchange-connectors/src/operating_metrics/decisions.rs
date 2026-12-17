@@ -21,17 +21,6 @@ impl OperatingMetrics {
         }
         // A positive B stands until the next note says otherwise; a
         // superseded search leaves the applied one in force.
-        if !note.superseded {
-            let status = note.record.as_ref().and_then(|record| {
-                record.decision.live_status.map(|status| (status, &record.decision.choice))
-            });
-            self.positive_b = status.is_some_and(|(status, _)| status.positive_economic_advantage);
-            self.valued_decision = status.is_some_and(|(status, choice)| {
-                status.positive_economic_advantage || matches!(choice, Choice::Baseline)
-            });
-            self.held.positive_b = self.gates_open && self.positive_b;
-            self.held.valued = self.gates_open && self.valued_decision;
-        }
         if note.blocked {
             self.each(|totals| totals.decisions_blocked += 1);
             return;
@@ -46,7 +35,7 @@ impl OperatingMetrics {
             self.valuation = Some(Valuation { review_ns: u64::MAX, causes: [bit(Gap::DecisionUnknown); 2] });
             return;
         };
-        if !matches!(record.decision.choice, Choice::Unknown(_) | Choice::PendingEntry) {
+        if !matches!(record.decision.choice, Choice::Unknown(_)) {
             if let Some(ns) = note.cut_to_diff_ns {
                 latency.record(Stage::DecisionCutToDiff, ns);
                 self.each(|totals| totals.cut_to_diff_samples += 1);
@@ -85,249 +74,21 @@ impl OperatingMetrics {
         }
         // The engine applied this record: it binds the orders as they are,
         // so it is the valuation after any order that ended before it.
-        for track in &mut self.sides {
-            if let Some(refill) = &mut track.refill
-                && record.decision.live_status.is_some()
-                && !matches!(record.decision.choice, Choice::PendingEntry)
-                && !refill.valued
-            {
-                refill.valued = true;
-                latency.record(Stage::RefillToValuation, note.now_ns.saturating_sub(refill.since_ns));
-            }
-        }
-        let decision = &record.decision;
-        let empty_scan = Default::default();
-        let scan = decision.live_scan.as_ref().unwrap_or(&empty_scan);
-        let omitted = decision.omitted_count() as u64;
-        let sends = matches!(decision.choice, Choice::Candidate(_)) && !record.plan.commands.is_empty();
-        // A joint omission can name both sides. Classify it once before
-        // accumulating window and run counters; stop codes have no side.
-        let need_sides = decision.live_scan.is_some()
-            && matches!(decision.choice, Choice::Baseline | Choice::PendingEntry);
-        let mut positive_stop = false;
-        let mut missing_model = [0u32; 2];
-        let mut refused = [0u32; 2];
-        for omission in &decision.omissions {
-            let (masks, cause) = match omission.code {
-                OmissionCode::PositiveBoundReached => {
-                    positive_stop = true;
-                    if !need_sides { break; }
-                    continue;
-                }
-                OmissionCode::UnvaluedModel => (&mut missing_model, Gap::ConditionMissing),
-                OmissionCode::NumericalUnresolved => (&mut refused, Gap::NumericallyUnresolved),
-                OmissionCode::CandidateRejected => (&mut refused, Gap::CandidateRefused),
-            };
-            if need_sides {
-                for side in [ASK, BID] {
-                    if omission.is_post_side(if side == BID { 1 } else { -1 }) {
-                        masks[side] |= bit(cause);
-                    }
-                }
-            }
-        }
-        let fifo_atoms = scan.evidence.fifo_atoms.iter().copied().fold(0u64, u64::saturating_add);
-        let fifo_classes = scan.evidence.fifo_classes.iter().copied().fold(0u64, u64::saturating_add);
         self.each(|totals| {
             totals.decisions += 1;
-            if decision.live_scan.is_some() {
-                let e = scan.evidence;
-                if let Some(clocks) = e.clocks_ns
-                    && let Some(previous) = totals.previous_clocks.replace(clocks) {
-                    for i in 0..3 { totals.clock_changes[i] += u64::from(previous[i] != clocks[i]); }
-                }
-                for (total, value) in totals.economic_counts.iter_mut().zip([
-                    e.positive_cash, scan.positive_gain,
-                    fifo_atoms, fifo_classes,
-                ]) { *total = total.saturating_add(value); }
-                if scan.positive_gain > 0 {
-                    totals.positive_cuts.observe([
-                        &record.execution_signature, &record.economic_observation,
-                        &decision.model_sha256, &decision.basis_sha256,
-                    ], decision.now_ns, e.clocks_ns.and_then(|[l,h,r]| {
-                        let span = if e.renewal_paths > 0 { r.checked_mul(2)? } else { r };
-                        Some([l,h,span])
-                    }));
-                }
-                totals.pair_funding_refused = totals.pair_funding_refused.saturating_add(e.pair_funding_refused);
-                totals.latest_scan = Some(e);
-                totals.scan_weighted += u64::from(e.weighted_paths > 0);
-                totals.renewal_paths=totals.renewal_paths.saturating_add(e.renewal_paths);
-                totals.renewal_query_ns=totals.renewal_query_ns.saturating_add(e.renewal_query_ns);
-                totals.interval_views=totals.interval_views.saturating_add(e.interval_views);
-                totals.duplicate_origins=totals.duplicate_origins.saturating_add(e.duplicate_origins);
-                totals.interval_query_ns=totals.interval_query_ns.saturating_add(e.interval_query_ns);
-                let [h, r, l, spread, working] = e.match_excluded;
-                let [post, cancel, amend] = e.operation_missing;
-                let [pt, ct, at] = e.timing_missing.map(u64::from);
-                let [po, co, ao] = e.outcome_missing.map(u64::from);
-                let sum = |[a, b]: [u64; 2]| a.saturating_add(b);
-                if let Some(count) = totals.depth_scans.get_mut(usize::from(e.depth_class)) {
-                    *count = count.saturating_add(1);
-                }
-                totals.scan_invalid_terminal_price = totals.scan_invalid_terminal_price.saturating_add(e.invalid_terminal_price);
-                totals.scan_reverse_queue_missing = totals.scan_reverse_queue_missing.saturating_add(e.reverse_queue_missing);
-                let values: [u64; 32] = [
-                    matches!(e.depth_class, 2..=4).into(), e.exit_uncovered, e.matched, e.effective_milli,
-                    (e.matched > 0).into(), h, r, l, spread, working, post, cancel, amend, pt, ct, at, po, co, ao,
-                    e.depth_omitted[0], e.depth_omitted[1], e.joint_prices[0], e.joint_prices[1],
-                    e.pair_blocked[0], e.pair_blocked[1], sum(e.single_illegal), sum(e.single_unknown),
-                    sum(e.single_nonpositive), sum(e.single_numerical),
-                    e.economics.is_some().into(), e.fills_ppm.is_some().into(), e.weighted_paths,
-                ];
-                for (total, value) in totals.scans.iter_mut().zip(values) {
-                    *total = total.saturating_add(value);
-                }
-                totals.peak_weight_ppm = totals.peak_weight_ppm.max(e.max_weight_ppm);
-            }
-            match decision.choice {
-                Choice::Candidate(_) => totals.decisions_candidate += 1,
-                Choice::Baseline => totals.decisions_baseline += 1,
-                Choice::PendingEntry => totals.decisions_pending_entry += 1,
-                Choice::Unknown(ref reason) => {
-                    totals.decisions_unknown += 1;
-                    let cause = match reason.as_str() {
-                        "Unknown: no latency observations" | "Unknown: no command times"
-                        | "Unknown: latency support" | "Unknown: operation has no response clock" =>
-                            &mut totals.unknown_command_clock,
-                        "Unknown: command rejection share" | "Unknown: amendment termination share" =>
-                            &mut totals.unknown_command_outcome,
-                        "Unknown: depth behind ticker time" =>
-                            &mut totals.unknown_ticker_ahead,
-                        "Unknown: execution crosses funding settlement" => &mut totals.unknown_settlement,
-                        "Unknown: placement exceeds exchange clock proof" | "Unknown: reference review exceeds exchange clock proof" => &mut totals.unknown_clock_proof,
-                        "Unknown: path sample immature" => &mut totals.unknown_immature,
-                        "Unknown: existing FIFO lacks aligned level" => &mut totals.unknown_fifo_level,
-                        "Unknown: insufficient starting liquidation depth" => &mut totals.unknown_starting_depth,
-                        "Unknown: unresolved delivery or position" => &mut totals.unknown_delivery,
-                        "Unknown: path horizon mismatch" => &mut totals.unknown_horizon,
-                        "Unknown: path spread mismatch" => &mut totals.unknown_spread,
-                        "Unknown: surface lacks active depth cut" => &mut totals.unknown_surface_cut,
-                        "Unknown: native touch predates private transition" => &mut totals.unknown_pre_transition_touch,
-                        r if r.starts_with("Unknown: path ") => &mut totals.unknown_path,
-                        r if r.starts_with("Unknown: depth ") || r.starts_with("Unknown: surface ") =>
-                            &mut totals.unknown_depth_other,
-                        CONDITIONAL_DEADLINE => &mut totals.unknown_conditional_deadline,
-                        QUEUE_BUDGET => &mut totals.unknown_queue_budget,
-                        r if r.starts_with(SOLVER_BUDGET) => &mut totals.unknown_solver_budget,
-                        "Unknown: entry queue coverage" => &mut totals.unknown_entry_queue,
-                        r if r.starts_with("Unknown: deferred decision superseded:") || r == "Unknown: decision cut expired before application" => &mut totals.unknown_stale_cut,
-                        _ => &mut totals.unknown_other,
-                    };
-                    *cause += 1;
-                }
-            }
-            totals.decisions_uncovered += u64::from(scan.prices_uncovered > 0);
-            totals.decision_peak_reserved_bytes = totals.decision_peak_reserved_bytes.max(scan.peak_reserved_bytes);
-            totals.local_reads += u64::from(scan.local_rows > 0);
-            totals.local_rows = totals.local_rows.saturating_add(scan.local_rows as u64);
-            match decision.live_status {
-                Some(status) => {
-                    totals.decisions_positive_b += u64::from(status.positive_economic_advantage);
-                    // `ranking_unproven` already holds with any omission.
-                    totals.decisions_positive_b_proven +=
-                        u64::from(status.positive_economic_advantage && !status.ranking_unproven);
-                    totals.decisions_ranking_unproven += u64::from(status.ranking_unproven);
-                    totals.decisions_search_incomplete += u64::from(status.search_incomplete);
-                    totals.decisions_model_unidentified += u64::from(status.model_unidentified);
-                    totals.decisions_numerically_unresolved += u64::from(status.numerical_unresolved);
-                    totals.decisions_no_positive_edge += u64::from(status.no_positive_edge);
-                }
-                None => totals.decisions_without_live_status += 1,
-            }
-            totals.scan_prices_valued += u64::from(scan.prices_valued);
-            totals.scan_prices_uncovered += u64::from(scan.prices_uncovered);
-            totals.scan_quantities_valued = totals.scan_quantities_valued.saturating_add(scan.quantities_valued);
-            totals.scan_no_service = totals.scan_no_service.saturating_add(scan.no_service);
-            totals.scan_pair_quantities_domain = totals.scan_pair_quantities_domain.saturating_add(scan.pair_quantities_domain);
-            totals.scan_pair_quantities_valued = totals.scan_pair_quantities_valued.saturating_add(scan.pair_quantities_valued);
-            totals.scan_pair_nonpositive_leg = totals.scan_pair_nonpositive_leg.saturating_add(scan.pair_nonpositive_leg);
-            totals.scan_pair_positive_mixed = totals.scan_pair_positive_mixed.saturating_add(scan.pair_positive_mixed);
-            totals.scan_pair_crossed = totals.scan_pair_crossed.saturating_add(scan.pair_crossed);
-            totals.scan_terminal_unavailable = totals.scan_terminal_unavailable.saturating_add(scan.terminal_unavailable);
-            totals.scan_score_unavailable = totals.scan_score_unavailable.saturating_add(scan.score_unavailable);
-            totals.scan_legal_refused = totals.scan_legal_refused.saturating_add(scan.legal_refused);
-            let source = &scan.evidence.all_priced;
-            let target = &mut totals.all_priced;
-            target.rows = target.rows.saturating_add(source.rows);
-            target.pairs = target.pairs.saturating_add(source.pairs);
-            target.incomplete_service = target.incomplete_service.saturating_add(source.incomplete_service);
-            target.positive_hold = target.positive_hold.saturating_add(source.positive_hold);
-            target.positive_marked = target.positive_marked.saturating_add(source.positive_marked);
-            target.positive_final = target.positive_final.saturating_add(source.positive_final);
-            target.lost_to_terminal = target.lost_to_terminal.saturating_add(source.lost_to_terminal);
-            target.lost_to_dispatch = target.lost_to_dispatch.saturating_add(source.lost_to_dispatch);
-            for i in 0..target.sums_pico.len() {
-                target.sums_pico[i] = target.sums_pico[i].saturating_add(source.sums_pico[i]);
-                target.missing[i] = target.missing[i].saturating_add(source.missing[i]);
-            }
-            totals.scan_positive_gain = totals.scan_positive_gain.saturating_add(scan.positive_gain);
-            totals.scan_mandate_refused = totals.scan_mandate_refused.saturating_add(scan.mandate_refused);
-            totals.scan_unsafe_pair = totals.scan_unsafe_pair.saturating_add(scan.unsafe_pair);
-            totals.scan_nonpositive_gain = totals.scan_nonpositive_gain.saturating_add(scan.nonpositive_gain);
-            totals.scan_numerical_gain = totals.scan_numerical_gain.saturating_add(scan.numerical_gain);
-            totals.scan_plans_domain = totals.scan_plans_domain.saturating_add(scan.plans_domain);
-            totals.scan_plans_visited = totals.scan_plans_visited.saturating_add(scan.plans_visited);
-            totals.scan_plans_refused = totals.scan_plans_refused.saturating_add(scan.plans_refused);
-            totals.scan_plans_quota_refused = totals.scan_plans_quota_refused.saturating_add(scan.plans_quota_refused);
-            totals.scan_positive_ended += u64::from(positive_stop);
-            totals.scan_elapsed_ns = totals.scan_elapsed_ns.saturating_add(scan.elapsed_ns);
-            totals.omissions = totals.omissions.saturating_add(omitted);
-            for side in [ASK, BID] {
-                let post = &scan.posts[side];
-                let counts = [post.prices, post.valued, post.no_legal_quantity, post.uncovered];
-                for (total, count) in totals.sides[side].posts.iter_mut().zip(counts) {
-                    *total += u64::from(count);
-                }
+            match record.decision.choice {
+                Choice::Quote { .. } => {},
+                Choice::Cancel { .. } => totals.decisions_protective_cancel += 1,
+                Choice::Unknown(_) => totals.decisions_unknown += 1,
             }
         });
-        if sends {
-            // Its command changes the orders: the next decision reads them.
-            self.valuation = None;
-            return;
-        }
-        let mut causes = [0u32; 2];
-        for side in [ASK, BID] {
-            causes[side] = match (&decision.choice, &decision.live_scan) {
-                (Choice::Unknown(reason), _) => bit(unknown_gap(reason)),
-                (Choice::Baseline, None) => bit(Gap::DecisionUnknown),
-                (Choice::PendingEntry, None) => bit(Gap::PendingEntry),
-                (Choice::Candidate(_), _) => bit(Gap::CandidateRefused),
-                (Choice::Baseline | Choice::PendingEntry, Some(scan)) => {
-                    let post = &scan.posts[side];
-                    let mut mask = scan_gap_mask(scan, side, matches!(decision.choice, Choice::PendingEntry));
-                    let model = missing_model[side];
-                    mask |= refused[side];
-                    if post.no_legal_quantity > 0 && post.valued == 0 {
-                        mask |= bit(Gap::NoLegalQuantity);
-                    }
-                    // A valued post of this side whose sign the error
-                    // leaves open (§6 数值未分辨).
-                    let unresolved = if decision.live_status
-                        .is_some_and(|status| status.numerical_unresolved_posts[side])
-                    {
-                        bit(Gap::NumericallyUnresolved)
-                    } else {
-                        0
-                    };
-                    if mask != 0 {
-                        mask | model | unresolved
-                    } else if post.valued > 0 {
-                        // The side had valued candidates and none with a
-                        // positive B: unresolved first when one of them had
-                        // an open sign. The decision's unidentified models
-                        // are not said of either side.
-                        unresolved | bit(Gap::EvaluatedNoAction) | model
-                    } else if (model | unresolved) != 0 {
-                        model | unresolved
-                    } else {
-                        // Omissions beyond the retained ones name no side.
-                        bit(Gap::NoCandidate)
-                    }
-                }
-            };
-        }
-        self.valuation = Some(Valuation { review_ns: record.review_ns, causes });
+        self.valuation = match &record.decision.choice {
+            Choice::Unknown(reason) => Some(Valuation {
+                review_ns: record.review_ns,
+                causes: [bit(unknown_gap(reason)); 2],
+            }),
+            Choice::Quote { .. } | Choice::Cancel { .. } => None,
+        };
     }
 
     /// The local times of an order write that just finished.

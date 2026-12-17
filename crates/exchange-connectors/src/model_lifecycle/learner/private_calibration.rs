@@ -1,27 +1,4 @@
-//! Minimal private execution calibration (final design §6.3).
-//!
-//! Own orders teach only what public data cannot identify: the effective
-//! queue (`QueueRemovalCalibration` in the parent module, and the
-//! conditional service, `service`), the outcome and delay of commands
-//! (`CommandCalibration`) and the conditional price response of own fills
-//! (the window-level tilt of the joint mark law, `price_tilt`). Nothing
-//! here learns a trading policy, reads PnL or waits for a number of own
-//! samples.
-//!
-//! Pieces here:
-//! - `Forgetting`: the forgetting rate η of one parameter block, shared by
-//!   the parameters of one statistical meaning and moved by their forward
-//!   error.
-//! - `Information`: the information state of one calibrated scalar,
-//!   I′ = I₀ + ρ(I − I₀) + J with ρ = exp(−η Δt) at its block's η.
-//! - `DecisionLabels`: what each actual decision froze (cut, chosen action,
-//!   versions, endpoints, base and corrected forecasts with their window
-//!   response, the tilt in force), the label its order and command facts
-//!   mature, and the forward errors of both forecasts on the same matured
-//!   samples. Only immature labels and sufficient statistics are kept; a
-//!   matured label is consumed once and dropped.
-//! - `CommandCalibration`: matured commands as competing risks, as
-//!   sufficient statistics against the channel's observed response clock.
+//! Private command clocks, queue service and realized execution labels.
 use super::*;
 use mm_core::{
     control::{
@@ -37,12 +14,6 @@ use mm_core::{
 
 pub(super) fn covered(state: &State) -> bool {
     state.book.invalid.is_none() && !state.public_sources.values().any(|source| source.identified_gap())
-}
-
-fn decision_floor_ns(state: &State) -> u64 {
-    // No decision reviewed past its cut's Mark continuity bound
-    // (`State::market_applicable_until_ns`) can still bind.
-    state.model.as_ref().map_or(state.clock_ns, |_| state.clock_ns.saturating_sub(mm_core::facts::MARK_CONTINUITY_NS))
 }
 
 // ---------------------------------------------------------------- information
@@ -629,19 +600,8 @@ pub(super) fn crossing_refusal(rule: Option<&str>) -> bool {
 }
 /// What the window labels a step ended by an own command rest on (final
 /// design §1 the learner cancel censoring).
-const OWN_ACTION_CENSORING: &str = concat!(
-    "a step whose exposure an own command ended before its endpoint is cut at that command's effect, not its ",
-    "send (truncated_by_own_action; unordered_command_effect when the effect cannot be ordered against the step, ",
-    "awaiting_command_effect while it is pending), and is not scored as a whole step. It is scored on what it showed ",
-    "up to the effect (own_action_censored): a fill, F_t > 0 at the effect's upper bound; none, F_t = 0 at its lower ",
-    "bound, P(F_t > 0) from the forecast's traced probability column; a fill is in the step when its transaction time ",
-    "lies inside (decision, effect lower bound], and a fill that cannot be placed is not scored (unattributed). Each ",
-    "score is read at the bound its outcome implies, so the scores favour the forecast by as much as the effect's ",
-    "uncertainty allows (reported). The whole-step calibrations rest on the steps the policy left to their endpoint; ",
-    "that is unbiased only if, given the frozen forecast state, the own cancellation is ignorable for the ",
-    "potential fill. The data cannot identify this: a deterministic cancel leaves no support for the continued ",
-    "exposure it ended, so the counterfactual of keeping the order is not estimated",
-);
+const OWN_ACTION_CENSORING: &str =
+    "Exposure ends at confirmed command effect. Ambiguous fill timing stays unattributed.";
 /// The base law against each operation's own matured commands, on the same
 /// samples: Σ Λ₀(t) (its mean is 1 when the hypothesis holds) and the log
 /// likelihood of the calibrated ratio held before each sample minus that of
@@ -654,29 +614,6 @@ struct HazardForward {
     log_likelihood_gain: f64,
     /// Matured timed commands while no channel round trip was held.
     without_base: u64,
-}
-
-#[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlacementMemory {
-    rate: Forgetting,
-    // One observed and one frozen expected mass with identical time weights.
-    cells: std::collections::BTreeMap<u64, [Information;2]>,
-}
-
-impl PlacementMemory {
-    fn update(&mut self, published: &mut mm_core::control::model::PlacementRisk,
-        (side,amend,h,p): (usize,bool,u64,f64), outcome: usize, now: u64) {
-        if side >= 2 || !h.is_power_of_two() || !(0.0..=1.).contains(&p) { return; }
-        let key = u64::from(h.trailing_zeros()) * 4 + 2*u64::from(amend) + side as u64;
-        let [actual, expected] = self.cells.entry(key).or_default();
-        expected.discount(now, &mut self.rate, key);
-        expected.adjust(1.,p);
-        bernoulli((0.,0.),actual,&mut self.rate,key,now,outcome == 0);
-        let i = self.rate.publishing(key);
-        let a = actual.copies[i];
-        published.observe(side,amend,h,outcome,[a.information,a.vector,expected.copies[i].vector]);
-    }
 }
 
 fn bernoulli_score(estimate: Option<f64>, outcome: bool) -> (f64, f64) {
@@ -1133,6 +1070,8 @@ impl CommandCalibration {
                 termination_share: if operation == 2 { termination } else { None },
                 rejection_source,
             };
+            let copy = self.clock_forgetting.publishing(3 + operation as u64);
+            law.observed_seconds[operation] = self.own[operation].resolved[copy].atoms.clone();
             law.answered[operation] = clock.resolved;
             law.answered_tail_seconds[operation] = clock.tail_seconds;
         }
@@ -1205,11 +1144,6 @@ struct CommandDelayLawStatus {
 }
 
 // ---------------------------------------------------------------- decision labels
-
-use mm_core::control::select::FillForecastMoments as Forecast;
-
-mod moments;
-use moments::{joint_bounds, validated_bands};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1305,15 +1239,14 @@ enum FillTimeMatch {
     Uncertain,
 }
 
-/// Single-print queue attribution is separate from the forecast horizon.
+/// Single-print queue attribution is separate from the exposure horizon.
 /// A second print invalidates only the single-print service observation.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServiceWindow {
     seen: bool,
     served_lots: Option<i64>,
-    condition: [Option<mm_core::control::model::ServiceCondition>; 2],
-    ahead: [Option<mm_core::control::execution::QueueBelief>; 2],
+
 }
 
 /// How the step of a label ended and what is still to come.
@@ -1327,7 +1260,7 @@ struct Closed {
     competing_commands: Vec<u64>,
     chosen_sent_before_end: bool,
     /// The step needs no print reconciliation, or Core has settled all
-    /// orders that contributed to its fill forecast.
+    /// orders that contributed to its fill exposure.
     fills_final: bool,
     /// A WAL gap may have hidden executions or competing command effects.
     needs_history: bool,
@@ -1335,10 +1268,10 @@ struct Closed {
     resting: bool,
 }
 
-/// One actual decision's frozen forecast and its label (final design §12).
+/// One actual decision's frozen exposure and its label (final design §12).
 ///
-/// A complete label covers the entire forecast horizon. Only an effective
-/// command may truncate it. Public trades do not close the forecast.
+/// A complete label covers the entire exposure horizon. Only an effective
+/// command may truncate it. Public trades do not close the exposure.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DecisionLabel {
@@ -1354,12 +1287,9 @@ struct DecisionLabel {
     /// The chosen action and its order.
     action: LabelAction,
     command_id: Option<u64>,
-    /// The forecast starts in the full delivery state. Even a label
+    /// The exposure starts in the full delivery state. Even a label
     /// attached to a kept order depends on the opposite leg being sent.
     submission: [Option<u64>; 2],
-    /// Independent command lifetimes, one frozen joint forecast. The
-    /// first completed leg hands its lots to the remaining label.
-    split_pair: Option<SplitPair>,
     fill_storage_refused: bool,
     order_id: u64,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1381,12 +1311,7 @@ struct DecisionLabel {
     /// non-print fill cannot be assigned by timestamp and the label is
     /// censored once complete history proves the gap.
     execution_clock: Option<ExecutionClock>,
-    corrected: Option<Forecast>,
-    base: Option<Forecast>,
     reference_ticks: f64,
-    /// The other side's order resting through the same step, when both
-    /// sides rest: its frozen marginal and the frozen joint.
-    other: Option<OtherSide>,
     /// Nothing external was ahead of the order at the cut.
     front: bool,
     /// The latest native trade id printed before the cut: an own fill at
@@ -1396,46 +1321,6 @@ struct DecisionLabel {
     /// Ledger ids of the step's fills.
     fills: Vec<u64>,
     closed: Option<Closed>,
-}
-
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SplitPair {
-    peer_kind: usize,
-    installed_public: Option<[f64;4]>,
-    peer_id: u64,
-    peer_generation: u64,
-    probability: f64,
-    lots: f64,
-    peer_filled: Option<i64>,
-}
-
-/// The opposite side of a two-sided step (final design §12: the two sides'
-/// fills share one probability mass).
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OtherSide {
-    installed_public: Option<[f64;4]>,
-    order_id: u64,
-    max_lots: i64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    generation: Option<u64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    price_ticks: Option<i64>,
-    /// Whether this kept generation was known to be at the queue front at the cut.
-    front: bool,
-    probability: f64,
-    joint_probability: f64,
-    joint_lots: f64,
-    base_lots: Option<f64>,
-    corrected_lots: Option<f64>,
-    lot_mark_ticks: Option<f64>,
-    #[serde(rename = "conditional_lot_mark_sensitivity")]
-    lot_mark_sensitivity: Option<[f64; 2]>,
-    applied_tilt: Option<[f64; 2]>,
-    base_lot_mark_ticks: Option<f64>,
-    filled_lots: i64,
-    fills: Vec<u64>,
 }
 
 /// The versions a decision was made under, kept once for the immature
@@ -1475,29 +1360,13 @@ struct UnplacedFill {
 enum Delivery { Sent, AwaitingEvidence, Incomplete }
 
 impl DecisionLabel {
-    fn placement_forecast(&self) -> Option<(usize, bool, u64, f64)> {
-        if self.endpoint_interrupted { return None; }
-        // The frozen command forecast includes the original generation
-        // before amendment and its successor, just like attribute_fill.
-        let amend = match self.action {
-            LabelAction::Post => false,
-            LabelAction::Amend if self.generation.is_some() && self.amend_generation.is_some()
-                && self.generation != self.amend_generation => true,
-            _ => return None,
-        };
-        let h = self.endpoint_ns.checked_sub(self.decided_ns)?;
-        let p = self.base.as_ref()?.probability;
-        (h.is_power_of_two() && (0.0..=1.0).contains(&p)).then_some((usize::from(self.side < 0), amend, h, p))
-    }
-
     fn covers_order(&self, order_id: u64) -> bool {
-        self.order_id == order_id || self.other.as_ref().is_some_and(|other| other.order_id == order_id)
+        self.order_id == order_id
     }
 
     fn covers_generation(&self, key: &mm_core::joint::control::OrderKey) -> bool {
         (self.order_id == key.id
             && (self.generation == Some(key.generation) || self.amend_generation == Some(key.generation)))
-            || self.other.as_ref().is_some_and(|other| other.order_id == key.id && other.generation == Some(key.generation))
     }
 
     fn delivery(&self, state: &State, through_ns: u64) -> Delivery {
@@ -1526,7 +1395,7 @@ impl DecisionLabel {
         })
     }
 
-    // The staged forecast includes immediate and delayed rejection.
+    // The staged exposure includes immediate and delayed rejection.
     // A proved Post refusal has no fill even without a native order ID.
     // It does not prove anything about a kept opposite generation.
     fn refused_post(&self, state: &State) -> bool {
@@ -1555,7 +1424,7 @@ impl DecisionLabel {
     }
 
     fn fill_id_bytes(&self) -> usize {
-        self.fills.capacity().saturating_add(self.other.as_ref().map_or(0, |o| o.fills.capacity()))
+        self.fills.capacity()
             .saturating_mul(size_of::<u64>())
     }
 
@@ -1565,10 +1434,6 @@ impl DecisionLabel {
             && (self.generation == Some(generation) || self.amend_generation == Some(generation))
         {
             (&mut self.fills, &mut self.filled_lots)
-        } else if let Some(other) = self.other.as_mut().filter(|other|
-            other.order_id == fill.order_id && other.generation == Some(generation))
-        {
-            (&mut other.fills, &mut other.filled_lots)
         } else { return false };
         if ids.contains(&fill.trade_id) { return true; }
         let held = ids.capacity().saturating_mul(size_of::<u64>());
@@ -1625,9 +1490,7 @@ impl DecisionLabel {
     /// effective interval proves it was active by the exposure end.
     fn fill_generation_match(&self, order_id: u64, generation: u64, state: &State) -> Option<bool> {
         if order_id != self.order_id {
-            return Some(self.other.as_ref().is_some_and(|other| {
-                other.order_id == order_id && other.generation == Some(generation)
-            }));
+            return Some(false);
         }
         let original = self.generation?;
         let Some(replacement) = self.amend_generation else {
@@ -1657,10 +1520,7 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
     if frozen.is_some_and(<[u64]>::is_empty) {
         return CompetingWrite::Clear;
     }
-    let live = [Some(label.order_id), label.other.as_ref().map(|other| other.order_id)]
-        .into_iter().flatten().flat_map(|id| {
-            before.attempted_commands_for_order(id).chain(after.attempted_commands_for_order(id))
-        });
+    let live = before.attempted_commands_for_order(label.order_id).chain(after.attempted_commands_for_order(label.order_id));
     let mut pending = Vec::new();
     let mut unordered = false;
     for id in frozen.into_iter().flatten().copied().chain(frozen.is_none().then_some(live).into_iter().flatten()) {
@@ -1731,38 +1591,6 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
     }
 }
 
-/// Forward errors of one forecast over matured labels (sums).
-#[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ForecastErrors {
-    /// Σ (P − 1{F > 0})².
-    fill_brier: f64,
-    /// Σ (E[F] − F) and Σ (E[F] − F)², lots.
-    lots: f64,
-    lots_squared: f64,
-    /// Σ (E[F²] − F²).
-    second_moment: f64,
-    /// Σ (E[F·ΔM] − F·ΔM) and its square, lot ticks, over `priced` labels.
-    lot_mark: f64,
-    lot_mark_squared: f64,
-}
-
-impl ForecastErrors {
-    fn score(&mut self, forecast: &Forecast, filled: f64, lot_mark: Option<f64>) {
-        let any = f64::from(u8::from(filled > 0.0));
-        self.fill_brier += (forecast.probability - any) * (forecast.probability - any);
-        self.lots += forecast.lots - filled;
-        self.lots_squared += (forecast.lots - filled) * (forecast.lots - filled);
-        self.second_moment += forecast.lots_squared - filled * filled;
-        if let Some(realized) = lot_mark {
-            self.lot_mark += forecast.lot_mark_ticks - realized;
-            self.lot_mark_squared += (forecast.lot_mark_ticks - realized) * (forecast.lot_mark_ticks - realized);
-        }
-    }
-}
-
-/// The base and the corrected forecast scored on the same matured labels
-/// of one outcome class.
 #[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClassScores {
@@ -1770,71 +1598,8 @@ struct ClassScores {
     /// Labels whose realized F·ΔM is known (no fill, or the reference at
     /// the common endpoint was observed).
     priced: u64,
-    paired: u64,
-    paired_priced: u64,
     cash_known: u64,
     net_execution_cash: Option<Interval>,
-    base: ForecastErrors,
-    corrected: ForecastErrors,
-}
-
-#[derive(Serialize)]
-struct PairedGain {
-    fill_brier: Option<f64>,
-    lots_mse: Option<f64>,
-    lot_mark_mse: Option<f64>,
-}
-
-impl ClassScores {
-    fn gain(&self) -> PairedGain {
-        let mean = |base: f64, corrected: f64, n: u64| (n != 0)
-            .then(|| (base - corrected) / n as f64).filter(|v| v.is_finite());
-        PairedGain {
-            fill_brier: mean(self.base.fill_brier, self.corrected.fill_brier, self.paired),
-            lots_mse: mean(self.base.lots_squared, self.corrected.lots_squared, self.paired),
-            lot_mark_mse: mean(self.base.lot_mark_squared, self.corrected.lot_mark_squared, self.paired_priced),
-        }
-    }
-}
-
-/// Forecast outcomes at each decision. Only a prepared surface has
-/// a known number of joint FIFO ranks for the diagnostic histogram.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ForecastCounts {
-    pub(crate) orders: u64,
-    pub(crate) unknown_work: u64,
-    pub(crate) unknown_memory: u64,
-    pub(crate) unknown_law: u64,
-    /// ⌈log₂ ranks⌉ → [orders, Unknown].
-    by_queue_states: std::sync::Arc<BTreeMap<u32, [u64; 2]>>,
-}
-
-impl ForecastCounts {
-    fn record(&mut self, outcome: &mm_core::control::select::FillForecastOutcome) {
-        use mm_core::control::select::ForecastRefusal;
-        let orders = outcome.orders.len() as u64;
-        if orders == 0 {
-            return;
-        }
-        self.orders = self.orders.saturating_add(orders);
-        if outcome.queue_states > 0 {
-            let bin = u64::BITS - (outcome.queue_states - 1).leading_zeros();
-            let entry = std::sync::Arc::make_mut(&mut self.by_queue_states).entry(bin).or_default();
-            entry[0] = entry[0].saturating_add(orders);
-            if outcome.corrected_error.is_some() {
-                entry[1] = entry[1].saturating_add(orders);
-            }
-        }
-        if let Some((refusal, _)) = &outcome.corrected_error {
-            let count = match refusal {
-                ForecastRefusal::Work => &mut self.unknown_work,
-                ForecastRefusal::Memory => &mut self.unknown_memory,
-                ForecastRefusal::Law => &mut self.unknown_law,
-            };
-            *count = count.saturating_add(orders);
-        }
-    }
 }
 
 /// Every opened label ends in exactly one of `matured` (by class) or the
@@ -1843,48 +1608,20 @@ impl ForecastCounts {
 #[serde(deny_unknown_fields)]
 pub(super) struct LabelCounts {
     opened: u64,
-    /// The decision orders whose fill forecast was solved, and the Unknown
-    /// ones by cause and by size of the exact queue leaves.
-    forecast: ForecastCounts,
     /// Decisions that chose to keep an order whose step label was still
     /// open: the same exposure, not a further independent label.
     overlapping_decisions: u64,
     /// Decisions without a label: the ranking was Unknown, the chosen
-    /// action was not sent, or a point forecast was unavailable.
+    /// action was not sent, or the order exposure was unavailable.
     unknown_decisions: u64,
     unsent_decisions: u64,
-    without_point_forecast: u64,
-    /// Most recent failures, retained independently for each background law.
-    corrected_forecast_failures: u64,
-    last_corrected_forecast_error: Option<String>,
-    base_forecast_failures: u64,
-    last_base_forecast_error: Option<String>,
-    forecast_setup_failures: u64,
-    last_forecast_setup_error: Option<String>,
-    /// A frozen forecast outside the realizable domain of F.
-    unrealizable_forecasts: u64,
-    /// Two-sided steps: frozen joints outside the Fréchet bounds
-    /// max(0, P_b + P_a − 1) ≤ P(F_b > 0, F_a > 0) ≤ min(P_b, P_a) or with
-    /// E[F_bF_a] inconsistent with that mass, and matured steps where both
-    /// sides were filled.
-    two_sided_labels: u64,
-    two_sided_unrealizable: u64,
-    two_sided_both_filled: u64,
-    /// Σ frozen P(both) and Σ frozen E[F_bF_a] over the matured two-sided
-    /// steps, against the realized counts above and Σ F_bF_a.
-    two_sided_joint_probability: f64,
-    two_sided_joint_lots: f64,
-    two_sided_realized_joint_lots: f64,
-    two_sided_brier_sum: f64,
-    two_sided_product_squared_error: f64,
-    two_command_pairs_opened: u64,
-    two_command_pairs_scored: u64,
+    without_exposure: u64,
+    exposure_setup_failures: u64,
+    last_exposure_setup_error: Option<String>,
     /// The policy itself changed the order before its step ended: the
-    /// executed outcome is real, the forecast's exposure was cut short.
+    /// executed outcome is real, the order exposure was cut short.
     truncated_by_own_action: u64,
     unordered_command_effect: u64,
-    /// Forecast traces not kept with their label under a memory shortage.
-    traces_refused: u64,
     labels_budget_refused: u64,
     fill_storage_censored: u64,
     truncated_budget_refused: u64,
@@ -1916,11 +1653,6 @@ pub(super) struct LabelCounts {
     front_service_excess_lots: i64,
 }
 
-/// The steps an own command ended, scored by the base and the corrected
-/// forecast on what the step showed up to the effect
-/// (`DecisionLabels::resolve_truncated`): a step with a fill, F_t > 0 at the
-/// effect's upper bound; one that never filled, F_t = 0 at its lower bound
-/// (each a weaker event than the observation, implied by it).
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnActionCensored {
@@ -1931,44 +1663,10 @@ struct OwnActionCensored {
     /// Steps with a fill whose transaction time cannot be placed inside or
     /// outside (decision, effect upper bound]: not scored.
     unattributed: u64,
-    base: CensoredScores,
-    corrected: CensoredScores,
     /// The effect's uncertainty τU − τL of the scored steps: the largest
-    /// (ns) and their count per ⌈log₂(width ns)⌉. Each score is read at the
-    /// bound its outcome implies, so the pair favours the forecast by as
-    /// much as this width lets it.
+    /// (ns) and their count per ⌈log₂(width ns)⌉.
     largest_effect_width_ns: u64,
     effect_width_log2: BTreeMap<u32, u64>,
-}
-
-/// Scores of P(F_t > 0) against the outcome y (1 filled, 0 not): Σ (P − y),
-/// Σ (P − y)², Σ −ln P(y), and the largest error of a P read from a trace.
-#[derive(Default, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CensoredScores {
-    forecasts: u64,
-    error: f64,
-    squared_error: f64,
-    log_loss: f64,
-    /// Forecasts that gave the observed outcome no mass.
-    impossible: u64,
-    largest_error: f64,
-}
-
-impl CensoredScores {
-    fn observe(&mut self, probability: f64, filled: bool, error: f64) {
-        self.forecasts = self.forecasts.saturating_add(1);
-        let outcome = f64::from(u8::from(filled));
-        self.error += probability - outcome;
-        self.squared_error += (probability - outcome) * (probability - outcome);
-        let mass = if filled { probability } else { 1.0 - probability };
-        if mass > 0.0 {
-            self.log_loss -= mass.ln();
-        } else {
-            self.impossible = self.impossible.saturating_add(1);
-        }
-        self.largest_error = self.largest_error.max(error);
-    }
 }
 
 enum CensoredOutcome {
@@ -1977,8 +1675,6 @@ enum CensoredOutcome {
     Observed(bool),
 }
 
-/// Once another command has ended a step, only two trace reads can
-/// ever be scored: no fill at the lower bound, or a fill at the upper.
 /// Keep the original generation identities and clock for late executions.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1989,131 +1685,22 @@ struct CensoredStep {
     order_id: u64,
     generation: Option<u64>,
     amend_generation: Option<u64>,
-    placement: Option<(usize, bool, u64, f64)>,
     filled: bool,
-    base: [Option<(f64, f64)>; 2],
-    corrected: [Option<(f64, f64)>; 2],
 }
 
 impl CensoredStep {
-    fn freeze(label: DecisionLabel, effect_ns: [u64; 2], own_cancel: bool) -> Self {
-        let reads = |forecast: Option<Forecast>| {
-            let trace = forecast.and_then(|f| f.trace);
-            effect_ns.map(|at| trace.as_ref()?.probability_within(
-                at.saturating_sub(label.decided_ns) as f64 / 1e9,
-            ))
-        };
+    fn freeze(label: DecisionLabel, effect_ns: [u64; 2], _own_cancel: bool) -> Self {
         Self {
             decided_ns: label.decided_ns, effect_ns, execution_clock: label.execution_clock,
             order_id: label.order_id, generation: label.generation, amend_generation: label.amend_generation,
-            placement: own_cancel.then(|| label.placement_forecast()).flatten(),
             filled: label.filled_lots > 0,
-            base: reads(label.base), corrected: reads(label.corrected),
         }
     }
-}
-
-/// One bounded audit sample per side. A decision consumes a sample only
-/// after its installed execution evidence includes the maturation cut.
-#[derive(Clone, Serialize, Deserialize)]
-struct MaturedPrice {
-    decision_sequence: u64,
-    order_id: u64,
-    generation: Option<u64>,
-    version: Option<LabelVersion>,
-    /// The WAL record that made this result final. State.sequence is a
-    /// different coordinate and cannot be compared to publication watermarks.
-    matured_at: Watermark,
-    matured_ns: u64,
-    endpoint_ns: u64,
-    filled_lots: u64,
-    forecast_lot_ticks: f64,
-    base_lot_ticks: Option<f64>,
-    realized_lot_ticks: f64,
-    origin_tilt: [f64; 2],
-    submission: [Option<u64>; 2],
-    execution_cash_at_maturity: Option<Interval>,
-    fitted: mm_core::control::model::FillPriceResidualLaw,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Consumption {
-    sample: MaturedPrice,
-    #[serde(deserialize_with = "Option::deserialize")]
-    first_keep: Option<DecisionRead>,
-    intervening_keeps: u64,
-    plan: DecisionRead,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DecisionRead {
-    decision_sequence: u64,
-    epochs: mm_core::control::snapshot::EpochTrace,
-    execution_through: Watermark,
-    applied: mm_core::control::model::FillPriceResidualLaw,
-    advantage: Interval,
-    commands: Vec<CommandEvidence>,
-    // A missing entry is never interpreted as a zero fill.
-    matured_outcomes: [Option<ConsumedOutcome>; 2],
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct ConsumedOutcome {
-    order_id: u64,
-    generation: Option<u64>,
-    amend_generation: Option<u64>,
-    command_id: Option<u64>,
-    matured_at_sequence: u64,
-    observed_end_ns: u64,
-    filled_lots: i64,
-    execution_cash_at_maturity: Option<Interval>,
-}
-
-impl DecisionRead {
-    fn record_maturity(&mut self, label: &DecisionLabel, cash: [Option<Interval>; 2], sequence: u64) {
-        if self.decision_sequence != label.decision_sequence || self.commands.len() > 2
-            || label.submission != [0, 1].map(|i| self.commands.get(i).map(|cmd| cmd.id))
-        { return; }
-        let Some(closed) = &label.closed else { return };
-        let side = usize::from(label.side < 0);
-        let mut attach = |index: usize, order_id, generation, amend_generation, command_id, filled_lots| {
-            self.matured_outcomes[index].get_or_insert(ConsumedOutcome {
-                order_id, generation, amend_generation, command_id,
-                matured_at_sequence: sequence, observed_end_ns: closed.observed_ns,
-                filled_lots, execution_cash_at_maturity: cash[index],
-            });
-        };
-        attach(side, label.order_id, label.generation, label.amend_generation,
-            label.command_id, label.filled_lots);
-        if let Some(other) = &label.other {
-            attach(1 - side, other.order_id, other.generation, None, None, other.filled_lots);
-        }
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct CommandEvidence {
-    id: u64,
-    action: Action,
-    receipt: Option<mm_core::engine::ReceiptOutcome>,
-    attempted_ns: Option<u64>,
-    sent_ns: Option<u64>,
-    status: Option<mm_core::engine::CommandStatus>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct SideEvidence {
     scored: u64,
-    sampled: u64,
-    pending: Option<MaturedPrice>,
-    /// Keep proves a read but does not write an order. Keep one link
-    /// until an authorized plan actually reaches the command pipeline.
-    #[serde(deserialize_with = "Option::deserialize")]
-    first_keep: Option<DecisionRead>,
-    pending_keeps: u64,
-    linked_plans: u64,
-    last_consumed: Option<Consumption>,
     // Signed sums are in lot-ticks. No fill contributes to joint scores
     // but never supplies an observation of conditional price movement.
     filled_lots: u64,
@@ -2170,52 +1757,6 @@ impl MatchedMarkout {
     }
 }
 
-impl MaturedPrice {
-    fn included_in(&self, side: usize, execution: &Watermark, value: &Watermark,
-        applied: &mm_core::control::model::FillPriceResidualLaw,
-    ) -> bool {
-        execution.covers(&self.matured_at) && value.covers(&self.matured_at)
-            && applied.labels[side] >= self.fitted.labels[side]
-    }
-}
-
-impl SideEvidence {
-    fn consume(&mut self, side: usize, sequence: u64, record: &mm_core::engine::DecisionRecord,
-        state: &State, chosen: usize,
-    ) {
-        let Some(sample) = &self.pending else { return };
-        if sequence <= sample.matured_at.sequence || !record.epochs.core_cut.covers(&sample.matured_at) {
-            return;
-        }
-        let Some(model) = &state.model else { return };
-        let applied = model.execution.price_residual;
-        let through = &model.execution.evidence.through;
-        if !sample.included_in(side, through, &record.epochs.value_through, &applied)
-            || record.epochs.model_sha256 != record.decision.model_sha256
-        { return; }
-        let read = || DecisionRead {
-            decision_sequence: sequence, epochs: record.epochs.clone(), execution_through: through.clone(),
-            applied, advantage: record.decision.evaluated[chosen].score,
-            matured_outcomes: [None, None],
-            commands: record.plan.commands.iter().map(|c| CommandEvidence {
-                id: c.id, action: c.action.clone(), receipt: None, attempted_ns: None, sent_ns: None, status: None,
-            }).collect(),
-        };
-        if record.plan.commands.is_empty() {
-            self.first_keep.get_or_insert_with(read);
-            self.pending_keeps = self.pending_keeps.saturating_add(1);
-            return;
-        }
-        self.linked_plans = self.linked_plans.saturating_add(1);
-        self.last_consumed = Some(Consumption {
-            first_keep: self.first_keep.take(),
-            intervening_keeps: std::mem::take(&mut self.pending_keeps),
-            sample: self.pending.take().expect("pending sample"),
-            plan: read(),
-        });
-    }
-}
-
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DecisionLabels {
@@ -2234,12 +1775,7 @@ pub(super) struct DecisionLabels {
     truncated: Vec<CensoredStep>,
     /// Those of them scored as right-censored (`OwnActionCensored`).
     own_action_censored: OwnActionCensored,
-    pub(super) placement_risk: mm_core::control::model::PlacementRisk,
-    placement_memory: PlacementMemory,
     awaiting_role: mm_core::ledger::PendingTrades<Option<[i64; 2]>>,
-    /// The conditional price response of own fills, both sides.
-    price: super::price_tilt::PriceTilt,
-    service: super::service::ServiceCalibration,
 }
 
 /// A single ledger conversion shared by cash, both exit marks.
@@ -2259,19 +1795,6 @@ impl FillAmounts {
 }
 
 impl DecisionLabels {
-    /// The fill forecast counts by cause and leaves, for the run log.
-    pub(super) fn forecast_counts(&self) -> ForecastCounts {
-        self.counts.forecast.clone()
-    }
-    pub(super) fn service_revision(&self) -> u64 { self.service.revision }
-    pub(super) fn service_observations_for(&self, condition: mm_core::control::model::ServiceCondition) -> u64 {
-        self.service.observations_for(condition)
-    }
-    /// The service rows the queue block publishes (`queue_forgetting`).
-    pub(super) fn service_law(&self, queue_forgetting: &Forgetting) -> mm_core::control::model::ConditionalServiceLaw {
-        self.service.law(queue_forgetting)
-    }
-
     fn drop_label(&mut self, index: usize) -> DecisionLabel {
         let label = self.labels.remove(index).expect("existing decision label");
         self.retire_version(label.version);
@@ -2331,12 +1854,6 @@ impl DecisionLabels {
             };
             empty = terminal.filled == 0;
         }
-        if let Some(other) = &label.other {
-            let Some(terminal) = Self::settled_generation(state, other.order_id, other.generation)? else {
-                return Ok(None);
-            };
-            empty &= terminal.filled == 0;
-        }
         Ok(Some(empty))
     }
 
@@ -2354,7 +1871,6 @@ impl DecisionLabels {
         }
         let orders = [
             (!refused_post).then_some(label.order_id),
-            label.other.as_ref().map(|other| other.order_id),
         ];
         let budget = state.calibration_index_budget_bytes() as usize;
         let original = self.unplaced_fills.len();
@@ -2392,7 +1908,6 @@ impl DecisionLabels {
                     }
                     quantity = quantity.checked_add(amount).ok_or("recovered fill quantity overflow")?;
                     if label.fills.contains(&id)
-                        || label.other.as_ref().is_some_and(|other| other.fills.contains(&id))
                     {
                         continue;
                     }
@@ -2452,155 +1967,7 @@ impl DecisionLabels {
         valid
     }
 
-    /// Consume one matured label, once: its forward errors, and
-    /// its price residual.
-    fn sample_price(&mut self, label: &DecisionLabel, state: &State, cut: (u64, [u8; 32]), side: usize,
-        filled_lots: u64, forecast: f64, realized: f64, base_lot_ticks: Option<f64>,
-        origin_tilt: [f64; 2], execution_cash_at_maturity: Option<Interval>,
-    ) {
-        let evidence = &mut self.sides[side];
-        evidence.scored = evidence.scored.saturating_add(1);
-        evidence.filled_lots = evidence.filled_lots.saturating_add(filled_lots);
-        evidence.origin_move_lot_ticks += if side == 0 { realized } else { -realized };
-        if evidence.pending.is_some() { return; }
-        let (order_id, generation) = if side == usize::from(label.side < 0) {
-            (label.order_id, label.generation)
-        } else if let Some(other) = &label.other { (other.order_id, other.generation) } else { return };
-        let fitted = self.price_tilt_reading().0;
-        let evidence = &mut self.sides[side];
-        evidence.sampled = evidence.sampled.saturating_add(1);
-        evidence.pending = Some(MaturedPrice {
-            decision_sequence: label.decision_sequence, order_id, generation,
-            version: self.versions.get(&label.version).cloned(),
-            matured_at: Watermark { sequence: cut.0, chain_sha256: mm_core::journal::hex(&cut.1) },
-            matured_ns: state.clock_ns, endpoint_ns: label.endpoint_ns,
-            filled_lots, forecast_lot_ticks: forecast, realized_lot_ticks: realized, fitted,
-            base_lot_ticks, origin_tilt, submission: label.submission, execution_cash_at_maturity,
-        });
-    }
-
-    fn score_joint(&mut self, probability: f64, lots: f64, first: i64, second: i64) {
-        let both = first > 0 && second > 0;
-        let product = first as f64 * second as f64;
-        let counts = &mut self.counts;
-        counts.two_sided_labels = counts.two_sided_labels.saturating_add(1);
-        counts.two_sided_both_filled = counts.two_sided_both_filled.saturating_add(u64::from(both));
-        counts.two_sided_joint_probability += probability;
-        counts.two_sided_joint_lots += lots;
-        counts.two_sided_realized_joint_lots += product;
-        counts.two_sided_brier_sum += (probability - f64::from(u8::from(both))).powi(2);
-        counts.two_sided_product_squared_error += (lots - product).powi(2);
-    }
-
-    fn placement_kind(label:&DecisionLabel)->Option<usize> {
-        match label.action {
-            LabelAction::Keep=>Some(0), LabelAction::Post=>Some(1),
-            LabelAction::Amend=>Some(2), LabelAction::Cancel=>None,
-        }
-    }
-
-    fn installed_pair_evidence(label:&DecisionLabel,state:&State)->bool {
-        let Some(end)=label.closed.as_ref() else {return false};
-        if !end.fills_final || end.needs_history || end.clock_interrupted || label.endpoint_interrupted
-            || !end.chosen_sent_before_end || end.observed_ns!=label.endpoint_ns
-            || !end.competing_commands.is_empty() || (!end.resting && label.filled_lots==0)
-            || !(0..=label.lots).contains(&label.filled_lots) {return false;}
-        let Some(intent)=label.command_id.and_then(|id|state.commands.get(&id)) else {return false};
-        if intent.status!=mm_core::engine::CommandStatus::Confirmed
-            || !intent.receipt.as_ref().is_some_and(|r|r.outcome==mm_core::engine::ReceiptOutcome::Accepted) {
-            return false;
-        }
-        match label.action {
-            LabelAction::Post=>true,
-            LabelAction::Amend=>label.amend_generation.is_some()
-                && Self::label_execution_generation(label,state)==label.amend_generation,
-            _=>false,
-        }
-    }
-
-    fn learn_pair(&mut self,label:&DecisionLabel,peer:usize,other:i64,public:[f64;4]) {
-        let Some(h)=label.endpoint_ns.checked_sub(label.decided_ns) else {return};
-        let Some(kind)=Self::placement_kind(label) else {return};
-        let (bid,ask,key)=if label.side>0 {(label.filled_lots,other,3*kind+peer)}
-            else {(other,label.filled_lots,3*peer+kind)};
-        self.placement_risk.observe_pair(h,key,public,usize::from(bid>0)+2*usize::from(ask>0));
-    }
-
-    fn finish_pair(&mut self, index: usize, label: &DecisionLabel, state:&State) {
-        let Some(pair) = label.split_pair else { return };
-        let Some(closed) = &label.closed else { return };
-        if closed.clock_interrupted || !closed.fills_final || !(0..=label.lots).contains(&label.filled_lots) {
-            return;
-        }
-        let observed=Self::installed_pair_evidence(label,state);
-        if let Some(peer_filled) = pair.peer_filled {
-            if observed && let Some(public)=pair.installed_public {
-                self.learn_pair(label,pair.peer_kind,peer_filled,public);
-            }
-            self.score_joint(pair.probability, pair.lots, label.filled_lots, peer_filled);
-            self.counts.two_command_pairs_scored = self.counts.two_command_pairs_scored.saturating_add(1);
-            return;
-        }
-        // Siblings are appended consecutively and the current label has
-        // just been removed. No second pending map or copied print ranges.
-        for pos in [Some(index), index.checked_sub(1)].into_iter().flatten() {
-            let Some(peer) = self.labels.get_mut(pos) else { continue };
-            if peer.decision_sequence != label.decision_sequence || peer.submission != label.submission
-                || peer.version != label.version || peer.endpoint_ns != label.endpoint_ns
-                || peer.order_id != pair.peer_id || peer.generation != Some(pair.peer_generation)
-                || !peer.closed.as_ref().is_some_and(|end| end.observed_ns == closed.observed_ns)
-            { continue; }
-            if let Some(other) = &mut peer.split_pair
-                && other.peer_id == label.order_id && Some(other.peer_generation) == label.generation
-                && other.peer_filled.is_none() {
-                if !observed { other.installed_public = None; }
-                other.peer_filled = Some(label.filled_lots);
-            }
-            break;
-        }
-    }
-
-    fn mature(&mut self, label: DecisionLabel, refused: bool, cash: [Option<Interval>;2], state: &State, cut: (u64, [u8; 32]), queue_forgetting: &mut Forgetting) {
-        for evidence in &mut self.sides {
-            // A Keep label can mature on either side of the first command.
-            if let Some(keep) = &mut evidence.first_keep {
-                keep.record_maturity(&label, cash, cut.0);
-            }
-            if let Some(link) = &mut evidence.last_consumed {
-                if let Some(keep) = &mut link.first_keep {
-                    keep.record_maturity(&label, cash, cut.0);
-                }
-                link.plan.record_maturity(&label, cash, cut.0);
-            }
-        }
-        if !label.endpoint_interrupted
-            && let Some(closed) = &label.closed
-            && !closed.clock_interrupted && !closed.needs_history
-            && closed.competing_commands.is_empty()
-            && let Some(control) = state.control.as_ref()
-        {
-            let fills = [
-                (label.action == LabelAction::Keep).then_some(label.filled_lots),
-                label.other.as_ref().map(|other| other.filled_lots),
-            ];
-            let budget = state.calibration_index_budget_bytes() as usize;
-            for (slot, lots) in fills.into_iter().enumerate() {
-                if let Some(filled) = lots.and_then(|n| u64::try_from(n).ok())
-                    && let Some(condition) = label.service_window.condition[slot]
-                    && let Some(ahead) = label.service_window.ahead[slot].as_ref()
-                {
-                    self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
-                        control.continuation.inventory_boundary.maximum_solver_work, budget);
-                }
-            }
-        }
-        if let Some(key) = label.placement_forecast()
-            && label.closed.as_ref().is_some_and(|c| c.fills_final && !c.needs_history && !c.clock_interrupted
-                && c.observed_ns == label.endpoint_ns && c.competing_commands.is_empty())
-        {
-            let outcome = if label.filled_lots > 0 { 0 } else if refused { 2 } else { 3 };
-            self.placement_memory.update(&mut self.placement_risk,key,outcome,state.clock_ns);
-        }
+    fn mature(&mut self, label: DecisionLabel, refused: bool, cash: [Option<Interval>;2], state: &State, _cut: (u64, [u8; 32])) {
         if refused {
             self.counts.proved_post_refusals_scored = self.counts.proved_post_refusals_scored.saturating_add(1);
         }
@@ -2610,6 +1977,15 @@ impl DecisionLabels {
             .map(|[bid,ask]| (bid as f64 + ask as f64) * 0.5 / state.config.contract.units().tick as f64
                 - label.reference_ticks);
         let lot_mark = if filled == 0 { Some(0.0) } else { change.map(|change| filled as f64 * change) };
+        if let Some(realized) = lot_mark.filter(|_| filled>0) {
+            let side = &mut self.sides[usize::from(label.side<0)];
+            side.scored=side.scored.saturating_add(1);
+            side.filled_lots=side.filled_lots.saturating_add(filled as u64);
+            side.origin_move_lot_ticks+=realized*f64::from(label.side);
+        }
+        if lot_mark.is_none() {
+            self.counts.price_unavailable=self.counts.price_unavailable.saturating_add(1);
+        }
         let scores = &mut self.classes[class];
         scores.labels = scores.labels.saturating_add(1);
         scores.priced = scores.priced.saturating_add(u64::from(lot_mark.is_some()));
@@ -2617,14 +1993,6 @@ impl DecisionLabels {
             && let Ok(total) = scores.net_execution_cash.unwrap_or(Interval::point(0.)).add(amount) {
             scores.net_execution_cash = Some(total);
             scores.cash_known = scores.cash_known.saturating_add(1);
-        }
-        // Compare losses on identical exposure. A missing forecast
-        // cannot improve either score by silently contributing zero.
-        if let Some((base, corrected)) = label.base.as_ref().zip(label.corrected.as_ref()) {
-            scores.paired = scores.paired.saturating_add(1);
-            scores.paired_priced = scores.paired_priced.saturating_add(u64::from(lot_mark.is_some()));
-            scores.base.score(base, filled as f64, lot_mark);
-            scores.corrected.score(corrected, filled as f64, lot_mark);
         }
         if let Some(closed) = &label.closed {
             self.counts.ended_before_resting = self.counts.ended_before_resting
@@ -2638,44 +2006,6 @@ impl DecisionLabels {
                 self.counts.front_service_excess_lots += (filled - expected).max(0);
             }
         }
-        if let Some(other) = &label.other {
-            let other_filled = other.filled_lots.min(other.max_lots).max(0);
-            // The other order's window: y = F·ΔM, a real zero without a fill.
-            let realized = if other_filled == 0 { Some(0.0) } else { change.map(|change| other_filled as f64 * change) };
-            match (realized, other.lot_mark_ticks, other.lot_mark_sensitivity, other.applied_tilt) {
-                (Some(realized), Some(corrected), Some(response), Some(applied)) => {
-                    if self.price.label(usize::from(label.side >= 0), label.decided_ns, label.endpoint_ns,
-                        state.clock_ns, state.calibration_index_budget_bytes() as usize,
-                        other_filled as u64, realized, corrected, response, applied, other.base_lot_mark_ticks) {
-                        self.sample_price(&label, state, cut, usize::from(label.side >= 0), other_filled as u64, corrected, realized,
-                            other.base_lot_mark_ticks, applied, cash[usize::from(label.side >= 0)]);
-                    } else { self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1); }
-                }
-                _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
-            }
-            if let Some(public)=other.installed_public
-                && Self::installed_pair_evidence(&label,state)
-                && (0..=other.max_lots).contains(&other.filled_lots)
-                && state.orders.get(&other.order_id).is_some_and(|order|Some(order.generation)==other.generation
-                    && (!order.order.terminal || other.filled_lots==other.max_lots)) {
-                self.learn_pair(&label,0,other_filled,public);
-            }
-            self.score_joint(other.joint_probability, other.joint_lots, filled, other_filled);
-        }
-        // The window label of the main order against its frozen corrected
-        // forecast and response; every matured label enters, zero fills
-        // with y = 0, so the fit is not conditioned on the fill.
-        match (lot_mark, label.corrected.as_ref(), label.corrected.as_ref().and_then(|corrected| corrected.lot_mark_sensitivity.zip(corrected.applied_tilt))) {
-            (Some(realized), Some(corrected), Some((response, applied))) => {
-                if self.price.label(usize::from(label.side < 0), label.decided_ns, label.endpoint_ns,
-                    state.clock_ns, state.calibration_index_budget_bytes() as usize, filled as u64, realized, corrected.lot_mark_ticks, response, applied,
-                    label.base.as_ref().map(|base| base.lot_mark_ticks)) {
-                    self.sample_price(&label, state, cut, usize::from(label.side < 0), filled as u64, corrected.lot_mark_ticks, realized,
-                        label.base.as_ref().map(|base| base.lot_mark_ticks), applied, cash[usize::from(label.side < 0)]);
-                } else { self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1); }
-            }
-            _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
-        }
     }
 
     fn settle_label_fills(&mut self, index: usize, state: &State, mature: bool) -> mm_core::Result<[Option<Interval>;2]> {
@@ -2686,7 +2016,7 @@ impl DecisionLabels {
         let contract = &state.config.contract;
         let mut cash = [Some(Interval::point(0.)); 2];
         let mut quantities = [0i128; 2];
-        for &id in label.fills.iter().chain(label.other.iter().flat_map(|other| &other.fills)) {
+        for &id in &label.fills {
             let trade = state.ledger.lookup_trade(id)?.ok_or("placed fill is missing from the ledger")?;
             let index = usize::from(trade.side < 0);
             let side = &mut self.sides[index];
@@ -2724,7 +2054,7 @@ impl DecisionLabels {
         }
         for (i, amount) in cash.iter_mut().enumerate() {
             let lots = if i == usize::from(label.side < 0) { label.filled_lots }
-                else { label.other.as_ref().map_or(0, |other| other.filled_lots) };
+                else { 0 };
             if quantities[i] != i128::from(lots) * i128::from(units.lot) || units.lot <= 0 {
                 *amount = None;
             }
@@ -2761,7 +2091,7 @@ impl DecisionLabels {
         use CensoredOutcome::*;
         let [lower, upper] = step.effect_ns;
         if lower > upper || upper < step.decided_ns { return Ok(Unattributed); }
-        // A peer effect can censor this forecast but cannot supply its fill.
+        // A peer effect can censor this exposure but cannot supply its fill.
         let (id, generation, amendment) = (step.order_id, step.generation, step.amend_generation);
         if generation.is_none() || lower < step.decided_ns { return Ok(Unattributed); }
         let Some(managed) = state.orders.get(&id) else { return Ok(Pending) };
@@ -2825,9 +2155,6 @@ impl DecisionLabels {
                 }
                 Ok(CensoredOutcome::Pending) => return true,
                 Ok(CensoredOutcome::Observed(filled)) => {
-                    if let Some(key) = step.placement {
-                        self.placement_memory.update(&mut self.placement_risk,key,if filled { 0 } else { 1 },state.clock_ns);
-                    }
                     let censored = &mut self.own_action_censored;
                     censored.labels = censored.labels.saturating_add(1);
                     if filled {
@@ -2838,11 +2165,6 @@ impl DecisionLabels {
                     let width = effect_to_ns.saturating_sub(effect_from_ns);
                     censored.largest_effect_width_ns = censored.largest_effect_width_ns.max(width);
                     *censored.effect_width_log2.entry(u64::BITS - width.saturating_sub(1).leading_zeros()).or_default() += 1;
-                    for (reads, scores) in [(&step.base, &mut censored.base), (&step.corrected, &mut censored.corrected)] {
-                        if let Some((probability, error)) = reads[usize::from(filled)] {
-                            scores.observe(probability, filled, error);
-                        }
-                    }
                 }
                 Ok(CensoredOutcome::Unattributed) => {
                     self.own_action_censored.unattributed = self.own_action_censored.unattributed.saturating_add(1);
@@ -2935,11 +2257,10 @@ impl DecisionLabels {
         state: &State,
         cut: (u64, [u8; 32]),
         entry: &super::queue_entry::EntryFeedback,
-        queue_forgetting: &mut Forgetting,
-    ) -> mm_core::Result<()> {
+            ) -> mm_core::Result<()> {
         // No identity can be consumed by two complete observations.
         // Effective amendments have already truncated the predecessor.
-        // If both remain at settlement, retain only the earlier forecast.
+        // If both remain at settlement, retain only the earlier exposure.
         for i in (0..self.labels.len()).rev() {
             let next = &self.labels[i];
             let Some(seq) = next.predecessor else { continue };
@@ -2968,9 +2289,6 @@ impl DecisionLabels {
                 index += 1;
                 continue;
             };
-            for forecast in [&mut label.corrected, &mut label.base].into_iter().flatten() {
-                forecast.trace = None;
-            }
             let refused = label.refused_post(state);
             if !label.command_sent_by_end(state, closed.observed_ns) || !label.command_resolved(state, refused) {
                 index += 1;
@@ -2993,8 +2311,7 @@ impl DecisionLabels {
                     // terminal quantity needs clock coverage and, after a
                     // gap, reconstruction from native booking identities.
                     let settlement = Self::settled_without_fills(label, state, refused)?;
-                    let zero = settlement == Some(true) && label.filled_lots == 0
-                        && label.other.as_ref().is_none_or(|other| other.filled_lots == 0);
+                    let zero = settlement == Some(true) && label.filled_lots == 0;
                     let continuous = !needs_history && settlement.is_some();
                     let ready = zero || (continuous && window.is_some())
                         || (needs_history && window.is_some() && self.recover_settled_fills(index, state, refused)?);
@@ -3038,8 +2355,7 @@ impl DecisionLabels {
                 continue;
             }
             let label = &self.labels[index];
-            let awaiting_endpoint = (label.filled_lots > 0
-                || label.other.as_ref().is_some_and(|other| other.filled_lots > 0))
+            let awaiting_endpoint = label.filled_lots > 0
                 && !label.endpoint_interrupted && state.clock_ns < label.endpoint_ns;
             self.labels[index].closed.as_mut().expect("closed label").fills_final = fills_final;
             if !fills_final || awaiting_endpoint {
@@ -3049,20 +2365,11 @@ impl DecisionLabels {
             let cash = self.settle_label_fills(index, state, true)?;
             let label = self.labels.remove(index).expect("closed label");
             let version = label.version;
-            self.finish_pair(index, &label, state);
-            self.mature(label, refused, cash, state, cut, queue_forgetting);
+            self.mature(label, refused, cash, state, cut);
             self.retire_version(version);
         }
         self.prune_pending();
         Ok(())
-    }
-
-    fn finish_blocks(&mut self, decision_floor_ns: u64) {
-        // Even with an interrupted price endpoint, a proved zero fill
-        // can still supply a price-response label on either side.
-        let earliest = self.labels.iter().map(|label| label.decided_ns)
-            .fold(decision_floor_ns, u64::min);
-        self.price.retire_before(earliest);
     }
 
     fn prune_pending(&mut self) {
@@ -3154,8 +2461,7 @@ impl DecisionLabels {
         if previous.is_some() && !historical {
             return;
         }
-        if self.labels.iter().any(|label| label.fills.contains(&trade.id)
-            || label.other.as_ref().is_some_and(|other| other.fills.contains(&trade.id)))
+        if self.labels.iter().any(|label| label.fills.contains(&trade.id))
         {
             return;
         }
@@ -3197,108 +2503,39 @@ impl DecisionLabels {
         }
     }
 
-    /// Open a label for every order the chosen action leaves working, with
-    /// its fill forecast formed here from the cut the decision read
-    /// (`State::decision_fill_forecasts`: the joint law with and without
-    /// the private calibration), off the Trader's decision path. A forecast
-    /// that cannot be formed records the label as missing. An order whose
-    /// label is still open is the same exposure, not a new label.
     fn decision(&mut self, sequence: u64, record: &mm_core::engine::DecisionRecord, before: &State, commit: &State, covered_interval: bool) {
         let decision = &record.decision;
-        let chosen = match &decision.choice {
-            Choice::Unknown(_) => {
-                self.counts.unknown_decisions = self.counts.unknown_decisions.saturating_add(1);
-                return;
-            }
-            Choice::PendingEntry => return,
-            Choice::Baseline => decision.baseline,
-            Choice::Candidate(index) => {
-                if record.certificate.is_none() {
-                    self.counts.unsent_decisions = self.counts.unsent_decisions.saturating_add(1);
-                    return;
-                }
-                *index
-            }
-        };
-        if decision.evaluated.get(chosen).is_none() || record.plan.commands.len() > 2 {
+        if matches!(decision.choice, Choice::Unknown(_)) {
+            self.counts.unknown_decisions = self.counts.unknown_decisions.saturating_add(1);
             return;
         }
-        for (side, evidence) in self.sides.iter_mut().enumerate() {
-            evidence.consume(side, sequence, record, before, chosen);
+        if record.certificate.is_none() && !matches!(decision.choice,Choice::Quote{..}) {
+            self.counts.unsent_decisions = self.counts.unsent_decisions.saturating_add(1);
+            return;
         }
-        // Consumption occurred on the evaluated cut. A later trade can
-        // prevent opening a prospective label, never erase that decision.
         if !covered_interval || !covered(before)
             || before.last_public_trade != commit.last_public_trade
             || !before.last_ticker.as_ref().zip(commit.last_ticker.as_ref())
                 .is_some_and(|(then, now)| then.bid == now.bid && then.ask == now.ask)
         {
-            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+            self.counts.without_exposure = self.counts.without_exposure.saturating_add(1);
             return;
         }
-        let formed = match crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
-            before.decision_fill_forecasts(
-                decision, crate::model_lifecycle::resource_pressure::check_solver_memory,
-            )
-        }) {
+        let formed = match before.decision_exposures(decision) {
             Ok(formed) => formed,
             Err(error) => {
-                self.counts.forecast_setup_failures = self.counts.forecast_setup_failures.saturating_add(1);
-                self.counts.last_forecast_setup_error = Some(error);
-                self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+                self.counts.exposure_setup_failures = self.counts.exposure_setup_failures.saturating_add(1);
+                self.counts.last_exposure_setup_error = Some(error);
+                self.counts.without_exposure = self.counts.without_exposure.saturating_add(1);
                 return;
             }
         };
-        self.counts.forecast.record(&formed);
-        if let Some((_, error)) = formed.corrected_error {
-            self.counts.corrected_forecast_failures = self.counts.corrected_forecast_failures.saturating_add(1);
-            self.counts.last_corrected_forecast_error = Some(error);
-        }
-        if let Some(error) = formed.base_error {
-            self.counts.base_forecast_failures = self.counts.base_forecast_failures.saturating_add(1);
-            self.counts.last_base_forecast_error = Some(error);
-        }
-        let (mut forecasts, mut joint_fill_forecast) = (formed.orders, formed.joint);
-        if forecasts.is_empty() {
+        let exposures = formed;
+        if exposures.is_empty() {
             if !record.plan.commands.is_empty() || before.orders.values().any(|managed| !managed.order.terminal && managed.order.total > managed.order.filled) {
-                self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+                self.counts.without_exposure = self.counts.without_exposure.saturating_add(1);
             }
             return;
-        }
-        // Joint bounds use the same corrected moments as the marginal checks.
-        let mut corrected = [None; 2];
-        for (index, forecast) in forecasts.iter_mut().enumerate() {
-            let mut validate = |prediction: &mut Option<Forecast>| {
-                let bands = validated_bands(prediction.as_ref()?, forecast.lots);
-                if bands.is_none() {
-                    *prediction = None;
-                    self.counts.unrealizable_forecasts = self.counts.unrealizable_forecasts.saturating_add(1);
-                }
-                bands
-            };
-            validate(&mut forecast.base);
-            let bands = validate(&mut forecast.corrected);
-            if let Some(slot) = corrected.get_mut(index) { *slot = bands; }
-        }
-        if let Some(joint) = joint_fill_forecast {
-            let valid = if forecasts.len() == 2 && forecasts[0].side != forecasts[1].side
-                && forecasts[0].order_id != forecasts[1].order_id
-                && forecasts[0].endpoint_ns == forecasts[1].endpoint_ns
-                && joint.error.is_finite() && joint.error >= 0. {
-                corrected[0].zip(corrected[1]).is_some_and(|(first, second)| {
-                    joint_bounds(&joint, first, second)
-                        .unwrap_or(false)
-                })
-            } else {
-                false
-            };
-            if !valid {
-                self.counts.two_sided_unrealizable = self.counts.two_sided_unrealizable.saturating_add(1);
-                joint_fill_forecast = None;
-            }
-        }
-        if forecasts.iter().any(|forecast| forecast.base.is_none() || forecast.corrected.is_none()) {
-            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
         }
         let Some(model) = before.model.as_ref() else { return };
         let execution_through = model.execution.evidence.through.sequence;
@@ -3307,17 +2544,7 @@ impl DecisionLabels {
             Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => key.id == order_id,
             Action::Reduce { .. } => false,
         });
-        // Two orders share one step: one two-sided label when the jointly
-        // frozen forecast exists and the other order is kept (a label
-        // follows only its main order's command), the commanded order main.
-        let groups: Vec<(usize, Option<usize>)> = match (forecasts.len(), joint_fill_forecast) {
-            (2, Some(_)) if command_of(forecasts[0].order_id).is_none() => vec![(1, Some(0))],
-            (2, Some(_)) if command_of(forecasts[1].order_id).is_none() => vec![(0, Some(1))],
-            _ => (0..forecasts.len()).map(|index| (index, None)).collect(),
-        };
-        let start = self.labels.len();
-        for (main, other_index) in groups {
-            let frozen = &forecasts[main];
+        for frozen in &exposures {
             let order_id = frozen.order_id;
             // Amend reuses the native order id. Its predecessor remains
             // live until competing_write proves a change of generation.
@@ -3337,29 +2564,6 @@ impl DecisionLabels {
                 }
                 Some(previous.decision_sequence)
             } else { None };
-            // An independently tracked Keep must not consume its fill
-            // twice or suppress the marginal forecast for the placement.
-            let other_index = other_index.filter(|&i| !self.labels.iter()
-                .any(|l| l.covers_order(forecasts[i].order_id)));
-            let other = other_index.zip(joint_fill_forecast).and_then(|(index, joint)| {
-                let theirs = &forecasts[index];
-                let their_probability = theirs.corrected.as_ref()?.probability;
-                Some(OtherSide {
-                    installed_public: joint.installed_public,
-                    order_id: theirs.order_id, max_lots: theirs.lots,
-                    generation: Some(theirs.generation), price_ticks: Some(theirs.price_ticks),
-                    front: before.execution.orders.values().any(|order| order.order_id == theirs.order_id
-                        && order.generation == theirs.generation && order.resting
-                        && order.queue_track.as_ref().is_some_and(|queue| queue.reached)),
-                    probability: their_probability, joint_probability: joint.probability, joint_lots: joint.lots,
-                    base_lots: theirs.base.as_ref().map(|forecast| forecast.lots), corrected_lots: theirs.corrected.as_ref().map(|forecast| forecast.lots),
-                    lot_mark_ticks: theirs.corrected.as_ref().map(|forecast| forecast.lot_mark_ticks),
-                    lot_mark_sensitivity: theirs.corrected.as_ref().and_then(|forecast| forecast.lot_mark_sensitivity),
-                    applied_tilt: theirs.corrected.as_ref().and_then(|forecast| forecast.applied_tilt),
-                    base_lot_mark_ticks: theirs.base.as_ref().map(|forecast| forecast.lot_mark_ticks),
-                    filled_lots: 0, fills: Vec::new(),
-                })
-            });
             let command = command_of(order_id);
             let (action, generation, amend_generation) = match command.map(|command| &command.action) {
                 Some(Action::Post { .. }) => (LabelAction::Post, frozen.generation, None),
@@ -3372,28 +2576,6 @@ impl DecisionLabels {
             if !super::reserve_queue_slot(&mut self.labels, budget) {
                 self.counts.labels_budget_refused = self.counts.labels_budget_refused.saturating_add(1);
                 continue;
-            }
-            // Each main order occurs once. Move its survival traces only
-            // after overlap, action and joint-side checks have succeeded.
-            let frozen = &mut forecasts[main];
-            let (mut corrected, mut base) = (frozen.corrected.take(), frozen.base.take());
-            // Admit the two survival curves together, including the
-            // capacity still held by earlier open decisions.
-            let trace_bytes = |pair: [&Option<Forecast>; 2]| pair.into_iter().flatten()
-                .filter_map(|f| f.trace.as_ref())
-                .map(|t| t.levels.capacity() * size_of::<(u64, f64)>()).sum::<usize>();
-            let remaining = self.labels.iter().fold(budget, |left, label| {
-                left.saturating_sub(trace_bytes([&label.base, &label.corrected]))
-            });
-            if trace_bytes([&base, &corrected]) > remaining || matches!(
-                crate::model_lifecycle::resource_pressure::host_shortage(),
-                Some(crate::model_lifecycle::background::Shortage::Memory | crate::model_lifecycle::background::Shortage::Unobserved)
-            ) {
-                for forecast in [&mut corrected, &mut base].into_iter().flatten() {
-                    if forecast.trace.take().is_some() {
-                        self.counts.traces_refused = self.counts.traces_refused.saturating_add(1);
-                    }
-                }
             }
             self.counts.opened = self.counts.opened.saturating_add(1);
             let version = match self.versions.iter().next_back().filter(|(_, held)| {
@@ -3411,7 +2593,7 @@ impl DecisionLabels {
                     sequence
                 }
             };
-            // The Core froze the decision review endpoint with the forecast.
+            // The label ends at the frozen Core review deadline.
             let endpoint_ns = frozen.endpoint_ns;
             self.labels.push_back(DecisionLabel {
                 predecessor,
@@ -3424,7 +2606,6 @@ impl DecisionLabels {
                 action,
                 command_id: command.map(|command| command.id),
                 submission: [0,1].map(|i| record.plan.commands.get(i).map(|cmd| cmd.id)),
-                split_pair: None,
                 fill_storage_refused: false,
                 order_id,
                 generation: Some(generation),
@@ -3436,10 +2617,7 @@ impl DecisionLabels {
                 endpoint_touch: None,
                 endpoint_interrupted: false,
                 execution_clock: ExecutionClock::at_cut(before, decision.now_ns),
-                corrected,
-                base,
                 reference_ticks: frozen.reference_ticks,
-                other,
                 front: before.execution.orders.values().any(|order| order.order_id == order_id
                     && order.generation == generation && order.resting
                     && order.queue_track.as_ref().is_some_and(|queue| queue.reached)),
@@ -3449,21 +2627,6 @@ impl DecisionLabels {
                 fills: Vec::new(),
                 closed: None,
             });
-        }
-        if self.labels.len() - start == 2 && let Some(joint) = joint_fill_forecast {
-            let link = |peer: &DecisionLabel| -> Option<SplitPair> {
-                Some(SplitPair {
-                    peer_kind: Self::placement_kind(peer)?,
-                    installed_public: joint.installed_public,
-                    peer_id: peer.order_id, peer_generation: peer.generation?,
-                    probability: joint.probability, lots: joint.lots, peer_filled: None,
-                })
-            };
-            if let (Some(first), Some(second)) = (link(&self.labels[start+1]), link(&self.labels[start])) {
-                self.labels[start].split_pair = Some(first);
-                self.labels[start+1].split_pair = Some(second);
-                self.counts.two_command_pairs_opened = self.counts.two_command_pairs_opened.saturating_add(1);
-            }
         }
     }
 
@@ -3479,23 +2642,10 @@ impl DecisionLabels {
         public_continuous: bool,
         decision_cut: Option<&State>,
         entry: &super::queue_entry::EntryFeedback,
-        queue_forgetting: &mut Forgetting,
-    ) -> mm_core::Result<()> {
+            ) -> mm_core::Result<()> {
         let sequence = cut.0;
         if matches!(event, Event::ClockDiscontinuity { .. }) {
             self.settle_restored_roles(after)?;
-        }
-        for side in &mut self.sides {
-            if let Some(link) = &mut side.last_consumed {
-                for cmd in &mut link.plan.commands {
-                    if let Some(intent) = after.commands.get(&cmd.id) {
-                        cmd.attempted_ns = intent.attempted_ns;
-                        cmd.sent_ns = intent.sent_ns;
-                        cmd.status = Some(intent.status);
-                        cmd.receipt = intent.receipt.as_ref().map(|r| r.outcome);
-                    }
-                }
-            }
         }
         let units = *after.config.contract.units();
         let covered_interval = public_continuous
@@ -3504,7 +2654,7 @@ impl DecisionLabels {
             if let Some(source) = decision_cut {
                 self.decision(sequence, record, source, before, covered_interval);
             } else {
-                self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+                self.counts.without_exposure = self.counts.without_exposure.saturating_add(1);
             }
         }
         // Role completions remain relevant after the last label has closed.
@@ -3534,7 +2684,6 @@ impl DecisionLabels {
             // its native settlement arrives. No new decision is required.
             self.resolve_truncated(after)?;
             self.prune_pending();
-            self.finish_blocks(decision_floor_ns(after));
             return Ok(());
         }
         // No incomplete identity set may flow into either ordinary or
@@ -3557,8 +2706,7 @@ impl DecisionLabels {
                     index += 1;
                 }
             }
-            self.finish_closed(after, cut, entry, queue_forgetting)?;
-            self.finish_blocks(decision_floor_ns(after));
+            self.finish_closed(after, cut, entry)?;
             return Ok(());
         }
         let frame = match event {
@@ -3588,7 +2736,7 @@ impl DecisionLabels {
                 }
                 continue;
             }
-            if self.labels[index].generation.is_none() || self.labels[index].other.as_ref().is_some_and(|other| other.generation.is_none()) {
+            if self.labels[index].generation.is_none() {
                 self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
                 self.censor(index, after)?;
                 continue;
@@ -3642,49 +2790,11 @@ impl DecisionLabels {
                     let side = label.side;
                     let ordinary = trade.normal_quantity.filter(|q| *q >= 0 && *q <= trade.quantity && *q % units.lot == 0)
                         .map(|q| q / units.lot);
-                    let service_condition = |side: i8, price_ticks: i64, lots: i64, kept: bool| {
-                        // The production service condition belongs to one
-                        // public print, not to a sum of prints in a frame.
-                        if !single || !kept { return None; }
-                        let previous = before.last_ticker.as_ref()?;
-                        let [bid, ask] = [previous.bid, previous.ask];
-                        if bid <= 0 || ask <= bid || [bid, ask].iter().any(|price| price % units.tick != 0) {
-                            return None;
-                        }
-                        let price_atoms = price_ticks.checked_mul(units.tick)?;
-                        if trade.price != price_atoms || trade.side != -side { return None; }
-                        let ordinary = ordinary?;
-                        let side = usize::from(side < 0);
-                        Some(mm_core::control::model::ServiceCondition {
-                            side,
-                            distance_ticks: if side == 0 { bid / units.tick - price_ticks } else { price_ticks - ask / units.tick },
-                            order_lots: u64::try_from(lots).ok()?,
-                            ordinary_lots: u64::try_from(ordinary).ok()?,
-                        })
-                    };
-                    let label = &self.labels[index];
-                    // The Trader's queue belief of the resting generation
-                    // just before the print (`before` is the state the
-                    // print is applied to).
-                    let belief = |order_id: u64, generation: Option<u64>| -> Option<mm_core::control::execution::QueueBelief> {
-                        let key = mm_core::joint::control::OrderKey { id: order_id, generation: generation? };
-                        let order = before.execution.orders.get(&key).filter(|order| order.resting)?;
-                        order.queue_ahead.clone()
-                    };
-                    let main_ahead = (label.action == LabelAction::Keep)
-                        .then(|| belief(label.order_id, label.generation)).flatten();
-                    let other_ahead = label.other.as_ref().and_then(|other| belief(other.order_id, other.generation));
-                    let main_condition = service_condition(side, label.price_ticks, label.lots, main_ahead.is_some());
-                    let other_condition = label.other.as_ref().and_then(|other| {
-                        service_condition(-side, other.price_ticks?, other.max_lots, other_ahead.is_some())
-                    });
                     let served_lots = (single && trade.side == -side && label.price_ticks.checked_mul(units.tick) == Some(trade.price))
                         .then_some(ordinary).flatten();
                     self.labels[index].service_window = ServiceWindow {
                         seen: true,
                         served_lots,
-                        condition: [main_condition, other_condition],
-                        ahead: [main_condition.and(main_ahead), other_condition.and(other_ahead)],
                     };
                 }
                 if after.clock_ns >= self.labels[index].endpoint_ns {
@@ -3711,8 +2821,7 @@ impl DecisionLabels {
             }
             index += 1;
         }
-        self.finish_closed(after, cut, entry, queue_forgetting)?;
-        self.finish_blocks(decision_floor_ns(after));
+        self.finish_closed(after, cut, entry)?;
         Ok(())
     }
 
@@ -3744,24 +2853,6 @@ impl DecisionLabels {
         Ok(())
     }
 
-    pub(super) fn price_label_counts(&self) -> [u64; 2] {
-        self.price.labels_per_side()
-    }
-
-    /// The fill price tilt the next publication carries, with the fit's θ̂
-    /// before shrinkage (the operator's reading of its size).
-    pub(super) fn price_tilt_reading(&self) -> (mm_core::control::model::FillPriceResidualLaw, Option<[f64; 2]>) {
-        let fit = self.price.fit();
-        (
-            mm_core::control::model::FillPriceResidualLaw {
-                tilt: fit.tilt,
-                labels: self.price.labels_per_side(),
-                identified: fit.identified,
-            },
-            fit.raw,
-        )
-    }
-
     pub(super) fn status(&self, queue_forgetting: &Forgetting) -> DecisionLabelStatus<'_> {
         // Identity and command evidence can both be pending on one label.
         let mut placed_identity_bytes = 0usize;
@@ -3769,12 +2860,8 @@ impl DecisionLabels {
         let mut awaiting_fill_identity = 0;
         let mut awaiting_command_effect = 0;
         let mut awaiting_endpoint = 0;
-        let mut trace_entries = 0;
         for label in &self.labels {
             placed_identity_bytes = placed_identity_bytes.saturating_add(label.fill_id_bytes());
-            for forecast in [label.base.as_ref(), label.corrected.as_ref()].into_iter().flatten() {
-                if let Some(trace) = &forecast.trace { trace_entries += trace.levels.len(); }
-            }
             if let Some(closed) = &label.closed {
                 let pending = !closed.competing_commands.is_empty();
                 awaiting_fill_identity += usize::from(!closed.fills_final);
@@ -3806,19 +2893,13 @@ impl DecisionLabels {
                 version: self.versions.get(&label.version),
             }),
             counts: &self.counts,
-            paired_gain_zero_partial_full: self.classes.each_ref().map(ClassScores::gain),
             zero_fill: &self.classes[0],
-            placement_risk: &self.placement_risk,
             own_action_censored: &self.own_action_censored,
             truncated_awaiting_settlement: self.truncated.len(),
-            trace_entries,
-            trace_entry_bytes: std::mem::size_of::<(u32, f64)>(),
             partial_fill: &self.classes[1],
             full_fill_right_censored: &self.classes[2],
             roles_spilled: self.awaiting_role.spilled(),
             roles_awaiting: self.awaiting_role.len(),
-            price_tilt: self.price.status(),
-            service: self.service.status(queue_forgetting),
             queue_forgetting: queue_forgetting.status(),
             own_action_censoring: OWN_ACTION_CENSORING,
         }
@@ -3834,9 +2915,7 @@ struct DecisionLabelVersion<'a> {
     version: Option<&'a LabelVersion>,
 }
 
-/// The forward comparison as published with the Learner status: the base
-/// and the corrected forecast on the same matured labels by outcome class,
-/// with the immature and unscored denominators.
+/// Observed fills, service, censoring and realized price changes by side.
 #[derive(Serialize)]
 pub(super) struct DecisionLabelStatus<'a> {
     bid_ask: &'a [SideEvidence; 2],
@@ -3852,24 +2931,16 @@ pub(super) struct DecisionLabelStatus<'a> {
     awaiting_endpoint: usize,
     oldest_immature: Option<DecisionLabelVersion<'a>>,
     counts: &'a LabelCounts,
-    paired_gain_zero_partial_full: [PairedGain; 3],
     zero_fill: &'a ClassScores,
     /// Steps own commands ended, scored as right-censored, and those still
     /// awaiting their generations' settlement.
-    placement_risk: &'a mm_core::control::model::PlacementRisk,
     own_action_censored: &'a OwnActionCensored,
     truncated_awaiting_settlement: usize,
-    /// The forecast traces the open labels hold: their entries, and the
-    /// bytes of one (their memory is the product).
-    trace_entries: usize,
-    trace_entry_bytes: usize,
     partial_fill: &'a ClassScores,
     full_fill_right_censored: &'a ClassScores,
     roles_spilled: usize,
     roles_awaiting: usize,
-    price_tilt: super::price_tilt::PriceTiltStatus<'a>,
-    service: super::service::ServiceStatus,
-    /// The queue block's candidate η and split (removal odds and service).
+    /// The queue block's candidate η and split (removal odds).
     queue_forgetting: mm_core::learning::ForgettingStatus,
     /// What the steps ended by own commands rest on (`OWN_ACTION_CENSORING`).
     own_action_censoring: &'static str,

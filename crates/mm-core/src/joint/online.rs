@@ -20,7 +20,7 @@ use super::numeric::StabilityWorkspace;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const ONLINE_STATS_VERSION: u32 = 15;
+pub const ONLINE_STATS_VERSION: u32 = 16;
 
 /// Time-discounted information and the forgetting rate κ (1/s) learned from
 /// the frozen forward likelihood.
@@ -1196,7 +1196,10 @@ fn copy_marks(target: &mut MarkLaw, source: &MarkLaw) {
 
 /// Copy the law `source` into the storage of `target`.
 fn copy_law(target: &mut Parameters, source: &Parameters) {
-    let Parameters { beta, excitation, channels, packet_sizes, shared_direction } = source;
+    let Parameters { beta, excitation, channels, packet_sizes, shared_direction, book_exposure_seconds, book_refresh_hz, mean_baseline } = source;
+    target.book_exposure_seconds = *book_exposure_seconds;
+    target.book_refresh_hz = *book_refresh_hz;
+    target.mean_baseline.clone_from(mean_baseline);
     target.shared_direction = *shared_direction;
     target.packet_sizes.clone_from(packet_sizes);
     target.beta.clone_from(beta);
@@ -1483,14 +1486,10 @@ pub struct OnlineStats {
     /// endpoint. The correction is accumulated incrementally so separately
     /// delivered records at the same endpoint have the same batch law.
     pub unordered_batch_log_factorial: f64,
-    /// Sum of log(K!) and of K-1 over scored packets, including ties
-    /// arriving in later records. Shared by the constant-rate comparator.
+    /// Direction likelihood and unordered packet normalization.
     pub directions: super::hawkes::packet::DirectionScore,
     pub packet_log_factorial: f64,
     pub packet_log_normalizer: f64,
-    pub extra_packet_marks: u64,
-    /// Σ K(K−1), including the open prefix, for correlated direction variance.
-    pub ordered_packet_pairs: u64,
     /// Completed intervals scored but left out of the recursive fit.
     pub declined_updates: u64,
     pub current_packet_size: u64,
@@ -1630,8 +1629,6 @@ impl OnlineFilter {
                 directions: super::hawkes::packet::DirectionScore::new(parameters),
                 packet_log_factorial: 0.,
                 packet_log_normalizer: 0.,
-                extra_packet_marks: 0,
-                ordered_packet_pairs: 0,
                 declined_updates: 0,
                 current_packet_size: 0,
                 batch_time: None,
@@ -1668,6 +1665,17 @@ impl OnlineFilter {
                 None => estimator.clone(),
             };
             let dt = group.end - group.start_memory.time;
+            // One observation per completed interval. The final feature
+            // at this timestamp includes every same-time book update.
+            let retained_seconds = parameters.book_exposure_seconds
+                * (-estimator.forgetting.rate * dt).exp();
+            let seconds = retained_seconds + dt;
+            let changed = u8::from(group.features != self.stats.features) as f64;
+            let refresh = parameters.book_refresh_hz * (retained_seconds / seconds) + changed / seconds;
+            if !(seconds.is_finite() && seconds > 0. && refresh.is_finite()) {
+                return Err("invalid covered book exposure".into());
+            }
+            let baseline = parameters.baseline(&group.features)?;
             let stepped = staged.step(
                 parameters,
                 &group.start_memory,
@@ -1694,6 +1702,11 @@ impl OnlineFilter {
                     self.workspace.staged = Some(staged);
                     return Err(reason);
                 }
+            }
+            parameters.book_exposure_seconds = seconds;
+            parameters.book_refresh_hz = refresh;
+            for (mean, rate) in parameters.mean_baseline.iter_mut().zip(baseline) {
+                *mean += (rate - *mean) * (dt / seconds);
             }
             self.workspace.interval = self.pending_learning.take();
         }
@@ -1912,14 +1925,7 @@ impl OnlineFilter {
                                     &self.stats.batch_marks, &self.stats.left_rates, total)?;
                                 self.stats.packet_log_normalizer += total.ln();
                                 self.stats.packet_log_factorial += (self.stats.current_packet_size as f64).ln();
-                                self.stats.extra_packet_marks = self.stats.extra_packet_marks.checked_add(1)
-                                    .ok_or("packet multiplicity overflow")?;
                             }
-                            // Extending K−1 to K adds two ordered pairs per earlier mark.
-                            let added = (self.stats.current_packet_size - 1).checked_mul(2)
-                                .ok_or("packet pair count overflow")?;
-                            self.stats.ordered_packet_pairs = self.stats.ordered_packet_pairs.checked_add(added)
-                                .ok_or("packet pair count overflow")?;
                             self.stats.channels[*channel].events = self.stats.channels[*channel].events.checked_add(1)
                                 .ok_or("channel event count overflow")?;
                             self.stats.channels[*channel].log_intensity += rate.ln();

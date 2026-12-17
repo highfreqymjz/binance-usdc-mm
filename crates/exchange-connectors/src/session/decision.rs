@@ -169,7 +169,9 @@ impl Session {
         // writer mutation, never valuation, peers in one plan, independent
         // protection or the wait for a venue response after handoff.
         let has_commands = evaluated.as_ref().is_ok_and(|r| !r.value().plan.commands.is_empty());
-        let preview = has_commands && quote_read_only();
+        let preview = quote_read_only() && evaluated.as_ref().is_ok_and(|r|
+            r.value().plan.commands.iter().any(|command| matches!(command.action,
+                mm_core::joint::control::Action::Post { .. } | mm_core::joint::control::Action::Amend { .. })));
         let handoff_conflict = has_commands && !preview
             && engine.state().pending_commands().any(|(_,i)| {
                 use mm_core::engine::CommandStatus;
@@ -242,11 +244,8 @@ impl Session {
                 }
                 crate::stage_marks::stamp(crate::stage_marks::Mark::Decide);
                 self.decisions.set(self.decisions.get() + 1);
-                self.economic_candidates.set(self.economic_candidates.get().saturating_add(
-                    record.decision.candidate_count().saturating_sub(1) as u64,
-                ));
                 match record.decision.choice {
-                    mm_core::control::select::Choice::Candidate(_) => {
+                    mm_core::control::select::Choice::Quote { .. } | mm_core::control::select::Choice::Cancel { .. } => {
                         self.decisions_chosen.set(self.decisions_chosen.get() + 1);
                         if !record.plan.commands.is_empty() {
                             crate::stage_marks::stamp(crate::stage_marks::Mark::Plan);
@@ -256,7 +255,6 @@ impl Session {
                     mm_core::control::select::Choice::Unknown(_) => {
                         self.decisions_unknown.set(self.decisions_unknown.get() + 1);
                     }
-                    mm_core::control::select::Choice::Baseline | mm_core::control::select::Choice::PendingEntry => {}
                 }
                 note.record = Some(record);
             }

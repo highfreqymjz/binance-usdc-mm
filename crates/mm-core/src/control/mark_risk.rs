@@ -114,18 +114,6 @@ pub struct OfficialMarkRiskEvidence {
     /// the first receipt pair.
     #[serde(deserialize_with = "Option::deserialize")]
     pub mark_updates: Option<MarkUpdateStatistics>,
-    /// Conditional price response of the market law at this cut's learned
-    /// event marks (#407 K1). It applies to valuation only when
-    /// `price_response_unavailable` is None; a response its prospective
-    /// score rejects is still carried, so the intervals that follow keep
-    /// scoring it and the rejection can end.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub price_response: Option<crate::joint::response::PriceResponse>,
-    /// Why no response applies at this cut (a channel without an observed
-    /// attributed price change, an operator that could not be built, a
-    /// forecast its own prospective score rejects).
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub price_response_unavailable: Option<String>,
 }
 
 impl OfficialMarkRiskEvidence {
@@ -136,18 +124,6 @@ impl OfficialMarkRiskEvidence {
             || self.valid_from_ns > valid_from_ns || self.valid_from_ns >= self.operating_end_ns
         {
             return Err("Unknown: Official Mark law lacks evidence for this market or operating horizon".into());
-        }
-        if self.price_response.is_none() && self.price_response_unavailable.is_none() {
-            return Err("Official Mark evidence must carry a price response or the reason it has none".into());
-        }
-        if let Some(response) = &self.price_response {
-            response.validate()?;
-            if response.market_parameters_sha256 != market_sha256
-                || response.maximum_seconds < self.operating_end_ns.saturating_sub(self.valid_from_ns) as f64 / 1e9
-            {
-                // Every review of the continuation ends by its operating end.
-                return Err("Unknown: conditional price response does not cover this market or operating horizon".into());
-            }
         }
         if let Some(updates) = &self.mark_updates {
             updates.validate(self.through.sequence)?;

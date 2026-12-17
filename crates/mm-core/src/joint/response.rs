@@ -1,26 +1,10 @@
-//! Conditional price response of the public marked Hawkes law (final design
-//! §5, K1 "条件冲击响应").
-//!
-//! Local closed affine model. With the memory h_jk of `hawkes::Memory`
-//! (1/s), the intensities are λ_i = μ_i + Σ_jk A_ijk h_jk and
-//!   dh_jk = −β_k h_jk dt + β_k g_j(Z) dN_j.
-//! Taking the expectation of the memory jump over the event's own mark,
-//! ḡ_j = E[g_j(Z) | event j], the mean memory follows dE[h] = (D E[h] + Gμ)dt
-//! with
-//!   D_(jk),(j'k') = −β_k 1{(jk) = (j'k')} + β_k ḡ_j A_jj'k'   (1/s).
-//! An event of channel i moves the price by a mark of conditional mean d_i
-//! (ticks), so the expected price change per second is dᵀλ and a change Δh
-//! of the memory changes the expected price path by
-//!   Ψ(v, Δh) = cᵀ ∫₀ᵛ e^{Ds} ds Δh,   c_(j'k') = Σ_i d_i A_ij'k'   (ticks·s).
-//! The jump of the event that causes Δh is not part of Ψ; callers add it.
-//!
-//! What is frozen: A, β (the installed law), ḡ and d (the learned event
-//! marks). The baseline μ(z) does not enter Ψ at all, so Ψ is exact for this
-//! law at every state as long as Δh does not change the future baseline
-//! path. It does in the real market (an event changes the book covariates
-//! of the sigmoid baseline): that part of the response is not modeled here
-//! and is the declared approximation, to be measured prospectively against
-//! realized prices.
+//! Joint marked-flow and price forecast. The state is [h, μ, 1].
+//! With M = E[K], λ = μ + Ah, the drift of h_jk is
+//! β_k (M E[g_j] λ_j - h_jk). Covered book refreshes at rate ν
+//! replace μ with a draw of mean μ̄, so dE[μ]/dt = ν(μ̄ - E[μ]).
+//! This is an empirical renewal model for the book, with exogenous
+//! refresh times. It does not infer causal order from feed arrival times.
+//! Both live decisions and prospective scores integrate M λ on this state.
 //!
 //! Numerical method. D is never inverted. With the smallest node v₀ chosen
 //! so that ‖D‖v₀ ≤ 1/2, e^{Dv₀} and Φ(v₀) = ∫₀^{v₀} e^{Ds}ds are summed from
@@ -32,10 +16,7 @@
 //! there is no cancellation. `defect` reports max |DΦ(v) − e^{Dv} + I| over
 //! the nodes, the residual of the identity the integral satisfies.
 //! A response at any v ≤ the largest node is composed from the cached nodes
-//! by Φ(a + b) = Φ(b) + Φ(a)e^{Db} with vector–matrix products only. The
-//! decision path reads only the last node, cᵀΦ(L) (`horizon_row`); a
-//! composed row serves the prospective score of the response on the
-//! Official Mark clock.
+//! by Φ(a + b) = Φ(b) + Φ(a)e^{Db}.
 use super::hawkes::Parameters;
 use crate::Result;
 #[cfg(test)]
@@ -141,6 +122,7 @@ impl EventImpact {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuantityImpact {
+    pub category: usize,
     pub lower_lots: i64,
     /// Σw of the trades of the class, every one with an ordinary quantity.
     pub weight: f64,
@@ -337,17 +319,16 @@ impl JointQuantityImpact {
 /// that was installed when it began; h is the Hawkes memory at its start,
 /// and v is its length. The forecast is f = cᵀΦ(v)h and the realized
 /// change y is measured from the BBO mid.
-/// The forecast f is rejected (`rejects`) when its squared error exceeds
-/// that of forecasting no change by more than the sampling error of that
-/// excess allows.
+/// Receipt-clock diagnostics only. The quote uses external-mid outcomes
+/// paired at its own lag and horizon.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseScore {
     pub receipts: u64,
     /// Σw of the intervals and their `effective_observations`: the weights
     /// decay with the same learned forgetting rate as the event marks, so a
-    /// response that has changed is not judged by old intervals, and an old
-    /// rejection fades as its weight does.
+    /// response that has changed is not judged by old intervals, and older
+    /// intervals lose influence.
     pub weight: f64,
     pub effective_intervals: f64,
     /// Mean interval length v, seconds.
@@ -363,17 +344,6 @@ pub struct ResponseScore {
 }
 
 impl ResponseScore {
-    /// Whether the intervals' prospective score prefers the zero forecast:
-    /// the mean excess squared error δ = (y − f)² − y² of the forecast,
-    /// frozen before each interval was observed, is positive. A comparison
-    /// of prospective scores (Gneiting–Raftery), not a test at a chosen
-    /// level: whichever forecast scored better on the later intervals is
-    /// the one used. With at most one effective interval nothing is
-    /// compared.
-    pub fn rejects(&self) -> bool {
-        self.effective_intervals > 1.0 && self.excess_ticks_squared > 0.0
-    }
-
     fn valid(&self) -> bool {
         self.receipts >= 1 && self.weight > 0.0 && self.weight.is_finite()
             && self.effective_intervals > 0.0 && self.effective_intervals.is_finite()
@@ -464,8 +434,10 @@ pub struct PriceResponse {
     /// Per channel, the conditional joint law of full Hawkes quantity and
     /// identified ordinary service quantity. Absence is never an empty law.
     pub joint_classes: Vec<Vec<JointQuantityImpact>>,
+    pub cluster_products: Vec<([(usize,usize);2],[f64;4])>,
     /// Maximum duration covered by the conditional response operator, in seconds.
     pub maximum_seconds: f64,
+    pub forgetting_per_second: f64,
     /// Prospective scores of the responses installed before this one for
     /// the same law, by interval length; empty before the first scored
     /// interval.
@@ -494,13 +466,103 @@ impl std::fmt::Debug for CachedOperator {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct ConditionalImpact {
+    pub jump_ticks: f64,
+    pub second: f64,
+    pub standard_error: f64,
+    pub supported_mass: f64,
+    pub ordinary_lots: f64,
+}
+
+impl PriceResponse {
+    /// Cluster sandwich for the weighted conditional price. Several prints
+    /// from the same exchange timestamp contribute one vector score.
+    pub(crate) fn impact_variance(&self, features:&[f64], counts:&[f64])->Result<(f64,f64,[f64;2],Vec<f64>)> {
+        if counts.len()!=self.classes.len(){return Err("impact exposure mismatch".into());}
+        let mut influence=std::collections::BTreeMap::new();
+        for (row,classes) in self.classes.iter().enumerate() {
+            let mut probabilities=Vec::new();
+            let weights:Vec<_>=classes.iter().map(|c|c.weight).collect();
+            let linear:Vec<_>=classes.iter().map(|c|c.tilt.iter().zip(features).map(|(a,b)|a*b).sum()).collect();
+            super::online::tilted_probabilities(&weights,&linear,&mut probabilities).ok_or("invalid impact probabilities")?;
+            for (c,p) in classes.iter().zip(probabilities) {
+                let key=(row,c.category);
+                let index=self.cluster_products.binary_search_by_key(&[key,key],|pair|pair.0)
+                    .map_err(|_|"missing independent price clusters")?;
+                let square=self.cluster_products[index].1[0];
+                let df=c.jump_weight*c.jump_weight-square;
+                if !(df>0.) {return Err(format!("insufficient independent price clusters at {key:?}"));}
+                influence.insert(key,(counts[row]*p/df.sqrt(),c.jump_ticks));
+            }
+        }
+        let mut by_side=[0_f64;2];
+        let mut rows=vec![0_f64;counts.len()];
+        let (mut diagonal,mut cross,mut magnitude)=(0.,0.,0.);
+        for ([a,b],[ww,xw,wy,xy]) in &self.cluster_products {
+            let (Some(&(p,x)),Some(&(q,y)))=(influence.get(a),influence.get(b)) else {continue};
+            let term=p*q*(xy-x*wy-y*xw+x*y*ww);
+            magnitude+=2.*p*q*(xy.abs()+(x*wy).abs()+(y*xw).abs()+(x*y*ww).abs());
+            if a.0==b.0 {rows[a.0]+=if a==b {term} else {2.*term};}
+            if a.0%2==b.0%2 {by_side[1-a.0%2]+=if a==b {term} else {2.*term};}
+            if a==b {diagonal+=term;} else {cross+=2.*term;}
+        }
+        if !magnitude.is_finite() || !f64::is_finite(diagonal+cross)
+            || diagonal+cross < -magnitude*f64::EPSILON*(self.cluster_products.len()+8) as f64 {
+            return Err("invalid joint impact covariance".into());
+        }
+        Ok((diagonal,cross,by_side.map(|x|x.max(0.).sqrt()),rows))
+    }
+
+    /// Freeze the learner's ordinary-size distribution at this public cut.
+    /// A shared book update can label several classes, so do not assume
+    /// independent errors when combining their standard errors.
+    pub fn conditioned(&self, features: &[f64]) -> Result<Vec<ConditionalImpact>> {
+        if self.classes.len() != self.impacts.len() || self.impacts.is_empty() {
+            return Err("missing per-level impact classes".into());
+        }
+        let mut out = vec![ConditionalImpact::default(); self.impacts.len()];
+        for (j, result) in out.iter_mut().enumerate() {
+            let classes = &self.classes[j];
+            let mut weights = Vec::with_capacity(classes.len());
+            let mut logits = Vec::with_capacity(classes.len());
+            for c in classes {
+                if c.tilt.len() != features.len() {
+                    return Err("conditional size covariates changed".into());
+                }
+                weights.push(c.weight);
+                logits.push(c.tilt.iter().zip(features).map(|(a,b)| a*b).sum::<f64>());
+            }
+            let mut probabilities = Vec::new();
+            super::online::tilted_probabilities(&weights, &logits, &mut probabilities)
+                .ok_or("invalid conditional size distribution")?;
+            for (c, p) in classes.iter().zip(probabilities) {
+                result.ordinary_lots += p * c.mean_lots;
+                if c.jump_standard_error().is_some() {
+                    result.supported_mass += p;
+                    result.jump_ticks += p * c.jump_ticks;
+                    result.second += p * c.jump_ticks_squared;
+
+                } else {
+                    return Err(format!("missing observed jump uncertainty at trade row {j}, class {}", c.lower_lots));
+                }
+            }
+        }
+        let rows=self.impact_variance(features,&vec![1.;out.len()])?.3;
+        for (result,var) in out.iter_mut().zip(rows) {
+            result.standard_error=var.max(0.).sqrt();
+        }
+        Ok(out)
+    }
+}
+
 impl PriceResponse {
     pub fn new(
         market_parameters_sha256: String, impacts: Vec<EventImpact>, classes: Vec<Vec<QuantityImpact>>,
-        joint_classes: Vec<Vec<JointQuantityImpact>>, maximum_seconds: f64,
+        joint_classes: Vec<Vec<JointQuantityImpact>>, cluster_products:Vec<([(usize,usize);2],[f64;4])>, maximum_seconds: f64, forgetting_per_second: f64,
     ) -> Result<Self> {
         let response = Self {
-            market_parameters_sha256, impacts, classes, joint_classes, maximum_seconds, prospective: Vec::new(),
+            market_parameters_sha256, impacts, classes, joint_classes, cluster_products, maximum_seconds, forgetting_per_second, prospective: Vec::new(),
             operator: CachedOperator::default(),
         };
         response.validate()?;
@@ -517,8 +579,11 @@ impl PriceResponse {
         {
             return fail("market parameters digest");
         }
-        if self.impacts.is_empty() {
-            return fail("no channel impact");
+        if !self.forgetting_per_second.is_finite() || self.forgetting_per_second < 0. {
+            return fail("invalid impact discount rate");
+        }
+        if self.impacts.is_empty() || !self.impacts.len().is_multiple_of(2) {
+            return fail("expected both trade directions at each distance");
         }
         if !(self.maximum_seconds.is_finite() && self.maximum_seconds > 0.0) {
             return fail("maximum seconds");
@@ -546,6 +611,11 @@ impl PriceResponse {
                 continue;
             };
             return fail(&format!("channel {channel} {what}"));
+        }
+        if self.cluster_products.is_empty() || self.cluster_products.windows(2).any(|p|p[0].0>=p[1].0)
+            || self.cluster_products.iter().any(|([a,b],v)|a>b || b.0>=self.impacts.len()
+                || v[0]<=0. || v.iter().any(|x|!x.is_finite())) {
+            return fail("invalid joint impact covariance evidence");
         }
         if self.classes.len() != self.impacts.len() {
             return fail("class lists do not match the channels");
@@ -607,7 +677,7 @@ impl PriceResponse {
                 return fail(&format!("channel {channel} class from {} lots {what}", class.lower_lots));
             }
         }
-        if !self.joint_classes.is_empty() {
+        {
             if self.joint_classes.len() != self.impacts.len() {
                 return fail("joint class lists do not match the channels");
             }
@@ -637,45 +707,15 @@ impl PriceResponse {
 
 
 
-    /// Whether the numerical value of Ψ(L; h) at memory `memory_h` is
-    /// accurate enough to use. Its numerical error estimate (the difference
-    /// of two base steps, `ResponseOperator::horizon_error`) is judged
-    /// against two scales, and the response does not apply only when it
-    /// exceeds both:
-    /// - its sampling standard error from the mean jumps d_i,
-    ///   se(Ψ) = √(Σ_i se(d_i)² (a_iᵀΦ(L)h)²)
-    ///   (the strengths ḡ_i enter D and are not propagated);
-    /// - the rounding the last step of the computation alone can leave
-    ///   (`ResponseOperator::horizon_rounding`): a difference below it is
-    ///   not evidence of a numerical error, even when se(Ψ) is zero (every
-    ///   observed jump of a channel equal).
-    /// Unknown while a contributing channel's mean jump has no standard
-    /// error. If every a_ijk is exactly zero, d_i drops out of cᵀΦ for
-    /// every memory and horizon. This does not waive the observed jump
-    /// or joint-mark requirements on a trade itself.
-    pub fn numerical_check(&self, law: &Parameters, memory_h: &[Vec<f64>]) -> Result<()> {
-        let operator = self.operator(law)?;
-        let error = operator.project(&operator.horizon_error, memory_h)?;
-        let mut variance = 0.0;
-        for (impact, row) in self.impacts.iter().zip(&operator.channel_rows) {
-            let Some(row) = row else { continue };
-            let standard_error = impact.jump_standard_error().ok_or(
-                "Unknown: a mean price jump has no standard error (at most one effective event)")?;
-            let response = operator.project(row, memory_h)?;
-            variance += standard_error * standard_error * response * response;
+    /// The generator depends on the Hawkes law and supported horizon.
+    /// Conditional price marks are applied only after integration.
+    pub fn reuse_integrals(&mut self, prior: &Self) {
+        if self.market_parameters_sha256 == prior.market_parameters_sha256
+            && self.maximum_seconds == prior.maximum_seconds
+            && let Some(Ok(operator)) = prior.operator.0.get()
+        {
+            let _ = self.operator.0.set(Ok(Arc::clone(operator)));
         }
-        let sampling = variance.sqrt();
-        if !(error.is_finite() && sampling.is_finite()) {
-            return Err("conditional price response numerical check overflow".into());
-        }
-        let rounding = operator.project(&operator.horizon_rounding, memory_h)?;
-        if error > sampling && error > rounding {
-            return Err(format!(
-                "numerical error of the price potential {error:e} ticks exceeds its sampling standard error {sampling:e} ticks and the rounding of its last step {rounding:e} ticks (operator defect {:e})",
-                operator.defect,
-            ));
-        }
-        Ok(())
     }
 
     /// The operator of these inputs under `law`, which must be the law
@@ -694,13 +734,17 @@ impl PriceResponse {
         // an input. Compare the generator directly without hashing the full
         // quantity distributions on every observation.
         if op.maximum_seconds != self.maximum_seconds || op.beta != law.beta
+            || op.refresh != law.book_refresh_hz || op.mean_baseline != law.mean_baseline
             || op.excitation != law.excitation || op.multiplicity != law.packet_mean()?
-            || law.channels.len() != op.marks.len() || self.impacts.len() != op.marks.len()
-            || self.impacts.iter().zip(&op.marks).any(|(impact, pair)| {
-                (impact.excitation_strength, impact.jump_ticks) != *pair
-            })
+            || law.channels.len() != op.rates.len()
+            || law.channels.iter().zip(&op.directions).any(|(c,d)| c.kind.impact_index() != *d)
         {
             return Err("conditional response inputs changed after construction".into());
+        }
+        for (channel, strength) in law.channels.iter().zip(&op.strengths) {
+            if channel.marks.mean_strength(channel.mark_scale)? != *strength {
+                return Err("Hawkes quantity strength changed after construction".into());
+            }
         }
         Ok(op)
     }
@@ -709,28 +753,32 @@ impl PriceResponse {
 struct Node {
     /// e^{Dv}, row-major.
     propagator: Vec<f64>,
-    /// cᵀΦ(v), ticks.
-    response: Vec<f64>,
+    counts: Vec<Vec<f64>>,
 }
 
 /// cᵀ∫₀ᵛe^{Ds}ds on the dyadic nodes v₀2^m, with D and c for the remainder
 /// below v₀. Coordinates are (channel j, decay k) ↦ j·K + k.
 pub struct ResponseOperator {
+    // Cache all joint channels at each scored public horizon.
+    evaluation_rows: Vec<Vec<Vec<f64>>>,
+    refresh: f64,
+    mean_baseline: Vec<f64>,
+    rates: Vec<Vec<f64>>,
+    directions: Vec<Option<usize>>,
     beta: Vec<f64>,
     excitation: Vec<Vec<Vec<f64>>>,
     multiplicity: f64,
-    marks: Vec<(f64, f64)>,
+    strengths: Vec<f64>,
     step_seconds: f64,
     nodes: Vec<Node>,
     drift: Vec<f64>,
-    price: Vec<f64>,
     maximum_seconds: f64,
     /// max |DΦ(v) − e^{Dv} + I| over the nodes.
     pub defect: f64,
     /// |cᵀΦ(L) − cᵀΦ̂(L)| by coordinate, Φ̂ the same integral computed from
     /// a base step half as long (one more doubling): the numerical error
     /// estimate of `horizon_row`.
-    horizon_error: Vec<f64>,
+    horizon_error: Vec<Vec<f64>>,
     /// γ_n·Σ_i |c_i|(|Φ(L)_ik| + |Φ̂(L)_ik|) by coordinate, γ_n = nu/(1 − nu)
     /// with u the unit roundoff and n the dimension: Higham's bound on the
     /// rounding of the final inner product cᵀΦ in each of the two
@@ -739,12 +787,9 @@ pub struct ResponseOperator {
     /// (an a-priori bound would run the same recursion on |D|, whose
     /// exponential over L is vacuous), so it is a floor below which a
     /// difference says nothing, not a bound on the whole error.
-    horizon_rounding: Vec<f64>,
-    /// a_iᵀΦ(L) for each event channel i, a_i = A_i flattened: the response
-    /// of a unit price jump of channel i, by memory coordinate.
-    /// None only for a structurally zero excitation row, never for
-    /// numerical cancellation, underflow, or a zero current memory.
-    channel_rows: Vec<Option<Vec<f64>>>,
+    horizon_rounding: Vec<Vec<f64>>,
+    /// Integrated mark count for each channel on [h, μ, 1].
+    channel_rows: Vec<Vec<f64>>,
 }
 
 /// e^{Dv} and Φ(v) = ∫₀ᵛ e^{Ds}ds at v = step·2^m, m = 0..=doublings, with
@@ -802,239 +847,6 @@ fn dyadic(drift: &[f64], n: usize, step_seconds: f64, doublings: usize) -> Resul
     Ok((nodes, defect))
 }
 
-// Bounded window cache per worker. The two constant coordinates are
-// baseline rates, so neither current depth nor memory belongs in the key.
-struct FlowGenerator {
-    beta: Vec<f64>,
-    excitation: Vec<Vec<Vec<f64>>>,
-    mult: f64,
-    strengths: [f64; 2],
-}
-struct FlowOperator {
-    clocks: [u64; 3],
-    rows: [[Vec<f64>; 2]; 5],
-}
-#[derive(Default)]
-struct FlowCache {
-    generator: Option<FlowGenerator>,
-    operators: std::collections::VecDeque<FlowOperator>,
-    used: usize,
-}
-
-impl FlowGenerator {
-    fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.beta.capacity() * 8
-            + self.excitation.capacity() * std::mem::size_of::<Vec<Vec<f64>>>()
-            + self.excitation.iter().map(|v| v.capacity() * std::mem::size_of::<Vec<f64>>()).sum::<usize>()
-            + self.excitation.iter().flatten().map(|v| v.capacity() * 8).sum::<usize>()
-    }
-}
-
-impl FlowOperator {
-    fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.rows.iter().flatten().map(|v| v.capacity() * 8).sum::<usize>()
-    }
-}
-
-thread_local! {
-    static FLOW: std::cell::RefCell<FlowCache> = std::cell::RefCell::new(FlowCache::default());
-}
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-static FLOW_HITS: AtomicU64 = AtomicU64::new(0);
-static FLOW_BUILDS: AtomicU64 = AtomicU64::new(0);
-static FLOW_FAILURES: AtomicU64 = AtomicU64::new(0);
-static FLOW_BUILD_NS: AtomicU64 = AtomicU64::new(0);
-static FLOW_MAX_NS: AtomicU64 = AtomicU64::new(0);
-
-/// Process-wide counters for all workers. Never read by the solver.
-pub fn flow_metrics() -> [u64; 5] {
-    [FLOW_HITS.load(Relaxed), FLOW_BUILDS.load(Relaxed), FLOW_FAILURES.load(Relaxed),
-        FLOW_BUILD_NS.load(Relaxed), FLOW_MAX_NS.load(Relaxed)]
-}
-
-impl FlowCache {
-    fn get(&mut self, law: &Parameters, clocks: [u64;3], mult: f64, strengths: [f64;2]) -> Result<&FlowOperator> {
-        // Do not retain previous models. All entries use one generator.
-        if self.generator.as_ref().is_some_and(|op| op.mult != mult || op.strengths != strengths
-            || op.beta != law.beta || op.excitation != law.excitation) {
-            self.operators.clear();
-            self.generator = None;
-            self.used = 0;
-        }
-        if let Some(i) = self.operators.iter().position(|op| op.clocks == clocks) {
-            if i > 0 { self.operators.swap(0, i); }
-            FLOW_HITS.fetch_add(1, Relaxed);
-        } else {
-            let start = std::time::Instant::now();
-            let built = flow_operator(law, clocks, mult, strengths);
-            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            FLOW_BUILDS.fetch_add(1, Relaxed);
-            FLOW_BUILD_NS.fetch_add(ns, Relaxed);
-            FLOW_MAX_NS.fetch_max(ns, Relaxed);
-            let op = built.inspect_err(|_| { FLOW_FAILURES.fetch_add(1, Relaxed); })?;
-            let bytes = op.bytes();
-            let budget = crate::control::surface::SCRATCH_BYTES;
-            // Charge one generator for the whole cache, even on eviction.
-            let generator = self.generator.get_or_insert_with(|| FlowGenerator {
-                beta: law.beta.clone(), excitation: law.excitation.clone(), mult, strengths,
-            });
-            let key_bytes = generator.bytes();
-            if bytes.saturating_add(key_bytes) > budget {
-                if self.operators.is_empty() { self.generator = None; }
-                return Err("conditional operator exceeds cache budget".into());
-            }
-            if self.operators.is_empty() { self.used = key_bytes; }
-            while self.used > budget - bytes {
-                let old = self.operators.pop_back().ok_or("invalid flow cache accounting")?;
-                self.used -= old.bytes();
-            }
-            self.used += bytes;
-            self.operators.push_front(op);
-        }
-        self.operators.front().ok_or_else(|| "empty conditional flow cache".into())
-    }
-}
-
-fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64; 2]) -> Result<FlowOperator> {
-    let k = law.beta.len();
-    if law.excitation.len() != 2 || law.excitation.iter().any(|targets| {
-        targets.len() != 2 || targets.iter().any(|basis| basis.len() != k
-            || basis.iter().any(|a| !a.is_finite() || *a < 0.))
-    }) || law.beta.iter().any(|b| !b.is_finite() || *b <= 0.)
-        || !mult.is_finite() || mult < 1.
-        || strengths.iter().any(|g| !(0.0..=1.0).contains(g))
-    {
-        return Err("invalid conditional flow generator".into());
-    }
-    let last = k.checked_mul(2).ok_or("flow dimension overflow")?;
-    let n = last.checked_add(2).ok_or("flow dimension overflow")?;
-    let bytes = n.saturating_mul(n).saturating_mul(std::mem::size_of::<f64>());
-    let budget = crate::control::surface::SCRATCH_BYTES;
-    if bytes > budget / 16 { return Err("conditional flow workspace unavailable".into()); }
-    // Exact zero-kernel limit of the fitted law. No propagation, scaling
-    // or workspace decision should depend on an unused decay frequency.
-    if law.excitation.iter().flatten().flatten().all(|a| *a == 0.) {
-        let [lag, hold, release] = clocks;
-        let rows = [lag, hold - lag, release - lag, release, release].map(|ns| {
-            std::array::from_fn(|side| {
-                let mut row = vec![0.; n];
-                row[last + side] = mult * (ns as f64 * 1e-9);
-                row
-            })
-        });
-        return Ok(FlowOperator {
-            clocks, rows,
-        });
-    }
-    let mut drift = vec![0.; n*n];
-    for (j, mean) in strengths.into_iter().enumerate() {
-        let strength = mult * mean;
-        for (b, &beta) in law.beta.iter().enumerate() {
-            let row = j*k + b;
-            let gain = beta * strength;
-            drift[row*n + row] -= beta;
-            drift[row*n + last + j] = gain;
-            for (col, a) in law.excitation[j].iter().flatten().enumerate() {
-                drift[row*n + col] += gain * a;
-            }
-        }
-    }
-    let norm = drift.chunks_exact(n).map(|r| r.iter().map(|x| x.abs()).sum::<f64>())
-        .fold(0_f64, f64::max);
-    let max_power = clocks.into_iter().map(u64::trailing_zeros).max().unwrap();
-    let offsets = clocks.map(|t| (max_power - t.trailing_zeros()) as usize);
-    let mut levels = *offsets.iter().max().unwrap();
-    let mut step = (1u64 << max_power) as f64 * 1e-9 * 0.5_f64.powi(levels as i32);
-    while norm * step > 0.5 && step > 0. {
-        levels += 1;
-        step *= 0.5;
-    }
-    if !norm.is_finite() || step <= 0. || bytes.saturating_mul(16 + 2*levels) > budget {
-        return Err("conditional flow refinement unavailable".into());
-    }
-    let (nodes, _) = dyadic(&drift, n, step, levels)?;
-    let [lag, hold, release] = offsets.map(|offset| levels - offset);
-    // Integrate [L,2L], [2L,4L], ... directly. Subtracting cumulative
-    // integrals discards small but positive service after rapid decay.
-    let mut live = vec![0.; n*n];
-    let mut exit = vec![0.; n*n];
-    for (level, (propagator, integral)) in nodes.iter().enumerate()
-        .take(hold.max(release)).skip(lag)
-    {
-        let interval = multiply(integral, propagator, n);
-        for (index, value) in interval.into_iter().enumerate() {
-            if level < hold { live[index] += value; }
-            if level < release { exit[index] += value; }
-        }
-    }
-    // Propagate the integral over R by H and by H+R separately.
-    // Never subtract nearly equal cumulative Hawkes intensities.
-    let carry = multiply(&nodes[release].1, &nodes[hold].0, n);
-    let renewal = multiply(&carry, &nodes[release].0, n);
-    let phases = [
-        nodes[lag].1.clone(),
-        live,
-        multiply(&exit, &nodes[hold].0, n),
-        carry, renewal,
-    ];
-    // Precompose the intensity rows once. New cuts only need dot products.
-    let intensities: [Vec<f64>; 2] = std::array::from_fn(|i| {
-        let mut intensity = vec![0.; n];
-        for (v, a) in intensity.iter_mut().zip(law.excitation[i].iter().flatten()) {
-            *v = mult * a;
-        }
-        intensity[last+i] = mult;
-        intensity
-    });
-    let rows = phases.map(|phi| std::array::from_fn(|i| {
-        let mut row = vec![0.; n];
-        row_times(&intensities[i], &phi, n, &mut row);
-        row
-    }));
-    Ok(FlowOperator {
-        clocks, rows,
-    })
-}
-
-/// Expected marks on [0,L], (L,H] and (H+L,H+R] in channel order.
-pub(crate) fn conditional_marks(
-    law: &Parameters, memory: &[Vec<f64>], mu: &[f64], clocks: [u64; 3], mult: f64, strengths: [f64; 2],
-) -> Result<[[f64; 2]; 3]> {
-    conditional_rows(law,memory,mu,clocks,mult,strengths,0)
-}
-
-/// Carry spans H to H+R, renewal spans H+R to H+2R without another latency.
-pub(crate) fn conditional_carry(
-    law: &Parameters, memory: &[Vec<f64>], mu: &[f64], clocks: [u64; 3], mult: f64, strengths: [f64; 2],
-) -> Result<[[f64; 2]; 2]> {
-    conditional_rows(law,memory,mu,clocks,mult,strengths,3)
-}
-fn conditional_rows<const N: usize>(
-    law: &Parameters, memory: &[Vec<f64>], mu: &[f64], clocks: [u64; 3],
-    mult: f64, strengths: [f64;2], start: usize,
-) -> Result<[[f64; 2]; N]> {
-    let k = law.beta.len();
-    if law.channels.len() != 2 || mu.len() != 2 || memory.len() != 2 || k == 0
-        || memory.iter().flatten().chain(mu).any(|x| !x.is_finite() || *x < 0.)
-        || memory.iter().any(|h| h.len() != k) || clocks.iter().any(|t| !t.is_power_of_two())
-        || clocks[0] >= clocks[1] || clocks[0] >= clocks[2]
-    {
-        return Err("missing two-channel memory or execution clocks".into());
-    }
-    FLOW.with(|slot| {
-        let mut cache = slot.borrow_mut();
-        let op = cache.get(law, clocks, mult, strengths)?;
-        let mut counts = [[0.; 2]; N];
-        for (out, rows) in counts.iter_mut().zip(&op.rows[start..start+N]) {
-            for (value, row) in out.iter_mut().zip(rows) {
-                *value = row.iter().zip(memory.iter().flatten().chain(mu)).map(|(x,y)| x*y).sum::<f64>();
-                if !value.is_finite() || *value < 0. { return Err("invalid conditional mark count".into()); }
-            }
-        }
-        Ok(counts)
-    })
-}
-
 fn multiply(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
     let mut out = vec![0.0; n * n];
     for i in 0..n {
@@ -1065,11 +877,169 @@ fn row_times(x: &[f64], matrix: &[f64], n: usize, out: &mut [f64]) {
 }
 
 impl ResponseOperator {
+    /// First-order exposure to the observed imbalance through the complete
+    /// baseline-to-trade propagator. Keep the origin's marks frozen.
+    pub(crate) fn imbalance_sensitivity(&self, law:&Parameters, features:&[f64], ns:u64, jumps:&[f64])->Result<f64> {
+        if self.channel_rows.len()!=jumps.len(){return Err("incomplete price sensitivity".into())}
+        let h=law.channels.len()*self.beta.len();
+        let mut slopes=Vec::with_capacity(law.channels.len());
+        for c in &law.channels {
+            let (p,q)=c.baseline_fractions(features)?;
+            slopes.push(c.cap*p*q*c.weights.get(1).ok_or("missing imbalance coefficient")?);
+        }
+        let mut result=0.;
+        for (i,direction) in self.directions.iter().enumerate() {
+            let Some(j)=*direction else { continue };
+            let row=self.integrated_row(i, ns as f64*1e-9)?;
+            result+=jumps[j]*row[h..].iter().zip(&slopes).map(|(r,d)|r*d).sum::<f64>();
+        }
+        if !result.is_finite(){return Err("nonfinite imbalance sensitivity".into())}
+        Ok(result)
+    }
+
+    /// Adjoint Frechet derivative of the full marked-flow integral.
+    /// The last coordinate accumulates price. Differentiating exp(B t)
+    /// includes all descendants, not only the first excitation.
+    pub(crate) fn parameter_variance(&self, law: &crate::control::model::MarketLaw,
+        memory: &[Vec<f64>], features: &[f64], base: &[f64], ns: u64,
+        impacts: &[ConditionalImpact]) -> Result<[f64;4]> {
+        let n = self.rates[0].len();
+        let m = n + 1;
+        let h = self.beta.len() * self.rates.len();
+        if law.information.len() != self.rates.len() || impacts.len() != self.channel_rows.len()
+            || base.len()!=self.rates.len() || memory.len()!=base.len()
+            || memory.iter().any(|r| r.len()!=self.beta.len()) {
+            return Err("incomplete Hawkes sensitivity coordinates".into());
+        }
+        let mut a = vec![0.; m*m];
+        for i in 0..n {
+            for j in 0..n { a[j*m+i] = self.drift[i*n+j]; }
+        }
+        let jump = |i:usize| self.directions[i].map_or(0., |k| impacts[k].jump_ticks);
+        for (i,row) in self.rates.iter().enumerate() {
+            for j in 0..n { a[j*m+n] += jump(i)*row[j]; }
+        }
+        let mut dt = ns as f64 * 1e-9;
+        let norm = a.chunks_exact(m).map(|r| r.iter().map(|x| x.abs()).sum::<f64>()).fold(0.,f64::max);
+        if !norm.is_finite() || dt<=0. { return Err("invalid sensitivity horizon".into()); }
+        let mut steps = 0;
+        while dt*norm > 0.5 { dt *= 0.5; steps+=1; }
+        for v in &mut a { *v *= dt; }
+        let mut e = vec![0.; m*m];
+        for i in 0..m { e[i*m+i]=1.; }
+        let mut u = e.clone();
+        let mut v = vec![0.; m*m];
+        let mut g = v.clone();
+        let x: Vec<_> = memory.iter().flatten().chain(base).copied().chain([1.]).collect();
+        let mut converged = false;
+        for k in 1..=64 {
+            let mut next = multiply(&v,&a,m);
+            for i in 0..m {
+                for j in 0..n { next[i*m+j] += u[i*m+n]*x[j]*dt; }
+            }
+            u = multiply(&u,&a,m);
+            v = next;
+            let mut changed=false;
+            for l in 0..m*m {
+                u[l]/=k as f64;
+                v[l]/=k as f64;
+                let old=(e[l],g[l]);
+                e[l]+=u[l]; g[l]+=v[l];
+                changed |= old!=(e[l],g[l]);
+            }
+            if !changed { converged=true; break; }
+        }
+        if !converged { return Err("Hawkes sensitivity series failed".into()); }
+        for _ in 0..steps {
+            let left=multiply(&e,&g,m);
+            let right=multiply(&g,&e,m);
+            for l in 0..m*m { g[l]=left[l]+right[l]; }
+            e=multiply(&e,&e,m);
+        }
+        let channels=self.rates.len();
+        let mut shape=vec![0.;2*channels+self.beta.len()];
+        let mut variance=0.;
+        let mut marks=0.;
+        let mut packet_grad=0.;
+        for (i,r) in law.information.iter().enumerate() {
+            let c=&law.parameters.channels[i];
+            let dim=features.len()+h;
+            if r.len()!=dim*dim || c.weights.len()!=features.len() {
+                return Err("Hawkes information dimension mismatch".into());
+            }
+            let mut z=Vec::with_capacity(dim);
+            let (p,q)=c.baseline_fractions(features)?;
+            let slope=e[(h+i)*m+n]*c.cap*p*q;
+            let dot=|row:usize,v:&[f64]|g[row*m..row*m+n].iter().zip(v).map(|(x,y)|x*y).sum::<f64>();
+            let mut strength_grad=0.;
+            for (k,b) in self.beta.iter().enumerate() {
+                let row=i*self.beta.len()+k;
+                shape[2*channels+k]+=dot(row,&self.drift[row*n..(row+1)*n]);
+                strength_grad+=b*dot(row,&self.rates[i]);
+            }
+            let (var,derivative)=c.marks.strength_risk(c.mark_scale)?;
+            marks+=strength_grad.powi(2)*var;
+            shape[i]=strength_grad*derivative;
+            shape[channels+i]=e[(h+i)*m+n]*base[i];
+            packet_grad+=(jump(i)*dot(n,&self.rates[i])+strength_grad*self.strengths[i])/self.multiplicity;
+            z.extend(features.iter().map(|f| slope*f));
+            for j in 0..h {
+                let mut derivative=jump(i)*g[n*m+j];
+                for (k,b) in self.beta.iter().enumerate() {
+                    derivative += b*self.strengths[i]*g[(i*self.beta.len()+k)*m+j];
+                }
+                z.push(self.multiplicity*derivative);
+            }
+            // I=R'R. Solve R' z = gradient without constructing an inverse.
+            for j in 0..dim {
+                let d=r[j*dim+j];
+                if !(d>0.) { return Err("singular Hawkes information".into()); }
+                z[j]=(z[j]-(0..j).map(|k|r[k*dim+j]*z[k]).sum::<f64>())/d;
+                variance+=z[j].powi(2);
+            }
+        }
+        let packets=law.parameters.packet_totals()?.0 as f64;
+        if packets<=1. {return Err("insufficient packet observations".into());}
+        let packet=packet_grad.powi(2)*law.parameters.packet_sizes.iter().map(|&(k,w)|
+            w as f64*(k as f64-self.multiplicity).powi(2)).sum::<f64>()/(packets*(packets-1.));
+        if law.shape_covariance.len()!=shape.len() || law.shape_covariance.iter().any(|r|r.len()!=shape.len()) {
+            return Err("missing shape covariance".into());
+        }
+        let fixed=shape.iter().zip(&law.shape_covariance).map(|(x,row)|
+            x*shape.iter().zip(row).map(|(y,c)|y*c).sum::<f64>()).sum::<f64>();
+        let parts=[variance,marks,packet,fixed];
+        if parts.iter().any(|v|!v.is_finite() || *v<0.) {return Err("invalid Hawkes uncertainty".into());}
+        Ok(parts)
+    }
+
+    pub fn numerical_check(&self, memory: &[Vec<f64>], base: &[f64], impacts: &[ConditionalImpact]) -> Result<()> {
+        if impacts.len() != self.channel_rows.len() { return Err("impact ladder mismatch".into()); }
+        let (mut error,mut rounding,mut variance) = (0.,0.,0.);
+        for (side,c) in impacts.iter().enumerate() {
+            error += c.jump_ticks.abs()*self.project(&self.horizon_error[side], memory, base)?;
+            rounding += c.jump_ticks.abs()*self.project(&self.horizon_rounding[side], memory, base)?;
+            variance += (c.standard_error*self.project(&self.channel_rows[side], memory, base)?).powi(2);
+        }
+        if !error.is_finite() || !rounding.is_finite() || !variance.is_finite() {
+            return Err("conditional price response numerical check overflow".into());
+        }
+        if error > variance.sqrt() && error > rounding {
+            return Err(format!("conditional response refinement error {error:e} exceeds sampling and rounding uncertainty"));
+        }
+        Ok(())
+    }
+
     fn build(law: &Parameters, impacts: &[EventImpact], maximum_seconds: f64) -> Result<Self> {
         let channels = law.channels.len();
         let decays = law.beta.len();
-        let n = channels.checked_mul(decays).filter(|n| *n > 0).ok_or("empty response dimension")?;
-        if impacts.len() != channels
+        if !law.joint_support() || decays < 2 || law.mean_baseline.len() != channels
+            || !(law.book_refresh_hz.is_finite() && law.book_refresh_hz > 0.)
+        {
+            return Err("missing multiscale book response".into());
+        }
+        let memory = channels.checked_mul(decays).ok_or("response dimension overflow")?;
+        let n = memory + channels + 1;
+        if impacts.len() != channels / 3
             || law.excitation.len() != channels
             || law.excitation.iter().any(|row| row.len() != channels || row.iter().any(|a| a.len() != decays))
             || !(maximum_seconds.is_finite() && maximum_seconds > 0.0)
@@ -1078,12 +1048,26 @@ impl ResponseOperator {
         }
         let multiplicity = law.packet_mean()?;
         let mut drift = vec![0.0; n * n];
-        let mut price = vec![0.0; n];
+        let directions: Vec<_> = law.channels.iter().map(|c| c.kind.impact_index()).collect();
+        let rates: Vec<Vec<f64>> = (0..channels).map(|i| {
+            let mut row: Vec<_> = law.excitation[i].iter().flatten().map(|a| a * multiplicity).collect();
+            row.resize(n, 0.);
+            row[memory + i] = multiplicity;
+            row
+        }).collect();
+        let mut strengths = Vec::with_capacity(channels);
         for j in 0..channels {
+            let source = &law.channels[j];
+            let strength = source.marks.mean_strength(source.mark_scale)?;
+            strengths.push(strength);
+            let baseline = memory + j;
+            drift[baseline * n + baseline] = -law.book_refresh_hz;
+            drift[baseline * n + n - 1] = law.book_refresh_hz * law.mean_baseline[j];
             for k in 0..decays {
                 let row = j * decays + k;
                 drift[row * n + row] -= law.beta[k];
-                let gain = multiplicity * law.beta[k] * impacts[j].excitation_strength;
+                let gain = multiplicity * law.beta[k] * strength;
+                drift[row * n + baseline] = gain;
                 for parent in 0..channels {
                     for basis in 0..decays {
                         drift[row * n + parent * decays + basis] += gain * law.excitation[j][parent][basis];
@@ -1091,17 +1075,10 @@ impl ResponseOperator {
                 }
             }
         }
-        for (i, impact) in impacts.iter().enumerate() {
-            for parent in 0..channels {
-                for basis in 0..decays {
-                    price[parent * decays + basis] += multiplicity * impact.jump_ticks * law.excitation[i][parent][basis];
-                }
-            }
-        }
         let row_norm = (0..n).map(|i| (0..n).map(|j| drift[i * n + j].abs()).sum::<f64>()).fold(0.0, f64::max);
         let column_norm = (0..n).map(|j| (0..n).map(|i| drift[i * n + j].abs()).sum::<f64>()).fold(0.0, f64::max);
         let norm = row_norm.max(column_norm);
-        if !(norm.is_finite() && norm > 0.0) || price.iter().any(|value| !value.is_finite()) {
+        if !(norm.is_finite() && norm > 0.0) {
             return Err("conditional price response generator is not finite".into());
         }
         // Smallest dyadic refinement with ‖D‖v₀ ≤ 1/2.
@@ -1110,80 +1087,86 @@ impl ResponseOperator {
         while norm * step_seconds > 0.5 {
             step_seconds *= 0.5;
             doublings += 1;
-            if doublings > 1000 {
+            if doublings >= u128::BITS as usize {
                 return Err("conditional price response horizon exceeds the dyadic refinement".into());
             }
         }
         let (dyadic_nodes, defect) = dyadic(&drift, n, step_seconds, doublings)?;
         let (_, horizon) = dyadic_nodes.last().ok_or("conditional price response has no node")?;
-        let mut coarse = vec![0.0; n];
-        row_times(&price, horizon, n, &mut coarse);
-        // The same horizon from a base step half as long.
         let (refined, _) = dyadic(&drift, n, step_seconds / 2.0, doublings + 1)?;
         let (_, refined_horizon) = refined.last().ok_or("conditional price response has no node")?;
-        let mut fine = vec![0.0; n];
-        row_times(&price, refined_horizon, n, &mut fine);
-        let horizon_error: Vec<f64> = coarse.iter().zip(&fine).map(|(a, b)| (a - b).abs()).collect();
-        let unit_roundoff = f64::EPSILON / 2.0;
-        let gamma = n as f64 * unit_roundoff / (1.0 - n as f64 * unit_roundoff);
-        let magnitude: Vec<f64> = price.iter().map(|value| value.abs()).collect();
-        let absolute = |integral: &[f64]| {
-            let integral: Vec<f64> = integral.iter().map(|value| value.abs()).collect();
-            let mut row = vec![0.0; n];
-            row_times(&magnitude, &integral, n, &mut row);
-            row
-        };
-        let horizon_rounding: Vec<f64> = absolute(horizon).iter().zip(absolute(refined_horizon))
-            .map(|(coarse, fine)| gamma * (coarse + fine)).collect();
-        let channel_rows = (0..channels).map(|i| {
-            let flat: Vec<f64> = law.excitation[i].iter().flatten().map(|a| a * multiplicity).collect();
-            if flat.iter().all(|&value| value == 0.0) {
-                return None;
+        let u = f64::EPSILON / 2.;
+        let gamma = n as f64 * u / (1. - n as f64 * u);
+        // Keep sensitivities separate. Today's conditioned jumps can differ
+        // from the training averages and can have opposite signs.
+        let mut horizon_error = vec![vec![0.;n];impacts.len()];
+        let mut horizon_rounding = vec![vec![0.;n];impacts.len()];
+        let mut channel_rows = vec![vec![0.;n];impacts.len()];
+        for (rate, direction) in rates.iter().zip(&directions) {
+            let Some(side) = *direction else { continue };
+            let mut coarse = vec![0.;n];
+            let mut fine = vec![0.;n];
+            row_times(rate, horizon, n, &mut coarse);
+            row_times(rate, refined_horizon, n, &mut fine);
+            for k in 0..n {
+                channel_rows[side][k] += coarse[k];
+                horizon_error[side][k] += (coarse[k]-fine[k]).abs();
+                horizon_rounding[side][k] += gamma*(coarse[k].abs()+fine[k].abs());
             }
-            let mut row = vec![0.0; n];
-            row_times(&flat, horizon, n, &mut row);
-            Some(row)
+        }
+        let integrate = |integral: &[f64]| rates.iter().map(|rate| {
+            let mut row = vec![0.; n];
+            row_times(rate, integral, n, &mut row);
+            row
         }).collect::<Vec<_>>();
-        if horizon_error.iter().chain(&horizon_rounding).chain(channel_rows.iter().flatten().flatten()).any(|value| !value.is_finite()) {
+        if horizon_error.iter().chain(&horizon_rounding).chain(&channel_rows).flatten().any(|v| !v.is_finite()) {
             return Err("conditional price response overflow".into());
         }
-        // The last node is exactly the coarse horizon already projected above.
-        let mut nodes = Vec::with_capacity(dyadic_nodes.len());
-        let mut levels = dyadic_nodes.into_iter();
-        let (last, _) = levels.next_back().ok_or("conditional price response has no node")?;
-        for (propagator, integral) in levels {
-            let mut response = vec![0.0; n];
-            row_times(&price, &integral, n, &mut response);
-            nodes.push(Node { propagator, response });
-        }
-        nodes.push(Node { propagator: last, response: coarse });
-        Ok(Self {
+        let nodes = dyadic_nodes.into_iter().map(|(propagator, integral)| Node {
+            propagator, counts: integrate(&integral),
+        }).collect();
+        let mut op = Self {
+            evaluation_rows: Vec::new(), directions,
             beta: law.beta.clone(), excitation: law.excitation.clone(), multiplicity,
-            marks: impacts.iter().map(|i| (i.excitation_strength, i.jump_ticks)).collect(),
-            step_seconds, nodes, drift, price, maximum_seconds, defect,
+            strengths,
+            refresh: law.book_refresh_hz, mean_baseline: law.mean_baseline.clone(), rates,
+            step_seconds, nodes, drift, maximum_seconds, defect,
             horizon_error, horizon_rounding, channel_rows,
-        })
-    }
-
-    pub fn dimension(&self) -> usize {
-        self.price.len()
-    }
-
-    /// cᵀΦ(seconds) into `out` (ticks·s per unit of memory, by coordinate).
-    /// Unknown beyond the cached horizon.
-    pub fn response_row(&self, seconds: f64, out: &mut [f64]) -> Result<()> {
-        let n = self.price.len();
-        if out.len() != n || !(seconds.is_finite() && seconds >= 0.0)
-            || seconds > self.maximum_seconds * (1.0 + 4.0 * f64::EPSILON)
-        {
-            return Err("Unknown: conditional price response requested outside its cached horizon".into());
+        };
+        for ns in crate::control::evaluation::CLOCKS {
+            let seconds=ns as f64*1e-9;
+            if seconds>maximum_seconds {break}
+            let rows=(0..channels)
+                .map(|i|op.integrated_row(i,seconds)).collect::<Result<Vec<_>>>()?;
+            op.evaluation_rows.push(rows);
         }
-        let largest = 1u128 << (self.nodes.len() - 1).min(120);
+        Ok(op)
+    }
+
+    pub(crate) fn forecast_moments(&self,memory:&[Vec<f64>],base:&[f64],ns:u64,marks:&[ConditionalImpact])
+        ->Result<([f64;2],f64,f64)> {
+        if marks.len()!=self.channel_rows.len(){return Err("impact ladder changed".into())}
+        let mut count=[0.;2];
+        let (mut shift,mut qv)=(0.,0.);
+        for (n,i) in self.conditional_marks(memory,base,ns)?.into_iter().zip(&self.directions){
+            let Some(i)=*i else{continue};
+            let m=marks.get(i).ok_or("missing forecast impact")?;
+            count[i%2]+=n;shift+=n*m.jump_ticks;qv+=n*m.second;
+        }
+        Ok((count,shift,qv))
+    }
+
+    fn integrated_row(&self, side: usize, seconds: f64) -> Result<Vec<f64>> {
+        let n = self.rates[side].len();
+        if !(seconds.is_finite() && seconds >= 0.) || seconds > self.maximum_seconds * (1. + 4. * f64::EPSILON) {
+            return Err("outside marked-flow horizon".into());
+        }
+        let largest = 1u128 << (self.nodes.len() - 1);
         let whole = ((seconds / self.step_seconds).floor() as u128).min(largest);
         let remainder = (seconds - whole as f64 * self.step_seconds).clamp(0.0, self.step_seconds);
         // cᵀΦ(r) = Σ_{m≥0} r^{m+1} cᵀD^m/(m+1)!, with ‖D‖r ≤ 1/2.
-        let mut term: Vec<f64> = self.price.iter().map(|value| value * remainder).collect();
-        out.copy_from_slice(&term);
+        let mut term: Vec<f64> = self.rates[side].iter().map(|value| value * remainder).collect();
+        let mut out = term.clone();
         let mut next = vec![0.0; n];
         if remainder > 0.0 {
             for order in 1..=64u32 {
@@ -1203,31 +1186,88 @@ impl ResponseOperator {
         }
         // Φ(a + b) = Φ(b) + Φ(a)e^{Db} over the binary digits of `whole`.
         for (level, node) in self.nodes.iter().enumerate() {
-            if level < 128 && whole >> level & 1 == 1 {
-                row_times(out, &node.propagator, n, &mut next);
+            if whole >> level & 1 == 1 {
+                row_times(&out, &node.propagator, n, &mut next);
                 for index in 0..n {
-                    out[index] = node.response[index] + next[index];
+                    out[index] = node.counts[side][index] + next[index];
                 }
             }
         }
         if out.iter().any(|value| !value.is_finite()) {
             return Err("conditional price response overflow".into());
         }
-        Ok(())
+        Ok(out)
     }
 
-    /// Project memory already advanced to the observation cut.
-    pub fn project(&self, row: &[f64], h: &[Vec<f64>]) -> Result<f64> {
-        if h.len().checked_mul(self.beta.len()) != Some(self.price.len())
-            || h.iter().any(|channel| channel.len() != self.beta.len()) || row.len() != self.price.len()
+    fn project(&self, row: &[f64], h: &[Vec<f64>], base: &[f64]) -> Result<f64> {
+        if h.len() != self.rates.len() || base.len() != h.len() || h.iter().any(|v| v.len() != self.beta.len())
+            || row.len() != h.len() * (self.beta.len() + 1) + 1
         {
-            return Err("conditional price response memory dimension".into());
+            return Err("invalid marked-flow coordinates".into());
         }
-        let total: f64 = row.iter().zip(h.iter().flatten()).map(|(a, b)| a * b).sum();
-        if !total.is_finite() {
-            return Err("conditional price response projection overflow".into());
+        let state = h.iter().flatten().chain(base).copied().chain(std::iter::once(1.));
+        let value = row.iter().zip(state).map(|(a, b)| a * b).sum::<f64>();
+        if !value.is_finite() { return Err("marked-flow projection overflow".into()); }
+        Ok(value)
+    }
+
+    pub fn conditional_marks(&self, memory: &[Vec<f64>], base: &[f64], ns: u64) -> Result<Vec<f64>> {
+        if memory.len()!=self.rates.len() || base.len()!=memory.len() ||
+            memory.iter().any(|r|r.len()!=self.beta.len()) {
+            return Err("invalid conditional mark coordinates".into());
         }
-        Ok(total)
+        let seconds=ns as f64*1e-9;
+        if seconds>self.maximum_seconds {return Err("outside marked-flow horizon".into())}
+        let counts=if let Ok(i)=crate::control::evaluation::CLOCKS.binary_search(&ns) {
+            self.evaluation_rows.get(i).ok_or("uncovered evaluation window")?.iter()
+                .map(|r|self.project(r,memory,base)).collect::<Result<Vec<_>>>()?
+        } else {
+            // Apply the identical full propagator to one state for irregular
+            // empirical clock atoms, rather than rebuilding every output row.
+            let mut state:Vec<_>=memory.iter().flatten().chain(base).copied().chain([1.]).collect();
+            let n=state.len();
+            let whole=((seconds/self.step_seconds).floor() as u128).min(1u128<<(self.nodes.len()-1));
+            let dt=(seconds-whole as f64*self.step_seconds).clamp(0.,self.step_seconds);
+            let dot=|a:&[f64],b:&[f64]| a.iter().zip(b).map(|(x,y)|x*y).sum::<f64>();
+            let mut sums=vec![0.;self.rates.len()];
+            let mut next=vec![0.;n];
+            for (bit,node) in self.nodes.iter().enumerate() {
+                if whole>>bit&1==0 {continue;}
+                for (s,row) in sums.iter_mut().zip(&node.counts){*s+=dot(row,&state);}
+                for (v,row) in next.iter_mut().zip(node.propagator.chunks_exact(n)){*v=dot(row,&state);}
+                std::mem::swap(&mut next,&mut state);
+            }
+            if dt>0. {
+                let mut term:Vec<_>=state.iter().map(|v|v*dt).collect();
+                let mut integral=term.clone();
+                let mut converged=false;
+                for order in 2..=65 {
+                    let mut changed=false;
+                    for (v,row) in next.iter_mut().zip(self.drift.chunks_exact(n)){
+                        *v=dot(row,&term)*dt/order as f64;
+                    }
+                    for (sum,v) in integral.iter_mut().zip(&next) {
+                        let old=*sum; *sum+=v; changed|=old!=*sum;
+                    }
+                    if !changed {converged=true;break;}
+                    std::mem::swap(&mut next,&mut term);
+                }
+                if !converged{return Err("unresolved latency integral".into());}
+                for (s,r) in sums.iter_mut().zip(&self.rates){*s+=dot(r,&integral);}
+            }
+            sums
+        };
+        if counts.iter().any(|x|!x.is_finite() || *x<0.) {return Err("invalid conditional flow".into());}
+        Ok(counts)
+    }
+
+    pub fn price_change(&self, jumps: &[f64], memory: &[Vec<f64>], base: &[f64], ns: u64) -> Result<f64> {
+        if jumps.len() != self.channel_rows.len() { return Err("missing price response rows".into()); }
+        let counts = self.conditional_marks(memory, base, ns)?;
+        let ticks: f64 = counts.iter().zip(&self.directions)
+            .filter_map(|(n, direction)| direction.map(|j| n * jumps[j])).sum();
+        if !ticks.is_finite() { return Err("conditional price overflow".into()); }
+        Ok(ticks)
     }
 }
 
@@ -1243,7 +1283,6 @@ fn many_exact_prints_preserve_a_point_share() {
 
 #[cfg(test)]
 pub(crate) mod conditional_flow_tests {
-    use super::conditional_marks;
     use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw, Parameters};
 
     pub(crate) fn parameters() -> Parameters {
@@ -1253,58 +1292,12 @@ pub(crate) mod conditional_flow_tests {
             fit_events: 2., fit_tail_events: 1.,
         };
         Parameters {
+            book_exposure_seconds: 1., book_refresh_hz: 1., mean_baseline: vec![2.; 2],
             packet_sizes: vec![(2, 1)], shared_direction: 0., beta: vec![1.],
             excitation: vec![vec![vec![0.]; 2]; 2],
             channels: [EventKind::ConsumeAsk, EventKind::ConsumeBid].map(|kind| Channel {
                 kind, cap: 4., weights: vec![0., 0.], mark_scale: 9., marks: marks.clone(),
             }).to_vec(),
         }
-    }
-
-    #[test]
-    fn geometric_mean_and_poisson_packet_counts() {
-        let p = parameters();
-        assert_eq!(p.channels[0].marks.mean_lots().unwrap(), 3.5);
-        let clocks = [1 << 27, 1 << 29, 1 << 30];
-        let m = conditional_marks(&p, &[vec![2.], vec![1.]], &[1., 2.], clocks, 2., [p.channels[0].marks.mean_strength(9.).unwrap(); 2]).unwrap();
-        for (counts, ns) in m.into_iter().zip([clocks[0], clocks[1]-clocks[0], clocks[2]-clocks[0]]) {
-            let seconds = ns as f64 * 1e-9;
-            for (count, rate) in counts.into_iter().zip([2., 4.]) { assert!((count - rate * seconds).abs() < 64. * f64::EPSILON); }
-        }
-    }
-
-    #[test]
-    fn switching_windows_reuses_only_the_current_generator() {
-        let mut cache = super::FlowCache::default();
-        let mut p = parameters();
-        let a = [2,8,16];
-        let b = [2,16,32];
-        let original = cache.get(&p,a,2.,[0.5;2]).unwrap().rows.clone();
-        cache.get(&p,b,2.,[0.5;2]).unwrap();
-        assert_eq!(cache.get(&p,a,2.,[0.5;2]).unwrap().rows, original);
-        assert_eq!(cache.operators.len(), 2);
-        p.excitation[0][1][0] = 0.25;
-        assert_ne!(cache.get(&p,a,2.,[0.5;2]).unwrap().rows, original);
-        assert_eq!(cache.operators.len(), 1);
-        assert!(cache.used <= crate::control::surface::SCRATCH_BYTES);
-    }
-
-    #[test]
-    fn directed_future_excitation_survives_zero_initial_memory() {
-        let mut p = parameters();
-        p.excitation[0][1][0] = 0.25;
-        let m = conditional_marks(&p, &[vec![0.], vec![0.]], &[1., 1.], [1 << 30, 1 << 31, 1 << 31], 2., [p.channels[0].marks.mean_strength(9.).unwrap(); 2]).unwrap();
-        let t = (1u64 << 30) as f64 * 1e-9;
-        let strength = p.channels[1].marks.mean_strength(9.).unwrap();
-        let expected = 2. * t + strength * (t + (-t).exp_m1());
-        assert!((m[0][0] - expected).abs() < 64. * f64::EPSILON * expected);
-        assert_eq!(m[0][1], 2. * t);
-        for (i, start) in [(1, t), (2, 3. * t)] {
-            let expected = 2. * t + strength * (t + (-start).exp() * (-t).exp_m1());
-            assert!((m[i][0] - expected).abs() < 128. * f64::EPSILON * expected);
-        }
-        let other = conditional_marks(&p, &[vec![0.], vec![0.]], &[2., 2.],
-            [1 << 30, 1 << 31, 1 << 31], 2., [p.channels[0].marks.mean_strength(9.).unwrap(); 2]).unwrap();
-        assert_eq!(other, m.map(|phase| phase.map(|count| 2. * count)));
     }
 }

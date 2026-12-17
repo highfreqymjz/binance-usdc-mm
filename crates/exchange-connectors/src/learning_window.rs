@@ -52,16 +52,6 @@ pub(crate) struct PublicTradeMark {
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub normal_quantity_atoms: Option<i64>,
 }
-impl PublicTradeMark {
-    pub(crate) fn hawkes_kind(self) -> Result<EventKind> {
-        match self.side {
-            1 => Ok(EventKind::ConsumeAsk),
-            -1 => Ok(EventKind::ConsumeBid),
-            _ => Err("public aggregate trade has an invalid aggressor side".into()),
-        }
-    }
-}
-
 /// A committed public receipt with its receive clock and native trade mark.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +63,7 @@ pub(crate) struct PublicEvent {
     /// Core rejected continuous time at the authoritative pre-receipt cut.
     pub core_trade_clock_rejected: bool,
     pub trade: Option<PublicTradeMark>,
+    pub marks: Vec<(EventKind, i64)>,
     pub covariates: [f64; mm_core::control::model::MARKET_COVARIATES],
 }
 impl PublicEvent {
@@ -93,6 +84,7 @@ impl PublicEvent {
     }
 
     pub(crate) fn aggressor_counts(&self) -> [u64; 2] {
+        if !self.marks.iter().any(|(kind,_)|kind.impact_index().is_some()) {return [0,0];}
         match self.trade.map(|trade| trade.side) {
             Some(1) => [1, 0],
             Some(-1) => [0, 1],
@@ -248,6 +240,23 @@ impl Assembler {
         } else {
             None
         };
+        let mut marks = Vec::new();
+        if let Some(print) = trade {
+            let Some(d) = state.public_prints.trade_distance else {
+                self.end("unidentified_trade_distance");
+                return Ok(None);
+            };
+            if d <= self.levels as u64 {
+                marks.push((EventKind::trade(print.side < 0, d), print.lots));
+            }
+        }
+        if let Some((_, sequence, packet)) = &state.public_prints.depth_packet
+            && frame.facts.iter().any(|f| matches!(f, mm_core::input::Fact::BookDelta(d) if d.sequence == *sequence))
+        {
+            marks.extend(packet.iter().copied().filter(|(kind, _)| {
+                matches!(kind, EventKind::NetDepth { ticks, .. } if *ticks <= self.levels as u64)
+            }));
+        }
         Ok(Some(PublicPiece {
             start,
             continues,
@@ -257,7 +266,7 @@ impl Assembler {
                 receive_ns: frame.receive_ns,
                 sampled_receive_ns: observation.and_then(|public| public.sampled_receive_ns),
                 core_trade_clock_rejected: trade.is_some() && core_trade_clock_rejected,
-                trade,
+                trade, marks,
                 covariates,
             },
         }))

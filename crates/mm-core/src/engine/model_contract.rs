@@ -53,7 +53,7 @@ impl State {
             model_sha256: model.sha256()?,
             market_scope_sha256: ControlSnapshot::market_scope(model)?,
             authorization_sha256: self.authorization_identity()?.to_owned(),
-            valuation_cut_sha256: self.working_transition_cut()?,
+            operating_cut_sha256: self.working_transition_cut()?,
             published_at_ns,
             valid_until_ns,
             review_at_ns: model.review_at_ns,
@@ -77,7 +77,7 @@ impl State {
             table.validate_model_binding(model)?;
         }
         self.check_official_mark_risk_units(continuation)?;
-        if let Some(response) = continuation.price_response() {
+        if let Ok(response) = &model.public_response {
             if response.market_parameters_sha256 != model.market.parameters_sha256 {
                 return Err("conditional price response belongs to another market parameter version".into());
             }

@@ -268,7 +268,6 @@ pub struct Report {
     pub blocked_reviews: u64,
     pub decision_refusals: u64,
     pub trading_sends: crate::rest::TradingSendCounts,
-    pub economic_candidates: u64,
     /// Maximum receive-to-apply lag sampled on admitted ingress.
     pub maximum_ingress_lag_ns: u64,
     pub peak_rss_bytes: Option<u64>,
@@ -1052,7 +1051,6 @@ pub(crate) fn run_claimed(
                     decisions_unknown,
                     blocked_reviews: session.blocked_reviews(),
                     decision_refusals,
-                    economic_candidates: session.economic_candidates(),
                     public_redeliveries: session.public_redeliveries(),
                     trading_sends: driver.as_ref().map_or_else(
                         crate::rest::TradingSendCounts::default,
@@ -1709,7 +1707,6 @@ pub(crate) fn run_claimed(
             decisions_unknown,
             blocked_reviews: session.blocked_reviews(),
             decision_refusals,
-            economic_candidates: session.economic_candidates(),
             trading_sends: driver.as_ref().map_or_else(
                 crate::rest::TradingSendCounts::default,
                 crate::driver::Driver::trading_send_counts,

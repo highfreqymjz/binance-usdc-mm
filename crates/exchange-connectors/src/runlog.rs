@@ -301,7 +301,7 @@ pub enum Reason {
     HoldingTime,
     /// The operating measurements of one window.
     OperatingWindow,
-    CommandForecast,
+    CommandPreparation,
     ObservedTouch,
     QuoteState,
     CommandTiming,
@@ -309,8 +309,6 @@ pub enum Reason {
     InstalledMarket,
     FeatureCalibration,
     MarketEvidence,
-    /// Overflow pages of a decision, with the same WAL and state sequences.
-    DecisionCandidates,
 }
 impl Reason {
     /// Classifies a stream worker disconnect reason (free text) into a code.
@@ -560,9 +558,9 @@ impl Event {
         if (self.category == Category::Model
             && matches!(
                 self.reason,
-                Reason::DecisionTaken | Reason::DecisionRefused | Reason::DecisionCandidates
+                Reason::DecisionTaken | Reason::DecisionRefused
             ))
-            || (self.category == Category::Operating && matches!(self.reason, Reason::OperatingWindow | Reason::CommandForecast | Reason::ObservedTouch | Reason::QuoteState | Reason::CommandTiming | Reason::FillBooking
+            || (self.category == Category::Operating && matches!(self.reason, Reason::OperatingWindow | Reason::CommandPreparation | Reason::ObservedTouch | Reason::QuoteState | Reason::CommandTiming | Reason::FillBooking
                 | Reason::InstalledMarket | Reason::FeatureCalibration | Reason::MarketEvidence))
         {
             self.diagnostic = Some(value);
@@ -587,77 +585,15 @@ fn encode_diagnostic(value: &serde_json::Value) -> Option<Box<serde_json::value:
     None
 }
 
-/// Only an over-limit decision needs pages. Move (never clone) the
-/// variable-length arrays. Offsets and the manifest allow a reader to
-/// detect missing pages even if the nonblocking log queue drops a record.
-fn decision_pages(header: &mut serde_json::Value) -> Vec<serde_json::Value> {
-    use serde_json::{Value, json};
-    let Some(scan) = header.get_mut("live_scan").and_then(Value::as_object_mut) else {
-        return Vec::new();
-    };
-    let mut pages = Vec::new();
-    let mut manifest = serde_json::Map::new();
-    // On wire a plan contains five i64s (<=107 bytes), a value two,
-    // and candidate audits also include interaction, occupancy and FIFO service.
-    for (field, per_page) in [("positive_audits", 4), ("opening_nonpositive", 4), ("candidates", 128), ("candidate_values_pico", 128)] {
-        let Some(Value::Array(rows)) = scan.get_mut(field) else { continue };
-        if rows.is_empty() { continue; }
-        let count = rows.len();
-        manifest.insert(field.into(), json!(count));
-        let mut iter = std::mem::take(rows).into_iter();
-        for offset in (0..count).step_by(per_page) {
-            let mut page = json!({"field": field, "offset": offset, "count": count});
-            page["rows"] = Value::Array(iter.by_ref().take(per_page).collect());
-            pages.push(page);
-        }
-    }
-    if !manifest.is_empty() { scan.insert("candidate_pages".into(), Value::Object(manifest)); }
-    pages
-}
-
-fn bounded_diagnostic(mut value: serde_json::Value, shared: &Shared, event: &Event, pages: &mut Vec<serde_json::Value>)
+fn bounded_diagnostic(value: serde_json::Value, shared: &Shared, event: &Event)
     -> Option<Box<serde_json::value::RawValue>>
 {
     if let Some(raw) = encode_diagnostic(&value) { return Some(raw); }
-    if event.reason == Reason::DecisionTaken {
-        *pages = decision_pages(&mut value);
-        if !pages.is_empty() && let Some(raw) = encode_diagnostic(&value) { return Some(raw); }
-    }
     let (state, wal) = (event.state_sequence, event.wal_seq);
     shared.truncated_diagnostics.fetch_add(1, Ordering::Relaxed);
     serde_json::value::to_raw_value(&serde_json::json!({
         "state_sequence": state, "wal_seq": wal, "diagnostic_oversize": true,
     })).ok()
-}
-
-#[test]
-fn large_decision_pages_round_trip_without_losing_the_verdict() {
-    use serde_json::{json, Value};
-    let mut scan = json!({"verdict":"eligible"});
-    for (field, width) in [("positive_audits", 64), ("opening_nonpositive", 64), ("candidates", 5), ("candidate_values_pico", 2)] {
-        let rows: Vec<_> = (0..147).map(|i| {
-            let mut row = vec![i64::MIN; width];
-            row[0] = i;
-            row
-        }).collect();
-        scan[field] = json!(rows);
-    }
-    let mut header = json!({"live_scan":scan});
-    assert!(encode_diagnostic(&header).is_none());
-    let pages = decision_pages(&mut header);
-    assert!(encode_diagnostic(&header).is_some());
-    assert_eq!(header["live_scan"]["verdict"], "eligible");
-    let manifest = header["live_scan"].as_object_mut().unwrap().remove("candidate_pages").unwrap();
-    for mut page in pages {
-        assert!(encode_diagnostic(&page).is_some());
-        let field = page["field"].as_str().unwrap().to_owned();
-        let rows = header["live_scan"][&field].as_array_mut().unwrap();
-        assert_eq!(manifest[&field], page["count"]);
-        assert_eq!(page["offset"], rows.len());
-        let Value::Array(mut tail) = page["rows"].take() else { panic!() };
-        rows.append(&mut tail);
-    }
-    assert_eq!(header["live_scan"], scan);
 }
 
 enum Message {
@@ -732,9 +668,8 @@ impl RunLog {
         let Some((tx, shared)) = &self.inner else {
             return;
         };
-        let mut pages = Vec::new();
         let diagnostic = event.diagnostic.take().and_then(|value|
-            bounded_diagnostic(value, shared, &event, &mut pages));
+            bounded_diagnostic(value, shared, &event));
         let entry = Entry {
             seq: shared.seq.fetch_add(1, Ordering::Relaxed),
             mono_ns: shared.mono_ns(),
@@ -767,12 +702,6 @@ impl RunLog {
                 shared.dropped.fetch_add(1, Ordering::Relaxed);
                 shared.persistence_errors.fetch_add(1, Ordering::Relaxed);
             }
-        }
-        for page in pages {
-            let mut fragment = Event::new(Category::Model, Reason::DecisionCandidates);
-            fragment.state_sequence = event.state_sequence;
-            fragment.wal_seq = event.wal_seq;
-            self.emit(fragment.diagnostic(page));
         }
     }
     pub fn fault(

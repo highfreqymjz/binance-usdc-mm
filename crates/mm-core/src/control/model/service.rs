@@ -1,90 +1,18 @@
-//! Conditional ordinary-service allocation learned from actual order steps.
-//! S | c ~ Binomial(V, p_c) is the declared exchangeable-lot allocation
-//! approximation. V is the public ordinary quantity. Front-of-queue Keep
-//! exposures identify F=min(S,Q), including zeros and right censoring at Q.
-//! Applying this service before FIFO at other queue positions assumes that
-//! allocation is independent of queue position within the same condition.
-//! Conditions retain side, distance and quantities. The fitted allocation
-//! is applied to each public price mark under the explicit approximation
-//! that allocation is independent of that mark given these conditions.
-//! The parent law of every condition is one (maintainer decision
-//! 2026-12-09), layered structural prior → public evidence → private row:
-//! * the structural prior p = 1 (`PUBLIC_FIFO_ALLOCATION`). Its source is the
-//!   venue's matching rule: Binance USDⓈ-M futures match by price-time
-//!   priority, so an ordinary print at a price executes against the
-//!   displayed queue at that price from the front. The non-displayed retail
-//!   price-improvement (RPI) orders are not in the ordinary quantity `nq`;
-//! * the public evidence shrunk toward it (`PublicServiceLaw`, learned by
-//!   `joint::service_base::PublicServiceLearner` from identified prints at
-//!   the touch): p̃ = (s + S)/(s + N) where the shrinkage strength s is
-//!   identified, else the prior;
-//! * the private row where one exists at exactly its condition.
-//!
-//! p = 1 is a structural prior, not a claim that public aggregate service
-//! is the own order's service (final design §3; SYSTEM_INVARIANTS: own effective
-//! service is a conditional distribution calibrated on real order
-//! lifecycles): the queue position uncertainty is carried by the FIFO belief
-//! π_A, and departures by the public and private layers. It does not apply
-//! to an own order still in flight or not yet effective (the kernel's order
-//! state), nor across an aggregate-trade window that spans the effect of an
-//! own cancel or amend (the old generation can still fill before it).
-//!
-//! Current state: a private row is the censored-binomial maximum-likelihood
-//! fit of the private calibration (`learner::service`), published only when
-//! it is identified (p̂ inside (0, 1), converged, positive observed
-//! information, more likely than each boundary the observations allow) and
-//! not frozen by its budget; an unidentified or frozen cohort publishes no
-//! row and gives way to the parent law. A published row replaces the parent
-//! at its own condition; it is not shrunk toward it.
-
+//! Only measured public prints supply allocation. No private order cohorts.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServiceCondition {
-    pub side: usize,
-    pub distance_ticks: i64,
-    pub order_lots: u64,
-    pub ordinary_lots: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServiceRow {
-    pub condition: ServiceCondition,
-    pub allocation_probability: f64,
-    pub observations: u64,
-    pub censored: u64,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConditionalServiceLaw {
-    pub rows: Vec<ServiceRow>,
-    /// The public layer of the parent law; None before the public learner
-    /// published one.
-    pub public: Option<PublicServiceLaw>,
-}
-
-/// The public layer of the service allocation (`joint::service_base`):
-/// per (resting side, ordinary lots) at the touch, the discounted served
-/// and ordinary lots S, N of the identified prints and their time blocks,
-/// and the shared shrinkage strength s toward the structural prior. p̃ =
-/// (s·1 + S)/(s + N) is a shrinkage estimate with prior mean 1 in
-/// pseudo-count form; it is not a conjugate posterior (a Beta prior with
-/// mean 1 is a point mass). s is None until a block with served < ordinary
-/// identified it: the structural prior applies everywhere until then.
+/// Observed service during completed best-price stays.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicServiceLaw {
-    pub strength: Option<f64>,
     pub cells: Vec<PublicServiceCell>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicServiceCell {
+    pub distance_ticks: i64,
     pub side: usize,
     pub ordinary_lots: u64,
     pub served: f64,
@@ -96,113 +24,42 @@ pub struct PublicServiceCell {
 
 impl PublicServiceLaw {
     pub fn validate(&self) -> Result<()> {
-        if self.strength.is_some_and(|s| !(s.is_finite() && s > 0.0))
-            || self.cells.windows(2).any(|pair| (pair[0].side, pair[0].ordinary_lots) >= (pair[1].side, pair[1].ordinary_lots))
-            || self.cells.iter().any(|cell| cell.side > 1 || cell.ordinary_lots == 0
+        if self.cells.windows(2).any(|pair| {
+            (pair[0].side, pair[0].distance_ticks, pair[0].ordinary_lots)
+                >= (pair[1].side, pair[1].distance_ticks, pair[1].ordinary_lots)
+        }) || self.cells.iter().any(|cell| {
+            cell.side > 1
+                || cell.distance_ticks < 0
+                || cell.ordinary_lots == 0
                 || !(cell.ordinary.is_finite() && cell.ordinary > 0.0)
-                || !(cell.served.is_finite() && cell.served >= 0.0 && cell.served <= cell.ordinary * (1.0 + 4.0 * f64::EPSILON))
-                || !(cell.effective_blocks.is_finite() && cell.effective_blocks > 0.0))
-        {
+                || !(cell.served.is_finite() && cell.served >= 0.0 && cell.served <= cell.ordinary)
+                || !(cell.effective_blocks.is_finite() && cell.effective_blocks > 0.0)
+        }) {
             return Err("invalid public service law".into());
         }
         Ok(())
     }
 
-    /// Whether the later public layer `later` refutes this installed one
-    /// (the evidence-driven refresh of the published model):
-    /// a strength identified only in `later` refutes it; otherwise, over the
-    /// cells of either layer, Σ (p̃_later − p̃_installed)² / v with
-    /// v = p̃_later (1 − p̃_later) / B_later, B the cell's effective blocks
-    /// (the block, not the lot, is the unit of evidence), refutes it when it
-    /// exceeds the number of cells tested: the moment estimate of a positive
-    /// between-layer variance (`statistics::departure_identified`). A cell whose later p̃ has no
-    /// variance (p̃ = 1, or no blocks) refutes when the two differ beyond
-    /// the relative f64 resolution of the shares (4ε of the larger, the
-    /// rounding of their few operations). Without any cell to test nothing
-    /// is refuted.
     pub fn refuted_by(&self, later: &Self) -> Result<bool> {
-        match (self.strength, later.strength) {
-            (None, None) => return Ok(false),
-            (None, Some(_)) => return Ok(true),
-            _ => {}
-        }
-        // Both ledgers are sorted and unique. A merge join avoids a
-        // duplicate key vector and a linear rescan per later cell.
-        let key = |c: &PublicServiceCell| (c.side, c.ordinary_lots);
-        let share = |law: &Self, cell: Option<&PublicServiceCell>| {
-            law.strength.zip(cell).map_or(PUBLIC_FIFO_ALLOCATION,
-                |(s,c)| ((s + c.served) / (s + c.ordinary)).min(1.))
-        };
-        let (mut old, mut new) = (self.cells.iter().peekable(), later.cells.iter().peekable());
-        let (mut statistic, mut degrees) = (0.0, 0usize);
-        while let Some(k) = old.peek().map(|c| key(c)).into_iter()
-            .chain(new.peek().map(|c| key(c))).min() {
-            let a = old.next_if(|c| key(c) == k);
-            let b = new.next_if(|c| key(c) == k);
-            let (installed, current) = (share(self, a), share(later, b));
-            let blocks = b.map_or(0., |cell| cell.effective_blocks);
-            let variance = current * (1.0 - current) / blocks;
-            if variance.is_finite() && variance > 0.0 {
-                statistic += (current - installed).powi(2) / variance;
-                degrees += 1;
-            } else if (current - installed).abs() > 4.0 * f64::EPSILON * current.abs().max(installed.abs()) {
-                return Ok(true);
-            }
-        }
-        Ok(crate::joint::statistics::departure_identified(statistic, degrees))
+        self.validate()?;
+        later.validate()?;
+        Ok(self.cells.len() != later.cells.len()
+            || self.cells.iter().zip(&later.cells).any(|(a, b)| {
+                a.side != b.side
+                    || a.distance_ticks != b.distance_ticks
+                    || a.ordinary_lots != b.ordinary_lots
+                    || a.served / a.ordinary != b.served / b.ordinary
+            }))
     }
 
-    /// p̃ at the condition's side and ordinary lots, distance 0 only; None
-    /// where the public layer does not apply (no identified strength, no
-    /// cell, off the touch).
-    pub fn probability(&self, condition: ServiceCondition) -> Option<f64> {
-        let strength = self.strength?;
-        if condition.distance_ticks != 0 {
-            return None;
-        }
-        let index = self.cells.binary_search_by_key(&(condition.side, condition.ordinary_lots),
-            |cell| (cell.side, cell.ordinary_lots)).ok()?;
+    pub fn public_print(&self, side: usize, distance: i64, lots: u64) -> Option<f64> {
+        let index = self
+            .cells
+            .binary_search_by_key(&(side, distance, lots), |cell| {
+                (cell.side, cell.distance_ticks, cell.ordinary_lots)
+            })
+            .ok()?;
         let cell = &self.cells[index];
-        Some(((strength + cell.served) / (strength + cell.ordinary)).min(1.0))
+        Some(cell.served / cell.ordinary)
     }
 }
-
-impl ConditionalServiceLaw {
-    pub fn validate(&self) -> Result<()> {
-        if self.rows.windows(2).any(|rows| rows[0].condition >= rows[1].condition)
-            || self.rows.iter().any(|row| row.condition.side > 1
-                || row.condition.order_lots == 0 || row.condition.ordinary_lots == 0
-                || row.condition.ordinary_lots > (1u64 << 53)
-                || !row.allocation_probability.is_finite()
-                || !(0.0..=1.0).contains(&row.allocation_probability)
-                || row.observations == 0 || row.censored > row.observations)
-        {
-            return Err("invalid conditional service law".into());
-        }
-        if let Some(public) = &self.public {
-            public.validate()?;
-        }
-        Ok(())
-    }
-
-    /// The fitted row at exactly this condition, if any.
-    pub fn probability(&self, condition: ServiceCondition) -> Option<f64> {
-        self.rows.binary_search_by_key(&condition, |row| row.condition).ok()
-            .map(|index| self.rows[index].allocation_probability)
-    }
-
-    /// The allocation probability the production law uses: the private row
-    /// at exactly this condition where one exists, else the public layer
-    /// (`PublicServiceLaw::probability`) where it applies, else the
-    /// structural prior `PUBLIC_FIFO_ALLOCATION`.
-    pub fn allocation_probability(&self, condition: ServiceCondition) -> f64 {
-        self.probability(condition)
-            .or_else(|| self.public.as_ref().and_then(|public| public.probability(condition)))
-            .unwrap_or(PUBLIC_FIFO_ALLOCATION)
-    }
-}
-
-/// The structural prior of the allocation of an ordinary print's lots to
-/// the displayed FIFO queue at its price: price-time priority executes every
-/// ordinary lot against that queue from the front.
-pub const PUBLIC_FIFO_ALLOCATION: f64 = 1.0;

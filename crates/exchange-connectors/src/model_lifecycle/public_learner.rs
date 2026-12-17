@@ -5,11 +5,8 @@
 //! once: an identified model's statistical error calibrates and ranks, it is
 //! not a qualification for ordinary quotes (final design §7). The published
 //! law is then scored prospectively, every later observation predicted
-//! before it is observed, against its Poisson reduction (no excitation, the
-//! fitted rates). The reference is score-only. While the trainer trails,
-//! keep scoring the fitted law and monitor drift. A positive comparison
-//! releases the fit window. Lost support or identified drift requires a
-//! fresh fit, never a synthesized constant-rate candidate.
+//! before it is observed. Release the fit window once the trainer has
+//! scored a complete covered packet. Lost support requires a fresh fit.
 //! The law in force learns incrementally; the estimate is published again
 //! when its Wald distance from that law, in the estimator's information
 //! metric, exceeds its degrees of freedom: the moment estimate of a positive
@@ -33,11 +30,11 @@ use mm_core::{
 pub(in crate::model_lifecycle) mod official_mark;
 pub(in crate::model_lifecycle) mod depth_levels;
 
-const WINDOW_FORMAT: &str = "public-runs-v5";
-const BATCH_OBSERVATION: &str = "covered-exchangeable-packets-v7";
+const WINDOW_FORMAT: &str = "joint-ladder-runs-v6";
+const BATCH_OBSERVATION: &str = "joint-ladder-packets-v9";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 38;
+const CANDIDATE_VERSION: u32 = 43;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -91,13 +88,11 @@ pub struct MarketCandidate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProspectiveEvidence {
+    pub channel_events: Vec<u64>,
     pub scored_through: CoreWatermark,
     pub events: u64,
     pub exposure_seconds: f64,
     pub log_likelihood: f64,
-    /// The same observations under the homogeneous Poisson law at the
-    /// warmup fit's rates, with the same marks.
-    pub poisson_log_likelihood: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +105,7 @@ pub enum CandidateEvidence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WarmupEvidence {
+    pub(super) shape_covariance: Vec<Vec<f64>>,
     window_sha256: String,
     window_records: u64,
     /// Receipt span of the fitted window (ns), for training diagnostics.
@@ -121,9 +117,6 @@ pub struct WarmupEvidence {
     time_resolution: f64,
     train_events: usize,
     train_packets: usize,
-    /// Packet intensity times channel share: the reference law the fit
-    /// is tested against on what follows its cut.
-    poisson_rates: Vec<f64>,
     note: String,
     /// The mark bins of this fit and the evidence that chose them.
     mark_bins: MarkBins,
@@ -170,7 +163,9 @@ pub struct OnlineEvidence {
     /// Frozen law from which the incremental estimator started.
     seed_parameters: Parameters,
     seed_cut: CoreWatermark,
-    updates: u64,
+    pub(super) updates: u64,
+    pub(super) shape_covariance: Vec<Vec<f64>>,
+    pub(super) information: Vec<Vec<f64>>,
     exposure_seconds: f64,
 }
 
@@ -201,34 +196,10 @@ pub(super) struct Scored {
     score: ProspectiveScore,
 }
 
-impl Scored {
-    /// The Poisson rates of the warmup fit this trainer started from.
-    fn poisson_rates(&self) -> Result<&[f64]> {
-        match &self.candidate.evidence {
-            CandidateEvidence::Warmup(warmup) => Ok(&warmup.poisson_rates),
-            CandidateEvidence::Online(_) => Err("public trainer does not start from a warmup fit".into()),
-        }
-    }
-}
-
-/// The prospective log-likelihood of the scored observations under the
-/// homogeneous Poisson law at `rates`, with the marks and the tie
-/// multiplicities the online law scored them with: only the intensities
-/// differ, Σ_c (n_c ln r_c − r_c E) against Σ_c (Σ ln λ_c − ∫ λ_c).
-fn poisson_log_likelihood(stats: &mm_core::joint::online::OnlineStats, rates: &[f64]) -> Option<f64> {
-    if rates.len() != stats.channels.len() || rates.iter().any(|rate| !rate.is_finite() || *rate <= 0.0) {
-        return None;
-    }
-    let value = stats.channels.iter().zip(rates).map(|(channel, rate)| {
-        channel.events as f64 * rate.ln() - rate * stats.exposure_seconds + channel.log_mark_probability
-    }).sum::<f64>() + stats.directions.reference(rates).ok()? + stats.packet_log_factorial - stats.unordered_batch_log_factorial
-        - stats.extra_packet_marks as f64 * rates.iter().sum::<f64>().ln();
-    value.is_finite().then_some(value)
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProspectiveScore {
+    comparison: mm_core::joint::comparison::Comparison,
     filter: OnlineFilter,
     ordinal: Option<u64>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -254,6 +225,7 @@ impl ProspectiveScore {
     fn observe(
         &mut self,
         record: &PublicEvent,
+        seed: Option<&Parameters>,
         ordinal: u64,
         watermark: u64,
         learned: &mut Parameters,
@@ -269,7 +241,7 @@ impl ProspectiveScore {
             self.ordinal = Some(ordinal);
         }
         let time = record.end;
-        let event = if let Some(trade) = record.trade {
+        if record.trade.is_some() {
             if !record.batch_trade_time(&mut self.last_sampled_trade_ns) {
                 if let Err(reason) = self.filter.finish_learning_interval(learned)
                 {
@@ -280,24 +252,14 @@ impl ProspectiveScore {
                 self.filter.stats.watermark = self.filter.stats.watermark.max(watermark);
                 return;
             }
-            let kind = match trade.hawkes_kind() {
-                Ok(kind) => kind,
-                Err(reason) => {
-                    self.failure = Some(reason);
-                    return;
-                }
-            };
-            let Some(channel) = learned.channels.iter().position(|c| c.kind == kind) else {
-                self.failure = Some(format!(
-                    "online Hawkes law lacks observed trade channel {kind:?}"
-                ));
-                return;
-            };
-            Some((channel, trade.lots))
-        } else {
-            None
+        }
+        let Some(packet) = record.marks.iter().map(|&(kind, lots)| {
+            learned.channel_index(kind).map(|channel| (channel, lots))
+        }).collect::<Option<Vec<_>>>() else {
+            self.failure=Some("observed event outside fitted joint channels".into());
+            return;
         };
-        let events = event.as_slice();
+        let events = packet.as_slice();
         if let Err(reason) = self.filter.collect_learning_events(learned, time, events)
         {
             self.failure = Some(reason);
@@ -305,6 +267,7 @@ impl ProspectiveScore {
         }
         // The current batch is still pending. Only completed earlier
         // intervals can change the parameters used to score it.
+        if let Some(seed) = seed { self.comparison.observe(&self.filter.stats,learned,seed,time,events); }
         if let Err(reason) = self.filter.observe(
             learned,
             time,
@@ -371,8 +334,7 @@ pub(super) struct PublicState {
     incumbent: Option<MarketCandidate>,
     /// The warmup law fixes the observation basis for the adaptive trainer.
     trainer: Option<(Scored, Parameters)>,
-    /// The prospective trial of the fitted law reached its upper bound: the
-    /// window is released and no refit follows.
+    /// At least one complete covered packet has been scored after adoption.
     qualified: bool,
     // One outstanding job until its result is drained. A depth change
     // signals cancellation without admitting a second copy of the window.
@@ -380,8 +342,7 @@ pub(super) struct PublicState {
     fits_started: u64,
     fits_refused: u64,
     parameter_publications: u64,
-    #[serde(default)]
-    qualification_only_publications: u64,
+
     last_refusal: Option<String>,
     last_decision: Option<String>,
     /// The mark bins in force and their accumulated evidence (`MarkBins`),
@@ -493,10 +454,14 @@ struct Status<'a> {
     estimated_wald_distance: Option<f64>,
     estimated_wald_degrees: Option<usize>,
     estimated_departure: Option<bool>,
-    qualification_only_publications: u64,
-    trainer_log_likelihood_gain: Option<f64>,
-    /// Prospective score difference during the trial, with no trading authority.
-    trial_log_likelihood_ratio: Option<f64>,
+    trainer_adapting: bool,
+    trainer_connected: Option<bool>,
+    trainer_accepted_seconds: Option<f64>,
+    trainer_accepted_updates: Option<u64>,
+    missing_prospective_channels: Option<Vec<EventKind>>,
+    trainer_log_likelihood: Option<f64>,
+    gain_nats_per_event_poisson_qr_frozen: Option<[f64;3]>,
+    comparison_failure: Option<&'a str>,
     trainer_online: Option<&'a mm_core::joint::online::OnlineStats>,
     /// The public layer of the own-service allocation: the learner's
     /// counters and the identified services the Official-Mark learner could
@@ -522,7 +487,16 @@ struct DepthLevelsReport {
     /// `window_records`, `window_aggressor_events`); None otherwise.
     collecting_since_change_seconds: Option<f64>,
     leading: Option<(usize, f64, f64, f64)>,
-    approximation: &'static str,
+    scoring: &'static str,
+}
+
+fn adaptive_evidence(seed: &Parameters, learned: &Parameters, stats: &mm_core::joint::online::OnlineStats) -> bool {
+    learned.connected_ladder() && learned.book_refresh_hz > 0.
+        && stats.estimator.updates > 0 && stats.unsupported_events == 0
+        && stats.channels.len() == learned.channels.len()
+        && stats.channels.iter().all(|c| c.events > 0)
+        && stats.exposure_seconds > 0. && stats.log_likelihood().is_finite()
+        && learned.excitation != seed.excitation
 }
 
 impl PublicState {
@@ -664,8 +638,8 @@ impl PublicState {
             }
             if self.adopting.is_none() && let Some((trainer, learned)) = &self.trainer {
                 selected_depth = self.depth_levels.observe(
-                    piece.event.end, piece.event.receive_ns, piece.imbalances,
-                    learned, &trainer.score.filter.stats,
+                    &piece.event, self.run_serial, batch.record_sequence, &piece.imbalances,
+                    learned, &trainer.score,
                 )?;
             }
             let event = piece.event;
@@ -674,6 +648,7 @@ impl PublicState {
             if self.adopting.is_none() && let Some((trainer, learned)) = &mut self.trainer {
                 trainer.score.observe(
                     &event,
+                    Some(&trainer.candidate.parameters),
                     ordinal,
                     batch.record_sequence,
                     learned,
@@ -686,7 +661,7 @@ impl PublicState {
                 // A failed or repeatedly rejected fit must not grow
                 // its next input indefinitely. Retain the rolling suffix,
                 // including the correct covariate at its left boundary.
-                let bound = Self::window_limit(state);
+                let bound = self.window_limit(state);
                 if bound == 0 {
                     self.window_evicted = self.window_evicted.saturating_add(self.held as u64).saturating_add(1);
                     self.runs = Default::default();
@@ -730,7 +705,7 @@ impl PublicState {
                 official_mark::IdentifiedEvent::Service(service) => {
                     self.last_identified_ms = Some(service.transaction_ms);
                     let observation = mm_core::joint::service_base::ServiceObservation::from_touch(
-                        service.receive_ns, service.resting_side, service.price_ticks, service.ordinary_lots,
+                        service.receive_ns, service.resting_side, service.price_ticks, service.distance_ticks, service.ordinary_lots,
                         service.touch_before_atoms, service.touch_after_atoms, lot,
                     )?;
                     if let Some(observation) = observation {
@@ -759,21 +734,32 @@ impl PublicState {
         // A depth switch must not drop this receipt from service,
         // official mark or the current trial's event stream.
         if let Some(levels) = selected_depth {
-            self.restart_depth_fit(levels, receive_ns, "prospective evidence")?;
+            // A deeper fit must at least fit the dense square Fisher factor.
+            // Never truncate the fitted matrix to make a proposal affordable.
+            let n = levels.saturating_add(1).saturating_mul(6);
+            let dimension = n.saturating_add(1).saturating_pow(2).saturating_mul(2);
+            let bytes = dimension.saturating_pow(2).saturating_mul(size_of::<f64>());
+            if levels > self.depth_levels.in_force && bytes > state.calibration_index_budget_bytes() as usize {
+                self.last_refusal = Some(format!("joint Fisher at depth {levels} needs at least {bytes} bytes"));
+            } else if self.qualified {
+                self.restart_depth_fit(levels, receive_ns, "prospective evidence")?;
+            }
         }
         Ok(())
     }
 
-    fn window_limit(state: &State) -> usize {
+    fn window_limit(&self, state: &State) -> usize {
         // Charge one run per event even if continuous. Count both Arc
         // headers and handles along with the two owned payloads.
         let event = size_of::<PublicEvent>() + size_of::<Arc<PublicEvent>>();
         let run = size_of::<PublicRun>() + size_of::<Arc<PublicRun>>();
-        state.calibration_index_budget_bytes() as usize / (event + run + 4 * size_of::<usize>())
+        let marks = self.depth_levels.in_force.saturating_add(1)
+            .saturating_mul(4 * size_of::<(EventKind, i64)>());
+        state.calibration_index_budget_bytes() as usize / marks.saturating_add(event + run + 4 * size_of::<usize>())
     }
 
     fn reduce_budget(&mut self, state: &State) {
-        let bound = Self::window_limit(state);
+        let bound = self.window_limit(state);
         if bound == 0 {
             self.window_evicted = self.window_evicted.saturating_add(self.held as u64);
             self.runs = Default::default();
@@ -1026,51 +1012,45 @@ impl PublicState {
         trainer.score.interrupt(&mut learned);
         if let Some(reason) = &trainer.score.failure { return Err(reason.clone()); }
         self.last_decision = Some(format!(
-            "published warmup law {} fitted through record {}; its prospective trial runs",
+            "fitted joint seed {} through record {}; awaiting adaptive evidence",
             candidate.parameters_sha256, candidate.trained_through.sequence
         ));
         if let CandidateEvidence::Warmup(warmup) = &candidate.evidence {
             self.mark_bins = warmup.mark_bins.clone();
         }
-        self.incumbent = Some(candidate);
         self.depth_levels.reset_fit();
         self.trainer = Some((trainer, learned));
-        self.parameter_publications += 1;
         self.last_refusal = None;
         self.refit_at = 0;
         Ok(())
     }
 
-    /// The prospective evidence of the trainer at the current cut: the
-    /// likelihood of the sequence of its predictable online parameters and
-    /// of the Poisson law on the same observations.
+    /// Predictable marked Hawkes likelihood through the last closed packet.
     fn prospective_evidence(&self, cut: &CoreWatermark) -> Result<Option<ProspectiveEvidence>> {
         let Some((seed, _)) = &self.trainer else {
             return Ok(None);
         };
         let stats = &seed.score.filter.stats;
-        let events = stats.channels.iter().map(|channel| channel.events).sum::<u64>();
-        if !(events > 0 && stats.exposure_seconds > 0.0 && stats.exposure_seconds.is_finite()
-            && stats.log_likelihood().is_finite())
-        {
+        let events = stats.channels.iter().try_fold(0u64, |n, channel| n.checked_add(channel.events))
+            .ok_or("Hawkes prospective event count overflow")?;
+        let log_likelihood = stats.log_likelihood();
+        if !stats.exposure_seconds.is_finite() || !log_likelihood.is_finite() {
+            return Err("nonfinite prospective Hawkes evidence".into());
+        }
+        if events == 0 || stats.exposure_seconds <= 0.0 {
             return Ok(None);
         }
-        let poisson = poisson_log_likelihood(stats, seed.poisson_rates()?)
-            .ok_or("public trainer's Poisson reference likelihood is undefined")?;
         Ok(Some(ProspectiveEvidence {
+            channel_events: stats.channels.iter().map(|c| c.events).collect(),
             scored_through: cut.clone(),
             events,
             exposure_seconds: stats.exposure_seconds,
-            log_likelihood: stats.log_likelihood(),
-            poisson_log_likelihood: poisson,
+            log_likelihood,
         }))
     }
 
     /// Publish what the trainer has earned at this cut. Returns whether the
     /// published law changed.
-    ///
-    /// The constant-rate reference never enters the publisher. A negative
-    /// score alone does not identify a change of arrival regime.
     ///
     /// Learning: the learned estimate replaces the law in force when its
     /// Wald distance from it in the estimator's information metric exceeds
@@ -1079,10 +1059,13 @@ impl PublicState {
     /// positive between-estimate variance; at or below it the law in force
     /// is the shrinkage estimate.
     fn publish(&mut self) -> Result<bool> {
-        let (Some((seed, _)), Some((sequence, hash))) = (&self.trainer, &self.position) else {
+        let (Some((seed, learned)), Some((sequence, hash))) = (&self.trainer, &self.position) else {
             return Ok(false);
         };
         let cut = CoreWatermark { sequence: *sequence, chain_hash: mm_core::journal::hex(hash) };
+        if !learned.has_excitation() {
+            return self.refute_trial("online fit lost all Hawkes excitation".into()).map(|()| true);
+        }
         if seed.score.filter.stats.unsupported_events != 0 {
             let reason = format!("public law {} lost prospective support; refitting", seed.candidate.parameters_sha256);
             return self.refute_trial(reason).map(|()| true);
@@ -1090,92 +1073,19 @@ impl PublicState {
         let prospective = self.prospective_evidence(&cut)?;
         // Silence contributes a compensator, but cannot qualify an
         // adaptive replacement before any prospective trade was scored.
-        if !self.qualified && prospective.is_none() {
+        // An interruption clears current_packet_size. Counts accumulated
+        // before a gap cannot close a packet in the next coverage segment.
+        if prospective.is_none() || (!self.qualified && seed.score.filter.stats.current_packet_size == 0) {
             return Ok(false);
         }
-        let mut newly_qualified = false;
-        if !self.qualified && let Some(evidence) = &prospective {
-            let ratio = evidence.log_likelihood - evidence.poisson_log_likelihood;
-            if !ratio.is_finite() { return Err("nonfinite prospective likelihood difference".into()); }
-            if ratio < 0.0 {
-                let stats = &seed.score.filter.stats;
-                let CandidateEvidence::Warmup(warmup) = &seed.candidate.evidence else {
-                    return Err("public trial lacks warmup evidence".into());
-                };
-                // One clock-rate contrast and C-1 conditional channel-share
-                // contrasts. Tied marks do not create extra arrival exposure.
-                let rate = warmup.poisson_rates.iter().sum::<f64>();
-                let training = warmup.train_packets as f64 / rate;
-                let exposure = stats.exposure_seconds;
-                let marks = stats.channels.iter().map(|c| c.events as f64).sum::<f64>();
-                let packets = marks - stats.extra_packet_marks as f64;
-                let expected = rate * exposure;
-                let mut score = (packets - expected).powi(2) / (expected + packets * (exposure / training));
-                let prior = warmup.train_events as f64;
-                if marks > 0. {
-                    // Conditional on packet sizes, the covariance of channel
-                    // counts is (M + ρ Σ K(K−1)) (diag(p) − ppᵀ). Scale
-                    // each sample's contribution to the two-sample Pearson
-                    // denominator separately. The clock above counts packets.
-                    let law = &seed.candidate.parameters;
-                    let prior_pairs = law.packet_sizes.iter().map(|&(k, count)| {
-                        count as f64 * k as f64 * (k - 1) as f64
-                    }).sum::<f64>();
-                    let prior_inflation = 1.0 + law.shared_direction * prior_pairs / prior;
-                    let inflation = 1.0 + stats.directions.rho * stats.ordered_packet_pairs as f64 / marks;
-                    for (channel, intensity) in stats.channels.iter().zip(&warmup.poisson_rates) {
-                        let observed = channel.events as f64;
-                        let expected = intensity / rate * marks;
-                        let variance = expected * inflation + observed * (marks / prior) * prior_inflation;
-                        score += (observed - expected).powi(2) / variance;
-                    }
-                }
-                if !(training.is_finite() && training > 0.0 && score.is_finite()) {
-                    return Err("invalid public reference rate comparison".into());
-                }
-                if departure_identified(score, stats.channels.len()) {
-                    let reason = format!("prospective rate departure from the Poisson reference ({score:e}); refitting");
-                    return self.refute_trial(reason).map(|()| true);
-                }
-                // A trial remains a trial. Do not freeze its published
-                // coefficients at the very first fit if Wald identifies
-                // a change on the same continuously observed basis.
-            }
-            if ratio > 0.0 {
-                newly_qualified = true;
-                self.qualified = true;
-                self.runs = Default::default();
-                self.held = 0;
-                self.aggressors = [0; 2];
-                self.last_decision = Some(format!(
-                    "warmup law {} predicted later observations better than its Poisson reduction (prospective log-likelihood ratio {ratio:e}); window released",
-                    seed.candidate.parameters_sha256,
-                ));
-            }
-        }
-        // A positive prospective comparison belongs to the public law
-        // even if its parameter displacement is too small for a Wald
-        // update. Preserve the fitted parameters and their training data.
-        // A simultaneous adaptive publication carries this same evidence.
-        let Some((seed, learned)) = &self.trainer else { return Ok(false) };
-        let Some(incumbent) = &mut self.incumbent else { return Ok(false) };
-        let update = seed.score.filter.completed_learning_exposure()
-            .map(|exposure| (&seed.score.filter.stats.estimator, exposure));
-        let departure = match update {
-            Some((estimator, _)) => {
-                let (distance, degrees) = estimator.information_distance(learned, &incumbent.parameters)?;
-                departure_identified(distance, degrees).then_some((distance, degrees))
-            }
-            None => None,
-        };
-        let Some(((estimator, exposure_seconds), (distance, degrees))) = update.zip(departure) else {
-            if newly_qualified {
-                // Qualification consumes later evidence, not a refit.
-                incumbent.prospective = prospective;
-                self.qualification_only_publications += 1;
-            }
-            return Ok(newly_qualified);
-        };
+        let stats = &seed.score.filter.stats;
+        let Some(exposure_seconds) = seed.score.filter.completed_learning_exposure() else { return Ok(false) };
+        let estimator = &stats.estimator;
+        if !adaptive_evidence(&seed.candidate.parameters, learned, stats) { return Ok(false); }
+        let prior = self.incumbent.as_ref().filter(|_| self.qualified)
+            .map_or(&seed.candidate.parameters, |c| &c.parameters);
+        let (distance, degrees) = estimator.information_distance(learned, prior)?;
+        if self.qualified && !departure_identified(distance, degrees) { return Ok(false); }
         let identity = fingerprint(learned)?;
         learned.validate(0.0, 10000)?;
         let candidate = MarketCandidate {
@@ -1192,14 +1102,25 @@ impl PublicState {
                 seed_parameters: seed.candidate.parameters.clone(),
                 seed_cut: seed.candidate.trained_through.clone(),
                 updates: estimator.updates,
+                shape_covariance: match &seed.candidate.evidence {
+                    CandidateEvidence::Warmup(e)=>e.shape_covariance.clone(),
+                    CandidateEvidence::Online(e)=>e.shape_covariance.clone(),
+                },
+                information: estimator.information_factors.clone(),
                 exposure_seconds,
             }),
-            prospective: prospective.filter(|_| self.qualified),
+            prospective,
         };
         self.last_decision = Some(format!(
             "published adaptive law {}: Wald distance {distance:e} from the law in force on {degrees} degrees of freedom",
             candidate.parameters_sha256,
         ));
+        if !self.qualified {
+            self.qualified = true;
+            self.runs = Default::default();
+            self.held = 0;
+            self.aggressors = [0; 2];
+        }
         self.incumbent = Some(candidate);
         self.parameter_publications += 1;
         Ok(true)
@@ -1227,13 +1148,11 @@ impl PublicState {
     /// thread writes it.
     pub(super) fn status(&self, contract: &str, started_at: u64) -> Result<Vec<u8>> {
         let fit_running = self.fit_running();
-        let trainer_log_likelihood_gain = self.trainer.as_ref()
-            .and_then(|(trainer, _)| {
-                let stats = &trainer.score.filter.stats;
-                let poisson = poisson_log_likelihood(stats, trainer.poisson_rates().ok()?)?;
-                Some(stats.log_likelihood() - poisson)
-            });
-        let trial_log_likelihood_ratio = trainer_log_likelihood_gain.filter(|_| !self.qualified);
+        let trainer_log_likelihood = self.trainer.as_ref().and_then(|(trainer, _)| {
+            let stats = &trainer.score.filter.stats;
+            let value = stats.log_likelihood();
+            (stats.exposure_seconds > 0. && stats.unsupported_events == 0 && value.is_finite()).then_some(value)
+        });
         // Report the current gap to the candidate, never an installation.
         // New packet support can imply +infinity: JSON gets the departure
         // flag and degrees, not a fabricated finite distance.
@@ -1266,7 +1185,7 @@ impl PublicState {
                     // (count, gain, standard error, effective samples)
                     leading: self.depth_levels.gains.iter().max_by(|a, b| a.1.sum.total_cmp(&b.1.sum))
                         .map(|(levels, gain)| (*levels, gain.sum, gain.standard_error().unwrap_or(0.0), gain.effective_samples())),
-                    approximation: "the counts are compared with the excitation of the law in force and their own baseline weights; the next full fit estimates the excitation with the chosen count",
+                    scoring: "paired online marked Hawkes likelihood with independent parameters and memory per depth",
                 },
                 official_mark: self.official_mark.status(),
                 started_at,
@@ -1285,7 +1204,17 @@ impl PublicState {
                 fits_started: self.fits_started,
                 fits_refused: self.fits_refused,
                 parameter_publications: self.parameter_publications,
-                qualification_only_publications: self.qualification_only_publications,
+                trainer_accepted_updates: self.trainer.as_ref().map(|(seed, _)| seed.score.filter.stats.estimator.updates),
+                missing_prospective_channels: self.trainer.as_ref().map(|(seed, learned)| {
+                    learned.channels.iter().enumerate().filter_map(|(i, c)| {
+                        (!seed.score.filter.stats.channels.get(i).is_some_and(|v| v.events > 0)).then_some(c.kind)
+                    }).collect()
+                }),
+                trainer_accepted_seconds: self.trainer.as_ref().and_then(|(seed, _)| seed.score.filter.completed_learning_exposure()),
+                trainer_connected: self.trainer.as_ref().map(|(_, p)| p.connected_ladder()),
+                trainer_adapting: self.trainer.as_ref().is_some_and(|(seed, learned)|
+                    seed.score.filter.completed_learning_exposure().is_some()
+                    && adaptive_evidence(&seed.candidate.parameters, learned, &seed.score.filter.stats)),
                 estimated_wald_distance: distance.map(|(d, _)| d).filter(|d| d.is_finite()),
                 estimated_wald_degrees: distance.map(|(_, k)| k),
                 estimated_departure: distance.map(|(d, k)| departure_identified(d, k)),
@@ -1294,13 +1223,15 @@ impl PublicState {
                 last_refusal: &self.last_refusal,
                 last_decision: &self.last_decision,
                 candidate: self.incumbent(),
-                trial_log_likelihood_ratio,
                 candidate_has_excitation: self.incumbent().map(|law|
-                    law.parameters.excitation.iter().flatten().flatten().any(|&a| a != 0.)),
+                    law.parameters.has_excitation()),
                 trainer_qualified: self.qualified,
                 trainer_parameters_sha256: self.trainer.as_ref()
                     .map(|(trainer, _)| trainer.candidate.parameters_sha256.as_str()),
-                trainer_log_likelihood_gain,
+                trainer_log_likelihood,
+                gain_nats_per_event_poisson_qr_frozen: self.trainer.as_ref().and_then(|(t,_)|
+                    t.score.comparison.per_event(&t.score.filter.stats)),
+                comparison_failure:self.trainer.as_ref().and_then(|(t,_)|t.score.comparison.failure.as_deref()),
                 trainer_online: self
                     .trainer
                     .as_ref()
@@ -1319,31 +1250,9 @@ impl PublicState {
 
 /// Fits the law of a frozen window. Runs on its own thread.
 #[derive(Serialize)]
-struct HawkesChannelPlan {
-    kind: EventKind,
-    aggressor_side: i8,
-}
-
-#[derive(Serialize)]
 struct HawkesPlan {
-    channels: [HawkesChannelPlan; 2],
+    channels: Vec<EventKind>,
     mark_edges: Vec<i64>,
-}
-
-fn aggressor_hawkes_plan(trade_lots: &[i64]) -> HawkesPlan {
-    HawkesPlan {
-        channels: [
-            HawkesChannelPlan {
-                kind: EventKind::ConsumeAsk,
-                aggressor_side: 1,
-            },
-            HawkesChannelPlan {
-                kind: EventKind::ConsumeBid,
-                aggressor_side: -1,
-            },
-        ],
-        mark_edges: trade_lots.to_vec(),
-    }
 }
 /// Fit marked counts on covered receive-time intervals.
 struct PublicMarketFit {
@@ -1357,13 +1266,17 @@ struct PublicMarketFit {
 
 fn fit_public_market(
     runs: &Runs,
+    levels: usize,
     last_run_open: bool,
     trade_lots: &[i64],
     deadline: Option<std::time::Instant>,
     cancelled: &std::sync::atomic::AtomicBool,
     between: &mut dyn FnMut(),
 ) -> Result<PublicMarketFit> {
-    let plan = aggressor_hawkes_plan(trade_lots);
+    let plan = HawkesPlan {
+        channels: EventKind::ladder(levels).collect(),
+        mark_edges: trade_lots.to_vec(),
+    };
     let mut windows = Vec::new();
     let mut endpoints = Vec::new();
     let mut receive_times = Vec::new();
@@ -1395,14 +1308,10 @@ fn fit_public_market(
             } else {
                 segment.insert(public_segment(event.end, event.covariates))
             };
-            if let Some(trade) = event.trade {
-                let kind = trade.hawkes_kind()?;
-                let channel = plan
-                    .channels
-                    .iter()
-                    .position(|spec| spec.kind == kind)
-                    .ok_or("public fit is missing the observed trade channel")?;
-                window.events.push((event.end, channel, trade.lots));
+            for &(kind, quantity) in &event.marks {
+                let channel = plan.channels.iter().position(|&k| k == kind)
+                    .ok_or("training event outside joint ladder")?;
+                window.events.push((event.end, channel, quantity));
             }
             window.end = event.end;
             if event.end > window.start {
@@ -1432,7 +1341,7 @@ fn fit_public_market(
 
     let time_resolution = crate::learning_window::timestamp_resolution_ns(receive_times.into_iter())?;
     let request = fitting::HawkesRequest {
-        kinds: plan.channels.iter().map(|channel| channel.kind).collect(),
+        kinds: plan.channels.clone(),
         windows,
         mark_edges: plan.mark_edges.clone(),
         time_resolution,
@@ -1530,6 +1439,7 @@ fn fit(
     let cpu_started = super::resource_pressure::thread_cpu_ns();
     let fitted = fit_public_market(
         &runs,
+        imbalance_levels,
         last_run_serial.is_some(),
         &mark_bins.edges,
         deadline,
@@ -1542,14 +1452,17 @@ fn fit(
         .parameters
         .take()
         .ok_or_else(|| format!("public Hawkes fit: {} ({})", fit.status, fit.note))?;
+    if !parameters.joint_support() || parameters.book_refresh_hz <= 0. {
+        return Err("public Hawkes fit needs covered book transitions".into());
+    }
     if window_records == 0
         || fit.train_events == 0
-        || fit.poisson_rates.len() != parameters.channels.len()
-        || fit.poisson_rates.iter().any(|rate| !rate.is_finite() || *rate <= 0.0)
+        || fit.train_packets == 0
+        || !parameters.has_excitation()
         || !fitted.time_resolution.is_finite()
         || fitted.time_resolution <= 0.0
     {
-        return Err("public Hawkes fit lacks its covered events or Poisson reference".into());
+        return Err("public Hawkes fit lacks covered packets, time resolution or excitation".into());
     }
     let search = fit.fit.as_ref().ok_or("public Hawkes fit lacks its search")?;
     let (fit_evaluations, fit_termination) = (search.evaluations, search.termination);
@@ -1573,6 +1486,7 @@ fn fit(
         prospective: None,
         imbalance_levels,
         evidence: CandidateEvidence::Warmup(WarmupEvidence {
+            shape_covariance: fit.shape_covariance,
             window_sha256,
             window_records,
             window_ns,
@@ -1581,7 +1495,6 @@ fn fit(
             time_resolution: fitted.time_resolution,
             train_events: fit.train_events,
             train_packets: fit.train_packets,
-            poisson_rates: fit.poisson_rates,
             note: fit.note,
             mark_bins,
             fit_evaluations,
@@ -1593,6 +1506,7 @@ fn fit(
         fitted_through_ns: fitted.fitted_through_ns,
         candidate,
         score: ProspectiveScore {
+            comparison: Default::default(),
             filter,
             ordinal: last_run_serial,
             last_sampled_trade_ns: fitted.last_sampled_trade_ns,

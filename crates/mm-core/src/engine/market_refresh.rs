@@ -12,12 +12,9 @@ impl State {
         let Some(model) = self.model.clone().filter(|_| {
             self.market.is_some() && self.model_unavailable.is_none()
         }) else {
-            if self.market_inputs.take().is_some() || self.surface.current_ns() != 0 {
-                self.surface.interrupt("model");
-            }
+            self.market_inputs = None;
             return Ok(());
         };
-        self.surface.bind_market(&model.market)?;
         let own = self.own_displayed_index()?;
         let inputs = MarketInputs {
             own_displayed: Arc::clone(&own.totals),
@@ -40,77 +37,83 @@ impl State {
         } else {
             market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, &inputs.certain)?;
         }
-        // Never start a window on a cached book after a model change, gap
-        // or private event. Its timestamp would precede its own features.
-        let fresh = self.market_inputs.as_ref().is_some_and(|last| {
-            last.book.epoch != inputs.book.epoch || last.book.sequence != inputs.book.sequence
-        });
-        let ambiguous = inputs.own_displayed != inputs.certain;
-        if market.degraded.is_some() {
-            self.surface.interrupt(if inputs.book.invalid.is_some() { "book" }
-                else if inputs.gap { "gap" } else { "features" });
-        } else if !fresh && self.market_inputs.as_ref().is_some_and(|last|
-            last.own_displayed != inputs.own_displayed || last.certain != inputs.certain
-        ) {
-            // Reusing the cached external ladder would keep a cancelled own
-            // quantity subtracted or let a fresh own order serve itself.
-            self.surface.private_transition(self.clock_ns);
-        } else if fresh && inputs.book.receive_ns > self.surface.current_ns() {
-            use crate::control::decide::{external_book, origin_clocks};
-            let observation = external_book(
-                &inputs.book, inputs.book.receive_ns,
-                self.control.as_ref().map(|c| i64::from(c.continuation.maximum_gross_lots)),
-                &inputs.own_displayed,
-            );
-            if let Ok(mut b) = observation {
-                // Both external depth bounds must agree on the touch price.
-                // Uncertain sizes cannot establish a rank. The guaranteed
-                // external ladder bounds any terminal sweep from below in size.
-                if ambiguous && !external_book(&inputs.book,inputs.book.receive_ns,None,&inputs.certain)
-                    .is_ok_and(|upper| upper.price == b.price)
-                {
-                    self.surface.interrupt("ambiguous");
-                    self.market_inputs = Some(inputs);
-                    return Ok(());
-                }
-                let origin = (|| {
-                    if ambiguous { return None; }
-                    let now = self.clock_ns;
-                    let market = self.market.as_deref()?;
-                    let memory = Self::decayed_memory(&inputs.model, market, now).ok()?;
-                    let clocks = origin_clocks(&mut b, &inputs.model, &memory, market.features.as_deref()?,
-                        &self.config.contract, self.ledger.position / inputs.book.units.lot,
-                        self.execution.orders.values()).ok()?;
-                    Some((clocks, memory))
-                })();
-                let (clocks, memory) = origin.unzip();
-                self.surface.observe_clocks(b, clocks, memory.unwrap_or_default(), &inputs.model.market,
-                    self.ledger.position / inputs.book.units.lot, |side, tick| {
-                    let book = &inputs.book;
-                    let coverage = book.coverage.as_ref()?;
-                    let price = tick.checked_mul(book.units.tick)?;
-                    if price < coverage.bid_floor || price > coverage.ask_ceiling { return None; }
-                    let (levels, direction) = if side == 0 { (&book.bids, 1) } else { (&book.asks, -1) };
-                    let own = inputs.own_displayed.get(&(direction, price)).copied().unwrap_or(0);
-                    if ambiguous && inputs.certain.get(&(direction,price)).copied().unwrap_or(0) != own {
-                        return None;
-                    }
-                    let external = i128::from(levels.get(&price).copied().unwrap_or(0)) - own;
-                    let lot = i128::from(book.units.lot);
-                    if external < 0 || lot <= 0 || external % lot != 0 { return None; }
-                    i64::try_from(external / lot).ok()
-                });
-                if ambiguous { self.surface.private_transition(self.clock_ns); }
-            } else {
-                self.surface.interrupt("ladder");
-            }
-        } else if fresh {
-            // A second update at the same timestamp cannot reuse old depth.
-            self.surface.interrupt("clock");
-        }
         self.market_inputs = Some(inputs);
         Ok(())
     }
+    /// Public price coordinates do not need a margin mark or an account.
+    pub(super) fn public_mid(&self, now: u64) -> Result<(f64,u64)> {
+        self.check_model_available()?;
+        let depth_until = self.current_depth_until_ns(now).ok_or("external depth expired")?;
+        let ticker = self.current_book_ticker(now)?.ok_or("public BBO expired")?;
+        let ttl = self.config.safety_policy.health_ttl_ms.checked_mul(1_000_000)
+            .ok_or("public health TTL overflow")?;
+        let until = depth_until.min(ticker.receive_ns.saturating_add(ttl));
+        if self.has_depth_gap() || !self.depth_evidence(now).book_matches() {
+            return Err("public book or trade history incomplete".into());
+        }
+        let own = self.own_displayed_index()?;
+        let coverage = self.book.coverage.as_ref().ok_or("no public coverage")?;
+        let units = self.config.contract.units();
+        if units.tick <= 0 || units.lot <= 0 { return Err("invalid market units".into()); }
+        let bounds = |display: &BTreeMap<(i64,i64),i128>| -> Result<(i64,i64)> {
+            let available = |side, p, q:i64| i128::from(q) - display.get(&(side,p)).copied().unwrap_or(0)
+                >= i128::from(units.lot);
+            let bid = self.book.bids.iter().rev().take_while(|(p,_)| **p >= coverage.bid_floor)
+                .find_map(|(&p,&q)| available(1,p,q).then_some(p)).ok_or("no external bid")?;
+            let ask = self.book.asks.iter().take_while(|(p,_)| **p <= coverage.ask_ceiling)
+                .find_map(|(&p,&q)| available(-1,p,q).then_some(p)).ok_or("no external ask")?;
+            if bid <= 0 || bid >= ask || bid % units.tick != 0 || ask % units.tick != 0 {
+                return Err("invalid external price grid".into());
+            }
+            Ok((bid/units.tick,ask/units.tick))
+        };
+        let pair = bounds(&own.totals)?;
+        if own.totals != own.certain && bounds(&own.certain)? != pair {
+            return Err("ambiguous external mid".into());
+        }
+        Ok(((pair.0 as f64+pair.1 as f64)*0.5,until))
+    }
+
+    pub fn public_fair_at(&self, now:u64) -> Result<crate::control::fair::Fair> {
+        self.project_fair_at(now,None)
+    }
+
+    pub(super) fn project_fair_at(&self,now:u64,amend:Option<[bool;2]>)->Result<crate::control::fair::Fair>{
+        let model=self.model.as_deref().filter(|_|self.model_unavailable.is_none()).ok_or("market model unavailable")?;
+        let (mid,_)=self.public_mid(now)?;
+        let m=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("market degraded")?;
+        let memory=Self::decayed_memory(model,m,now)?;
+        crate::control::fair::projection(model,mid,&memory,m.features.as_deref().ok_or("missing market features")?,
+            &m.calibration,amend,u64::MAX)
+    }
+
+    /// Run after transport health advances, even on trades without an L2 change.
+    pub(super) fn observe_public_fair(&mut self) {
+        let now=self.clock_ns;
+        let Some(m)=self.market.as_mut() else {return};
+        let mut evaluation=std::mem::take(&mut Arc::make_mut(m).evaluation);
+        let mut calibration=std::mem::take(&mut Arc::make_mut(m).calibration);
+        if let Some(model)=self.model.as_deref().filter(|_|self.model_unavailable.is_none())
+            && self.market.as_deref().is_some_and(|m|m.degraded.is_none())
+            && let Ok((mid,until))=self.public_mid(now)
+        {
+            let update=self.market.as_deref().ok_or_else(||"missing market".to_string()).and_then(|m| {
+                let features=m.features.as_deref().ok_or("missing market features")?;
+                calibration.observe(model,now,mid,until,features,||Self::decayed_memory(model,m,now))
+            });
+            if let Err(reason)=update {calibration.refuse(reason);}
+            evaluation.observe(model,self.model_epoch,now,mid,until,calibration.opened(now),||{
+                let m=self.market.as_deref().ok_or("market unavailable")?;
+                Ok((Self::decayed_memory(model,m,now)?,m.features.clone().ok_or("missing evaluation features")?))
+            });
+        } else {calibration.interrupt(); evaluation.interrupt();}
+        if let Some(m)=self.market.as_mut() {
+            let m=Arc::make_mut(m);
+            m.calibration=calibration;
+            m.evaluation=evaluation;
+        }
+    }
+
     /// `ExecutionBelief::condition` on the authoritative order and command
     /// facts (final design §5).
     /// The exchange time at which generation `generation` of order `id` took
@@ -136,22 +139,24 @@ impl State {
     /// the real book and the real prints received since its last depth
     /// update (the most recent print alone when none), at `allocation`,
     /// bounded by the caller's `states` and `stop`. Reads the state only.
-    pub fn queue_filter_probe(&self, allocation: f64, states: u64, stop: &mut dyn FnMut() -> bool) -> Result<(u64, bool)> {
+    pub fn queue_filter_probe(&self, service: &crate::control::model::PublicServiceLaw, states: u64, stop: &mut dyn FnMut() -> bool) -> Result<(u64, bool)> {
         let units = *self.config.contract.units();
-        let print = |trade: &crate::facts::PublicTrade| {
-            let lots = trade.normal_quantity.map_or(0, |quantity| quantity / units.lot);
-            (trade.receive_ns / 1_000_000, lots, usize::from(trade.side > 0))
-        };
-        let mut prints: Vec<(u64, i64, usize)> = self.public_prints.trades.iter().rev()
+        let touch = self.external_touch()?;
+        let mut prints = Vec::new();
+        for (_, trade) in self.public_prints.trades.iter().rev()
             .take_while(|(_, trade)| trade.receive_ns > self.book.receive_ns)
-            .map(|(_, trade)| print(trade)).collect();
-        prints.reverse();
-        if prints.is_empty()
-            && let Some(trade) = &self.last_public_trade
         {
-            prints.push(print(trade));
+            let side = usize::from(trade.side > 0);
+            let best = if side == 0 { touch.bid_ticks } else { touch.ask_ticks };
+            if best.checked_mul(units.tick) != Some(trade.price) { continue; }
+            let Some(quantity) = trade.normal_quantity.filter(|q| *q > 0 && q % units.lot == 0) else { continue };
+            let lots = quantity / units.lot;
+            if let Some(p) = service.public_print(side, 0, lots as u64) {
+                prints.push((trade.receive_ns / 1_000_000, lots, side, p));
+            }
         }
-        crate::control::execution::ExecutionBelief::queue_filter_probe(&self.book, units.lot, &prints, allocation, states, stop)
+        prints.reverse();
+        crate::control::execution::ExecutionBelief::queue_filter_probe(&self.book, units.lot, &prints, states, stop)
     }
 
     pub(super) fn refresh_execution(&mut self, public_advanced: bool) -> Result<()> {
@@ -223,10 +228,9 @@ impl State {
                 pending_amend: amend.map(|(generation, price, _)| (generation, price)),
             });
         }
-        // The privately calibrated odds of the removal allocation; the
-        // uniform base allocation without a released law (final design §6).
         let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
-            .map_or(1.0, |law| law.ahead_odds);
+            .filter(|law| law.evidence.information.information > 0.)
+            .map(|law| law.ahead_odds);
         // The installed model's admission of the FIFO expansions (none
         // before a measured one: queue laws Unknown).
         let budget = self.model.as_ref().and_then(|model| model.queue_filter_budget);

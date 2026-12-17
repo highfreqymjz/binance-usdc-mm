@@ -216,7 +216,7 @@ impl State {
                     &self.funding_history, forecast, clock, &settlements, first_excluded, operating_end_ns))?
             },
             first_excluded_earliest_ns: first_excluded,
-            valuation_cut_sha256: self.working_transition_cut()?,
+            operating_cut_sha256: self.working_transition_cut()?,
             operating_end_ns,
             valid_until_ns: operating_end_ns,
             settlements,

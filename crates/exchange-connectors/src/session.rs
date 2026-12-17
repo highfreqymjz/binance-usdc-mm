@@ -86,7 +86,6 @@ pub struct Session {
     /// Decisions evaluated, those that chose a candidate, those that ended
     /// Unknown, and evaluations refused before a record was committed.
     decisions: std::cell::Cell<u64>,
-    economic_candidates: std::cell::Cell<u64>,
     decisions_chosen: std::cell::Cell<u64>,
     decisions_unknown: std::cell::Cell<u64>,
     decision_refusals: std::cell::Cell<u64>,
@@ -441,7 +440,6 @@ impl Session {
             economic_blocker: RefCell::new(None),
             decision_worker: DecisionWorkerSlot::default(),
             decisions: std::cell::Cell::new(0),
-            economic_candidates: std::cell::Cell::new(0),
             decisions_chosen: std::cell::Cell::new(0),
             decisions_unknown: std::cell::Cell::new(0),
             decision_refusals: std::cell::Cell::new(0),
@@ -512,10 +510,6 @@ impl Session {
 
     pub fn blocked_reviews(&self) -> u64 { self.blocked_reviews.get() }
 
-    /// Live nonbaseline economic candidates evaluated by Trader this session.
-    pub fn economic_candidates(&self) -> u64 {
-        self.economic_candidates.get()
-    }
     /// Public redeliveries dropped per stream (`MarketAdapter::redeliveries`).
     pub fn public_redeliveries(&self) -> std::collections::BTreeMap<mm_core::input::PublicStream, crate::market::Redeliveries> {
         self.market.redeliveries().clone()
@@ -1554,9 +1548,6 @@ impl DecisionWorker {
                     crate::model_lifecycle::lower_priority();
                 }
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
-                mm_core::control::select::DECISION_HEADROOM.set(Some(
-                    crate::model_lifecycle::resource_pressure::unreserved_memory_headroom,
-                ));
                 while let Ok(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at }) = inbox.recv() {
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

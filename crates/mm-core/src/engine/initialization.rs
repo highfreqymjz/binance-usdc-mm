@@ -2,8 +2,6 @@ use super::*;
 
 impl State {
     pub(super) fn interrupt_observation(&mut self, reason: &str) -> Result<()> {
-        self.surface.interrupt(if reason.contains("time discontinuity") { "clock" }
-            else if reason.contains("connection") { "disconnect" } else { "gap" });
         if self.model.is_some() && self.market.is_some() && self.model_unavailable.is_none() {
             self.apply_inner(&Event::ModelUnavailable {
                 reason: reason.into(),
@@ -48,6 +46,7 @@ impl State {
             model_since_ns: None,
             carried_memory: None,
             public_prints: PublicPrints {
+                depth_packet: None, trade_distance: None,
                 from_sequence: 0,
                 trades: imbl::Vector::new(),
             },
@@ -81,6 +80,8 @@ impl State {
             calibration_index_budget: None,
             model: None,
             market: None,
+            holding: Default::default(),
+            realized: Default::default(),
             execution: Default::default(),
             execution_inputs: None,
             market_inputs: None,
@@ -91,7 +92,6 @@ impl State {
             previous_market_cut_receipt: None,
             control_withdrawn_through_ns: None,
             last_decision: None,
-            quote_seed: [None; 2],
             delivery: Default::default(),
             pair_withdrawals: Default::default(),
             feedback_cancel_ttl_ns,
@@ -118,7 +118,6 @@ impl State {
             reduce_halts: BTreeSet::new(),
             last_reduce_refusal: None,
             service_through_ms: [None; 2],
-            surface: Default::default(),
         })
     }
 

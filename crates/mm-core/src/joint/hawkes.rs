@@ -365,6 +365,28 @@ impl MarkLaw {
     /// this law, every offset together (g reads the quantity only). A bin
     /// is uniform over its quantities. Integrate long geometric tails
     /// using their generating function instead of walking every lot.
+    // Category mass and geometric tail uncertainty conditional on the fitted scale.
+    pub(super) fn strength_risk(&self,s:f64)->Result<(f64,f64)> {
+        let mean=self.mean_strength(s)?;
+        let eps=f64::EPSILON.cbrt();
+        let slope=(self.mean_strength(s*eps.exp())?-self.mean_strength(s*(-eps).exp())?)/(2.*eps);
+        let mut dispersion=self.bins.iter().filter(|b|b.probability>0.).map(|b|
+            b.probability*(bin_strength(b.lower,b.upper-b.lower+1,s)-mean).powi(2)).sum::<f64>();
+        let mut tail=0.;
+        if self.tail_probability>0. {
+            let p=self.tail_success;
+            let f=|q|tail_strength(self.tail_start as f64,s,q);
+            dispersion+=self.tail_probability*(f(p)-mean).powi(2);
+            if p<1. {
+                let lo=p*(1.-eps);
+                let hi=(p*(1.+eps)).min(1.);
+                let derivative=(f(hi)-f(lo))/(hi-lo);
+                tail=(self.tail_probability*derivative).powi(2)*p*(1.-p)/(self.fit_tail_events/p+1.);
+            }
+        }
+        Ok((dispersion/(self.fit_events+1.)+tail,slope))
+    }
+
     pub fn mean_strength(&self, scale: f64) -> Result<f64> {
         self.validate()?;
         if !(scale.is_finite() && scale > 0.0) {
@@ -403,6 +425,8 @@ impl MarkLaw {
 pub enum EventKind {
     ConsumeBid,
     ConsumeAsk,
+    TradeAt { bid: bool, ticks: u64 },
+    NetDepth { bid: bool, ticks: u64, increase: bool },
     AddBid,
     AddAsk,
     RemoveBid,
@@ -412,6 +436,44 @@ pub enum EventKind {
     MarkUp,
     MarkDown,
 }
+impl EventKind {
+    pub fn trade(bid: bool, ticks: u64) -> Self {
+        match (bid, ticks) {
+            (true, 0) => Self::ConsumeBid,
+            (false, 0) => Self::ConsumeAsk,
+            _ => Self::TradeAt { bid, ticks },
+        }
+    }
+
+    /// Price marks are attributed to the two aggressor directions.
+    /// Indices here are the canonical buy, sell order of the public basis.
+    pub fn trade_direction(self) -> Option<usize> {
+        match self {
+            Self::ConsumeAsk => Some(0),
+            Self::ConsumeBid => Some(1),
+            Self::TradeAt { bid, .. } => Some(usize::from(bid)),
+            _ => None,
+        }
+    }
+
+    /// Compact response index in the same order as the trade rows of the ladder.
+    pub fn impact_index(self) -> Option<usize> {
+        let side = self.trade_direction()?;
+        let ticks = match self { Self::TradeAt { ticks, .. } => usize::try_from(ticks).ok()?, _ => 0 };
+        ticks.checked_mul(2)?.checked_add(side)
+    }
+
+    pub fn ladder(last_tick: usize) -> impl Iterator<Item = Self> {
+        (0..=last_tick as u64).flat_map(|ticks| [
+            Self::trade(false, ticks), Self::trade(true, ticks),
+            Self::NetDepth { bid: false, ticks, increase: true },
+            Self::NetDepth { bid: false, ticks, increase: false },
+            Self::NetDepth { bid: true, ticks, increase: true },
+            Self::NetDepth { bid: true, ticks, increase: false },
+        ])
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Channel {
     pub kind: EventKind,
@@ -463,6 +525,10 @@ impl Channel {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parameters {
+    /// Covered book changes per second and time-weighted baseline rates.
+    pub book_exposure_seconds: f64,
+    pub book_refresh_hz: f64,
+    pub mean_baseline: Vec<f64>,
     /// (K, number of nonempty covered packets), strictly increasing K.
     /// One exogenous multiplicity draw per arrival, followed by K exchangeable
     /// marked labels drawn from the common pre-jump intensities.
@@ -473,6 +539,47 @@ pub struct Parameters {
     pub channels: Vec<Channel>,
 }
 impl Parameters {
+    pub fn joint_support(&self) -> bool {
+        let n = self.channels.len();
+        n >= 6 && n.is_multiple_of(6)
+            && self.channels.iter().map(|c| c.kind).eq(EventKind::ladder(n / 6 - 1))
+            && self.beta.len() >= 2 && self.beta.windows(2).all(|w| w[0] < w[1])
+    }
+
+    /// Every source must reach every target, possibly through other levels.
+    /// Sparse fitted edges are allowed. A disconnected trade-only block is not.
+    pub fn connected_ladder(&self) -> bool {
+        let n = self.channels.len();
+        if !self.joint_support() || self.excitation.len() != n
+            || self.excitation.iter().any(|row| row.len() != n) {
+            return false;
+        }
+        [false, true].into_iter().all(|reverse| {
+            let mut reached = vec![false; n];
+            reached[0] = true;
+            let mut pending = vec![0];
+            while let Some(i) = pending.pop() {
+                for (j, seen) in reached.iter_mut().enumerate() {
+                    let edge = if reverse { &self.excitation[i][j] } else { &self.excitation[j][i] };
+                    if !*seen && edge.iter().any(|a| *a > 0.) {
+                        *seen = true;
+                        pending.push(j);
+                    }
+                }
+            }
+            reached.into_iter().all(|v| v)
+        })
+    }
+
+    pub fn channel_index(&self, kind: EventKind) -> Option<usize> {
+        self.channels.iter().position(|c| c.kind == kind)
+    }
+
+    pub fn has_excitation(&self) -> bool {
+        self.excitation.iter().flatten().flatten().any(|&a| a > 0.)
+    }
+
+
     pub fn packet_histogram(sizes: impl IntoIterator<Item = usize>) -> Result<Vec<(u64, u64)>> {
         let mut bins = BTreeMap::new();
         for k in sizes {
@@ -535,6 +642,10 @@ impl Parameters {
     fn integrate_into(&self, workspace: &mut StabilityWorkspace) -> Result<()> {
         let n = self.channels.len();
         if n == 0 || !(0.0..1.0).contains(&self.shared_direction)
+            || !(self.book_exposure_seconds.is_finite() && self.book_exposure_seconds > 0.)
+            || !self.book_refresh_hz.is_finite() || self.book_refresh_hz < 0.
+            || self.mean_baseline.len() != n
+            || self.mean_baseline.iter().any(|v| !v.is_finite() || *v < 0.)
             || self.beta.is_empty()
             || self.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
             || self.excitation.len() != n

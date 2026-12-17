@@ -2,38 +2,29 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SurfaceBinding {
+pub struct MarketBinding {
     pub rolling: bool,
     pub start_ns: u64,
     pub operating_end_ns: u64,
     pub bridge_ns: u64,
-    pub valuation_touch: super::market::Touch,
+    pub external_touch: super::market::Touch,
     pub parameters: String,
     pub observations: usize,
 }
-impl SurfaceBinding {
+impl MarketBinding {
     pub fn validate(&self) -> Result<()> {
         if self.start_ns >= self.bridge_ns
             || self.bridge_ns > self.operating_end_ns
             || !super::model::is_sha256(&self.parameters)
         {
-            return Err("invalid conditional surface cut".into());
+            return Err("invalid market cut".into());
         }
         Ok(())
     }
     pub fn validate_model_binding(&self, m: &super::model::Model) -> Result<()> {
         if self.parameters != m.market.parameters_sha256 {
-            return Err("surface parameter mismatch".into());
+            return Err("market parameter mismatch".into());
         }
         self.validate()
     }
-    pub fn surface_summary(&self) -> SurfaceSummary {
-        SurfaceSummary {
-            observations: self.observations,
-        }
-    }
-}
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SurfaceSummary {
-    pub observations: usize,
 }

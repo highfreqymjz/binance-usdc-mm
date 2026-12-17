@@ -65,7 +65,6 @@ pub(crate) struct RuntimeStatus {
     /// Why there is no ordinary command connection (ws-fapi), if there is
     /// none: ordinary commands are not admitted, protection runs on REST.
     pub command_connection_unavailable: Option<String>,
-    pub economic_candidates: u64,
     /// Public events dropped as redeliveries by native sequence, per stream.
     pub public_redeliveries: std::collections::BTreeMap<mm_core::input::PublicStream, crate::market::Redeliveries>,
     /// Quote coverage, gap attribution, latency segments, resources and

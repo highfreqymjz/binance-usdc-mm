@@ -125,6 +125,14 @@ pub enum Wire {
 /// Encode only the durable intent borrowed from the bound engine.
 fn prepare(binding: &Binding, state: &State, intent: &mm_core::engine::Intent) -> Result<Wire> {
     let command = &intent.command;
+    if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
+        if crate::session::quote_read_only() {
+            return Err("maker write inhibited by MM_QUOTE_READ_ONLY".into());
+        }
+        if !intent.is_ordinary() || intent.prepared_working_cut.is_none() {
+            return Err("maker write lacks certified economic preparation".into());
+        }
+    }
     use crate::network::command::WsMethod;
     let mut params = command_parameters(binding, state, command)?;
     let ordinary = intent.is_ordinary();

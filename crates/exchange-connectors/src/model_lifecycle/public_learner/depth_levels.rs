@@ -1,63 +1,34 @@
-//! The number of book levels of the depth imbalance covariate (final design
-//! §3, §7: no fixed count), chosen on prospective evidence.
-//!
-//! Compare dyadic scales and retain the installed depth across migrations. A full
-//! Hawkes fit per L is beyond a 2 vCPU host, so the selection compares the
-//! counts under one declared approximation: the excitation is the one of
-//! the law in force (λ = baseline + excitation, the excitation from the
-//! trainer's memory at its frozen parameters), and each count has its own
-//! baseline weights (intercept, slope on its imbalance) per channel, learned
-//! on the Learner's background thread from the records as they come. Each
-//! positive interval is scored once, when its right endpoint closes.
-//! Equal-time records share the trainer's pre-packet rates and unordered
-//! channel multiplicities. Their final imbalance starts the next interval.
-//! The excitation's integral is the same for every count and cancels from
-//! their differences. A count's differences against the count in force
-//! accumulate until an actual packet closes the exposure. A switch pays
-//! the description length of the chosen depth in addition to accounting
-//! for paired sampling noise. Depth-only updates are not independent trials. The approximation
-//! only chooses the count: the next full fit (on a window collected with the
-//! new covariate) estimates the excitation again with it.
-//!
-//! The candidates are only kept while the host's memory admits them: under
-//! a shortage the largest counts leave first (`dropped`). Nothing here runs
-//! on the Core's hot path.
-
+//! Compare depth covariates on the same covered packets. Each challenger
+//! starts at the trainer's pre-receipt state, then learns independently.
+//! Commit paired likelihood differences only after a packet closes.
 use super::*;
 use mm_core::control::model::ScoreGain;
 use std::collections::BTreeMap;
 
 type Samples = BTreeMap<usize, Option<f64>>;
 
-/// One candidate count's baseline weights per channel and their
-/// centered excess score information (weight, mean, weighted scatter).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Candidate {
-    weights: Vec<[f64; 2]>,
-    information: Vec<[f64; 3]>,
-    /// Paired predictable log score since the last nonempty packet.
+    score: ProspectiveScore,
+    learned: Parameters,
+    scored_through: f64,
+    previous_difference: f64,
     open_gain: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::model_lifecycle) struct DepthLevels {
-    /// The level count in force.
     pub in_force: usize,
+    #[serde(rename = "hawkes_candidates")]
     candidates: BTreeMap<usize, Candidate>,
-    /// Per count other than the one in force, its accumulated gain over it.
+    #[serde(rename = "hawkes_gains")]
     pub gains: BTreeMap<usize, ScoreGain>,
-    /// Counts temporarily dropped under current memory pressure.
     pub dropped: Vec<usize>,
     pub uncovered: u64,
-    /// The previous record's model time and imbalances, within one run.
-    #[serde(deserialize_with = "Option::deserialize")]
-    previous: Option<(f64, u64, Arc<Samples>)>,
-    /// Start and frozen book of the interval ending at previous.time.
-    /// Multiplicities and endpoint rates already live in OnlineStats.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pending: Option<(f64, Arc<Samples>)>,
+    #[serde(default)]
+    last_endpoint: Option<(f64, u64)>,
     /// Times the count in force changed, and the receipt of the last
     /// change: from it until a fit with the new count is adopted the law
     /// in force stays published, frozen, while a new window collects.
@@ -71,7 +42,8 @@ impl Default for DepthLevels {
     fn default() -> Self {
         Self {
             in_force: 1, candidates: BTreeMap::new(), gains: BTreeMap::new(), dropped: Vec::new(),
-            uncovered: 0, previous: None, pending: None, changes: 0, changed_ns: None,
+            uncovered: 0, last_endpoint: None,
+            changes: 0, changed_ns: None,
         }
     }
 }
@@ -79,21 +51,13 @@ impl Default for DepthLevels {
 impl DepthLevels {
     /// The candidates the selection holds now.
     pub(crate) fn candidates(&self) -> usize {
-        self.candidates.len()
+        self.candidates.len() + usize::from(self.last_endpoint.is_some())
     }
 
     /// A coverage break: the next record opens a new run.
     pub(crate) fn interrupt(&mut self) {
-        self.previous = None;
-        self.pending = None;
-        for c in self.candidates.values_mut() { c.open_gain = 0.; }
-    }
-
-    fn prune(&mut self, samples: &Samples) {
-        let before = self.candidates.len();
-        self.candidates.retain(|level,_| samples.contains_key(level));
-        self.gains.retain(|level,_| samples.contains_key(level));
-        self.uncovered = self.uncovered.saturating_add((before-self.candidates.len()) as u64);
+        self.last_endpoint = None;
+        self.candidates.clear();
     }
 
     pub(super) fn switch(&mut self, levels: usize, receive_ns: u64) {
@@ -117,169 +81,84 @@ impl DepthLevels {
     /// Its challengers need a new common baseline and paired evidence.
     pub(super) fn reset_fit(&mut self) {
         self.interrupt();
-        self.candidates.clear();
         self.gains.clear();
         self.dropped.clear();
     }
 
-    pub(crate) fn observe(
-        &mut self, time: f64, receive_ns: u64, imbalances: Arc<Samples>,
-        parameters: &Parameters, stats: &mm_core::joint::online::OnlineStats,
+    pub(super) fn observe(
+        &mut self, record: &PublicEvent, ordinal: u64, watermark: u64, samples: &Samples,
+        parameters: &Parameters, trainer: &ProspectiveScore,
     ) -> Result<Option<usize>> {
-        let Some((end, end_ns, right)) = self.previous.replace((time, receive_ns, Arc::clone(&imbalances))) else {
-            return Ok(None);
-        };
-        if time == end { return Ok(None); }
-        let closed = self.pending.replace((end, right));
-        if time < end || stats.time != Some(end) || stats.memory.is_none() {
-            self.pending = None;
+        let stats = &trainer.filter.stats;
+        if stats.unsupported_events != 0 || trainer.failure.is_some() {
+            self.interrupt();
             return Ok(None);
         }
-        let Some((start, held)) = closed else { return Ok(None) };
-        let seconds = end - start;
-        if !(seconds.is_finite() && seconds > 0.) || stats.at_initial_boundary
-            || stats.unsupported_events != 0
-        {
-            return Ok(None);
-        }
-        let Some(Some(active)) = held.get(&self.in_force).copied() else { return Ok(None) };
-        let forgetting_per_second = stats.estimator.forgetting.rate;
-        let discount = (-forgetting_per_second * seconds).exp();
-        let channels = parameters.channels.len();
-        self.prune(&held);
+        let previous = self.last_endpoint.replace((record.end, record.receive_ns));
         let short = super::official_mark::memory_short();
-        if !short { self.dropped.clear(); }
-        self.candidates.retain(|_,c| c.weights.len() == channels && c.information.len() == channels);
-        self.gains.retain(|l,_| self.candidates.contains_key(l));
-        for &levels in held.keys() {
-            if !levels.is_power_of_two() && levels != self.in_force { continue; }
-            if (short && levels != self.in_force) || self.candidates.contains_key(&levels) {
-                continue;
-            }
-            let weights = parameters.channels.iter().map(|channel| {
-                <[f64; 2]>::try_from(channel.weights.as_slice())
-                    .map_err(|_| "depth candidate requires intercept and imbalance weights".to_owned())
-            }).collect::<Result<Vec<_>>>()?;
-            self.candidates.insert(levels, Candidate { weights, information: vec![[0.0; 3]; channels], open_gain: 0. });
-        }
-        // Under a memory shortage the largest counts leave first.
-        while self.candidates.len() > 1 && short {
-            let Some(&largest) = self.candidates.keys().rev().find(|&&levels| levels != self.in_force) else { break };
-            self.candidates.remove(&largest);
-            self.gains.remove(&largest);
-            self.dropped.push(largest);
-        }
-        // The trainer has not seen the new endpoint yet. Read its
-        // complete previous packet instead of exciting memory again.
-        let mut excitation = parameters.baseline(&[1., active])?;
-        if stats.left_rates.len() != channels { return Ok(None); }
-        for (base, rate) in excitation.iter_mut().zip(&stats.left_rates) {
-            *base = (*rate - *base).max(0.);
-        }
-        let size = stats.current_packet_size;
-        let mut counts = vec![0u64; channels];
-        if size > 0 {
-            if stats.batch_time != Some(end) || stats.batch_marks.len() != channels {
-                return Ok(None);
-            }
-            for (count, marks) in counts.iter_mut().zip(&stats.batch_marks) {
-                *count = marks.iter().try_fold(0u64, |n, &(_, k)| n.checked_add(k))
-                    .ok_or("depth packet channel overflow")?;
-            }
-            if counts.iter().try_fold(0u64, |n, k| n.checked_add(*k)) != Some(size) {
-                return Err("inconsistent depth packet multiplicity".into());
-            }
-        }
-        let extra = size.saturating_sub(1) as f64;
-        let mono = (size > 1).then(|| counts.iter().position(|&n| n == size)).flatten();
-        let mut endpoints = Vec::with_capacity(channels);
-        let mut scores = BTreeMap::new();
-        'scale: for (&levels, candidate) in &mut self.candidates {
-            let Some(Some(x)) = held.get(&levels).copied() else { continue };
-            endpoints.clear();
-            let mut score = 0.;
-            let mut total = 0.;
-            for (i, law) in parameters.channels.iter().enumerate() {
-                let [a, b] = candidate.weights[i];
-                let fraction = mm_core::joint::numeric::sigmoid(a + b * x);
-                let base = law.cap * fraction;
-                let rate = base + excitation[i];
-                if !rate.is_finite() || rate < 0. || (counts[i] != 0 && rate == 0.) {
-                    continue 'scale;
-                }
-                endpoints.push((rate, base * (1. - fraction)));
-                total += rate;
-                score -= seconds * base;
-                if counts[i] > 0 { score += counts[i] as f64 * rate.ln(); }
-            }
-            if !total.is_finite() { continue; }
-            let (correction, shared) = mm_core::joint::hawkes::packet::adjustment(
-                stats.directions.rho, size, mono.map(|i| endpoints[i].0), total,
-            );
-            if size > 1 { score += correction - extra * total.ln(); }
-            if !score.is_finite() { continue; }
-            scores.insert(levels, score);
-            // Posterior average of independent and shared-label scores.
-            // Use weighted centering instead of subtracting nearly equal
-            // products in the determinant of the 2x2 information matrix.
-            for (i, &(rate, slope)) in endpoints.iter().enumerate() {
-                let multiplicity = if mono == Some(i) {
-                    1. + extra * (1. - shared)
-                } else { counts[i] as f64 };
-                let observed = if rate > 0. { multiplicity * (slope / rate) } else { 0. };
-                let normalizer = if size > 1 { extra * (1. - shared) * (slope / total) } else { 0. };
-                let event_score = observed - normalizer;
-                let gradient = event_score - seconds * slope;
-                // Same identity prior and learned forgetting as the
-                // recursive trainer. Discount only the observed excess.
-                let scale = gradient * gradient;
-                let [weight, center, scatter] = candidate.information[i];
-                let retained = weight * discount;
-                let next = retained + scale;
-                let dx = x - center;
-                let share = if next > 0. { scale / next } else { 0. };
-                let mean = (center + dx * share).clamp(-1., 1.);
-                let variance = scatter * discount + retained * share * dx * dx;
-                if !next.is_finite() || !variance.is_finite() { continue; }
-                candidate.information[i] = [next, mean, variance];
-                // Combine the centered excess with I_2 only for the
-                // solve. This also handles a constant or unseen imbalance.
-                let mass = 1. + next;
-                let pivot = mean * (next / mass);
-                let residual = 1. + variance + mean * pivot;
-                let [a, b] = candidate.weights[i];
-                let g0 = gradient - (1. - discount) * a;
-                let g1 = gradient * x - (1. - discount) * b;
-                let delta = (g1 - pivot * g0) / residual;
-                let weights = [a + (g0 / mass - pivot * delta), b + delta];
-                if weights[0].abs() + weights[1].abs() < f64::INFINITY {
-                    candidate.weights[i] = weights;
-                }
-            }
-        }
-        let Some(&in_force) = scores.get(&self.in_force) else {
-            for c in self.candidates.values_mut() { c.open_gain = 0.; }
+        if short {
+            self.dropped = self.candidates.keys().copied().collect();
+            self.candidates.clear();
+            self.gains.clear();
             return Ok(None);
-        };
-        for (&levels, candidate) in &mut self.candidates {
-            if levels == self.in_force { continue; }
-            let Some(&score) = scores.get(&levels) else {
-                candidate.open_gain = 0.;
-                continue;
-            };
-            candidate.open_gain = discount * candidate.open_gain + (score - in_force);
-            if !candidate.open_gain.is_finite() {
-                return Err("nonfinite paired depth log score".into());
+        }
+        self.dropped.clear();
+        let active = stats.log_likelihood();
+        if !active.is_finite() {
+            return Err("nonfinite reference depth likelihood".into());
+        }
+        let mut closed_packet = false;
+        let before = self.candidates.len();
+        self.candidates.retain(|level, _| samples.get(level).is_some_and(Option::is_some));
+        self.uncovered = self.uncovered.saturating_add((before - self.candidates.len()) as u64);
+        self.gains.retain(|level, _| samples.get(level).is_some_and(Option::is_some));
+        for (&level, &value) in samples {
+            let Some(x) = value else { continue };
+            if level == self.in_force || !level.is_power_of_two() { continue; }
+            let candidate = self.candidates.entry(level).or_insert_with(|| Candidate {
+                score: trainer.clone(),
+                learned: parameters.clone(),
+                scored_through: record.end,
+                previous_difference: 0.,
+                open_gain: 0.,
+            });
+            let other = &candidate.score.filter.stats;
+            if let Some((end, receipt)) = previous
+                && record.end > end && end > candidate.scored_through
+                && stats.time == Some(end) && !stats.at_initial_boundary
+                && stats.memory.is_some() && other.time == stats.time
+                && other.current_packet_size == stats.current_packet_size
+            {
+                let difference = other.log_likelihood() - active;
+                let dt = end - candidate.scored_through;
+                let discount = (-stats.estimator.forgetting.rate * dt).exp();
+                candidate.open_gain = discount * candidate.open_gain + (difference - candidate.previous_difference);
+                candidate.scored_through = end;
+                candidate.previous_difference = difference;
+                if !candidate.open_gain.is_finite() {
+                    return Err("nonfinite paired depth log score".into());
+                }
+                if stats.current_packet_size != 0 {
+                    closed_packet = true;
+                    self.gains.entry(level).or_default().add(
+                        receipt, std::mem::take(&mut candidate.open_gain), stats.estimator.forgetting.rate,
+                    );
+                }
             }
-            if size != 0 {
-                let gain = std::mem::take(&mut candidate.open_gain);
-                self.gains.entry(levels).or_default().add(end_ns, gain, forgetting_per_second);
+            let mut event = record.clone();
+            event.covariates = [x];
+            candidate.score.observe(&event, None, ordinal, watermark, &mut candidate.learned);
+            let observed = &candidate.score.filter.stats;
+            if candidate.score.failure.is_some() || observed.unsupported_events != 0
+                || observed.memory.is_none() || observed.time != Some(record.end)
+            {
+                self.candidates.remove(&level);
+                self.gains.remove(&level);
             }
         }
-        if size == 0 { return Ok(None); }
-        let leading = self.gains.iter().filter(|(level, gain)| gain.supports_depth_change(self.candidates.len())
-            && scores.contains_key(*level) && imbalances.get(*level).is_some_and(Option::is_some))
-            .max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(levels, _)| *levels);
-        Ok(leading)
+        if !closed_packet { return Ok(None); }
+        Ok(self.gains.iter().filter(|(level, gain)| self.candidates.contains_key(*level)
+            && gain.supports_depth_change(self.candidates()))
+            .max_by(|a,b| a.1.sum.total_cmp(&b.1.sum)).map(|(&level,_)| level))
     }
 }
