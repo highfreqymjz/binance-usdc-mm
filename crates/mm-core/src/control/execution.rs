@@ -96,6 +96,8 @@ pub struct OrderBelief {
     /// on the depth stream, whose gap or rebuild ends the record; the later
     /// trade is the only proof that no print up to that depth update is
     /// still in flight, and a gap in the trade stream ends the record too.
+    /// Until that trade the generation can carry a provisional posterior
+    /// (`QueueRest::Provisional`) while this stays set and the entry stays.
     /// A resting generation with no law and no entry has lost it for good.
     pub queue_entering: bool,
     /// Events whose shared filter budget refused one of this order's
@@ -663,6 +665,14 @@ impl ExecutionBelief {
                         queue_ahead = track.view(track.others_level_lots, &mut work);
                         queue_track = Some(*track);
                     }
+                    // The posterior of the prints received so far. The
+                    // entry stays (`queue_entering`) and is placed again at
+                    // the next condition; no track is installed, so nothing
+                    // is settled twice.
+                    QueueRest::Provisional(track) => {
+                        queue_ahead = track.view(track.others_level_lots, &mut work);
+                        queue_entering = true;
+                    }
                     QueueRest::Deferred(mut job) => {
                         // Only a final effect timestamp can release entry
                         // history. Otherwise keep waiting for private proof.
@@ -1166,8 +1176,14 @@ pub struct QueueEntry {
 enum QueueRest {
     Deferred(Box<RemovalReduction>),
     Placed(Box<QueueTrack>),
-    /// No depth update after the effect time yet, or no aggregate trade
-    /// after that depth update yet (`continuous_prints`).
+    /// The placement from the prints received so far, before a later
+    /// aggregate trade has proved that none up to the closing depth update
+    /// is still in flight. It supplies the rank posterior only: the entry
+    /// record is kept and the placement is formed again from it at every
+    /// later condition, exactly once that trade arrives.
+    Provisional(Box<QueueTrack>),
+    /// No depth update after the effect time yet, or neither an aggregate
+    /// trade nor a second depth update after it (`continuous_prints`).
     Waiting,
     Unknown,
 }
@@ -1392,6 +1408,25 @@ impl QueueEntry {
     /// Everyone displayed at E is ahead, so the rest of the window is
     /// settled on a population of A_E; later updates are whole windows.
     fn rest(&self, effective_ms: u64, own_lots: i64, span: Option<(u64, u64)>, work: &mut FilterWork) -> Result<QueueRest> {
+        let mut sealed = true;
+        Ok(match (self.place(effective_ms, own_lots, span, &mut sealed, work)?, sealed) {
+            (outcome, true) => outcome,
+            (QueueRest::Placed(track), false) => QueueRest::Provisional(track),
+            // An unsealed record that cannot be placed yet stays a wait: a
+            // refusal of the provisional pass never loses the entry.
+            (_, false) => QueueRest::Waiting,
+        })
+    }
+
+    /// `sealed`: set false when the trade watermark does not yet pass the
+    /// closing depth update. The entry window then closes on the prints
+    /// received so far, and only once a second depth update after the effect
+    /// time has arrived: the aggregate-trade and depth streams are separate,
+    /// and that update is the first evidence that exchange time has moved
+    /// past the closing one. A print that still arrives for the window is
+    /// read when the record is placed again; no print can follow the
+    /// closing update without sealing the record.
+    fn place(&self, effective_ms: u64, own_lots: i64, span: Option<(u64, u64)>, sealed: &mut bool, work: &mut FilterWork) -> Result<QueueRest> {
         let others = |&(ms, level, own_before): &(u64, i64, i64)| (level - if ms >= effective_ms { own_lots } else { own_before }).max(0);
         // A tied depth frame cannot establish whether it includes us.
         // Integrate across the nearest strictly bracketing frames. A tied
@@ -1416,7 +1451,10 @@ impl QueueEntry {
         }
         let Some((first, last)) = span else { return Ok(QueueRest::Unknown) };
         if first >= from { return Ok(QueueRest::Unknown); }
-        if last <= to { return Ok(QueueRest::Waiting); }
+        if last <= to {
+            if !self.updates.iter().any(|update| update.0 > to) { return Ok(QueueRest::Waiting); }
+            *sealed = false;
+        }
         let after_level = others(&self.updates[index]);
         let mut prints: Vec<Print> = self.prints.iter().copied().collect();
         prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
