@@ -12,15 +12,34 @@ struct Class {
 }
 
 impl Class {
-    fn mean(self) -> crate::Result<Interval> {
+    fn mean(self) -> Result<Interval, &'static str> {
         let support = self.support.ok_or("Unknown: empty execution class")?;
         if self.tilted.lower <= 0. {
             return Ok(support);
         }
-        self.utility
-            .div_positive(self.tilted)?
-            .clamp(support.lower, support.upper)
+        arith(|| {
+            self.utility
+                .div_positive(self.tilted)?
+                .clamp(support.lower, support.upper)
+        })
     }
+}
+
+// Every refusal of a bounded valuation keeps its own static reason, so
+// the decision log names the evidence which is still missing. Interval
+// arithmetic fails only on overflow or a nonfinite operand.
+fn arith<T>(eval: impl FnOnce() -> crate::Result<T>) -> Result<T, &'static str> {
+    eval().map_err(|_| "Unknown: bounded utility arithmetic")
+}
+
+fn span(value: crate::Result<Interval>) -> Result<Interval, &'static str> {
+    arith(|| value)
+}
+
+// The work meter refuses in its own words. Report the valuation budget
+// literal, which no branch cache stores as a structural refusal.
+fn charge(work: &mut dyn SolverWork, amount: usize) -> Result<(), &'static str> {
+    work.charge(amount).map_err(|_| "Unknown: release work budget")
 }
 
 fn terminal_unit(
@@ -31,33 +50,35 @@ fn terminal_unit(
     max: f64,
     renew: bool,
     work: &mut dyn SolverWork,
-) -> crate::Result<Interval> {
+) -> Result<Interval, &'static str> {
     let side = -sign(s) as f64;
     let last = depth.exit[1 - s].partition_point(|p| p.lots < max);
     let levels = depth.exit[1 - s]
         .get(..=last)
         .ok_or("Unknown: terminal depth")?;
-    work.charge(levels.len())?;
-    let movement = Interval::point(row.last.mid() - row.end.mid())
-        .scale(side)?
-        .scale(e.tick)?;
-    let mut sweep = Interval::point(levels[0].marginal);
-    for level in levels {
-        sweep = sweep.hull(Interval::point(level.marginal));
-    }
-    let mut route = movement.sub(sweep)?;
-    if renew {
-        if let Some(next) = depth.renewal.as_ref().filter(|v| !v.ineligible[s]) {
-            let renewed = Interval::point(row.last.price[s] as f64 - row.last.mid())
-                .scale(side)?
-                .scale(e.tick)?;
-            let loss = Interval::point(next.mark_loss[s]).scale(e.tick)?;
-            route = route
-                .hull(movement.add(renewed)?)
-                .hull(movement.sub(sweep)?.sub(loss)?);
+    charge(work, levels.len())?;
+    arith(|| {
+        let movement = Interval::point(row.last.mid() - row.end.mid())
+            .scale(side)?
+            .scale(e.tick)?;
+        let mut sweep = Interval::point(levels[0].marginal);
+        for level in levels {
+            sweep = sweep.hull(Interval::point(level.marginal));
         }
-    }
-    Ok(route)
+        let mut route = movement.sub(sweep)?;
+        if renew {
+            if let Some(next) = depth.renewal.as_ref().filter(|v| !v.ineligible[s]) {
+                let renewed = Interval::point(row.last.price[s] as f64 - row.last.mid())
+                    .scale(side)?
+                    .scale(e.tick)?;
+                let loss = Interval::point(next.mark_loss[s]).scale(e.tick)?;
+                route = route
+                    .hull(movement.add(renewed)?)
+                    .hull(movement.sub(sweep)?.sub(loss)?);
+            }
+        }
+        Ok(route)
+    })
 }
 
 // Post may survive H without a fill. Unknown FIFO rank affects only the
@@ -70,28 +91,34 @@ pub(super) fn carry_cash_hull(
     s: usize,
     leg: Leg,
     work: &mut dyn SolverWork,
-) -> crate::Result<Interval> {
+) -> Result<Interval, &'static str> {
     let tail = row.leg[s][leg.k].tail;
     if tail.carry_gap_at.is_some() || e.inventory.unsigned_abs() > 1u64 << 53 {
-        return Err("Unknown: missing release depth".into());
+        return Err("Unknown: missing release depth");
     }
     let qty = (e.inventory as f64).abs();
     let max = tail.carry.fill(0.).min(leg.n as f64);
     let side = -sign(s) as f64;
-    let hold = Interval::point(row.end.mid() - row.start.mid())
-        .scale(e.inventory as f64)?
-        .scale(e.tick)?;
-    let maker = Interval::point(row.start.px(s, leg.k) as f64 - row.end.mid())
-        .scale(side)?
-        .scale(e.tick)?;
     let residual = terminal_unit(row, depth, e, s, qty, true, work)?;
-    let before_flat = |out: f64| hold.add(maker.scale(out)?)?.add(residual.scale(qty - out)?);
-    let mut range = before_flat(0.)?.hull(before_flat(max.min(qty))?);
-    if max > qty {
-        let over = terminal_unit(row, depth, e, 1 - s, max - qty, false, work)?;
-        range = range.hull(hold.add(maker.scale(max)?)?.add(over.scale(max - qty)?)?);
-    }
-    Ok(range)
+    let over = if max > qty {
+        Some(terminal_unit(row, depth, e, 1 - s, max - qty, false, work)?)
+    } else {
+        None
+    };
+    arith(|| {
+        let hold = Interval::point(row.end.mid() - row.start.mid())
+            .scale(e.inventory as f64)?
+            .scale(e.tick)?;
+        let maker = Interval::point(row.start.px(s, leg.k) as f64 - row.end.mid())
+            .scale(side)?
+            .scale(e.tick)?;
+        let before_flat = |out: f64| hold.add(maker.scale(out)?)?.add(residual.scale(qty - out)?);
+        let mut range = before_flat(0.)?.hull(before_flat(max.min(qty))?);
+        if let Some(over) = over {
+            range = range.hull(hold.add(maker.scale(max)?)?.add(over.scale(max - qty)?)?);
+        }
+        Ok(range)
+    })
 }
 
 // A positive opening fill cannot carry an old order into release. Each
@@ -106,12 +133,12 @@ fn opening_cash_hull(
     lo: [i64; 2],
     hi: [i64; 2],
     work: &mut dyn SolverWork,
-) -> crate::Result<Interval> {
+) -> Result<Interval, &'static str> {
     let inventory = e.inventory as i128;
     let low = inventory + lo[0] as i128 - hi[1] as i128;
     let high = inventory + hi[0] as i128 - lo[1] as i128;
     if low < -(1i128 << 53) || high > 1i128 << 53 {
-        return Err("Unknown: inventory precision".into());
+        return Err("Unknown: inventory precision");
     }
     let mut cash: Option<Interval> = None;
     for s in 0..2 {
@@ -133,20 +160,24 @@ fn opening_cash_hull(
             route = terminal_unit(row, depth, e, s, max as f64, resting, work)?;
             if resting {
                 if depth.reverse_unpriced[s] {
-                    return Err("Unknown: invalid terminal price".into());
+                    return Err("Unknown: invalid terminal price");
                 }
-                let maker = Interval::point(row.end.price[s] as f64 - row.end.mid())
-                    .scale(side)?
-                    .scale(e.tick)?;
+                let maker = arith(|| {
+                    Interval::point(row.end.price[s] as f64 - row.end.mid())
+                        .scale(side)?
+                        .scale(e.tick)
+                })?;
                 route = route.hull(maker);
             }
         }
         // Piecewise affine for each extreme per-lot route. Vertices of
         // the clipped fill rectangle are at a box edge or the flat line.
-        let hold = Interval::point(row.end.mid() - row.start.mid())
-            .scale(side)?
-            .scale(e.tick)?;
-        let unit = hold.add(route)?;
+        let unit = arith(|| {
+            Interval::point(row.end.mid() - row.start.mid())
+                .scale(side)?
+                .scale(e.tick)?
+                .add(route)
+        })?;
         for q in [
             low,
             high,
@@ -161,26 +192,29 @@ fn opening_cash_hull(
             let lower = (lo[1] as i128).max(lo[0] as i128 - delta);
             let upper = (hi[1] as i128).min(hi[0] as i128 - delta);
             for ask in [lower, upper] {
-                work.charge(1)?;
-                let mut value = unit.scale(q.abs() as f64)?;
-                for (j, n) in [ask + delta, ask].into_iter().enumerate() {
-                    // Each side fills at one price: its new Post, or the
-                    // order already resting there.
-                    if let Some(leg) = actions[j].new.or(actions[j].old.map(|(leg, _)| leg)) {
-                        let edge =
-                            (row.start.mid() - row.start.px(j, leg.k) as f64) * sign(j) as f64;
-                        value = value.add(
-                            Interval::point(edge)
-                                .scale(e.tick)?
-                                .scale(n as f64)?,
-                        )?;
+                charge(work, 1)?;
+                let value = arith(|| {
+                    let mut value = unit.scale(q.abs() as f64)?;
+                    for (j, n) in [ask + delta, ask].into_iter().enumerate() {
+                        // Each side fills at one price: its new Post, or
+                        // the order already resting there.
+                        if let Some(leg) = actions[j].new.or(actions[j].old.map(|(leg, _)| leg)) {
+                            let edge =
+                                (row.start.mid() - row.start.px(j, leg.k) as f64) * sign(j) as f64;
+                            value = value.add(
+                                Interval::point(edge)
+                                    .scale(e.tick)?
+                                    .scale(n as f64)?,
+                            )?;
+                        }
                     }
-                }
+                    Ok(value)
+                })?;
                 cash = Some(cash.map_or(value, |v| v.hull(value)));
             }
         }
     }
-    cash.ok_or_else(|| "Unknown: empty opening cash".into())
+    cash.ok_or("Unknown: empty opening cash")
 }
 
 pub(super) fn paired_gain(
@@ -188,11 +222,12 @@ pub(super) fn paired_gain(
     common: Value,
     initial: f64,
     wealth: f64,
-) -> crate::Result<Interval> {
+) -> Result<Interval, &'static str> {
     let gain = |net| utility_gain(net, common.anchor.net, initial, wealth);
     let [least, most] = common.du_span();
-    Interval::new(gain(cash.lower).next_down(), gain(cash.upper).next_up())?
-        .sub(Interval::new(least, most)?)
+    Interval::new(gain(cash.lower).next_down(), gain(cash.upper).next_up())
+        .and_then(|gain| gain.sub(Interval::new(least, most)?))
+        .map_err(|_| "Unknown: nonfinite paired utility")
 }
 
 // A positive pending fill precludes inheriting a fresh opening order.
@@ -210,9 +245,9 @@ pub(super) fn pending_positive(
     hold: i64,
     sibling: (f64, f64),
     work: &mut dyn SolverWork,
-) -> crate::Result<Interval> {
+) -> Result<Interval, &'static str> {
     if !(sibling.0 >= 0. && sibling.0 <= (1u64 << 53) as f64 && sibling.0.fract() == 0.) {
-        return Err("Unknown: pending sibling lot precision".into());
+        return Err("Unknown: pending sibling lot precision");
     }
     let inventory = e
         .inventory
@@ -239,16 +274,13 @@ pub(super) fn pending_positive(
     if let Some(leg) = replacement {
         range = range.hull(endpoint(leg)?);
     }
-    range
-        .add(
+    arith(|| {
+        range.add(
             Interval::point(sibling.1)
                 .scale(sign(s) as f64)?
                 .scale(e.tick)?,
         )
-}
-
-fn span(value: crate::Result<Interval>) -> Result<Interval, &'static str> {
-    value.map_err(|_| "Unknown: bounded utility arithmetic")
+    })
 }
 
 // U'(x) for the paired utility at cash x, enclosed.
@@ -516,7 +548,7 @@ impl Query {
         // when a side already rests.
         baseline: Option<&[KeepValue]>,
         work: &mut dyn SolverWork,
-    ) -> crate::Result<Score> {
+    ) -> Result<Score, &'static str> {
         // Each side is a fresh Post, or an order which stays or is
         // cancelled at its own rank. An amendment splits one side's fills
         // over two prices and two arrivals and keeps the refusal.
@@ -526,12 +558,12 @@ impl Query {
                     || if a.old.is_some() { a.new.is_some() } else { a.change != a.new.is_some() }
             })
         {
-            return Err("Unknown: non-opening missing FIFO".into());
+            return Err("Unknown: non-opening missing FIFO");
         }
         if actions.iter().enumerate().any(|(s, a)| {
             a.old.is_some_and(|(leg, _)| leg.k >= self.b.anchors(s) || leg.n <= 0 || leg.n > (1i64 << 53))
         }) {
-            return Err("Unknown: invalid valuation inputs".into());
+            return Err("Unknown: invalid valuation inputs");
         }
         let resting = actions.iter().any(|a| a.old.is_some());
         let a = [0, 1].map(|s| {
@@ -559,10 +591,12 @@ impl Query {
             let x = if g & 1 != 0 { shift[0] } else { 0. };
             let y = if g & 2 != 0 { shift[1] } else { 0. };
             let z = if g == 3 { self.pair_shift(a) } else { 0. };
-            Interval::point(x)
-                .add(Interval::point(y))?
-                .add(Interval::point(z))?
-                .exp()
+            arith(|| {
+                Interval::point(x)
+                    .add(Interval::point(y))?
+                    .add(Interval::point(z))?
+                    .exp()
+            })
         });
         for ((row, w), depth) in self.rows.iter().zip(&self.depth) {
             let mut caps = [0i64; 2];
@@ -582,11 +616,11 @@ impl Query {
                     || level.outside && level.total.fill(0.) > 0.
                     || a[s].change && row.cancellation(level, a[s].cancel_ns).is_none()
                 {
-                    return Err("Unknown: entry queue coverage".into());
+                    return Err("Unknown: entry queue coverage");
                 }
                 let (lots, _) = a[s].filled(row, s);
                 if !(lots >= 0. && lots <= leg.n as f64 && lots.fract() == 0.) {
-                    return Err("Unknown: invalid service support".into());
+                    return Err("Unknown: invalid service support");
                 }
                 caps[s] = lots as i64;
                 // A protective stop after the other side's first fill can
@@ -596,7 +630,7 @@ impl Query {
             for s in 0..2 {
                 let Some(leg) = a[s].new else { continue };
                 if !self.b.same_anchor(&row.start, s, leg.k) || leg.n <= 0 || leg.n > (1i64 << 53) {
-                    return Err("Unknown: missing opening price".into());
+                    return Err("Unknown: missing opening price");
                 }
                 let l = &row.leg[s][leg.k];
                 let entry = l.entries[0].conditional(a[s].visible);
@@ -607,7 +641,7 @@ impl Query {
                 missing |= !entry.identified(l.total, false);
                 let all = (l.total.at - entry.before.at) + (l.total.through - entry.before.through);
                 if !all.is_finite() || all < 0. {
-                    return Err("Unknown: invalid service support".into());
+                    return Err("Unknown: invalid service support");
                 }
                 caps[s] = leg.n.min(all.ceil() as i64);
             }
@@ -631,12 +665,9 @@ impl Query {
                 }
                 let mut utility_range: Option<Interval> = None;
                 let mut log_range: Option<Interval> = None;
-                let mut observe = |fills: Fills| -> crate::Result<()> {
-                    work.charge(1)?;
-                    let gain = |cash: Value| {
-                        let [lower, upper] = cash.gain_span(common, self.initial, e.wealth);
-                        Interval::new(lower, upper)
-                    };
+                let mut observe = |fills: Fills| -> Result<(), &'static str> {
+                    charge(work, 1)?;
+                    let gain = |cash: Value| utility_span(cash.gain_span(common, self.initial, e.wealth));
                     let mut u = if g == 0 && unresolved_exit.is_some() {
                         // No placement leaves exactly the inventory baseline.
                         Interval::point(0.)
@@ -661,10 +692,12 @@ impl Query {
                         let cash = carry_cash_hull(row, depth, e, s, leg, work)?;
                         u = u.hull(gain_hull(cash)?);
                     }
-                    let log = Interval::point(fills[0].0)
-                        .scale(tilt[0])?
-                        .add(Interval::point(fills[1].0).scale(tilt[1])?)?
-                        .scale(row.end.mid() - row.start.mid())?;
+                    let log = arith(|| {
+                        Interval::point(fills[0].0)
+                            .scale(tilt[0])?
+                            .add(Interval::point(fills[1].0).scale(tilt[1])?)?
+                            .scale(row.end.mid() - row.start.mid())
+                    })?;
                     utility_range = Some(utility_range.map_or(u, |v| v.hull(u)));
                     log_range = Some(log_range.map_or(log, |v| v.hull(log)));
                     Ok(())
@@ -688,30 +721,34 @@ impl Query {
                     let cash = opening_cash_hull(row, depth, a, e, lo, hi, work)?;
                     utility_range = Some(gain_hull(cash)?);
                     let lots = |s: usize| Interval::new(lo[s] as f64, hi[s] as f64);
-                    log_range = Some(
+                    log_range = Some(arith(|| {
                         lots(0)?
                             .scale(tilt[0])?
                             .add(lots(1)?.scale(tilt[1])?)?
-                            .scale(row.end.mid() - row.start.mid())?,
-                    );
+                            .scale(row.end.mid() - row.start.mid())
+                    })?);
                 }
                 let u = utility_range.ok_or("Unknown: missing utility support")?;
-                let density = log_range.ok_or("Unknown: missing tilt support")?.exp()?;
-                let mass = if missing {
-                    Interval::new(0., *w)?
-                } else {
-                    Interval::point(*w)
-                };
-                let d = density.mul(mass)?;
+                let log = log_range.ok_or("Unknown: missing tilt support")?;
                 let class = &mut classes[g];
-                class.mass = class.mass.add(mass)?;
-                class.tilted = class.tilted.add(d)?;
-                class.utility = class.utility.weighted(d, u)?;
+                arith(|| {
+                    let mass = if missing {
+                        Interval::new(0., *w)?
+                    } else {
+                        Interval::point(*w)
+                    };
+                    let d = log.exp()?.mul(mass)?;
+                    class.mass = class.mass.add(mass)?;
+                    class.tilted = class.tilted.add(d)?;
+                    class.utility = class.utility.weighted(d, u)?;
+                    Ok(())
+                })?;
                 class.support = Some(class.support.map_or(u, |v| v.hull(u)));
                 let factor = scale[g].clone()?;
                 row_scale = Some(row_scale.map_or(factor, |v| v.hull(factor)));
             }
-            normalizer = normalizer.add(row_scale.ok_or("Unknown: path class")?.scale(*w)?)?;
+            let row_scale = row_scale.ok_or("Unknown: path class")?;
+            normalizer = arith(|| normalizer.add(row_scale.scale(*w)?))?;
             reserved = reserved.max(
                 capital_lots(e.inventory as f64, sizes)
                     * (row.h as f64 + 2. * row.release_ns as f64)
@@ -723,9 +760,10 @@ impl Query {
             if class.support.is_none() {
                 continue;
             }
-            sum = sum.add(class.mass.mul(scale[g].clone()?)?.mul(class.mean()?)?)?;
+            let (factor, mean) = (scale[g].clone()?, class.mean()?);
+            sum = arith(|| sum.add(class.mass.mul(factor)?.mul(mean)?))?;
         }
-        let mut bound = sum.div_positive(normalizer)?;
+        let mut bound = arith(|| sum.div_positive(normalizer))?;
         if resting {
             // The sum above is Σ w_A (U_A − U_B) under the candidate's
             // law. Keep has no missing entry: its own law and values are
@@ -745,9 +783,9 @@ impl Query {
                     row.inventory_value(e, depth, self.service, self.initial, self.deadline)
                 })?;
                 let gain = utility_span(k.gain_span(common, self.initial, e.wealth))?;
-                keep = keep.weighted(Interval::point(weight), gain)?;
+                keep = span(keep.weighted(Interval::point(weight), gain))?;
             }
-            bound = bound.sub(keep)?;
+            bound = span(bound.sub(keep))?;
         }
         Ok(Score {
             bounded: true,
