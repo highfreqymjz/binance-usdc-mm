@@ -2782,7 +2782,13 @@ impl Engine {
         if self.state.operating_opening.is_some() && self.state.operating_ledger.closing.is_none() {
             next.record_operating_bookings(sequence, &self.state, &event);
         }
-        let transient = class == Class::Routine || matches!(&event,
+        // An uncertified empty decision only updates the in-memory quote
+        // seed and last decision, except when it changes protection. Keep
+        // its authenticated cut and all durability guards below.
+        let observation_only = matches!(&event, Event::Decision { record, .. }
+            if record.certificate.is_none() && record.plan.commands.is_empty()
+                && next.protective_cancel_ttl_ns.is_none());
+        let transient = observation_only || class == Class::Routine || matches!(&event,
             Event::InstallModel {..} | Event::SwitchModel {..} | Event::InstallControl {..}
             | Event::WithdrawControl {..} | Event::RetireModel {..} | Event::HealthSystem {..}
             | Event::CalibrationIndexBudget {..});
