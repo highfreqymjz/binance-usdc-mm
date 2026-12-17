@@ -124,29 +124,21 @@ fn opening_cash_hull(
         if max > 0 {
             let (floor, cap) = depth.fresh_limits[s];
             let legal = min.max(1).max(floor as i128) <= max.min(cap as i128);
-            route = terminal_unit(
-                row,
-                depth,
-                e,
-                s,
-                max as f64,
-                legal && row.release[s].queue.is_some(),
-                work,
-            )?;
-            if legal {
-                let release = &row.release[s];
-                if release.queue.is_none() && !release.identified() {
-                    return Err("Unknown: reverse queue coverage".into());
+            // The reverse Post rests whenever its queue was seen or prints
+            // followed behind an unseen one. Each lot then takes one of
+            // these routes at any rank and under any missing depth low,
+            // so neither needs a refusal here.
+            let release = &row.release[s];
+            let resting = legal && (release.queue.is_some() || !release.identified());
+            route = terminal_unit(row, depth, e, s, max as f64, resting, work)?;
+            if resting {
+                if depth.reverse_unpriced[s] {
+                    return Err("Unknown: invalid terminal price".into());
                 }
-                if release.queue.is_some() {
-                    if release.gap_at.is_some() || depth.reverse_unpriced[s] {
-                        return Err("Unknown: incomplete reverse evidence".into());
-                    }
-                    let maker = Interval::point(row.end.price[s] as f64 - row.end.mid())
-                        .scale(side)?
-                        .scale(e.tick)?;
-                    route = route.hull(maker);
-                }
+                let maker = Interval::point(row.end.price[s] as f64 - row.end.mid())
+                    .scale(side)?
+                    .scale(e.tick)?;
+                route = route.hull(maker);
             }
         }
         // Piecewise affine for each extreme per-lot route. Vertices of
@@ -196,8 +188,9 @@ pub(super) fn paired_gain(
     wealth: f64,
 ) -> crate::Result<Interval> {
     let gain = |net| utility_gain(net, common.anchor.net, initial, wealth);
+    let [least, most] = common.du_span();
     Interval::new(gain(cash.lower).next_down(), gain(cash.upper).next_up())?
-        .sub(Interval::point(common.du))
+        .sub(Interval::new(least, most)?)
 }
 
 // A positive pending fill precludes inheriting a fresh opening order.
@@ -250,6 +243,257 @@ pub(super) fn pending_positive(
                 .scale(sign(s) as f64)?
                 .scale(e.tick)?,
         )
+}
+
+fn span(value: crate::Result<Interval>) -> Result<Interval, &'static str> {
+    value.map_err(|_| "Unknown: bounded utility arithmetic")
+}
+
+// U'(x) for the paired utility at cash x, enclosed.
+fn marginal_utility(x: f64, wealth: f64) -> crate::Result<Interval> {
+    let w = Interval::point(wealth);
+    if x < 0. {
+        w.sub(Interval::point(x))?.div_positive(w.mul(w)?)
+    } else {
+        Interval::point(1.).div_positive(w.add(Interval::point(x))?)
+    }
+}
+
+// A function known at both ends of a segment of `len` unit steps, whose
+// change over one step lies in [lo, hi]. With one sign it is monotone and
+// its range is the two ends. With both signs it lies above the falling
+// line from the left end and the rising line into the right end, and
+// below the mirrored pair. At any one point t the smaller (larger) of
+// the two lines bounds the function on both sides of t, so rounding of
+// the crossing point cannot break the enclosure.
+fn segment_range(a: f64, b: f64, len: f64, [lo, hi]: [f64; 2]) -> Result<Interval, &'static str> {
+    let mut range = span(Interval::new(a.min(b), a.max(b)))?;
+    if len > 0. && lo < 0. && hi > 0. {
+        let line = |end: f64, steps: Interval, slope: f64| {
+            span(steps.mul(Interval::point(slope)).and_then(|v| v.add(Interval::point(end))))
+        };
+        let at = |t: f64| if t.is_finite() { t.clamp(0., len) } else { 0. };
+        let width = hi - lo;
+        let t = Interval::point(at((a - b + len * hi) / width));
+        let back = span(t.sub(Interval::point(len)))?;
+        range.lower = range.lower.min(line(a, t, lo)?.lower).min(line(b, back, hi)?.lower);
+        let t = Interval::point(at((b - a - len * lo) / width));
+        let back = span(t.sub(Interval::point(len)))?;
+        range.upper = range.upper.max(line(a, t, hi)?.upper).max(line(b, back, lo)?.upper);
+    }
+    Ok(range)
+}
+
+impl Sample {
+    /// Enclosure of `Value::du` over every admissible rank of a fresh
+    /// reverse order whose queue the path did not observe. `behind` is the
+    /// value at the last admissible rank. None when no rank changes any
+    /// outcome, so that value is exact.
+    ///
+    /// The rank moves each service node along one chain: fewer lots filled
+    /// in the first release, then, with none filled, a longer residual
+    /// queue into renewal. The node law, the weights of the renewal mixture
+    /// and the zero-fill sweep anchor do not depend on the rank. A node
+    /// therefore contributes U at a state between its states at the first
+    /// and at the last rank. Along the chain every realised cash is
+    /// piecewise linear in the state, so the utility of the path changes
+    /// per lot by a marginal utility times one of a few per-lot cash
+    /// differences. The pieces are split where an order appears or
+    /// disappears: the legal renewal quantity and the first filled lot.
+    pub(super) fn open_release(
+        &self,
+        position: FilledPosition,
+        exit: ExitOrder,
+        e: Economics,
+        depth: &PathDepth,
+        service: [[f64; 2]; 2],
+        initial: f64,
+        behind: Value,
+    ) -> Result<Option<[f64; 2]>, &'static str> {
+        const REFUSED: &str = "Unknown: reverse queue coverage";
+        let Some(last) = exit.open else { return Ok(None) };
+        let q = position.inventory;
+        let s = usize::from(q > 0.);
+        let side = q.signum();
+        let ExitOrder { prints, posted, price, rank: first, .. } = exit;
+        // Lots are integers. Every state on the chain is then an integer
+        // and the pieces below have exact ends.
+        let whole = |v: f64| v >= 0. && v.fract() == 0.;
+        if exit.carry.is_some()
+            || !(posted > 0. && last >= first)
+            || ![posted, prints.at, prints.through, first].into_iter().all(whole)
+            || prints.rank_cap.is_some_and(|v| !whole(v))
+            || (last.is_finite() && !whole(last))
+        {
+            return Err(REFUSED);
+        }
+        let front = self.residual(ExitOrder { open: None, ..exit }, q, depth);
+        let back = self.residual(ExitOrder { rank: last, open: None, ..exit }, q, depth);
+        // One node law for every rank. A rank which needs no service
+        // sends every node to its zero-service state under this law too.
+        let l = self.release[s];
+        let reached = prints.at + prints.through;
+        let mu = if reached > 0. {
+            if l.volume[0] < reached || !l.volume[0].is_finite() {
+                return Err("Unknown: inconsistent reverse volume");
+            }
+            service[0][s] * (reached / l.volume[0])
+        } else {
+            0.
+        };
+        if !mu.is_finite() || mu < 0. {
+            return Err("Unknown: reverse service moment");
+        }
+        let nodes = if mu == 0. { ServiceNodes::default() } else { depth.service_nodes(0, s, mu)? };
+
+        // Per-lot cash of each route, in wealth units.
+        let ladder = &depth.exit[1 - s];
+        let deepest = ladder.partition_point(|p| p.lots < posted);
+        let levels = ladder.get(..=deepest).ok_or("Unknown: terminal depth")?;
+        depth.evaluated_nodes.set(depth.evaluated_nodes.get() + levels.len());
+        let mut sweep = Interval::point(levels[0].marginal);
+        for level in levels {
+            sweep = sweep.hull(Interval::point(level.marginal));
+        }
+        let ticks = |v: f64| span(Interval::point(v * side).scale(e.tick));
+        let maker = ticks(price as f64 - self.end.mid())?;
+        let drift = ticks(self.last.mid() - self.end.mid())?;
+        let next = depth.renewal.as_ref().filter(|next| !next.ineligible[s]);
+        // One more lot filled at H instead of swept at T.
+        let swept = span(maker.sub(drift).and_then(|v| v.add(sweep)))?;
+        let mut cash = maker.hull(span(drift.sub(sweep))?);
+        let mut renewed = swept;
+        let mut residual = [0.; 2];
+        let mut repost = None;
+        if let Some(next) = next {
+            let fill = ticks(self.last.price[s] as f64 - self.last.mid())?;
+            let loss = span(Interval::point(next.mark_loss[s]).scale(e.tick))?;
+            cash = cash
+                .hull(span(drift.add(fill))?)
+                .hull(span(drift.sub(sweep).and_then(|v| v.sub(loss)))?);
+            // A surviving order one rank further back loses at most one
+            // renewal fill: the limit price instead of the sweep and the
+            // mark loss of a live lot.
+            let lost = span(fill.add(loss).and_then(|v| v.add(sweep)))?;
+            residual = [-lost.upper.max(0.), (-lost.lower).max(0.)];
+            if let Some(accept) = next.post_probability {
+                if !(accept <= 1.) {
+                    return Err(REFUSED);
+                }
+                let (min, max) = depth.renewal_limits[s];
+                let (low, high) = ((min as f64).max(1.), (max as f64).min(posted - 1.));
+                if accept > 0. && next.entry[s].is_some() && low <= high {
+                    // A reposted remainder is swept, swept with the mark
+                    // loss, or filled at T's touch.
+                    renewed = swept.hull(span(swept.add(loss))?);
+                    let entry = next.entry[s].unwrap_or_default() as f64;
+                    if next.fresh[s].carry.fill(entry) > 0. && next.volume[s] > 0. && next.expected[s] != 0. {
+                        renewed = renewed.hull(span(maker.sub(drift).and_then(|v| v.sub(fill)))?);
+                    }
+                    // Filled lots at which the remainder is reposted.
+                    repost = Some((posted - high, posted - low));
+                }
+            }
+        }
+        let hold = self.hold_cash(position, e);
+        let cash = span(cash.scale(posted).and_then(|v| v.add(Interval::point(hold.gross)))
+            .and_then(|v| v.add(Interval::point(initial))))?;
+        let steep = span(marginal_utility(cash.lower, e.wealth))?.upper;
+        let flat = span(marginal_utility(cash.upper, e.wealth))?.lower;
+        let utility_rate = |cash: Interval| -> Result<[f64; 2], &'static str> {
+            let scaled = |v: f64, slope: f64| span(Interval::point(v).mul(Interval::point(slope)));
+            Ok([
+                scaled(cash.lower, if cash.lower < 0. { steep } else { flat })?.lower,
+                scaled(cash.upper, if cash.upper < 0. { flat } else { steep })?.upper,
+            ])
+        };
+        let plain = utility_rate(swept)?;
+        let renewed = utility_rate(renewed)?;
+        let residual = [
+            span(Interval::point(residual[0]).mul(Interval::point(steep)))?.lower,
+            span(Interval::point(residual[1]).mul(Interval::point(steep)))?.upper,
+        ];
+
+        let anchor = behind.anchor.net;
+        let mut magnitude = behind.du.abs();
+        let mut state = |filled: f64, rank: f64| -> Result<f64, &'static str> {
+            let cash = self.settle(hold, exit, e, depth, None, (filled, rank), initial)?;
+            let value = utility_gain(cash.net, anchor, initial, e.wealth) + cash.renewal_gain;
+            if !value.is_finite() {
+                return Err("Unknown: nonfinite paired utility");
+            }
+            magnitude = magnitude.max(value.abs());
+            Ok(value)
+        };
+        let mut moved = false;
+        let mut prior = None::<([f64; 3], Interval)>;
+        let mut node = |lots: f64| -> Result<Interval, &'static str> {
+            let (most, _) = front.project(lots);
+            let (least, queue) = back.project(lots);
+            if !(least <= most && [most, least, queue].into_iter().all(whole)) {
+                return Err(REFUSED);
+            }
+            if let Some((key, range)) = prior && key == [most, least, queue] {
+                return Ok(range);
+            }
+            moved |= most != least || queue > 0.;
+            let mut range = None::<Interval>;
+            let mut join = |piece: Interval| range = Some(range.map_or(piece, |v| v.hull(piece)));
+            if most >= 1. {
+                let low = least.max(1.);
+                let pieces = match repost {
+                    Some((start, end)) => [
+                        (low, most.min(start - 1.), plain),
+                        (low.max(start), most.min(end), renewed),
+                        (low.max(end + 1.), most, plain),
+                    ],
+                    None => [(low, most, plain), (1., 0., plain), (1., 0., plain)],
+                };
+                for (from, to, rate) in pieces {
+                    if from > to { continue; }
+                    let a = state(from, 0.)?;
+                    let b = if to > from { state(to, 0.)? } else { a };
+                    join(segment_range(a, b, to - from, rate)?);
+                }
+            }
+            if least == 0. {
+                // No lot filled. The surviving order renews behind any
+                // queue from none (a hidden depth low) to the residual of
+                // the last rank.
+                let a = state(0., 0.)?;
+                let b = if queue > 0. { state(0., queue)? } else { a };
+                join(segment_range(a, b, queue, residual)?);
+            }
+            let range = range.ok_or(REFUSED)?;
+            prior = Some(([most, least, queue], range));
+            Ok(range)
+        };
+        let mut total = Interval::point(0.);
+        let mut mass = Interval::point(0.);
+        for &(lots, p) in &nodes.0 {
+            if p == 0. { break; }
+            let p = Interval::point(p);
+            total = span(total.weighted(p, node(lots)?))?;
+            mass = span(mass.add(p))?;
+        }
+        let zero = node(0.)?;
+        total = span(Interval::point(1.).sub(mass).and_then(|rest| rest.mul(zero))
+            .and_then(|v| total.add(v)))?;
+        if !moved {
+            return Ok(None);
+        }
+        // The exact value at one rank is a rounded sum of at most eleven
+        // node terms of a few operations each, on utilities and on cash
+        // over wealth no larger than this magnitude.
+        let wealth_scale = steep * (cash.lower.abs().max(cash.upper.abs()) + initial.abs());
+        let rounding = 64. * f64::EPSILON * (magnitude + wealth_scale);
+        let lower = (total.lower - rounding).min(behind.du);
+        let upper = (total.upper + rounding).max(behind.du);
+        if !(lower.is_finite() && upper.is_finite()) {
+            return Err("Unknown: nonfinite paired utility");
+        }
+        Ok(Some([lower, upper]))
+    }
 }
 
 impl Query {
@@ -342,7 +586,8 @@ impl Query {
                 let mut observe = |fills: Fills| -> crate::Result<()> {
                     work.charge(1)?;
                     let gain = |cash: Value| {
-                        Interval::point(cash.gain_over(common, self.initial, e.wealth))
+                        let [lower, upper] = cash.gain_span(common, self.initial, e.wealth);
+                        Interval::new(lower, upper)
                     };
                     let mut u = if g == 0 && unresolved_exit.is_some() {
                         // No placement leaves exactly the inventory baseline.
@@ -360,7 +605,7 @@ impl Query {
                                 self.deadline,
                                 None,
                             )
-                        })?)
+                        })?)?
                     };
                     if g == 0
                         && let Some((s, leg)) = unresolved_exit
@@ -544,6 +789,7 @@ mod tests {
                     rank,
                     posted: 8.,
                     price: row.start.px(s, 0),
+                    open: None,
                 };
                 for out in 0..=exit.capacity() as usize {
                     let cash = row
@@ -593,6 +839,144 @@ mod tests {
         assert!(evaluate(1_000_002, &mut large).is_err());
         assert!(evaluate(2, &mut 0).is_err());
     }
+}
+
+// Complete the missing evidence in every way: the level's size at
+// arrival, a depth low hidden in an uncovered frame (a lower rank cap) and
+// a low hidden after the last print (the pending minimum inherited into
+// renewal). The exact utility of each completion must lie in the span.
+#[test]
+fn open_reverse_rank_encloses_every_rank_cap_and_hidden_low() {
+    let base = super::tests::sample();
+    let service = [[3.; 2]; 2];
+    // T's touch, renewal mark loss in ticks and minimum renewal lots:
+    // an unchanged touch with residual-rank renewal, a favourable and an
+    // adverse move, and a mark gain which makes a renewal fill a loss.
+    let paths = [([99, 101], 1., 1), ([100, 102], -3., 3), ([98, 100], 4., 2), ([99, 101], -3., 1)];
+    for s in 0..2 {
+        for (last, loss, min) in paths {
+            for (through, gap) in [(0., None), (1., None), (0., Some(1.))] {
+                let mut row = base.clone();
+                row.last.price = last;
+                let mut depth = PathDepth {
+                    fresh_limits: [(1, i64::MAX); 2],
+                    renewal_limits: [(min, 6); 2],
+                    ..PathDepth::default()
+                };
+                for side in 0..2 {
+                    depth.push(side, 2, 1.);
+                    depth.push(side, 3, 3.);
+                    depth.push(side, 20, 2.);
+                }
+                let release = &mut row.release[s];
+                release.late.at = 5.;
+                release.late.through = through;
+                release.volume = [7.; 2];
+                // Unseen at arrival, or seen at six lots and lost after one.
+                release.queue = gap.map(|_| 6);
+                release.gap_at = Some(gap.unwrap_or(0.));
+                let mut next = Renewal { post_probability: Some(0.6), ..Renewal::default() };
+                next.entry[s] = Some(1);
+                next.mark_loss[s] = loss;
+                next.volume[s] = 4.;
+                next.expected[s] = 2.;
+                let touch = row.last.price[s];
+                next.fresh[s].record_carry(4, s, touch, touch, 3., true);
+                next.tails[s].record_carry(4, s, touch, touch, 3., true);
+                depth.renewal = Some(next);
+                for lots in [1, 2, 4, 7] {
+                    let e = Economics {
+                        inventory: -sign(s) * lots,
+                        wealth: 100.,
+                        tick: 1.,
+                    };
+                    let price = |row: &Sample| {
+                        row.value([(0., 0.); 2], [Action::default(); 2], e, &depth, service, 0., 1., None, None)
+                    };
+                    let open = price(&row).unwrap();
+                    assert!(price(&row).and_then(Value::exact).is_err() || open.open.is_none());
+                    let [lower, upper] = open.du_span();
+                    let ranks = if gap.is_some() { 6..=6 } else { 0..=9 };
+                    for rank in ranks {
+                        for cap in [None, Some(1.), Some(2.), Some(4.), Some(6.)] {
+                            // A low after g lots cannot cap below g.
+                            if cap.zip(gap).is_some_and(|(cap, g)| cap < g) { continue; }
+                            for pending in [None, Some(0), Some(1)] {
+                                let mut done = row.clone();
+                                let release = &mut done.release[s];
+                                release.queue = Some(rank);
+                                release.gap_at = None;
+                                release.late.rank_cap = cap;
+                                release.pending = DepthMinimum(pending);
+                                let exact = price(&done).unwrap();
+                                assert!(exact.open.is_none());
+                                assert_eq!(exact.anchor.net, open.anchor.net);
+                                assert!(
+                                    lower <= exact.du && exact.du <= upper,
+                                    "side {s} lots {lots} rank {rank} cap {cap:?} low {pending:?}: {} outside [{lower}, {upper}]",
+                                    exact.du,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A long position posts a bid. On the path where it fills, candidate and
+// Keep release different quantities behind the same unseen ask queue. On
+// the other path they are the same order. Every pair of ranks on the
+// two paths must give a gain inside the published interval.
+#[test]
+fn unseen_reverse_queue_bounds_the_paired_gain_over_keep() {
+    let mut row = super::tests::sample();
+    row.last.levels[0] = std::sync::Arc::new(vec![(99, 2), (98, 10)]);
+    let release = &mut row.release[1];
+    release.queue = None;
+    release.gap_at = Some(0.);
+    release.late.at = 2.;
+    release.volume = [3.; 2];
+    let mut next = row.clone();
+    next.start.at += row.h + row.release_ns;
+    next.leg[0][0].total = Print::default();
+    let e = Economics {
+        inventory: 2,
+        wealth: 100.,
+        tick: 1.,
+    };
+    let actions = [Action::post(Leg { k: 0, n: 2 }), Action::default()];
+    let price = |row: &Sample, next: &Sample| {
+        let mut q = super::tests::query(row, next);
+        q.service[0][1] = 2.;
+        let cache = [KeepValue::new(), KeepValue::new()];
+        let mut work = usize::MAX;
+        q.tilted_metered(actions, e, [0.; 2], [0.; 2], Some(&cache), &mut work).unwrap()
+    };
+    let bound = price(&row, &next);
+    assert!(bound.bounded);
+    let interval = bound.arithmetic.unwrap();
+    assert_eq!(bound.gain, interval.lower);
+    for first in 0..=4 {
+        for second in 0..=4 {
+            let mut done = [row.clone(), next.clone()];
+            for (path, rank) in done.iter_mut().zip([first, second]) {
+                path.release[1].queue = Some(rank);
+                path.release[1].gap_at = None;
+            }
+            let exact = price(&done[0], &done[1]);
+            assert!(!exact.bounded);
+            assert!(interval.contains(exact.gain), "ranks {first}, {second}: {} outside {interval:?}", exact.gain);
+        }
+    }
+    // With no fill on either path the candidate and Keep are one order
+    // at every rank: the unseen queue cannot move the comparison.
+    let mut idle = row.clone();
+    idle.leg[0][0].total = Print::default();
+    let same = price(&idle, &next);
+    assert!(!same.bounded);
+    assert_eq!(same.gain, 0.);
 }
 
 #[test]
