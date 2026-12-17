@@ -2015,7 +2015,6 @@ pub(crate) fn select(
                 result.coverage.no_service += 1;
                 continue;
             }
-            prices[s].push(leg);
             // Include possible carried service after H in the fresh size cap.
             // Amendments must still consider the outstanding generation.
             let mut refine_cap = if cut.old[s].is_none() {
@@ -2028,6 +2027,39 @@ pub(crate) fn select(
             if profile.renewable && cut.old[s].is_none() {
                 refine_cap = refine_cap.max(c.inventory_lots.saturating_abs().min(cap));
             }
+            // The lattice has no proposed price. Resolve its upper edge
+            // with the writer's exact same-price standalone obligation:
+            // higher residuals cannot release old principal, reduce exit
+            // liability or recover prepaid credit. Never infer a capacity
+            // from contingent stress, a missing proof or an unrelated gate.
+            let unchanged_n = cut.old[s].filter(|old| old.k == k).map(|old| old.n);
+            let mut upper = refine_cap;
+            let mut lower = min - 1;
+            let mut probe_n = upper;
+            while lower < upper {
+                if unchanged_n == Some(probe_n) { break; }
+                let probe = build(single(s, Move::post(Leg { k, n: probe_n })), s)?;
+                let before = work.refusals();
+                match legal(&probe, work) {
+                    Ok(Some(_)) => lower = probe_n,
+                    Err(why) if work.refused_since(before) => return Err(why),
+                    Err(why) if why == "reachable prefix exceeds equity"
+                        || why.starts_with("incremental obligation exceeds available margin (") => {
+                        upper = probe_n - 1;
+                    }
+                    _ => break,
+                }
+                probe_n = upper - (upper - lower) / 2;
+            }
+            if upper < refine_cap {
+                evidence.price_capacity_reduced[s] += 1;
+                if upper < min {
+                    stats.no_legal_quantity += 1;
+                    continue;
+                }
+                refine_cap = upper;
+            }
+            prices[s].push(leg);
             if profile.bytes() != 0 { work.reserve(profile.bytes())?; }
             endpoints[s][k] = profile.max_hold;
             work.charge(cut.q.paths())?;

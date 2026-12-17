@@ -1346,6 +1346,8 @@ pub struct ScanEvidence {
     pub margin_proposals: u64,
     #[serde(default)]
     pub joint_principal_excluded: u64,
+    #[serde(default)]
+    pub price_capacity_reduced: [u64; 2],
     /// Negative, zero and positive raw interaction, before pico rounding.
     pub interaction_counts: [u64; 3],
     pub trace_omitted: usize,

@@ -146,6 +146,7 @@ impl OperatingMetrics {
                 "fifo_unavailable": scan.evidence.fifo_unavailable,
                 "preserve_reserve": scan.evidence.preserve_reserve,
                 "joint_principal_excluded": scan.evidence.joint_principal_excluded,
+                "price_capacity_reduced": scan.evidence.price_capacity_reduced,
                 "illegal": scan.legal_refused, "unpriced": scan.score_unavailable,
                 "no_service": scan.no_service, "quota_refused": scan.plans_quota_refused,
                 "mandate_refused": scan.mandate_refused,
