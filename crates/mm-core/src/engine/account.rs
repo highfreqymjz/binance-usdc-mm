@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Account {
+struct Account<C = imbl::OrdMap<u64, Intent>> {
     config: Arc<Config>,
     config_ready: bool,
     handback: Option<crate::control::model::Watermark>,
@@ -20,7 +20,7 @@ struct Account {
     orders: imbl::OrdMap<u64, ManagedOrder>,
     terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
-    commands: imbl::OrdMap<u64, Intent>,
+    commands: C,
     identity_watermarks: IdentityWatermarks,
     protective_cancel_ttl_ns: Option<u64>,
     consumed_loss: i128,
@@ -40,8 +40,29 @@ struct Account {
     last_reduce_refusal: Option<(i64, u64, Action)>,
 }
 
+// A single writer-local entry. Holding the persistent map forces
+// copy-on-write for any later mutation, including status and receipts.
+// Only typed, finite-checked values produced here supply raw JSON.
+// The durable snapshot and the typed recovery decoder remain unchanged.
+#[derive(Default)]
+pub(super) struct CommandEncoding {
+    last: Option<(imbl::OrdMap<u64, Intent>, Box<serde_json::value::RawValue>)>,
+}
+
+impl CommandEncoding {
+    fn get(&mut self, commands: &imbl::OrdMap<u64, Intent>) -> Result<&serde_json::value::RawValue> {
+        if !self.last.as_ref().is_some_and(|(old, _)| old.ptr_eq(commands)) {
+            crate::finite::check(commands)?;
+            let bytes = serde_json::value::to_raw_value(commands).map_err(crate::journal::err)?;
+            self.last = Some((commands.clone(), bytes));
+        }
+        self.last.as_ref().map(|(_, bytes)| bytes.as_ref()).ok_or_else(|| "missing command encoding".into())
+    }
+}
+
 pub(super) fn encode(
     s: &State,
+    cache: &mut CommandEncoding,
     handback: Option<&crate::control::model::Watermark>,
 ) -> Result<Vec<u8>> {
     let account = Account {
@@ -71,7 +92,7 @@ pub(super) fn encode(
         orders: s.orders.clone(),
         terminal_reports: s.terminal_reports.clone(),
         settled_reports: s.settled_reports.clone(),
-        commands: s.commands.clone(),
+        commands: cache.get(&s.commands)?,
         identity_watermarks: s.identity_watermarks,
         protective_cancel_ttl_ns: s.protective_cancel_ttl_ns,
         consumed_loss: s.safety.consumed_loss,

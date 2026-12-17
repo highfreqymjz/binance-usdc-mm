@@ -2098,6 +2098,7 @@ impl<T: ?Sized> Encoded<T> {
 mod account;
 
 pub struct Engine {
+    command_encoding: account::CommandEncoding,
     state: Arc<State>,
     journal: Journal,
     handback: Option<crate::control::model::Watermark>,
@@ -2415,6 +2416,7 @@ impl Engine {
         }
         Self {
             state:Arc::new(state), journal, handback,
+            command_encoding: Default::default(),
             taken_commands: 0,
             appended,
             observer: None,
@@ -2461,7 +2463,7 @@ impl Engine {
     pub fn create(path:&Path,config:Config,max_record:usize)->Result<Self> {
         let state = State::new(config)?;
         let mut journal = Journal::new(path,max_record,(1,[0;32]));
-        let body = account::encode(&state,None)?;
+        let body = account::encode(&state, &mut account::CommandEncoding::default(), None)?;
         let hash = crate::joint::controller::fingerprint(&state.config)?;
         let (sequence,hash) = journal.propose(&[&hash])?;
         journal.accept(sequence,hash,Class::Safety,Some(body))?;
@@ -2817,7 +2819,7 @@ impl Engine {
             || !self.state.orders.ptr_eq(&next.orders) || !self.state.commands.ptr_eq(&next.commands)
             || self.state.service_stop.is_some();
         let proof = if next.handback_sequence.is_some() { self.handback.as_ref() } else { None };
-        let body = persist.then(|| account::encode(&next,proof)).transpose()?;
+        let body = persist.then(|| account::encode(&next, &mut self.command_encoding, proof)).transpose()?;
         self.journal.accept(sequence,hash,class,body)?;
         if next.handback_sequence.is_none() { self.handback = None; }
         if self.appended.back().is_some_and(|(last, _, _)| last.checked_add(1) != Some(sequence)) {
