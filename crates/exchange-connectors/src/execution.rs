@@ -407,7 +407,7 @@ fn receipt_of(
         Verdict::Unknown(reason) => Err(reason),
     }
 }
-fn refusal(command_id: u64, evidence: String, rejection_rule: Option<String>) -> Receipt {
+pub(crate) fn refusal(command_id: u64, evidence: String, rejection_rule: Option<String>) -> Receipt {
     Receipt {
         command_id,
         outcome: ReceiptOutcome::Rejected,

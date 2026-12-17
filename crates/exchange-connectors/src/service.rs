@@ -14,6 +14,13 @@ use std::collections::BTreeMap;
 /// Error returned for a complete but non-2xx or error-body read reply: no
 /// evidence either way. Recovery matches on it, so keep it a single constant.
 pub const QUERY_REJECTED: &str = "query incomplete/rejected; recovery remains blocked";
+/// A complete answer to a read that the venue refused with -2013, "Order
+/// does not exist": the queried client order id names no order there. By
+/// itself this is no proof that a request is not still on its way; recovery
+/// combines it with the request's own acceptance window.
+pub const ORDER_ABSENT: &str = "queried order does not exist at the venue";
+/// Binance error code of a query or cancel that names no order.
+const BINANCE_NO_SUCH_ORDER: i64 = -2013;
 /// A query response that arrived after its completion deadline.
 pub const QUERY_LATE: &str = "query response exceeded its bounded completion deadline";
 /// An account snapshot read on the command connection (`AsyncReads::poll_ws`)
@@ -762,7 +769,10 @@ impl AsyncReads {
                         })?;
                     }
                     if !complete {
-                        return Err(QUERY_REJECTED.into());
+                        let absent = pending.kind.is_query() && response.complete && response.status == 400
+                            && serde_json::from_slice::<serde_json::Value>(&response.body).ok()
+                                .and_then(|body| body.get("code")?.as_i64()) == Some(BINANCE_NO_SUCH_ORDER);
+                        return Err(if absent { ORDER_ABSENT } else { QUERY_REJECTED }.into());
                     }
                     Ok(Some(response))
                 }
