@@ -618,7 +618,7 @@ fn prepare(
                 || (behind && c.depth.may_freeze_behind(s)
                     && order.conditioned_effect_ms.is_some() && order.same_level_ahead_lots.is_some());
             if order.resting && !order.command_pending && frozen
-                && (order.awaiting_rank() || (order.queue_track.is_some() && order.queue_ahead.is_some()))
+                && (order.awaiting_rank() || order.queue_ahead.is_some())
             {
                 rank_envelope[s] = true;
             } else {
