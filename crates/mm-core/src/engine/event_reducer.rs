@@ -608,7 +608,7 @@ impl State {
                 // quote. The current L2 may already contain this execution.
                 let tick=self.book.units.tick;
                 self.public_prints.trade_distance=self.public_sources.get(crate::input::PublicStream::AggregateTrade.source())
-                    .filter(|c| c.last_receive_ns == trade.receive_ns && c.gap.is_none())
+                    .filter(|c| c.last_receive_ns == trade.receive_ns && c.prints_continuous())
                     .and_then(|c| c.last.as_ref()).filter(|o| !o.historical)
                     .and_then(|o| o.transaction_ms).and_then(|ms|{
                     if tick<=0 || trade.price%tick!=0{return None}
@@ -696,7 +696,7 @@ impl State {
                 }
                 // Top-of-book evidence only: account health is unaffected.
                 if let Some(cursor)=self.public_sources.get(crate::input::PublicStream::BookTicker.source())
-                    && cursor.last_receive_ns==ticker.receive_ns && cursor.gap.is_none()
+                    && cursor.last_receive_ns==ticker.receive_ns && !cursor.identified_gap()
                     && let Some(id)=cursor.native_sequence
                     && let Some(ms)=cursor.last.as_ref().and_then(|o|o.transaction_ms)
                 {

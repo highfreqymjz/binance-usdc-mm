@@ -815,3 +815,19 @@ impl Frame {
         Ok(())
     }
 }
+
+#[test]
+fn unknown_prehistory_does_not_break_the_live_print_suffix() {
+    let mut cursor = PublicCursor {
+        gap: Some(PublicGap::InitialHistory),
+        history_incomplete: true,
+        native_sequence: Some(101),
+        origin_sequence: Some(100),
+        ..Default::default()
+    };
+    assert!(!cursor.identified_gap());
+    assert!(cursor.prints_continuous());
+    cursor.gap = Some(PublicGap::AggregateTradeGap);
+    assert!(cursor.identified_gap());
+    assert!(!cursor.prints_continuous());
+}

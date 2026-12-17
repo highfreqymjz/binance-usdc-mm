@@ -210,7 +210,7 @@ impl State {
                     && cursor.epoch!=o.epoch {self.public_prints.touch_history.clear();}
                 let previous_id = cursor.native_sequence;
                 cursor.observe(o, frame.receive_ns)?;
-                if cursor.gap.is_some() && matches!(o.stream,crate::input::PublicStream::BookTicker|crate::input::PublicStream::DepthDelta) {
+                if cursor.identified_gap() && matches!(o.stream,crate::input::PublicStream::BookTicker|crate::input::PublicStream::DepthDelta) {
                     self.public_prints.touch_history.clear();
                 }
                 // A missing mark has unknown price and size. No active entry
