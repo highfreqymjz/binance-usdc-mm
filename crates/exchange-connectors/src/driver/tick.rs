@@ -490,11 +490,7 @@ impl Driver {
                             // UTC: this refusal stopped the Trader). Any
                             // other failure of the dispatch stays fatal.
                             let checked = self.clock.now_ns()?;
-                            let refused_quote = engine.state().commands.get(&command_id)
-                                .is_some_and(|intent| intent.status == mm_core::engine::CommandStatus::Prepared
-                                    && is_maker_write(intent)
-                                    && engine.state().quote_gate(&intent.command.action, checked).is_err());
-                            if refused_quote {
+                            if Self::quote_refused(engine.state(), command_id, checked) {
                                 self.withdraw_command(engine, command_id, checked)?;
                                 return Ok(None);
                             }
