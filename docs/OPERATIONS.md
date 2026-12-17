@@ -202,7 +202,10 @@ Trader 正常启动和异常重启均在原账本追加 `BeginWarmup`，使用�
 | `bash deploy/bin/mm-deploy.sh start HOST` | 构建本地当前提交并上传，确认旧服务已退出，再安装、启动和预热。未完成交还时先完成停机。 |
 | `bash deploy/bin/mm-deploy.sh stop HOST` | 请求当前写入者撤单、只减仓退出和核账。必要时完成接管交还，确认安全后停掉两个单元并清理派生学习文件。失败时请求保护。 |
 | `bash deploy/bin/mm-deploy.sh install HOST` | 首次准备系统账户和目录。 |
-| `bash deploy/bin/mm-deploy.sh status HOST` | 核对已安装 Git SHA、两个单元、本次快照年龄、授权、保护与经营水位。 |
+| `bash deploy/bin/mm-deploy.sh status HOST` | 核对已安装 Git SHA 与发布目录、两个单元及其进程实际运行的发布、接管是否未交还、本次快照年龄、授权、保护与经营水位。 |
+| `bash deploy/bin/mm-deploy.sh upgrade-watchdog HOST` | 仅在 Watchdog 持有未交还接管且其发布无法核清时使用：校验后把新发布换到 Watchdog 之下并确认续租，失败回到原发布。不交还、不启动 Trader、不改单元和配置、不删旧发布。见[部署说明](../deploy/README.md#接管未交还时更换-watchdog-的发布)。 |
+
+除 `status` 外，命令在目标机上不依赖操作者连接：连接中断后流程继续到结束，输出留在目标机 `/var/log/mm-deploy-mm.log`，随后先 `status` 再重新执行同一命令。
 
 人工解除停机统一用 `clear-halt`：`compliance --state-dir DIR --sha256 SHA256` 封存复核过的合规文件；`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 在停机且持有 WAL 写锁时解除匹配的冷却；`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅解除 `external_algo_order` 或 `margin_call`，解除后重新核账。
 

@@ -27,10 +27,60 @@ bash deploy/bin/mm-deploy.sh start tokyo
 
 - 首次安装只准备系统账户和目录。安装后在目标机准备 `/etc/mm/mm.env`，属主和组为 `mm:mm`，权限为 `0600`。使用普通 KEY=VALUE 行，设置 `VENUE=binance`、`SYMBOL=SOLUSDC`、`ENVIRONMENT=live` 和账户凭据。REST 使用 `BINANCE_API_KEY`、`BINANCE_API_SECRET`。使用 Ed25519 会话时按签名配置提供 `BINANCE_ED25519_API_KEY` 和 `BINANCE_ED25519_PRIVATE_KEY_PATH`。密钥留在主机上。
 - `start` 根据目标机环境构建本地干净提交，上传并安装程序和两个 systemd 单元，随后启动实盘。仍有运行进程或未完成交还时拒绝启动。首次启动读取交易所信息和包内 `live.json`，生成实例配置。恢复时沿用配置和账本。替换单元和 current 前，候选程序以 mm 身份离线校验配置并只读检查主账本。缺少原发送者身份或源码提交变化时，必须有账本末端的结清证明。尾部处理策略由配置确定。仅空目录初始化会获得一次性建账标记，启动器在建账前消耗标记。启动中断后若主 WAL 与标记均缺失，须核实初始化和历史证据，禁止手工补标记。
-- `status` 展示已安装 Git SHA、服务、本次运行最近快照的年龄、交易授权、保护、账户、学习、报价和延迟。快照有独立水位。缺测值保留为空，历史快照不能证明当前交易资格。报价下界使用效用单位，财富变动包含估值变化。
-- `stop` 请求撤单、只减仓退出和核账。没有本次干净平仓凭据时保留独立保护。
+- `status` 展示已安装 Git SHA 和发布目录（`installed_release`）、服务、本次运行最近快照的年龄、交易授权、保护、账户、学习、报价和延迟。每个单元另列 cgroup 内全部进程及其实际可执行文件（`processes`）和由此得出的发布目录（`running_release`）：进程启动后不随 `current` 变化，两者不一致时输出 `RELEASE MISMATCH`。`takeover` 一行列出应急账本、未完成交还和待消费交还标记是否存在，接管未交还时输出 `TAKEOVER UNFINISHED`。快照有独立水位。缺测值保留为空，历史快照不能证明当前交易资格。报价下界使用效用单位，财富变动包含估值变化。
+- `stop` 请求撤单、只减仓退出和核账。没有本次干净平仓凭据时保留独立保护。Trader 无法核清时不能完成干净停机，systemd 在单元停机超时后终止它，`OnFailure` 启动 Watchdog；这次 `stop` 以未确认平仓结束，待 `status` 显示 Watchdog 已接管并核清后再次执行 `stop` 完成交还。
+- `upgrade-watchdog` 只用于 Watchdog 持有未交还接管、而它运行的发布无法核清或无法给出干净停机凭据的情形，见[接管未交还时更换 Watchdog 的发布](#接管未交还时更换-watchdog-的发布)。
 
 本地需要 Git、SSH、rsync、Python 3、项目 [Rust 工具链](rust-version)、llvm-tools、目标标准库与离线 Cargo 依赖。脚本探测目标架构和 glibc，跨平台或 glibc 不同时还需要 Zig 和 cargo-zigbuild。构建输出位于 `target/mm-releases`。目标机需要 x86_64 或 aarch64 Linux、glibc、systemd、busctl、Bash、Python 3、rsync、flock、用户管理工具和非交互 sudo。发布摘要用于完整性检查，软件版本使用 Git SHA。
+
+### 操作者连接中断
+
+除 `status` 外，目标机上的流程不依赖操作者的 SSH 连接。输出经本机中继同时追加到 `/var/log/mm-deploy-mm.log`（root，0600），连接断开或本地命令被超时终止后流程继续执行到结束，失败时照常请求 Watchdog。此前连接断开后流程会在下一次输出时被 SIGPIPE 终止，位置不定。
+
+本地看到连接中断提示后先执行 `status`。流程仍在运行时，其他改变实例的命令返回 `another mm operation is in progress`（退出码 75），等它结束。然后重新执行同一命令：`stop` 依据 `handback.pending`、应急账本和 `handback.json` 续做或确认已完成；`upgrade-watchdog` 发现 Watchdog 已运行目标发布时不做任何切换。连接中断时上传目录留在目标机 `/var/tmp/mm-upload.*`，不自动删除，因为目标机流程可能仍在读取。
+
+### 接管未交还时更换 Watchdog 的发布
+
+```bash
+bash deploy/bin/mm-deploy.sh upgrade-watchdog tokyo
+```
+
+**何时使用。** Trader 已停，Watchdog 持有未交还的接管（存在 `emergency/core.wal`），而它运行的发布有缺陷，无法核清某条命令或无法以干净停机记录结束应急账本。此时 `stop` 不能交还，`start` 和常规安装又拒绝在接管未完成时进行。本命令把修复后的发布放到这个 Watchdog 之下，由新程序续接同一份应急账本。其余情况一律使用 `stop` 和 `start`。
+
+与 `start` 相同，它构建本地已提交的 main（或使用 `MM_RELEASE_ID` 指定的已构建发布）并上传，随后在目标机同一把 `flock` 下执行。
+
+**切换前检查，任何一项不满足即拒绝，此时没有任何改动，原 Watchdog 继续运行。**
+
+- `/etc/mm/mm.env` 合格，实例为 binance live，实例目录与 `config.json` 存在且不是符号链接。
+- `mm-real@` 不处于 active、activating、reloading、deactivating，其 cgroup 内没有残留进程。
+- 存在未交还的接管：`emergency/core.wal` 是普通文件。不存在时提示改用 `stop`、`start`。
+- `/opt/mm/current` 指向 `/opt/mm/releases/<id>` 下清单摘要与目录名一致的发布。
+- 上传的发布按本机架构以生产模式通过清单校验，复制到发布目录后再校验一次。
+- 发布内的 systemd 单元文件与 `/etc/systemd/system` 中已安装的逐字节相同，文件集合也相同。有差异时拒绝：改单元必须走常规安装。
+- 发布内的 `live.json` 与已安装发布的逐字节相同。配置变化不得经由本路径。
+
+检查通过后，发布目录按常规安装的同一段代码发布到 `/opt/mm/releases/<id>`（root 属主、只读权限、逐文件与目录同步、不跟随符号链接；同名目录已存在时必须通过相同清单校验，不覆盖）。这一步在原 Watchdog 运行期间完成。
+
+**切换。** 停止 Watchdog；确认全部 mm 单元已停且接管仍在；原子替换 `/opt/mm/current`；启动 Watchdog；在该单元的 systemd 启动超时内，从租约文件观察到本次启动后由 Watchdog 身份写入的两次不同记录（接管任期、加载应急账本后续租），并核对其进程实际执行的是新发布。没有 Watchdog 的时间只有它自身的停机、一次符号链接替换和启动。单元文件未变，不执行 `daemon-reload`。
+
+**失败与留下的状态。**
+
+| 情形 | 结果 | 退出码 |
+|---|---|---|
+| 切换前检查拒绝 | 未改动，原 Watchdog 仍在运行（新发布目录可能已发布，无害） | 非零 |
+| 停止 Watchdog、替换 `current` 失败，或被 HUP、INT、TERM 打断 | 停掉未确认的 Watchdog，`current` 指回原发布，启动原发布的 Watchdog | 非零 |
+| 新 Watchdog 启动失败、退出、进入自动重启，或进程不是新发布 | 同上，回到原发布并启动 | 1 |
+| 新 Watchdog 仍 active 且运行新发布，但超时内未见到两次续租 | 不回滚，保留正在保护的新 Watchdog；用 `status` 继续观察 | 4 |
+| 新 Watchdog 以成功状态自行结束 | 不回滚，重新请求启动新发布的 Watchdog；用 `status` 确认后执行 `stop` | 5 |
+| 回滚时无法指回原发布 | 输出 `current` 实际指向，并在它指向的发布上请求 Watchdog；必须用 `status` 核对 | 原失败码 |
+| 回滚或中断后无法启动 Watchdog | 输出 `watchdog start failed: no watchdog is running`，必须立即人工检查 | 3 |
+| 连接中断 | 目标机流程继续到上述某一结果，见[操作者连接中断](#操作者连接中断) | — |
+
+回滚只能回到本次切换前的发布。重复执行时若 `current` 已指向目标发布，没有可回滚的对象，失败时只重新请求 Watchdog。
+
+**绝不做的事。** 不交还，不启动 Trader，不执行 `daemon-reload`，不安装或修改单元文件，不读写租约、主账本、应急账本、`handback.*` 或实例配置，不删除任何发布目录。原发布留在 `/opt/mm/releases` 作为回退；之后的 `start` 只删除它启动前 `current` 指向的那一份，更早的目录由维护者决定何时处理。
+
+成功后用 `status` 确认 `mm-watchdog@mm.service running_release` 等于 `installed_release`，等 Watchdog 核清，再执行 `stop` 交还，然后 `start`。
 
 ### 每次干净切换重新预热
 
@@ -40,7 +90,7 @@ bash deploy/bin/mm-deploy.sh start tokyo
 
 ### 启动与交还的失败语义
 
-- 目标机使用 `flock` 串行化改变实例的命令，`status` 仍可读取。启动从 `busctl --json=short` 读取 Trader 单元的 `TimeoutStartUSec`。等待旧租约失效、等待本次主写者凭据各受该有限超时约束。它只限制服务管理等待，不能延长写入权限。
+- 目标机使用 `flock` 串行化改变实例的命令（`stop`、`start`、`install`、`upgrade-watchdog`），`status` 仍可读取。启动从 `busctl --json=short` 读取 Trader 单元的 `TimeoutStartUSec`。等待旧租约失效、等待本次主写者凭据各受该有限超时约束。它只限制服务管理等待，不能延长写入权限。
 - 冷启动先确认旧租约已过期，启动后观察本次请求后的续租，不要求任期增加。读取使用共享文件锁、记录哈希、配置时钟域、主写者身份和本机单调时钟。损坏记录、时钟倒退、超时和 Trader 退出都不能证明启动成功。启动脚本不写入或重置租约。
 - 正常确认主写者后启动 Watchdog。启动失败、交还中断、未确认平仓或脚本收到 HUP、INT、TERM 时，退出处理请求启动 Watchdog，并保留失败状态。Trader 单元失败时也通过 `OnFailure` 请求保护。服务 active 不能证明保护心跳、接管或订单资格有效，发送仍依赖 Rust 围栏、实时心跳、账本与所有既有校验。
 - 停止回执在新运行开始时作废，干净报告落盘后才持久化本次 ID。服务已停止且无 InvocationID 时只考虑该单元最新日志记录，身份缺失时拒绝用旧报告证明平仓。停 Watchdog 后再次检查接管。未完成交还时禁止启动新实例。
