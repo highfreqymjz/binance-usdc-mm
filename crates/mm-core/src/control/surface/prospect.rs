@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 pub(crate) const CLASSES: usize = super::BASE;
 /// Outcomes one decision can report. The rest are read again at the
 /// next cut, oldest origin first.
-pub const REPORT: usize = 16;
+pub const REPORT: usize = 32;
 
 /// The estimated best single opening Post at an origin cut.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,15 +35,21 @@ pub struct Intent {
 pub struct Outcome {
     pub at: u64,
     pub span_ns: u64,
-    /// True for the frozen intent of this origin. False for the same
-    /// Post valued on every matured origin, whatever was estimated there.
-    pub frozen: bool,
+    /// ALWAYS: the Post valued on every matured origin, whatever was
+    /// estimated there. FROZEN: the frozen intent of this origin. FRONT:
+    /// the same Post with no queue ahead on arrival, the value a FIFO
+    /// rank can add at most.
+    pub kind: u8,
     pub side: u8,
     pub slot: u8,
     pub lots: i64,
     /// Per lot, over wealth, times 1e15.
     pub per_lot_femto: i64,
 }
+
+pub const ALWAYS: u8 = 0;
+pub const FROZEN: u8 = 1;
+pub const FRONT: u8 = 2;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Record {
@@ -84,8 +90,9 @@ pub(crate) struct Prospects {
     pending: BTreeMap<u64, Intent>,
     classes: [Record; CLASSES],
     // Every matured origin, by side. The comparison for the frozen record.
-    always: [[Record; CLASSES]; 2],
-    watermark: [[u64; CLASSES]; 2],
+    // Indexed by ALWAYS and FRONT (as 1), then side.
+    always: [[[Record; CLASSES]; 2]; 2],
+    watermark: [[[u64; CLASSES]; 2]; 2],
     intents: u64,
     expired: u64,
 }
@@ -106,15 +113,16 @@ impl Prospects {
             self.expired += 1;
         }
     }
-    pub(super) fn unread(&self, at: u64, side: usize, slot: usize) -> bool {
-        self.watermark.get(side).and_then(|w| w.get(slot)).is_some_and(|&seen| at > seen)
+    pub(super) fn unread(&self, kind: u8, at: u64, side: usize, slot: usize) -> bool {
+        self.watermark.get(usize::from(kind == FRONT)).and_then(|w| w.get(side)).and_then(|w| w.get(slot))
+            .is_some_and(|&seen| at > seen)
     }
     pub(super) fn score(&mut self, outcome: &Outcome) {
-        if !outcome.frozen {
-            let (side, slot) = (usize::from(outcome.side), usize::from(outcome.slot));
-            if outcome.lots > 0 && self.unread(outcome.at, side, slot) {
-                self.watermark[side][slot] = outcome.at;
-                self.always[side][slot].observe(outcome, 0.);
+        if outcome.kind != FROZEN {
+            let (table, side, slot) = (usize::from(outcome.kind == FRONT), usize::from(outcome.side), usize::from(outcome.slot));
+            if outcome.lots > 0 && self.unread(outcome.kind, outcome.at, side, slot) {
+                self.watermark[table][side][slot] = outcome.at;
+                self.always[table][side][slot].observe(outcome, 0.);
             }
             return;
         }
@@ -148,21 +156,13 @@ impl Prospects {
         out.push(("prospect_intents", i128::from(self.intents)));
         out.push(("prospect_pending", self.pending.len() as i128));
         out.push(("prospect_expired", i128::from(self.expired)));
-        const ALWAYS: [[[&str; 3]; CLASSES]; 2] = [
-            [["always_bid_scored_0", "always_bid_disjoint_0", "always_bid_mean_femto_0"],
-             ["always_bid_scored_1", "always_bid_disjoint_1", "always_bid_mean_femto_1"],
-             ["always_bid_scored_2", "always_bid_disjoint_2", "always_bid_mean_femto_2"],
-             ["always_bid_scored_3", "always_bid_disjoint_3", "always_bid_mean_femto_3"],
-             ["always_bid_scored_4", "always_bid_disjoint_4", "always_bid_mean_femto_4"],
-             ["always_bid_scored_5", "always_bid_disjoint_5", "always_bid_mean_femto_5"]],
-            [["always_ask_scored_0", "always_ask_disjoint_0", "always_ask_mean_femto_0"],
-             ["always_ask_scored_1", "always_ask_disjoint_1", "always_ask_mean_femto_1"],
-             ["always_ask_scored_2", "always_ask_disjoint_2", "always_ask_mean_femto_2"],
-             ["always_ask_scored_3", "always_ask_disjoint_3", "always_ask_mean_femto_3"],
-             ["always_ask_scored_4", "always_ask_disjoint_4", "always_ask_mean_femto_4"],
-             ["always_ask_scored_5", "always_ask_disjoint_5", "always_ask_mean_femto_5"]],
+        const TABLES: [[[&str; 3]; CLASSES]; 4] = [
+            [["always_bid_scored_0", "always_bid_disjoint_0", "always_bid_mean_femto_0"], ["always_bid_scored_1", "always_bid_disjoint_1", "always_bid_mean_femto_1"], ["always_bid_scored_2", "always_bid_disjoint_2", "always_bid_mean_femto_2"], ["always_bid_scored_3", "always_bid_disjoint_3", "always_bid_mean_femto_3"], ["always_bid_scored_4", "always_bid_disjoint_4", "always_bid_mean_femto_4"], ["always_bid_scored_5", "always_bid_disjoint_5", "always_bid_mean_femto_5"]],
+            [["always_ask_scored_0", "always_ask_disjoint_0", "always_ask_mean_femto_0"], ["always_ask_scored_1", "always_ask_disjoint_1", "always_ask_mean_femto_1"], ["always_ask_scored_2", "always_ask_disjoint_2", "always_ask_mean_femto_2"], ["always_ask_scored_3", "always_ask_disjoint_3", "always_ask_mean_femto_3"], ["always_ask_scored_4", "always_ask_disjoint_4", "always_ask_mean_femto_4"], ["always_ask_scored_5", "always_ask_disjoint_5", "always_ask_mean_femto_5"]],
+            [["front_bid_scored_0", "front_bid_disjoint_0", "front_bid_mean_femto_0"], ["front_bid_scored_1", "front_bid_disjoint_1", "front_bid_mean_femto_1"], ["front_bid_scored_2", "front_bid_disjoint_2", "front_bid_mean_femto_2"], ["front_bid_scored_3", "front_bid_disjoint_3", "front_bid_mean_femto_3"], ["front_bid_scored_4", "front_bid_disjoint_4", "front_bid_mean_femto_4"], ["front_bid_scored_5", "front_bid_disjoint_5", "front_bid_mean_femto_5"]],
+            [["front_ask_scored_0", "front_ask_disjoint_0", "front_ask_mean_femto_0"], ["front_ask_scored_1", "front_ask_disjoint_1", "front_ask_mean_femto_1"], ["front_ask_scored_2", "front_ask_disjoint_2", "front_ask_mean_femto_2"], ["front_ask_scored_3", "front_ask_disjoint_3", "front_ask_mean_femto_3"], ["front_ask_scored_4", "front_ask_disjoint_4", "front_ask_mean_femto_4"], ["front_ask_scored_5", "front_ask_disjoint_5", "front_ask_mean_femto_5"]],
         ];
-        for (names, class) in ALWAYS.iter().flatten().zip(self.always.iter().flatten()) {
+        for (names, class) in TABLES.iter().flatten().zip(self.always.iter().flatten().flatten()) {
             out.extend([
                 (names[0], i128::from(class.scored)),
                 (names[1], i128::from(class.disjoint)),
@@ -188,7 +188,7 @@ mod tests {
     use super::*;
 
     fn outcome(at: u64, femto: i64) -> Outcome {
-        Outcome { at, span_ns: 10, frozen: true, side: 0, slot: 0, lots: 1, per_lot_femto: femto }
+        Outcome { at, span_ns: 10, kind: FROZEN, side: 0, slot: 0, lots: 1, per_lot_femto: femto }
     }
 
     #[test]
@@ -227,9 +227,13 @@ mod tests {
         assert_eq!(p.pending.len(), 8);
         assert_eq!(p.expired, 12);
         // Every origin is read once per side and slot, in origin order.
-        let always = |at| Outcome { frozen: false, side: 1, ..outcome(at, 3) };
+        let always = |at| Outcome { kind: ALWAYS, side: 1, ..outcome(at, 3) };
         for at in [5, 9, 9, 7] { p.score(&always(at)); }
-        assert_eq!((p.always[1][0].scored, p.always[0][0].scored), (2, 0));
-        assert!(p.unread(10, 1, 0) && !p.unread(9, 1, 0) && p.unread(9, 0, 0));
+        assert_eq!((p.always[0][1][0].scored, p.always[0][0][0].scored), (2, 0));
+        assert!(p.unread(ALWAYS, 10, 1, 0) && !p.unread(ALWAYS, 9, 1, 0) && p.unread(ALWAYS, 9, 0, 0));
+        // The front-of-queue reading keeps its own watermark.
+        assert!(p.unread(FRONT, 9, 1, 0));
+        p.score(&Outcome { kind: FRONT, ..always(9) });
+        assert_eq!(p.always[1][1][0].scored, 1);
     }
 }

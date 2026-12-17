@@ -736,6 +736,32 @@ impl Sample {
 }
 
 impl Query {
+    // The same single opening Post with no queue ahead on arrival: every
+    // lot served at its price after the arrival fills it first. Read once
+    // per matured origin, side and slot. It bounds what rank can add.
+    pub(in crate::control::surface) fn score_front(&self, idx: usize, shadow: Option<(usize, Leg)>,
+        a: [Action; 2], e: Economics, work: &mut dyn SolverWork) -> Result<(), &'static str> {
+        let Some((s, leg)) = shadow else { return Ok(()) };
+        if self.prospects.get(idx).is_none_or(|native| native.is_none()) || idx >= self.depth.len() { return Ok(()); }
+        let (row, depth) = (&self.rows[idx].0, &self.depth[idx]);
+        if !self.ledger.unread(prospect::FRONT, row.start.at, s, leg.k)
+            || !self.b.same_anchor(&row.start, s, leg.k) { return Ok(()); }
+        let level = &row.leg[s][leg.k];
+        let entry = level.entries[0].conditional(a[s].visible);
+        let served = (level.total.at - entry.before.at) + (level.total.through - entry.before.through);
+        if !served.is_finite() || served < 0. { return Ok(()); }
+        let lots = leg.n.min(served.ceil() as i64) as f64;
+        let mut gain = 0.;
+        if lots > 0. {
+            let mut fills = [(0., 0.); 2];
+            fills[s] = (lots, lots * (row.start.px(s, leg.k) as f64 - row.start.mid()));
+            let common = depth.metered(work, || row.inventory_value(e, depth, self.service, self.initial, self.deadline))?;
+            let cash = depth.metered(work, || row.value(fills, a, e, depth, self.service, self.initial, 1., self.deadline, None))?;
+            gain = utility_span(cash.gain_span(common, self.initial, e.wealth))?.lower;
+        }
+        self.keep_outcome(idx, prospect::FRONT, s, leg, i64::MAX, gain);
+        Ok(())
+    }
     pub(in crate::control) fn bounded_post(&self, actions: [Action; 2]) -> bool {
         actions.iter().enumerate().any(|(s, a)| {
             a.new
@@ -961,6 +987,7 @@ impl Query {
                 row_scale = Some(row_scale.map_or(factor, |v| v.hull(factor)));
             }
             let row_scale = row_scale.ok_or("Unknown: path class")?;
+            self.score_front(idx, shadow, a, e, work)?;
             normalizer = arith(|| normalizer.add(row_scale.scale(*w)?))?;
             reserved = reserved.max(
                 capital_lots(e.inventory as f64, sizes)

@@ -723,9 +723,9 @@ impl Surface {
     pub(crate) fn record_prospects(&mut self, intent: Option<prospect::Intent>,
         outcomes: &[Option<prospect::Outcome>]) {
         let frozen = intent.filter(|i| self.origin_at(i.at) && self.prospects.pending(i.at).is_none());
-        if frozen.is_none() && outcomes.iter().flatten().all(|o| if o.frozen {
+        if frozen.is_none() && outcomes.iter().flatten().all(|o| if o.kind == prospect::FROZEN {
             self.prospects.pending(o.at).is_none()
-        } else { !self.prospects.unread(o.at, usize::from(o.side), usize::from(o.slot)) }) {
+        } else { !self.prospects.unread(o.kind, o.at, usize::from(o.side), usize::from(o.slot)) }) {
             return;
         }
         let ledger = Arc::make_mut(&mut self.prospects);
@@ -3320,32 +3320,31 @@ impl Query {
     // at this cut keep the one nearest the frozen size, else the largest.
     pub(super) fn score_prospect(&self, idx: usize, shadow: Option<(usize, Leg)>, gain: f64) {
         let (Some((side, leg)), Some(intent)) = (shadow, self.prospects.get(idx).copied().flatten()) else { return };
+        if self.ledger.unread(prospect::ALWAYS, self.rows[idx].0.start.at, side, leg.k) {
+            self.keep_outcome(idx, prospect::ALWAYS, side, leg, i64::MAX, gain);
+        }
+        if let Some(intent) = intent.filter(|i| usize::from(i.side) == side && usize::from(i.slot) == leg.k) {
+            self.keep_outcome(idx, prospect::FROZEN, side, leg, intent.lots, gain);
+        }
+    }
+    pub(super) fn keep_outcome(&self, idx: usize, kind: u8, side: usize, leg: Leg, target: i64, gain: f64) {
         if leg.n <= 0 { return; }
         let per_lot = (gain / leg.n as f64 * 1e15).round();
         if !per_lot.is_finite() || per_lot.abs() >= i64::MAX as f64 { return; }
         let row = &self.rows[idx].0;
-        let mut outcome = prospect::Outcome { at: row.start.at, span_ns: row.h.saturating_add(row.release_ns),
-            frozen: false, side: side as u8, slot: leg.k as u8, lots: leg.n, per_lot_femto: per_lot as i64 };
+        let outcome = prospect::Outcome { at: row.start.at, span_ns: row.h.saturating_add(row.release_ns),
+            kind, side: side as u8, slot: leg.k as u8, lots: leg.n, per_lot_femto: per_lot as i64 };
         let mut scored = self.scored.borrow_mut();
-        let mut keep = |outcome: prospect::Outcome, target: i64| {
-            match scored.iter_mut().find(|o| (o.at, o.frozen, o.side, o.slot)
-                == (outcome.at, outcome.frozen, outcome.side, outcome.slot))
-            {
-                Some(old) => if (leg.n - target).abs() < (old.lots - target).abs() { *old = outcome; },
-                None => scored.push(outcome),
-            }
-        };
-        if self.ledger.unread(outcome.at, side, leg.k) { keep(outcome, i64::MAX); }
-        if let Some(intent) = intent.filter(|i| usize::from(i.side) == side && usize::from(i.slot) == leg.k) {
-            outcome.frozen = true;
-            keep(outcome, intent.lots);
+        match scored.iter_mut().find(|o| (o.at, o.kind, o.side, o.slot) == (outcome.at, kind, outcome.side, outcome.slot)) {
+            Some(old) => if (leg.n - target).abs() < (old.lots - target).abs() { *old = outcome; },
+            None => scored.push(outcome),
         }
     }
     /// Matured outcomes read by this cut's valuations. Frozen intents
     /// first, then every origin in origin order.
     pub(super) fn scored_prospects(&self) -> [Option<prospect::Outcome>; prospect::REPORT] {
         let mut scored = self.scored.borrow_mut();
-        scored.sort_unstable_by_key(|o| (!o.frozen, o.at, o.side, o.slot));
+        scored.sort_unstable_by_key(|o| (o.kind != prospect::FROZEN, o.at, o.kind, o.side, o.slot));
         array::from_fn(|i| scored.get(i).copied())
     }
     pub(super) fn tilted_metered(
@@ -3417,6 +3416,7 @@ impl Query {
                     * row.h.saturating_sub(row.lag) as f64 * 1e-9);
                 result.arithmetic.get_or_insert(Interval::point(0.));
                 self.score_prospect(idx, shadow, 0.);
+                self.score_front(idx, shadow, a, e, work)?;
                 continue;
             }
             let origin = row.start.mid();
@@ -3501,6 +3501,7 @@ impl Query {
                 result.add_utility(w, utility_span(span)?)?;
                 if diff != 0. { result.signed_mass[usize::from(diff < 0.)] += w; }
                 self.score_prospect(idx, shadow, diff);
+                self.score_front(idx, shadow, a, e, work)?;
                 continue;
             }
             let (k,wk) = (*cache[idx].get().ok_or("Unknown: missing Keep measure")?)?;
