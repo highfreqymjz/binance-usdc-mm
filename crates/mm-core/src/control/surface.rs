@@ -713,25 +713,6 @@ impl Surface {
     pub(super) fn has_origins(&self) -> bool {
         !self.samples.is_empty() || !self.active.is_empty()
     }
-    /// Why no matured sample offers this cut a clock, in the order
-    /// `supported_clocks` filters them: memory basis, spread, placement lag,
-    /// then hold and release spans.
-    pub(super) fn unsupported_reason(&self, b: &BookCut, lag: u64) -> &'static str {
-        let spread = b.price[1] - b.price[0];
-        let mut projected = self.samples.iter().filter(|row| row.projected).peekable();
-        if projected.peek().is_none() { return "Unknown: path memory basis mismatch"; }
-        let (mut same_spread, mut same_lag) = (false, false);
-        for row in projected.filter(|row| row.start.price[1] - row.start.price[0] == spread) {
-            same_spread = true;
-            same_lag |= row.lag == lag;
-        }
-        if !same_spread { "Unknown: path spread mismatch" }
-        else if !same_lag { "Unknown: path placement lag mismatch" }
-        else { "Unknown: path horizon mismatch" }
-    }
-    fn origins(&self) -> impl Iterator<Item=&Sample> {
-        self.samples.iter().map(Arc::as_ref).chain(self.active.iter())
-    }
     pub fn len(&self) -> usize {
         self.samples.len()
     }
@@ -979,30 +960,123 @@ impl Surface {
         let x = Self::coordinates(&b);
         self.window_at(b, h, lag, release_ns, excluded, x, None, None, &mut usize::MAX.clone())
     }
-    #[allow(clippy::too_many_arguments)]
-    // Order by distance before accessing outcomes. The packet belongs
-    // to the ordinary domain only when it is itself the target.
+    #[cfg(test)]
     pub(super) fn supported_clocks(&self, b: &BookCut, packet: [u64;3], target: [u64;3],
         eligible: impl Fn(u64,u64)->bool) -> Vec<[u64;3]> {
+        self.census(b, packet[0]).supported_clocks(packet, target, eligible)
+    }
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn window_at(&self, b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, opening: Option<&mut super::select::OpeningEvidence>, deadline: Option<std::time::Instant>,
+        work: &mut dyn super::inventory::SolverWork) -> Result<Query, &'static str> {
+        let census = self.census(&b, lag);
+        let query = census.window(b, h, release_ns, excluded, x, deadline, work)?;
+        if let Some(audit) = opening { census.observe_labels(audit); }
+        Ok(query)
+    }
+    /// Classify every projected origin once for a decision cut. `b` supplies
+    /// the touch, spread and working prices that all of the cut's clock
+    /// candidates share.
+    pub(super) fn census(&self, b: &BookCut, lag: u64) -> Census<'_> {
+        self.timeline.release_aligned();
+        let spread = b.price[1] - b.price[0];
+        let extent = self.timeline.extent();
+        let class = |row: &Sample| {
+            let same = row.start.price[1] - row.start.price[0] == spread;
+            Class {
+                at: row.start.at, h: row.h, release: row.release_ns, lag: row.lag == lag, spread: same,
+                taped: same && extent.is_some_and(|(front, _)| front <= row.start.at),
+            }
+        };
+        Census {
+            surface: self,
+            lag,
+            back: extent.map(|(_, back)| back),
+            matured: self.samples.iter().enumerate().filter(|(_, row)| row.projected)
+                .map(|(i, row)| (i, class(row))).collect(),
+            active: self.active.iter().enumerate().filter(|(_, row)| row.projected)
+                .map(|(i, row)| (i, class(row))).collect(),
+        }
+    }
+}
+
+/// What one origin offers a decision cut whatever clocks are asked for.
+#[derive(Clone, Copy)]
+struct Class {
+    at: u64,
+    h: u64,
+    release: u64,
+    /// Frozen with the cut's placement lag.
+    lag: bool,
+    /// Frozen at the cut's spread.
+    spread: bool,
+    /// The event tape reaches back to this origin at the cut's spread under
+    /// a bound law. Whether it also reaches the end depends on the clocks.
+    taped: bool,
+}
+
+/// The projected origins of one decision cut, classified once by memory
+/// basis, spread, placement lag and tape coverage. The clock domain and
+/// every candidate window read this index. A stored path is opened only when
+/// its clocks can match, and the tape only for an interval it covers.
+pub(super) struct Census<'a> {
+    surface: &'a Surface,
+    lag: u64,
+    /// Last event time of the tape, when a law is bound and events are held.
+    back: Option<u64>,
+    /// Matured paths in storage order, then unfinished origins.
+    matured: Vec<(usize, Class)>,
+    active: Vec<(usize, Class)>,
+}
+
+impl Census<'_> {
+    // The same answer as Timeline::covers, from the classified origin.
+    fn covers(&self, class: &Class, [l, h, x]: [u64; 3]) -> bool {
+        l > 0 && h > l && x > l && class.taped
+            && h.checked_add(x).and_then(|span| class.at.checked_add(span))
+                .is_some_and(|end| self.back.is_some_and(|back| back >= end))
+    }
+    /// Why no matured sample offers this cut a clock, in the order
+    /// `supported_clocks` filters them: memory basis, spread, placement lag,
+    /// then hold and release spans.
+    pub(super) fn unsupported_reason(&self) -> &'static str {
+        if self.matured.is_empty() { return "Unknown: path memory basis mismatch"; }
+        let same_spread = self.matured.iter().any(|(_, class)| class.spread);
+        let same_lag = self.matured.iter().any(|(_, class)| class.spread && class.lag);
+        if !same_spread { "Unknown: path spread mismatch" }
+        else if !same_lag { "Unknown: path placement lag mismatch" }
+        else { "Unknown: path horizon mismatch" }
+    }
+    /// Unweighted touch service of the exact packet and queue labels.
+    pub(super) fn observe_labels(&self, audit: &mut super::select::OpeningEvidence) {
+        for (index, class) in &self.matured {
+            if class.lag && class.spread { audit.observe_label(&self.surface.samples[*index]); }
+        }
+    }
+    // Order by distance before accessing outcomes. The packet belongs
+    // to the ordinary domain only when it is itself the target.
+    pub(super) fn supported_clocks(&self, packet: [u64;3], target: [u64;3],
+        eligible: impl Fn(u64,u64)->bool) -> Vec<[u64;3]> {
         let [lag,min_h,min_r] = packet;
-        let mut clocks = Vec::with_capacity(self.samples.len()+self.active.len()+2);
+        let mut clocks = Vec::new();
         // A different lag requires the actual interval tape. Reject
         // impossible spans before computing Hawkes integrals or cloning
         // candidate diagnostics. No realized outcome enters this filter.
-        let spread = b.price[1] - b.price[0];
-        let oldest = self.origins().filter(|row| row.projected && self.timeline.covers(row,b,packet))
-            .min_by_key(|row| row.start.at);
-        let covered = |key| oldest.is_some_and(|row| self.timeline.covers(row,b,key));
+        let oldest = self.matured.iter().chain(&self.active).map(|(_, class)| class)
+            .filter(|class| self.covers(class, packet)).min_by_key(|class| class.at);
+        let covered = |key| oldest.is_some_and(|class| self.covers(class, key));
         let eligible_key = |key: [u64;3]| {
             let [l,h,r] = key;
             (key != packet || target == packet) && l == lag && h >= min_h && r >= min_r && eligible(h,r)
         };
         if eligible_key(target) && covered(target) { clocks.push(target); }
-        for row in self.samples.iter().filter(|row| row.projected
-            && row.start.price[1]-row.start.price[0] == spread)
-        {
-            let key = [lag,row.h,row.release_ns];
-            if (row.lag == lag || covered(key)) && eligible_key(key) { clocks.push(key); }
+        // Many paths share one label: decide each label once.
+        let mut refused = Vec::new();
+        for (_, class) in self.matured.iter().filter(|(_, class)| class.spread) {
+            let key = [lag,class.h,class.release];
+            if clocks.contains(&key) || refused.contains(&(key, class.lag)) { continue; }
+            if (class.lag || covered(key)) && eligible_key(key) { clocks.push(key); }
+            else { refused.push((key, class.lag)); }
         }
         // Completed labels need not contain the nearest observable span.
         // The oldest projected start with continuous packet coverage has
@@ -1018,7 +1092,7 @@ impl Surface {
             let mut h = min_h;
             let mut r = target[2];
             while h <= target[1] {
-                while r >= min_r && !(eligible(h,r) && self.timeline.covers(origin,b,[lag,h,r])) {
+                while r >= min_r && !(eligible(h,r) && self.covers(origin,[lag,h,r])) {
                     r /= 2;
                 }
                 if r < min_r { break; }
@@ -1034,10 +1108,17 @@ impl Surface {
         clocks
     }
 
-    pub(super) fn window_at(&self, mut b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>, deadline: Option<std::time::Instant>,
-        work: &mut dyn super::inventory::SolverWork) -> Result<Query, &'static str> {
-        work.charge(self.len()+self.active.len()).map_err(|_| "Unknown: historical work budget")?;
-        let mut rows = Vec::with_capacity(self.len()+self.active.len());
+    /// The joint empirical law of one clock candidate. `b` is the census cut
+    /// with this candidate's structure, coordinates and command prefixes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn window(&self, mut b: BookCut, h: u64, release_ns: u64, excluded: &mut [usize; 5], x: X,
+        deadline: Option<std::time::Instant>, work: &mut dyn super::inventory::SolverWork) -> Result<Query, &'static str> {
+        let surface = self.surface;
+        let lag = self.lag;
+        // The wall deadline is read on the budget's amortised schedule, here
+        // and as each tape block is charged, never once per stored path.
+        work.charge(surface.len()+surface.active.len()).map_err(|_| timeline::refusal(deadline))?;
+        let mut rows = Vec::with_capacity(self.matured.len()+self.active.len());
         *excluded = [0; 5];
         let mut minimum = f64::INFINITY;
         let mut invalid_distance = false;
@@ -1052,7 +1133,7 @@ impl Surface {
         // A bad distance invalidates the law, but finish counting exclusions.
         let mut accumulate = |view: Arc<Sample>| {
             if invalid_distance { return; }
-            let distance = self.scale.distance(&x, &view.x);
+            let distance = surface.scale.distance(&x, &view.x);
             if !distance.is_finite() || distance < 0. {
                 invalid_distance = true;
                 return;
@@ -1060,64 +1141,76 @@ impl Surface {
             minimum = minimum.min(distance);
             rows.push((view, distance));
         };
-        for row in self.samples.iter() {
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                return Err("Unknown: conditional execution deadline");
-            }
-            if !row.projected { continue; }
-            if let Some(audit) = opening.as_deref_mut()
-                && row.lag == lag && row.start.price[1]-row.start.price[0] == b.price[1]-b.price[0] {
-                audit.observe_label(row);
-            }
-            if origins.contains(&row.start.at) { duplicate+=1; continue; }
-            let mismatch = mismatch(row, &b, h, lag, release_ns);
-            let prefix_missing = needs_prefix && missing_prefix(row, &b, lag);
+        for &(index, class) in &self.matured {
+            if origins.contains(&class.at) { duplicate+=1; continue; }
+            let row = &surface.samples[index];
+            // The classified fields decide in the order of `mismatch`. Only
+            // a path frozen with these clocks, lag and spread is read for
+            // its working offsets.
+            let native = if class.h != h { Some(0) }
+                else if class.release != release_ns { Some(1) }
+                else if !class.lag { Some(2) }
+                else if !class.spread { Some(3) }
+                else { mismatch(row, &b, h, lag, release_ns) };
+            let covered = self.covers(&class, key);
             // Align frozen levels by side and physical offset, including
             // working orders that occupied a different slot at the origin.
-            let direct = mismatch.is_none() || mismatch == Some(4);
-            let mut aligned = None;
+            let direct = native.is_none() || native == Some(4);
+            let prefix_missing = direct && needs_prefix && missing_prefix(row, &b, lag);
+            let mut moves = [[None; GRID]; 2];
+            let mut moved = false;
             let mut missing = false;
             // Older origins can outlive the raw timeline. Keep their complete
             // service evidence in the common law. The intersection below
             // disables only commands whose prefix could not be recovered.
-            let rebuild_prefix = prefix_missing && self.timeline.covers(row, &b, key);
+            let rebuild_prefix = prefix_missing && covered;
             if direct && !rebuild_prefix {
-                let source = |side:usize,k:usize| {
-                    let offset = b.px(side,k)-b.price[side];
-                    (0..row.start.anchors(side)).find(|&j|
-                        row.start.px(side,j)-row.start.price[side] == offset)
-                };
                 for side in 0..2 {
                     for k in BASE..b.anchors(side) {
                         if !b.needs_structure(side,k) { continue; }
                         if k < row.start.anchors(side) && b.same_anchor(&row.start,side,k) { continue; }
-                        let Some(j) = source(side,k) else { missing=true; continue };
-                        let dst = aligned.get_or_insert_with(|| row.as_ref().clone());
-                        dst.leg[side][k] = row.leg[side][j];
-                        if k == GRID-1 { dst.start.working[side] = Some(row.start.px(side,j)); }
-                        else { dst.start.structure[side][k-BASE] = b.structure[side][k-BASE]; }
+                        let offset = b.px(side,k)-b.price[side];
+                        match (0..row.start.anchors(side)).find(|&j|
+                            row.start.px(side,j)-row.start.price[side] == offset)
+                        {
+                            Some(j) => { moves[side][k] = Some(j); moved = true; }
+                            None => missing = true,
+                        }
                     }
                 }
             }
             let view = if !direct || missing || rebuild_prefix || row.service.is_none() {
-                let Some(view) = self.timeline.interval(row,&b,key,deadline,work)? else {
-                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                        return Err("Unknown: conditional execution deadline");
-                    }
+                // A path the tape does not cover at these clocks has no
+                // interval, whatever prices are asked for: no tape is read.
+                let view = if covered { surface.timeline.interval(row,&b,key,deadline,work)? } else { None };
+                let Some(view) = view else {
                     // Never substitute a stale command prefix or a partially
                     // remapped grid for a failed reconstruction.
-                    if direct && self.timeline.covers(row,&b,key) {
+                    if direct && covered {
                         return Err("Unknown: conditional service reconstruction");
                     }
-                    excluded[mismatch.unwrap_or(if prefix_missing { 2 } else { 4 })] += 1;
+                    excluded[native.unwrap_or(if prefix_missing { 2 } else { 4 })] += 1;
                     continue;
                 };
                 view
+            } else if moved {
+                surface.timeline.aligned(row, &b, || {
+                    let mut dst = row.as_ref().clone();
+                    for side in 0..2 {
+                        for k in BASE..b.anchors(side) {
+                            let Some(j) = moves[side][k] else { continue };
+                            dst.leg[side][k] = row.leg[side][j];
+                            if k == GRID-1 { dst.start.working[side] = Some(row.start.px(side,j)); }
+                            else { dst.start.structure[side][k-BASE] = b.structure[side][k-BASE]; }
+                        }
+                    }
+                    dst
+                })
             } else {
-                aligned.map(Arc::new).unwrap_or_else(||row.clone())
+                row.clone()
             };
             let unchanged = Arc::ptr_eq(&view, row);
-            let cause = if unchanged { mismatch } else { self::mismatch(&view,&b,h,lag,release_ns) };
+            let cause = if unchanged { native } else { mismatch(&view,&b,h,lag,release_ns) };
             if let Some(cause) = cause {
                 excluded[cause] += 1;
                 continue;
@@ -1129,12 +1222,10 @@ impl Surface {
         // An unfinished source is never itself an outcome. Read only
         // the requested interval from the event tape, including its end
         // witness. No unfinished accumulator or future label is reused.
-        for origin in self.active.iter().filter(|r| r.projected) {
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                return Err("Unknown: conditional execution deadline");
-            }
-            if origins.contains(&origin.start.at) { duplicate += 1; continue; }
-            let Some(view) = self.timeline.interval(origin,&b,key,deadline,work)?
+        for &(index, class) in &self.active {
+            if origins.contains(&class.at) { duplicate += 1; continue; }
+            if !self.covers(&class, key) { continue; }
+            let Some(view) = surface.timeline.interval(&surface.active[index],&b,key,deadline,work)?
                 else { continue };
             if let Some(cause) = mismatch(&view,&b,h,lag,release_ns) {
                 excluded[cause] += 1;
@@ -1148,7 +1239,7 @@ impl Surface {
             return Err("Unknown: conditional execution deadline");
         }
         if invalid_distance { return Err("Unknown: path kernel mass"); }
-        if self.len() == 0 && rows.is_empty() { return Err("Unknown: path sample immature"); }
+        if surface.len() == 0 && rows.is_empty() { return Err("Unknown: path sample immature"); }
         if rows.len() + excluded.iter().sum::<usize>() == 0 { return Err("Unknown: path memory basis mismatch"); }
         if rows.len() + excluded[3] + excluded[4] == 0 { return Err("Unknown: path horizon mismatch"); }
         if rows.len() + excluded[4] == 0 { return Err("Unknown: path spread mismatch"); }

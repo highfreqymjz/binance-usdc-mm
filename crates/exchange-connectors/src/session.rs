@@ -1541,16 +1541,11 @@ impl DecisionWorker {
     /// `waker`: called when a result is ready, so the event thread applies
     /// it at once instead of at its next turn for another reason.
     fn start(waker: Option<crate::wake::Waker>, clock: Option<DecisionClock>) -> Result<Self> {
-        // Driver sets a thread-local ceiling on the writer. A newly
-        // spawned thread otherwise gets u64::MAX and can spend half the
-        // entire market freshness window on an already superseded cut.
-        let ceiling = mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(std::cell::Cell::get);
         let (jobs, inbox) = std::sync::mpsc::channel::<DecisionJob>();
         let (outbox, results) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("decision".into())
             .spawn(move || {
-                // Queueing consumes the same wall deadline as valuation.
                 // Keep the writer and transport (nice 0) ahead of decisions,
                 // but do not schedule expiring cuts as background learning (19).
                 crate::model_lifecycle::placement::leave_event_core();
@@ -1563,19 +1558,33 @@ impl DecisionWorker {
                     crate::model_lifecycle::resource_pressure::unreserved_memory_headroom,
                 ));
                 while let Ok(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at }) = inbox.recv() {
-                    // Yield time for durable application before the cut
-                    // expires. Queueing already spent counts against it.
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let now_ns = match clock {
                             Some(clock) => clock.now_ns().ok_or("Unknown: decision clock overflow")?,
                             None => cut_ns,
                         };
-                        let wait = now_ns.checked_sub(cut_ns).ok_or("Unknown: decision clock regressed")?;
-                        let remaining = ceiling.checked_sub(wait).filter(|ns| *ns > 0)
-                            .ok_or("Unknown: decision queue consumed the compute budget")?;
+                        if now_ns < cut_ns {
+                            return Err("Unknown: decision clock regressed".into());
+                        }
+                        // The search no longer runs on the writer's thread,
+                        // so it has no latency of the event loop to protect:
+                        // the configured `decision_ms` keeps bounding idle
+                        // parking and the network timeout only. What ends
+                        // the use of a result is its cut: the record cannot
+                        // be applied at or after its review, which is at
+                        // most the expiry of the market facts it read
+                        // (`State::decide` bounds the search by that review
+                        // as well). A search abandoned earlier is repeated
+                        // from the start on the next event and yields
+                        // nothing, while one that ends later is still bound
+                        // to the current cut at commit and each command is
+                        // rechecked against the live market before it is
+                        // sent. Measured from now, so time spent in the queue
+                        // is already gone; the other half of what is left is
+                        // for durable application and dispatch before expiry.
                         let freshness = state.market_applicable_until_ns(cut_ns).saturating_sub(now_ns);
-                        let budget = remaining.min(freshness / 2);
+                        let budget = freshness / 2;
                         if budget == 0 {
                             return Err("Unknown: market coverage expired in the decision queue".into());
                         }
