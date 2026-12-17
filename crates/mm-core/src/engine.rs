@@ -2095,7 +2095,8 @@ impl<T: ?Sized> Encoded<T> {
 mod account;
 
 pub struct Engine {
-    command_encoding: account::CommandEncoding,
+    /// The account ledger file as this writer last wrote it.
+    persisted: account::Persisted,
     state: Arc<State>,
     journal: Journal,
     handback: Option<crate::control::model::Watermark>,
@@ -2413,7 +2414,7 @@ impl Engine {
         }
         Self {
             state:Arc::new(state), journal, handback,
-            command_encoding: Default::default(),
+            persisted: Default::default(),
             taken_commands: 0,
             appended,
             observer: None,
@@ -2460,7 +2461,7 @@ impl Engine {
     pub fn create(path:&Path,config:Config,max_record:usize)->Result<Self> {
         let state = State::new(config)?;
         let mut journal = Journal::new(path,max_record,(1,[0;32]));
-        let body = account::encode(&state, &mut account::CommandEncoding::default(), None)?;
+        let body = account::encode(&state, &mut account::Persisted::default(), None, true)?;
         let hash = crate::joint::controller::fingerprint(&state.config)?;
         let (sequence,hash) = journal.propose(&[&hash])?;
         journal.accept(sequence,hash,Class::Safety,Some(body))?;
@@ -2816,8 +2817,18 @@ impl Engine {
             || !self.state.orders.ptr_eq(&next.orders) || !self.state.commands.ptr_eq(&next.commands)
             || self.state.service_stop.is_some();
         let proof = if next.handback_sequence.is_some() { self.handback.as_ref() } else { None };
-        let body = persist.then(|| account::encode(&next, &mut self.command_encoding, proof)).transpose()?;
-        self.journal.accept(sequence,hash,class,body)?;
+        // A record writes what it changed. The base that bounds the
+        // appended changes is put off while an order write waits for this
+        // record: an Attempt appends, and the next persisted record that is
+        // not one carries the base.
+        let base = self.journal.base_due()
+            && !(matches!(&event, Event::Attempt { .. }) && self.journal.appendable());
+        let body = persist.then(|| account::encode(&next, &mut self.persisted, proof, base)).transpose()?;
+        if let Err(reason) = self.journal.accept(sequence,hash,class,body) {
+            // The image no longer describes the file.
+            self.persisted.reset();
+            return Err(reason);
+        }
         if next.handback_sequence.is_none() { self.handback = None; }
         if self.appended.back().is_some_and(|(last, _, _)| last.checked_add(1) != Some(sequence)) {
             self.appended.clear();
@@ -2902,9 +2913,9 @@ impl Engine {
     pub fn set_before_fact(&mut self, hold: BeforeFact) {
         self.before_fact = Some(hold);
     }
-    /// The duration of each synchronous publication of the account ledger
-    /// (write, fsync, rename, directory fsync) since the last call, in
-    /// nanoseconds.
+    /// The duration of each synchronous write of the account ledger since
+    /// the last call, in nanoseconds: an appended delta (write, data sync)
+    /// or a base (write, fsync, rename, directory fsync).
     pub fn take_journal_fsync_ns(&mut self) -> Vec<u64> {
         self.journal.take_fsync_ns()
     }

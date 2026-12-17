@@ -1,14 +1,16 @@
 //! Immutable, file-backed Patricia index over digests of full identities.
 //! Each state clone owns a root. Appends copy only the search path. A
-//! ledger carries reachable leaves, never process-local offsets.
+//! ledger carries reachable leaves, never process-local offsets: a base
+//! carries them all as one object keyed by identity, a delta carries the
+//! leaves that differ from the root it was last written at (`changes`).
 use crate::{
     Result,
     history_file::{Segment, storage_error},
 };
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{DeserializeOwned, SeqAccess, Visitor},
-    ser::SerializeSeq,
+    de::{DeserializeOwned, MapAccess, Visitor},
+    ser::SerializeMap,
 };
 use sha2::{Digest, Sha256};
 use std::{fmt, marker::PhantomData, os::unix::fs::FileExt, sync::Arc};
@@ -294,28 +296,24 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
         Ok(())
     }
 
-    /// Ledger writes visit leaves in digest order. Each completed subtree is
-    /// written once. Only the path to the rightmost leaf remains unfinished.
-    fn restore_rows<'de, A: SeqAccess<'de>>(mut rows: A) -> std::result::Result<Self, A::Error> {
-        use serde::de::Error;
+    /// Build from distinct identities in digest order. Each completed
+    /// subtree is written once. Only the path to the rightmost leaf remains
+    /// unfinished.
+    fn restore_rows(rows: Vec<([u8; 32], K, V)>) -> Result<Self> {
         let mut index = Self::default();
         let mut pending = Vec::<(u8, Link)>::new();
         let mut previous = None;
-        while let Some((key, value)) = rows.next_element::<(K, V)>()? {
-            let hash = Self::key_hash(&key).map_err(A::Error::custom)?;
+        for (hash, key, value) in rows {
             if let Some(prior) = previous {
-                if hash < prior {
-                    return Err(A::Error::custom("archive identities out of digest order"));
-                }
-                let bit = first_different_bit(&prior, &hash).ok_or_else(|| A::Error::custom("duplicate history digest"))?;
-                index.close_subtrees(&mut pending, bit).map_err(A::Error::custom)?;
-                pending.push((bit, index.root.take().ok_or_else(|| A::Error::custom("missing history subtree"))?));
+                let bit = first_different_bit(&prior, &hash).ok_or("duplicate archived identity")?;
+                index.close_subtrees(&mut pending, bit)?;
+                pending.push((bit, index.root.take().ok_or("missing history subtree")?));
             }
-            index.root = Some(index.leaf(&key, &value).map_err(A::Error::custom)?);
-            index.count = index.count.checked_add(1).ok_or_else(|| A::Error::custom("history count overflow"))?;
+            index.root = Some(index.leaf(&key, &value)?);
+            index.count = index.count.checked_add(1).ok_or("history count overflow")?;
             previous = Some(hash);
         }
-        index.close_subtrees(&mut pending, 0).map_err(A::Error::custom)?;
+        index.close_subtrees(&mut pending, 0)?;
         Ok(index)
     }
 
@@ -354,16 +352,106 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
         }
         Ok(())
     }
+
+    /// Every leaf below `link`, left to right.
+    fn leaves(&self, link: Link, f: &mut dyn FnMut(K, V) -> Result<()>) -> Result<()> {
+        let mut stack = vec![(link, None)];
+        while let Some((link, prior)) = stack.pop() {
+            match self.read(link)? {
+                Node::Leaf(k, v) => f(k, v)?,
+                Node::Branch(bit, links) => {
+                    if prior.is_some_and(|p| p >= bit) {
+                        return Err(storage_error("invalid history index depth"));
+                    }
+                    stack.push((links[1], Some(bit)));
+                    stack.push((links[0], Some(bit)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Digest of one identity below `link`.
+    fn member_hash(&self, mut link: Link) -> Result<[u8; 32]> {
+        let mut prior = None;
+        loop {
+            match self.read(link)? {
+                Node::Leaf(k, _) => return Self::key_hash(&k),
+                Node::Branch(bit, links) => {
+                    if prior.is_some_and(|p| p >= bit) {
+                        return Err(storage_error("invalid history index depth"));
+                    }
+                    prior = Some(bit);
+                    link = links[0];
+                }
+            }
+        }
+    }
+
+    /// What turns the identities of `old` into those of `self`: each
+    /// identity whose value is new or different with its value, each one
+    /// that is gone with `None`, each identity at most once.
+    ///
+    /// A node's digest covers everything below it, so two subtrees with one
+    /// digest hold the same leaves and are not read: the cost is the paths
+    /// to the leaves that differ, not the size of either index. The
+    /// identities below a branch agree on every digest bit before its bit.
+    /// Two branches on the same bit therefore split both sets alike; where
+    /// one side branches earlier than the other, the other's identities all
+    /// lie on one side of that branch, the side any one of them names.
+    pub(crate) fn changes(&self, old: &Self, change: &mut dyn FnMut(&K, Option<&V>) -> Result<()>) -> Result<()> {
+        self.subtree_changes(old, old.root, self.root, change)
+    }
+
+    fn subtree_changes(
+        &self, old: &Self, before: Option<Link>, after: Option<Link>,
+        change: &mut dyn FnMut(&K, Option<&V>) -> Result<()>,
+    ) -> Result<()> {
+        let (before, after) = match (before, after) {
+            (None, None) => return Ok(()),
+            (None, Some(after)) => return self.leaves(after, &mut |k, v| change(&k, Some(&v))),
+            (Some(before), None) => return old.leaves(before, &mut |k, _| change(&k, None)),
+            (Some(before), Some(after)) if before.digest == after.digest => return Ok(()),
+            (Some(before), Some(after)) => (before, after),
+        };
+        match (old.read(before)?, self.read(after)?) {
+            (Node::Leaf(gone, _), Node::Leaf(k, v)) => {
+                if gone != k {
+                    change(&gone, None)?;
+                }
+                change(&k, Some(&v))
+            }
+            (Node::Branch(left, olds), Node::Branch(right, news)) if left == right => {
+                self.subtree_changes(old, Some(olds[0]), Some(news[0]), change)?;
+                self.subtree_changes(old, Some(olds[1]), Some(news[1]), change)
+            }
+            (Node::Branch(left, olds), Node::Branch(right, _)) if left < right => {
+                let side = direction(&self.member_hash(after)?, left);
+                self.subtree_changes(old, Some(olds[side]), Some(after), change)?;
+                old.leaves(olds[1 - side], &mut |k, _| change(&k, None))
+            }
+            (Node::Branch(bit, olds), Node::Leaf(k, _)) => {
+                let side = direction(&Self::key_hash(&k)?, bit);
+                self.subtree_changes(old, Some(olds[side]), Some(after), change)?;
+                old.leaves(olds[1 - side], &mut |k, _| change(&k, None))
+            }
+            (_, Node::Branch(bit, news)) => {
+                let side = direction(&old.member_hash(before)?, bit);
+                self.subtree_changes(old, Some(before), Some(news[side]), change)?;
+                self.leaves(news[1 - side], &mut |k, v| change(&k, Some(&v)))
+            }
+        }
+    }
 }
 
 impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Serialize
     for Index<K, V>
 {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut seq = s.serialize_seq(Some(self.count))?;
-        self.visit(|k, v| seq.serialize_element(&(k, v)).map_err(|e| e.to_string()))
+        let mut map = s.serialize_map(Some(self.count))?;
+        self.visit(|k, v| map.serialize_entry(k, v).map_err(|e| e.to_string()))
             .map_err(serde::ser::Error::custom)?;
-        seq.end()
+        map.end()
     }
 }
 impl<'de, K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Deserialize<'de>
@@ -378,11 +466,20 @@ impl<'de, K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned>
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("distinct archived identities")
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Self::Value, A::Error> {
-                Index::restore_rows(seq)
+            // A ledger lists the identities in the order they were written:
+            // base leaves first, then each delta's. The index is built from
+            // their digest order, which the writer's order does not affect.
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut rows = Vec::new();
+                while let Some((key, value)) = map.next_entry::<K, V>()? {
+                    rows.push((Index::<K, V>::key_hash(&key).map_err(A::Error::custom)?, key, value));
+                }
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                Index::restore_rows(rows).map_err(A::Error::custom)
             }
         }
-        d.deserialize_seq(Rows(PhantomData))
+        d.deserialize_map(Rows(PhantomData))
     }
 }
 
@@ -466,5 +563,54 @@ impl<V: Copy + Serialize + DeserializeOwned> PendingTrades<V> {
         for (&id, &value) in &self.hot { visit(id, value)?; }
         self.overflow.visit(|&id, &value| visit(id, value))?;
         self.draining.visit(|&id, &value| visit(id, value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn changes_turn_the_old_identities_into_the_new() {
+        let mut index = Index::<u64, u64>::default();
+        let mut model = BTreeMap::new();
+        let mut cuts = vec![(index.clone(), model.clone())];
+        for step in 0..600u64 {
+            let key = step * 7919 % 257;
+            if !model.contains_key(&key) {
+                index.insert(&key, &step).unwrap();
+                model.insert(key, step);
+            } else if step % 3 == 0 {
+                assert!(index.remove_leaf(Some(&key)).unwrap().is_some());
+                model.remove(&key);
+            } else {
+                index.replace(&key, &step).unwrap();
+                model.insert(key, step);
+            }
+            if step % 13 == 0 {
+                cuts.push((index.clone(), model.clone()));
+            }
+        }
+        cuts.push((index, model));
+        for (old, before) in &cuts {
+            for (new, after) in &cuts {
+                let mut rebuilt = before.clone();
+                let mut named = BTreeSet::new();
+                new.changes(old, &mut |key, value| {
+                    assert!(named.insert(*key));
+                    match value {
+                        Some(value) => assert_ne!(rebuilt.insert(*key, *value), Some(*value)),
+                        None => assert!(rebuilt.remove(key).is_some()),
+                    }
+                    Ok(())
+                }).unwrap();
+                assert_eq!(&rebuilt, after);
+                // Through the ledger: an object of identities in any order.
+                let text = serde_json::to_string(new).unwrap();
+                let read: Index<u64, u64> = serde_json::from_str(&text).unwrap();
+                assert!(read == *new);
+            }
+        }
     }
 }
