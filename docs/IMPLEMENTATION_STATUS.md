@@ -117,6 +117,20 @@ b61bd108（只含 #957，05:15:15 起 1206 秒）：core.wal 从 1303167 降到 
 
 估值侧的剩余阻塞：同一次运行 scan_score_unavailable 为 246094，scan_nonpositive_gain 9622，scan_positive_gain 182，scan_reverse_queue_missing 27957。一分钟逐决策日志中的略过原因为 incomplete opening support 612 次、conditional execution deadline 316 次、reverse queue coverage 138 次、entry queue coverage 88 次。这些候选没有得到分数，原因是某条历史路径缺排位证据。对应的有界估值正在另一分支上实现，未合并。
 
+### 2026-12-17 06:05 UTC 之后：停机、估值提速与有界估值
+
+9b75827d 运行到 1576 秒时 marked_wealth 为 45.4103 USDC，本轮累计 −0.45 USDC，06:05 UTC 执行 `mm-deploy.sh stop`，干净停机。
+
+之后合并的改动：#963 每次决策只对样本分类一次，区间缓存按价位保留并按字节预算分摊，决策线程的固定 5 ms 上限改为行情新鲜度余量的一半；#965 新挂反向单排位未知、另一侧有在场单时新腿入队排位未知两种情况给出效用区间，`incomplete opening support` 拆成具体原因；#966 去掉 `carry_cash_hull` 的 missing release depth 拒绝，续持单不超过仓位时的深度缺口给出区间，两张新挂反向单按共同排位取界。#964（账户文件改为基帧加追加增量帧）未合并：现有测试不覆盖引擎状态写入后重开，已要求补写入前自校验和重开测试。
+
+验证方式的变化：#963 至 #966 和 #964 涉及估值区间和持久化格式，在 Mac 上运行了 `cargo test -p mm-core --lib`。#964 分支 105 项通过，合并 #965 后的 main 106 项通过，合并 #966 后的 main 111 项通过。连接层只能在 Linux 上运行，没有运行其测试。#966 的作者报告 #965 的路径级包络测试在关掉混合符号包络的变异下仍然通过，#966 新增了逐节点测试。
+
+8c60b40e（含 #963、#965，06:56:55 起 1721 秒）：34 笔成交，出命令 281 次，条件估值截止 0 次，Unknown 占应用决策 3.5%，PendingEntry 24.9%，持仓时反向确认 42.6%，两侧确认 3.1%，account_gap 2.2%，首尾 marked_wealth 45.44 和 45.49 USDC。
+
+695b4614（另含 #966，07:29:07 起，1252 秒时）：43 笔成交，出命令 214 次，持仓时反向确认 56.3%，两侧确认 8.0%，无单 50.2%，PendingEntry 28.2%，条件估值截止 0 次，每次决策扫描约 2.1 ms。584 秒时 scan_score_unavailable 18515，scan_nonpositive_gain 6079，scan_positive_gain 175，scan_numerical_gain 60789。
+
+同一次运行按逐笔成交计算的空仓时点已实现现金（秒，成交数，USDC）：(178, 8, +0.2164)，(398, 15, +0.2727)，(517, 23, +0.1712)，(685, 28, +0.0716)，(774, 30, +0.1726)，(1031, 40, +0.0246)，(1096, 42, −0.1168)。单次持仓约 2 SOL，一个 tick 为 0.02 USDC，相邻空仓时点之间的变动多次达到 0.1 至 0.15 USDC。样本不足以判断期望的符号。
+
 ### 账户文件只增不减
 
 04:25 UTC 前后 core.wal 为 1303167 字节。JSON 各部分占比：commands 62.9%（735 条，每条约 1.1 KB），settled_reports 9.1%（398 条），services 5.8%，orders 5.4%（455 张），requests 4.3%，ledger 4.3%，operating_ledger 4.1%，transport_evidence 3.7%（656 条）。源码里没有任何删除 commands、orders、settled_reports 或 transport_evidence 的路径。每条持久化记录重写整份文件，空载 Watchdog 上每次 14.7 至 15.7 ms。一轮完整对账 19 个请求，各自的 ServiceAttempt 都触发一次重写。实盘记录里一条命令从 Attempt 到可发送的 durable_wait_ns 为 24.6 ms，同一条命令的发送到应答为 1.5 ms。
