@@ -3220,6 +3220,27 @@ impl Query {
         }
         Ok(())
     }
+    // One Keep law per FIFO pair. Its calibration cannot inherit the
+    // candidate's fill classes, post shift or amendment clock.
+    // Populate in row order. An interrupted prefix is never a complete law.
+    fn keep_law(&self, a: [Action; 2], e: Economics, tilt: [f64; 2], cache: &[KeepValue],
+        data: &mut [(usize, Fills, f64)], work: &mut dyn super::inventory::SolverWork) -> Result<(), &'static str> {
+        if cache.last().is_none_or(|cell| cell.get().is_some()) { return Ok(()); }
+        let keep = a.map(|p| Action { old: p.old, ..Action::default() });
+        self.calibrated(keep, tilt, [0.; 2], data)?;
+        for ((cell, (row, _)), ((_, fills, weight), depth)) in cache.iter().zip(&self.rows)
+            .zip(data.iter().zip(&self.depth))
+        {
+            if cell.get().is_some() { continue; }
+            let value = depth.metered(work,|| row.value(*fills,keep,e,depth,self.service,self.initial,1.,self.deadline,None))
+                .map(|cash| (cash,*weight));
+            if let Err(reason @ ("Unknown: conditional execution deadline" | "Unknown: release work budget")) = value {
+                return Err(reason);
+            }
+            let _ = cell.set(value);
+        }
+        Ok(())
+    }
     #[cfg(test)]
     fn tilted(&self, a:[Action;2], e:Economics, tilt:[f64;2], shift:[f64;2],
         baseline:Option<&[KeepValue]>) -> Result<Score,&'static str> {
@@ -3268,23 +3289,8 @@ impl Query {
         // of this proposal therefore update the same two size policies.
         let mut policies = [Some(refill::Policy::default()); 2];
         let mut data = self.calibration.try_borrow_mut().map_err(|_| "Unknown: nested calibration")?;
-        // One Keep law per FIFO pair. Its calibration cannot inherit the
-        // candidate's fill classes, post shift or amendment clock.
-        // Populate in row order. An interrupted prefix is never a complete law.
-        if !opening && let Some(cache) = baseline && cache.last().is_some_and(|cell| cell.get().is_none()) {
-            let keep = a.map(|p| Action { old: p.old, ..Action::default() });
-            self.calibrated(keep, tilt, [0.; 2], &mut data)?;
-            for ((cell, (row, _)), ((_, fills, weight), depth)) in cache.iter().zip(&self.rows)
-                .zip(data.iter().zip(&self.depth))
-            {
-                if cell.get().is_some() { continue; }
-                let value = depth.metered(work,|| row.value(*fills,keep,e,depth,self.service,initial,1.,self.deadline,None))
-                    .map(|cash| (cash,*weight));
-                if let Err(reason @ ("Unknown: conditional execution deadline" | "Unknown: release work budget")) = value {
-                    return Err(reason);
-                }
-                let _ = cell.set(value);
-            }
+        if !opening && let Some(cache) = baseline {
+            self.keep_law(a, e, tilt, cache, &mut data, work)?;
         }
         self.calibrated(a, tilt, placement_shift, &mut data)?;
         let mut mean = [[0.; 2]; 4];
@@ -3705,7 +3711,10 @@ impl Query {
                 || entry.outside && reduces_inventory(s,e.inventory) {
                 audit.unknown_paths += 1;
                 unknown += w;
-                bounded &= self.b.resting == [false,false]
+                // A fresh Post beside an order resting on the other side
+                // is valued by the same interval. An amendment of this
+                // side has no enclosure and stays uncovered.
+                bounded &= !self.b.resting[s]
                     && self.b.same_anchor(&row.start,s,leg.k);
                 let support = (level.total.at-entry.before.at)+(level.total.through-entry.before.through);
                 if !support.is_finite() || support < 0. { return None; }
@@ -4327,7 +4336,7 @@ mod tests {
                 assert_eq!(forecast.unwrap_err(), "Unknown: entry queue coverage");
                 let actions = [Action::post(LEG),Action::default()];
                 let mut work = 100usize;
-                let bound = q.opening_interval(actions,E,[0.;2],[0.;2],&mut work).unwrap();
+                let bound = q.opening_interval(actions,E,[0.;2],[0.;2],None,&mut work).unwrap();
                 assert!(bound.bounded && bound.unobserved_service == [true;2]);
                 for rank in [0, 1, 2, 5] {
                     let mut completed = row.clone();

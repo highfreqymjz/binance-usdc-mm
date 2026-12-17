@@ -1283,7 +1283,7 @@ impl Cut {
                     });
                     let evaluate = |budget: &mut dyn SolverWork| {
                         if baseline.is_some() && self.q.bounded_post(actions) {
-                            self.q.opening_interval(actions,self.e,self.tilt,self.placement_shift,budget)
+                            self.q.opening_interval(actions,self.e,self.tilt,self.placement_shift,baseline,budget)
                                 .map_err(|reason| if budget.time_left().is_some_and(|d| d.is_zero())
                                     || reason == "Unknown: conditional execution deadline" {
                                     "Unknown: conditional execution deadline"

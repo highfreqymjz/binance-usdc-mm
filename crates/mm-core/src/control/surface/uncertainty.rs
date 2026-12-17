@@ -164,7 +164,9 @@ fn opening_cash_hull(
                 work.charge(1)?;
                 let mut value = unit.scale(q.abs() as f64)?;
                 for (j, n) in [ask + delta, ask].into_iter().enumerate() {
-                    if let Some(leg) = actions[j].new {
+                    // Each side fills at one price: its new Post, or the
+                    // order already resting there.
+                    if let Some(leg) = actions[j].new.or(actions[j].old.map(|(leg, _)| leg)) {
                         let edge =
                             (row.start.mid() - row.start.px(j, leg.k) as f64) * sign(j) as f64;
                         value = value.add(
@@ -510,16 +512,33 @@ impl Query {
         e: Economics,
         tilt: [f64; 2],
         shift: [f64; 2],
+        // The Keep law of this FIFO pair, as in tilted_metered. Required
+        // when a side already rests.
+        baseline: Option<&[KeepValue]>,
         work: &mut dyn SolverWork,
     ) -> crate::Result<Score> {
+        // Each side is a fresh Post, or an order which stays or is
+        // cancelled at its own rank. An amendment splits one side's fills
+        // over two prices and two arrivals and keeps the refusal.
         if self.rows.len() != self.depth.len()
-            || actions
-                .iter()
-                .any(|a| a.old.is_some() || a.termination || a.change != a.new.is_some())
+            || actions.iter().any(|a| {
+                a.termination || a.amend_trace || a.cancel_trace
+                    || if a.old.is_some() { a.new.is_some() } else { a.change != a.new.is_some() }
+            })
         {
             return Err("Unknown: non-opening missing FIFO".into());
         }
-        let a = [0, 1].map(|s| actions[s].bind_depth(&self.b, s));
+        if actions.iter().enumerate().any(|(s, a)| {
+            a.old.is_some_and(|(leg, _)| leg.k >= self.b.anchors(s) || leg.n <= 0 || leg.n > (1i64 << 53))
+        }) {
+            return Err("Unknown: invalid valuation inputs".into());
+        }
+        let resting = actions.iter().any(|a| a.old.is_some());
+        let a = [0, 1].map(|s| {
+            let mut bound = actions[s].bind_depth(&self.b, s);
+            bound.cancel_ns = self.b.cancel;
+            bound
+        });
         let zero = Interval::point(0.);
         let mut classes = [Class {
             mass: zero,
@@ -529,7 +548,13 @@ impl Query {
         }; 4];
         let mut normalizer = zero;
         let mut reserved = 0_f64;
-        let sizes = a.map(|v| v.new.map_or(0., |l| l.n as f64));
+        let sizes = [0, 1].map(|s| {
+            a[s].new.map_or(0, |l| l.n)
+                .max(a[s].old.map_or(0, |(l, _)| l.n))
+                .max(self.pending_amend_remaining[s]) as f64
+        });
+        // Only an installed Post carries the placement correction.
+        let shift = [0, 1].map(|s| if a[s].new.is_some() { shift[s] } else { 0. });
         let scale = [0, 1, 2, 3].map(|g| {
             let x = if g & 1 != 0 { shift[0] } else { 0. };
             let y = if g & 2 != 0 { shift[1] } else { 0. };
@@ -541,11 +566,33 @@ impl Query {
         });
         for ((row, w), depth) in self.rows.iter().zip(&self.depth) {
             let mut caps = [0i64; 2];
+            // Lots each side has certainly filled by H on this path.
+            let mut floors = [0i64; 2];
             let mut missing = false;
             let mut unresolved_exit = None;
             let common = depth.metered(work, || {
                 row.inventory_value(e, depth, self.service, self.initial, self.deadline)
             })?;
+            for s in 0..2 {
+                let Some((leg, _)) = a[s].old else { continue };
+                // The same conditions under which calibrated() reads the
+                // resting order's own fills at its rank.
+                let level = &row.leg[s][leg.k];
+                if !self.b.same_anchor(&row.start, s, leg.k)
+                    || level.outside && level.total.fill(0.) > 0.
+                    || a[s].change && row.cancellation(level, a[s].cancel_ns).is_none()
+                {
+                    return Err("Unknown: entry queue coverage".into());
+                }
+                let (lots, _) = a[s].filled(row, s);
+                if !(lots >= 0. && lots <= leg.n as f64 && lots.fract() == 0.) {
+                    return Err("Unknown: invalid service support".into());
+                }
+                caps[s] = lots as i64;
+                // A protective stop after the other side's first fill can
+                // cut this service short at any earlier lot.
+                floors[s] = if self.protection_ns.is_some_and(|ns| ns < row.h) { 0 } else { caps[s] };
+            }
             for s in 0..2 {
                 let Some(leg) = a[s].new else { continue };
                 if !self.b.same_anchor(&row.start, s, leg.k) || leg.n <= 0 || leg.n > (1i64 << 53) {
@@ -576,9 +623,10 @@ impl Query {
             // thus needs at most two endpoints per class, never a lot grid.
             for g in 0..4 {
                 let include = [g & 1 != 0, g & 2 != 0];
-                let lo = include.map(i64::from);
+                let lo = [0, 1].map(|s| if include[s] { floors[s].max(1) } else { 0 });
                 let hi = [0, 1].map(|s| if include[s] { caps[s] } else { 0 });
-                if lo[0] > hi[0] || lo[1] > hi[1] {
+                // A certain fill excludes the classes without it.
+                if (0..2).any(|s| lo[s] > hi[s] || !include[s] && floors[s] > 0) {
                     continue;
                 }
                 let mut utility_range: Option<Interval> = None;
@@ -629,7 +677,7 @@ impl Query {
                 } else if lo == hi {
                     observe([0, 1].map(|s| {
                         let n = lo[s] as f64;
-                        a[s].new.map_or((0., 0.), |leg| {
+                        a[s].new.or(a[s].old.map(|(leg, _)| leg)).map_or((0., 0.), |leg| {
                             (
                                 n,
                                 n * (row.start.px(s, leg.k) as f64 - row.start.mid()),
@@ -677,7 +725,30 @@ impl Query {
             }
             sum = sum.add(class.mass.mul(scale[g].clone()?)?.mul(class.mean()?)?)?;
         }
-        let bound = sum.div_positive(normalizer)?;
+        let mut bound = sum.div_positive(normalizer)?;
+        if resting {
+            // The sum above is Σ w_A (U_A − U_B) under the candidate's
+            // law. Keep has no missing entry: its own law and values are
+            // exact at this FIFO pair. w_A(A−B) − w_K(K−B) is the paired
+            // difference tilted_metered integrates.
+            let cache = baseline
+                .filter(|cache| cache.len() == self.rows.len())
+                .ok_or("Unknown: missing Keep measure")?;
+            {
+                let mut data = self.calibration.try_borrow_mut().map_err(|_| "Unknown: nested calibration")?;
+                self.keep_law(a, e, tilt, cache, &mut data, work)?;
+            }
+            let mut keep = zero;
+            for ((cell, (row, _)), depth) in cache.iter().zip(&self.rows).zip(&self.depth) {
+                let (k, weight) = (*cell.get().ok_or("Unknown: missing Keep measure")?)?;
+                let common = depth.metered(work, || {
+                    row.inventory_value(e, depth, self.service, self.initial, self.deadline)
+                })?;
+                let gain = utility_span(k.gain_span(common, self.initial, e.wealth))?;
+                keep = keep.weighted(Interval::point(weight), gain)?;
+            }
+            bound = bound.sub(keep)?;
+        }
         Ok(Score {
             bounded: true,
             gain: bound.lower,
@@ -977,6 +1048,72 @@ fn unseen_reverse_queue_bounds_the_paired_gain_over_keep() {
     let same = price(&idle, &next);
     assert!(!same.bounded);
     assert_eq!(same.gain, 0.);
+}
+
+// An ask rests at each of its own ranks while a bid is posted behind a
+// level the path did not observe. Complete that entry at every rank: the
+// exact paired gain over Keep, with the placement and pair corrections
+// moving the candidate's law away from Keep's, must lie in the interval.
+#[test]
+fn missing_entry_beside_a_resting_order_encloses_every_entry_rank() {
+    let leg = Leg { k: 0, n: 2 };
+    let e = Economics {
+        inventory: 0,
+        wealth: 100.,
+        tick: 1.,
+    };
+    let mut row = super::tests::sample();
+    row.leg[1][0].total.at = 4.;
+    let mut next = row.clone();
+    next.start.at += row.h + row.release_ns;
+    let entry = &mut row.leg[0][0].entries[0];
+    entry.outside = true;
+    entry.queue = None;
+    for cancel in [false, true] {
+        for resting in [0, 3, 5] {
+            let actions = [
+                Action::post(leg),
+                Action { old: Some((leg, resting)), change: cancel, ..Action::default() },
+            ];
+            for shift in [0., 0.25] {
+                for pair in [-1., 0., 1.] {
+                    let query = |row: &Sample| {
+                        let mut q = super::tests::query(row, &next);
+                        q.association[3] = pair;
+                        q
+                    };
+                    let q = query(&row);
+                    let mut audit = crate::control::select::ServiceEvidence::default();
+                    let mut book = q.b.clone();
+                    book.resting[1] = true;
+                    let covered = Query { b: book, ..query(&row) };
+                    assert!(covered.service_profile(0, leg, leg.n, e, covered.fair_ticks()[1], &mut audit).is_some());
+                    let cache = [KeepValue::new(), KeepValue::new()];
+                    let mut work = usize::MAX;
+                    let bound = q
+                        .opening_interval(actions, e, [0.; 2], [shift, 0.], Some(&cache), &mut work)
+                        .unwrap();
+                    let interval = bound.arithmetic.unwrap();
+                    assert!(bound.bounded && bound.gain == interval.lower);
+                    for rank in [0, 1, 2, 3, 5] {
+                        let mut done = row.clone();
+                        let entry = &mut done.leg[0][0].entries[0];
+                        entry.outside = false;
+                        entry.queue = Some(rank);
+                        let cache = [KeepValue::new(), KeepValue::new()];
+                        let exact = query(&done)
+                            .tilted_metered(actions, e, [0.; 2], [shift, 0.], Some(&cache), &mut work)
+                            .unwrap();
+                        assert!(
+                            interval.contains(exact.gain),
+                            "cancel {cancel} resting {resting} shift {shift} pair {pair} rank {rank}: {} outside {interval:?}",
+                            exact.gain,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
