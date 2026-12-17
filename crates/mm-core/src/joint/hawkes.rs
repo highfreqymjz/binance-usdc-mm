@@ -384,7 +384,7 @@ impl Parameters {
         Ok(marks as f64 / packets as f64)
     }
 
-    fn packet_upper(&self) -> Result<f64> {
+    pub(super) fn packet_upper(&self) -> Result<f64> {
         let (packets, marks) = self.packet_totals()?;
         let mean = marks as f64 / packets as f64;
         Ok(if marks % packets == 0 { mean } else { mean.next_up() })

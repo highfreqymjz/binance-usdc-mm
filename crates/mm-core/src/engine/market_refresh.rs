@@ -94,6 +94,25 @@ impl State {
             &m.calibration,amend,limit)
     }
 
+    fn ahead_mid_label(&self, now: u64) -> Option<(f64, u64)> {
+        self.check_model_available().ok()?;
+        let evidence = self.depth_evidence(now);
+        if self.has_depth_gap() || !evidence.usable() || evidence.book_matches()
+            || !evidence.sweep_touch(0) || !evidence.sweep_touch(1) { return None; }
+        let t = self.current_book_ticker(now).ok()??;
+        let u = self.config.contract.units();
+        let own = self.own_displayed_index().ok()?;
+        for (side,price,quantity) in [(1,t.bid,t.bid_quantity),(-1,t.ask,t.ask_quantity)] {
+            let displayed = own.totals.get(&(side,price)).copied().unwrap_or(0);
+            if u.tick <= 0 || price % u.tick != 0 || i128::from(quantity)-displayed < i128::from(u.lot) {
+                return None;
+            }
+        }
+        let ttl = self.config.safety_policy.health_ttl_ms.checked_mul(1_000_000)?;
+        let until = self.current_depth_until_ns(now)?.min(t.receive_ns.checked_add(ttl)?);
+        (until > now).then_some(((t.bid as f64 + t.ask as f64) / (2. * u.tick as f64), until))
+    }
+
     /// Run after transport health advances, even on trades without an L2 change.
     pub(super) fn observe_public_fair(&mut self) {
         let now=self.clock_ns;
@@ -113,6 +132,9 @@ impl State {
                 let m=self.market.as_deref().ok_or("market unavailable")?;
                 Ok((Self::decayed_memory(model,m,now)?,m.features.clone().ok_or("missing evaluation features")?))
             });
+        } else if let Some((mid, until)) = self.ahead_mid_label(now) {
+            calibration.advance_labels(now, mid, until);
+            evaluation.advance_labels(now, mid, until);
         } else {calibration.interrupt(); evaluation.interrupt();}
         if let Some(m)=self.market.as_mut() {
             let m=Arc::make_mut(m);

@@ -1307,6 +1307,10 @@ fn fit_public_market(
         channels: EventKind::ladder(levels).collect(),
         mark_edges: trade_lots.to_vec(),
     };
+    // Expanding the response basis requires distinct price nodes on each
+    // new side. Repeated prints in one exchange millisecond are one node.
+    let mut first_node = vec![None; plan.channels.len()];
+    let mut independent = vec![false; plan.channels.len()];
     let mut windows = Vec::new();
     let mut endpoints = Vec::new();
     let mut receive_times = Vec::new();
@@ -1341,6 +1345,12 @@ fn fit_public_market(
             for &(kind, quantity) in &event.marks {
                 let channel = plan.channels.iter().position(|&k| k == kind)
                     .ok_or("training event outside joint ladder")?;
+                if channel >= 6 && kind.trade_direction().is_some() && event.end > window.start
+                    && let Some(ms) = event.trade.as_ref().and_then(|t| t.transaction_ms)
+                {
+                    let first = first_node[channel].get_or_insert(ms);
+                    independent[channel] |= *first != ms;
+                }
                 window.events.push((event.end, channel, quantity));
             }
             window.end = event.end;
@@ -1375,7 +1385,9 @@ fn fit_public_market(
     for w in &windows{
         for &(t,j,_) in &w.events{if t>w.start{counts[j]+=1;}}
     }
-    let width=counts.chunks_exact(6).take_while(|row|!row.contains(&0)).count()*6;
+    let width = counts.chunks_exact(6).enumerate().take_while(|&(d, row)| {
+        !row.contains(&0) && (d == 0 || (independent[6*d] && independent[6*d+1]))
+    }).count()*6;
     if width==0{
         let missing:Vec<_>=plan.channels.iter().zip(&counts).take(6).filter_map(|(k,n)|(*n==0).then_some(k)).collect();
         return Err(format!("no identifiable touch law: missing {missing:?}, eligible counts {counts:?}"));

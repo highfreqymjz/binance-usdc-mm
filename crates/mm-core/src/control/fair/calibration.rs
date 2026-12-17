@@ -510,6 +510,19 @@ impl Calibration {
             .max()
             .unwrap_or(0)
     }
+    // A newer ticker identifies a label, but not a fresh depth covariate.
+    // Leave the last measured imbalance unchanged. Never open an origin here.
+    pub(crate) fn advance_labels(&mut self, now: u64, mid: f64, until: u64) {
+        self.opened = None;
+        self.pending.retain(|_, o| {
+            if o.valid_until <= now.min(o.end) { return false; }
+            if now <= o.end {
+                o.last = mid;
+                o.valid_until = until;
+            }
+            true
+        });
+    }
     pub(crate) fn interrupt(&mut self) {
         self.pending.clear();
         self.opened = None;

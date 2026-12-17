@@ -979,7 +979,29 @@ impl ProjectedNaturalGradient {
         fn coefficients(law: &Parameters) -> impl Iterator<Item = &f64> {
             law.channels.iter().flat_map(|c| &c.weights).chain(law.excitation.iter().flatten().flatten())
         }
-        let mut admissible = |law: &Parameters| likelihood(law, None).is_ok_and(|l| l >= initial)
+        // K is the empirical packet multiplier in the integrated kernel.
+        // The previous A need not be feasible under a newly observed K.
+        // Transport the search origin in K*A coordinates. Forward scoring
+        // above always uses the actual frozen law, never the transported one.
+        let old_k = parameters.packet_upper()?;
+        let new_k = candidate.packet_upper()?;
+        let mut anchor = None;
+        let mut scale = 1.;
+        if new_k > old_k {
+            let mut base = parameters.clone();
+            base.packet_sizes.clone_from(&candidate.packet_sizes);
+            if base.validate_online(&self.stability_weights, stability).is_err() {
+                scale = (old_k / new_k).next_down();
+                for a in base.excitation.iter_mut().flatten().flatten() {
+                    *a = (*a * scale).next_down().max(0.);
+                }
+                base.validate_online(&self.stability_weights, stability)?;
+                anchor = Some(base);
+            }
+        }
+        let origin = anchor.as_ref().unwrap_or(parameters);
+        let objective = if anchor.is_some() { likelihood(origin, None)? } else { initial };
+        let mut admissible = |law: &Parameters| likelihood(law, None).is_ok_and(|l| l >= objective)
             && law.validate_online(&self.stability_weights, stability).is_ok();
         let mut accepted = 1.0;
         if !admissible(candidate) {
@@ -992,7 +1014,7 @@ impl ProjectedNaturalGradient {
                 let stepped = fraction >= f64::EPSILON / 2.0;
                 let trial = candidate.channels.iter_mut().flat_map(|c| &mut c.weights)
                     .chain(candidate.excitation.iter_mut().flatten().flatten());
-                for ((value, &base), &target) in trial.zip(coefficients(parameters)).zip(&*proposed) {
+                for ((value, &base), &target) in trial.zip(coefficients(origin)).zip(&*proposed) {
                     *value = if stepped { (1.0 - fraction) * base + fraction * target } else { base };
                 }
                 if admissible(candidate) {
@@ -1012,9 +1034,12 @@ impl ProjectedNaturalGradient {
             }
         }
         // v' = v + α (dA + dc); a held coordinate is (1 − α) θ + α·0.
-        for ((v, tangent), clamped) in forgetting.parameter_sensitivity.iter_mut().zip(&*tangents).zip(&*clamped) {
-            for ((value, delta), clamp) in v.iter_mut().zip(tangent).zip(clamped) {
-                *value = if *clamp { (1.0 - accepted) * *value } else { *value + accepted * delta };
+        for (i, ((v, tangent), clamped)) in forgetting.parameter_sensitivity.iter_mut()
+            .zip(&*tangents).zip(&*clamped).enumerate() {
+            for (j, ((value, delta), clamp)) in v.iter_mut().zip(tangent).zip(clamped).enumerate() {
+                let base = if j < parameters.channels[i].weights.len() { *value } else { scale * *value };
+                let target = if *clamp { 0. } else { *value + delta };
+                *value = (1. - accepted) * base + accepted * target;
             }
         }
         // Only blocks with measured information age constrain the step.
@@ -1925,4 +1950,16 @@ fn silent_channel_retains_the_conditional_law_after_survival_underflows() {
         &[vec![0,0],vec![0,0]], &[vec![],vec![]], &mut StepWorkspace::default()).unwrap());
     assert_eq!(p.channels[0].marks, original);
     assert_eq!(fit.mark_clocks[0], [1000.,1000.]);
+}
+
+#[test]
+fn packet_growth_keeps_a_feasible_search_origin() {
+    let mut p = crate::joint::response::conditional_flow_tests::parameters();
+    p.excitation[0][0][0] = 0.45;
+    let mut fit = ProjectedNaturalGradient::new(&p, p.certified_weights(0., 10000).unwrap());
+    let memory = Memory::empty(&p, 0.).unwrap();
+    assert!(fit.step(&mut p, &memory, &[1.,0.], 0.01, &[2,2],
+        &[vec![1,1],vec![1,1]], &[vec![1,4],vec![1,4]], &mut StepWorkspace::default()).unwrap());
+    assert_eq!(p.packet_sizes, vec![(2,1),(4,1)]);
+    p.validate(0., 10000).unwrap();
 }

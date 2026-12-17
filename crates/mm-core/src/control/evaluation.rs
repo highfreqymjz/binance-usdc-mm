@@ -177,16 +177,7 @@ impl Evaluation {
         }
         self.last_ns = None;
     }
-    pub(crate) fn observe(
-        &mut self,
-        model: &Model,
-        epoch: u64,
-        now: u64,
-        mid: f64,
-        until: u64,
-        production: Option<(u64, u64, f64)>,
-        inputs: impl FnOnce() -> Result<(Vec<Vec<f64>>, Vec<f64>)>,
-    ) {
+    pub(crate) fn advance_labels(&mut self, now: u64, mid: f64, until: u64) {
         // A later event cannot supply an earlier deadline's count.
         if self.last_ns.is_some_and(|t| t > now) {
             self.interrupt();
@@ -205,6 +196,18 @@ impl Evaluation {
         }
         self.previous = self.counts;
         self.last_ns = Some(now);
+    }
+    pub(crate) fn observe(
+        &mut self,
+        model: &Model,
+        epoch: u64,
+        now: u64,
+        mid: f64,
+        until: u64,
+        production: Option<(u64, u64, f64)>,
+        inputs: impl FnOnce() -> Result<(Vec<Vec<f64>>, Vec<f64>)>,
+    ) {
+        self.advance_labels(now, mid, until);
         let p = &model.market.parameters;
         let Ok(r) = &model.public_response else {
             self.failure = model.public_response.as_ref().err().cloned();
