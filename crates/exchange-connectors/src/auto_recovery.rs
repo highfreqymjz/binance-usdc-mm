@@ -103,7 +103,26 @@ pub struct LightPolicy {
 /// The longest `LightPolicy::full_valid_ms`: account history, fees and
 /// funding are re-read at least every 15 minutes.
 pub const MAXIMUM_FULL_VALID_MS: u64 = 15 * 60_000;
+/// A cycle that would wait past `Policy::maximum_cycle_ms`.
+pub(crate) const CYCLE_EXPIRED: &str = "recovery cycle exceeded declared time bound";
 impl Policy {
+    /// Whether a cycle begun at `started_ns` may no longer wait at `now_ns`.
+    ///
+    /// `maximum_cycle_ms` bounds how long a cycle waits for its evidence
+    /// (a read in flight, the private frame after the reads, a fresh
+    /// transport), so that a cycle that cannot complete is given up and the
+    /// next one starts: `daemon::derive_network_timing` counts on a commit
+    /// within one bound of its start. It is not what keeps the evidence
+    /// fresh: the health a cycle grants ends `health_ttl_ms` after
+    /// `started_ns`, before any read was sent, however long the cycle took,
+    /// and is refused once that is not in the future (`grant_health`,
+    /// `light_health_until`). So a step first collects what has already
+    /// arrived and sends nothing new once the bound has passed
+    /// (`RecoveryTransport::collect_only`); the cycle is given up only if
+    /// it would still have to wait. A cycle whose evidence is complete
+    /// commits: giving it up because the event thread reached the step a
+    /// few ms late renewed nothing and read everything again (Tokyo
+    /// 2026-12-17: 24 of 48 expiries in `Commit`, 960–998 ms into 950).
     fn cycle_expired(&self, started_ns: u64, now_ns: u64) -> Result<bool> {
         Ok(now_ns < started_ns || now_ns - started_ns >
             self.maximum_cycle_ms.checked_mul(1_000_000).ok_or("recovery deadline overflow")?)
@@ -278,15 +297,20 @@ pub enum Progress {
 }
 #[derive(Clone, Copy, Debug)]
 enum Stage {
-    /// Together: the instrument rules (when due), and on Binance the
-    /// account permission, modes and margin type before reading balances.
-    Proof,
-    /// Together: account and positions, before the listings.
-    AccountBefore,
-    /// Open orders first, then one history shard per kind at a time,
-    /// together: a history read is always after the open-orders snapshot,
-    /// so an order it shows closed that the snapshot listed is a change
-    /// during the reads (`merge_active`).
+    /// Together (`opening_queries`): account and positions before the
+    /// listings, the open orders, the account permission, modes and margin
+    /// type, the Funding adjustment and the instrument rules (when due).
+    /// None of them reads another's answer; each is validated on arrival
+    /// or when the wave is complete, before anything later is sent. As
+    /// three waves (modes, then account, then open orders) the cycle paid
+    /// three round trips for reads the light refresh has always sent
+    /// together.
+    Opening,
+    /// One history shard per kind at a time, together with the conditional
+    /// orders and the brackets: a history read is always after the
+    /// open-orders snapshot of the opening wave, so an order it shows
+    /// closed that the snapshot listed is a change during the reads
+    /// (`merge_active`).
     Listing,
     /// Together: the individual order lookups.
     Lookups,
@@ -329,15 +353,13 @@ pub struct Recovery {
     /// budget ran out): reported to the kernel as not complete.
     incomplete: BTreeSet<&'static str>,
     /// The query set cannot change while responses are arriving.
-    proof_queries: Vec<(Query, Option<String>)>,
-    proof: Answers,
-    before: Answers,
+    opening_queries: Vec<(Query, Option<String>)>,
+    opening: Answers,
     after: Answers,
     lookup_answers: Answers,
     /// Managed orders whose individual lookup in this cycle the venue
     /// answered with "no such order" (`service::ORDER_ABSENT`).
     absent_orders: Vec<u64>,
-    open_orders_read: bool,
     /// The symbol's open conditional (algo) orders were read this cycle.
     algo_orders_read: bool,
     /// The account's maintenance brackets were read and matched this cycle.
@@ -385,13 +407,26 @@ pub fn overlap_watermarks(
     );
     Ok(watermarks)
 }
-fn proof_queries(read_rules: bool) -> Vec<(Query, Option<String>)> {
+/// Positions in `opening_queries`. Account and positions are first:
+/// `AccountPair::observe` reads them there, as in every other wave.
+const OPENING_OPEN_ORDERS: usize = 2;
+const OPENING_ACCOUNT_CONFIG: usize = 3;
+const OPENING_SYMBOL_CONFIG: usize = 4;
+const OPENING_FUNDING_INFO: usize = 5;
+const OPENING_RULES: usize = 8;
+/// The first wave of a full cycle, in sending order: the reads later reads
+/// wait for (account, open orders, Funding adjustment) before the ones that
+/// are only validated.
+fn opening_queries(read_rules: bool) -> Vec<(Query, Option<String>)> {
     let mut queries = vec![
+        (Query::Account, None),
+        (Query::Positions, None),
+        (Query::OpenOrders, None),
         (Query::AccountConfig, None),
         (Query::SymbolConfig, None),
+        (Query::FundingInfo, None),
         (Query::ApiTradingStatus, None),
         (Query::OrderRateLimit, None),
-        (Query::FundingInfo, None),
     ];
     if read_rules {
         queries.push((Query::Instruments, None));
@@ -408,7 +443,7 @@ impl Recovery {
         }
         Ok(Self {
             policy,
-            stage: Stage::Proof,
+            stage: Stage::Opening,
             started_ns,
             end_ms,
             history_start_ms: None,
@@ -427,13 +462,11 @@ impl Recovery {
             watermarks_before: None,
             transport_after_reads: None,
             incomplete: BTreeSet::new(),
-            proof_queries: proof_queries(read_rules),
-            proof: vec![],
-            before: vec![],
+            opening_queries: opening_queries(read_rules),
+            opening: vec![],
             after: vec![],
             lookup_answers: vec![],
             absent_orders: vec![],
-            open_orders_read: false,
             algo_orders_read: false,
             brackets_hash: None,
             pagers: vec![],
@@ -501,29 +534,25 @@ impl Recovery {
         io: &mut crate::driver::RecoveryTransport<'_>,
     ) -> Result<Progress> {
         let now = io.now_ns()?;
-        if self.policy.cycle_expired(self.started_ns, now)? {
-            eprintln!("recovery cycle expired in {:?} after {} ms", self.stage,
-                now.saturating_sub(self.started_ns) / 1_000_000);
-            return Err("recovery cycle exceeded declared time bound".into());
-        }
+        // Past the bound the step still collects (`Policy::cycle_expired`).
+        let expired = self.policy.cycle_expired(self.started_ns, now)?;
         // A wave whose reads all came back at once (a synchronous
         // transport, or answers already waiting) moves on in the same step;
         // the commit is judged at a later step, at its own clock reading.
         if !matches!(self.stage, Stage::Commit | Stage::Done) {
-            loop {
-                let before = std::mem::discriminant(&self.stage);
-                self.read_stage(engine, session, io)?;
-                if std::mem::discriminant(&self.stage) == before
-                    || matches!(self.stage, Stage::Commit)
-                {
-                    return Ok(Progress::Pending);
-                }
+            io.collect_only(expired);
+            let read = self.read_stages(engine, session, io);
+            io.collect_only(false);
+            read?;
+            if matches!(self.stage, Stage::Commit) {
+                return Ok(Progress::Pending);
             }
+            return self.wait(expired, now);
         }
         match self.stage {
             Stage::Commit => {
                 if !session.private_ready() {
-                    return Ok(Progress::Pending);
+                    return self.wait(expired, now);
                 }
                 let ttl = self
                     .policy
@@ -531,15 +560,15 @@ impl Recovery {
                     .checked_mul(1_000_000)
                     .ok_or("transport TTL overflow")?;
                 let Some((public_until, private_until)) = session.transport_deadlines(ttl) else {
-                    return Ok(Progress::Pending);
+                    return self.wait(expired, now);
                 };
                 if now >= public_until || now >= private_until {
-                    return Ok(Progress::Pending);
+                    return self.wait(expired, now);
                 }
-                // Wait (within the cycle bound) for the private stream to
-                // show it was alive after the account reads, before any of
-                // the commit's work. Checked after that work, every step of
-                // the wait decoded both account snapshots, rebuilt the
+                // Wait (within the cycle bound, `wait`) for the private
+                // stream to show it was alive after the account reads,
+                // before any of the commit's work. Checked after that work,
+                // every step of the wait decoded both account snapshots, rebuilt the
                 // order, fill and cash facts and re-applied the history on
                 // the event thread; on a starved host the private heartbeat
                 // waits in the ingress queue behind that same thread, so the
@@ -560,7 +589,7 @@ impl Recovery {
                     .get("private/transport")
                     .is_none_or(|(n, _)| *n < watermarks["private/transport"])
                 {
-                    return Ok(Progress::Pending);
+                    return self.wait(expired, now);
                 }
 
                 // A heartbeat proves transport overlap, not that the reads
@@ -873,6 +902,34 @@ impl Recovery {
 }
 
 impl Recovery {
+    /// The cycle has to wait for evidence that is not in yet: `Pending`
+    /// within the declared bound, given up past it.
+    fn wait(&self, expired: bool, now: u64) -> Result<Progress> {
+        if expired {
+            eprintln!("recovery cycle expired in {:?} after {} ms", self.stage,
+                now.saturating_sub(self.started_ns) / 1_000_000);
+            return Err(CYCLE_EXPIRED.into());
+        }
+        Ok(Progress::Pending)
+    }
+    /// The read stages from the current one, until one has to wait or the
+    /// reads are complete (`Stage::Commit`).
+    fn read_stages(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        io: &mut crate::driver::RecoveryTransport<'_>,
+    ) -> Result<()> {
+        loop {
+            let before = std::mem::discriminant(&self.stage);
+            self.read_stage(engine, session, io)?;
+            if std::mem::discriminant(&self.stage) == before
+                || matches!(self.stage, Stage::Commit)
+            {
+                return Ok(());
+            }
+        }
+    }
     /// The reads of the current stage; moves to the next stage once they are
     /// all answered. `Pending` while any is in flight.
     fn read_stage(
@@ -883,7 +940,7 @@ impl Recovery {
     ) -> Result<()> {
         let binding = session.binding();
         match self.stage {
-            Stage::Proof => {
+            Stage::Opening => {
                 if self.plan.is_none() {
                     let since = history_since(&self.policy, engine.state(), self.end_ms)?;
                     let windows = crate::binance_history::binance_windows(since, self.end_ms)?;
@@ -897,13 +954,18 @@ impl Recovery {
                 if self.config_updates_at_proof.is_none() {
                     self.config_updates_at_proof = Some(config_updates(engine.state()));
                 }
-                let queries = &self.proof_queries;
-                let wave = read_wave(engine, binding, io, queries, &mut self.proof, false);
-                if !wave? {
+                // Before the first read is sent: the private cursors every
+                // read of the cycle is fenced by.
+                if self.watermarks_before.is_none() {
+                    self.watermarks_before = Some(account_cursors(engine.state()));
+                }
+                let queries = &self.opening_queries;
+                let done = read_wave(engine, binding, io, queries, &mut self.opening, false)?;
+                self.account_before.observe(binding, &self.opening)?;
+                if !done {
                     return Ok(());
                 }
-                let binding = session.binding();
-                let info = answered(&self.proof, 4)?;
+                let info = answered(&self.opening, OPENING_FUNDING_INFO)?;
                 let rows: Vec<serde_json::Value> = serde_json::from_slice(&info.body).map_err(|e| e.to_string())?;
                 let mut matching = rows.iter().filter(|row| row["symbol"].as_str() == Some(&binding.contract.identity.instrument));
                 let row = matching.next();
@@ -935,8 +997,8 @@ impl Recovery {
                     )?);
                 }
                 self.hashes.push(info.body_sha256());
-                if matches!(queries.get(5), Some((Query::Instruments, _))) {
-                    let r = answered(&self.proof, 5)?;
+                if matches!(queries.get(OPENING_RULES), Some((Query::Instruments, _))) {
+                    let r = answered(&self.opening, OPENING_RULES)?;
                     let now = io.now_ns()?.max(engine.state().clock_ns);
                     // The reply (the whole market's rules, 1–2 MB) was
                     // parsed, checked against the binding and hashed by the
@@ -995,54 +1057,22 @@ impl Recovery {
                     }
                     self.hashes.push(r.body_sha256());
                 }
-                self.hashes.push(answered(&self.proof, 0)?.body_sha256());
-                self.hashes.push(answered(&self.proof, 1)?.body_sha256());
-                self.proof.clear();
-                self.stage = Stage::AccountBefore;
-            }
-            Stage::AccountBefore => {
-                if self.watermarks_before.is_none() {
-                    self.watermarks_before = Some(account_cursors(engine.state()));
-                }
-                let queries = [(Query::Account, None), (Query::Positions, None)];
-                let done = read_wave(engine, binding, io, &queries, &mut self.before, false)?;
-                self.account_before.observe(binding, &self.before)?;
-                if !done {
-                    return Ok(());
-                }
-                self.before.clear();
+                self.hashes.push(answered(&self.opening, OPENING_ACCOUNT_CONFIG)?.body_sha256());
+                self.hashes.push(answered(&self.opening, OPENING_SYMBOL_CONFIG)?.body_sha256());
+                // The history only after this open-orders snapshot is in.
+                let binding = session.binding();
+                let open = answered(&self.opening, OPENING_OPEN_ORDERS)?;
+                self.active_orders = crate::reconcile::open_orders(binding, open)?;
+                self.hashes.push(open.body_sha256());
+                self.opening.clear();
                 self.stage = Stage::Listing;
             }
             Stage::Listing => {
                 let mut waiting = false;
                 let mut refused = None;
-                if !self.open_orders_read {
-                    match io.query(engine, binding, Query::OpenOrders, None) {
-                        Ok(response) => {
-                            self.active_orders =
-                                crate::reconcile::open_orders(binding, &response)?;
-                            self.hashes.push(response.body_sha256());
-                            self.open_orders_read = true;
-                        }
-                        Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
-                        Err(reason) if crate::driver::budget_refused(&reason) => {
-                            refused = Some(reason)
-                        }
-                        Err(reason) => return Err(reason),
-                    }
-                }
-                // The history only after the open-orders snapshot is in.
-                if !self.open_orders_read {
-                    if let Some(reason) = refused
-                        && !waiting
-                    {
-                        return Err(reason);
-                    }
-                    return Ok(());
-                }
-                // After openOrders, launch independent probes alongside
-                // history. Apply each answer on arrival, but commit evidence
-                // in canonical order regardless of network completion order.
+                // Independent probes alongside history. Apply each answer
+                // on arrival, but commit evidence in canonical order
+                // regardless of network completion order.
                 // The conditional orders, which `openOrders` does not
                 // list (SYSTEM_INVARIANTS §2.2 账户事实、命令合同与资源): any open one blocks new risk.
                 if !self.algo_orders_read {
@@ -1159,7 +1189,7 @@ impl Recovery {
                     return Err(reason);
                 }
                 let shards = self.plan.as_ref().map_or(0, VecDeque::len);
-                if !self.open_orders_read || !self.algo_orders_read || self.brackets_hash.is_none()
+                if !self.algo_orders_read || self.brackets_hash.is_none()
                     || self.history_hashes.len() < shards
                     || self.funding_pager.as_ref().is_some_and(|pager| {
                         !pager.complete
@@ -1629,9 +1659,16 @@ impl Refresh {
         io: &mut crate::driver::RecoveryTransport<'_>,
     ) -> Result<RefreshProgress> {
         let now = io.now_ns()?;
-        if self.policy.cycle_expired(self.started_ns, now)? {
-            return Err("recovery cycle exceeded declared time bound".into());
-        }
+        // Past the bound the step still collects (`Policy::cycle_expired`).
+        let expired = self.policy.cycle_expired(self.started_ns, now)?;
+        // Still waiting for evidence: `Pending` within the declared bound,
+        // given up past it.
+        let wait = |progress: RefreshProgress| -> Result<RefreshProgress> {
+            if expired && progress == RefreshProgress::Pending {
+                return Err(CYCLE_EXPIRED.into());
+            }
+            Ok(progress)
+        };
         let binding = session.binding();
         match self.stage {
             RefreshStage::Reads => {
@@ -1657,7 +1694,9 @@ impl Refresh {
                     (Query::SymbolConfig, None),
                     (Query::ApiTradingStatus, None),
                 ];
+                io.collect_only(expired);
                 let wave = read_wave(engine, binding, io, &queries, &mut self.answers, true);
+                io.collect_only(false);
                 // A transient account/position mismatch or another failed
                 // query must not mask a mode change or trading lock.
                 if let Some(reason) = self.answers.iter().flatten().find_map(|a| a.as_ref().err()) {
@@ -1667,7 +1706,7 @@ impl Refresh {
                 let done = wave?;
                 self.account.observe(binding, &self.answers)?;
                 if !done {
-                    return Ok(RefreshProgress::Pending);
+                    return wait(RefreshProgress::Pending);
                 }
                 self.hashes.push(answered(&self.answers, 5)?.body_sha256());
                 self.hashes.push(answered(&self.answers, 6)?.body_sha256());
@@ -1687,17 +1726,17 @@ impl Refresh {
                 })?;
                 self.answers.clear();
                 if let Some(progress) = self.read_conflict(engine, session, now)? {
-                    return Ok(progress);
+                    return wait(progress);
                 }
                 self.transport_after_reads = Some(request_private_cut(engine, session));
                 self.stage = RefreshStage::Commit;
             }
             RefreshStage::Commit => {
                 if !session.private_ready() {
-                    return Ok(RefreshProgress::Pending);
+                    return wait(RefreshProgress::Pending);
                 }
                 if let Some(progress) = self.read_conflict(engine, session, now)? {
-                    return Ok(progress);
+                    return wait(progress);
                 }
                 if session.account_update_pending() {
                     self.stage = RefreshStage::Done;
@@ -1714,7 +1753,7 @@ impl Refresh {
                     .get("private/transport")
                     .is_none_or(|(n, _)| *n < watermarks["private/transport"])
                 {
-                    return Ok(RefreshProgress::Pending);
+                    return wait(RefreshProgress::Pending);
                 }
                 let ttl = self
                     .policy
@@ -1722,10 +1761,10 @@ impl Refresh {
                     .checked_mul(1_000_000)
                     .ok_or("transport TTL overflow")?;
                 let Some((public_until, private_until)) = session.transport_deadlines(ttl) else {
-                    return Ok(RefreshProgress::Pending);
+                    return wait(RefreshProgress::Pending);
                 };
                 if now >= public_until || now >= private_until {
-                    return Ok(RefreshProgress::Pending);
+                    return wait(RefreshProgress::Pending);
                 }
                 let observed = self.account.observed.as_ref().ok_or("account absent")?;
                 self.stage = RefreshStage::Done;
@@ -2063,11 +2102,16 @@ mod startup_tests {
     use super::*;
 
     #[test]
-    fn rule_refresh_preserves_funding_query_index() {
+    fn rule_refresh_preserves_opening_query_indices() {
         for rules in [false, true] {
-            let queries = proof_queries(rules);
-            assert_eq!(matches!(queries.get(5), Some((Query::Instruments, _))), rules);
-            assert!(matches!(queries[4].0, Query::FundingInfo));
+            let queries = opening_queries(rules);
+            assert_eq!(matches!(queries.get(OPENING_RULES), Some((Query::Instruments, _))), rules);
+            assert!(matches!(queries[0].0, Query::Account));
+            assert!(matches!(queries[1].0, Query::Positions));
+            assert!(matches!(queries[OPENING_OPEN_ORDERS].0, Query::OpenOrders));
+            assert!(matches!(queries[OPENING_ACCOUNT_CONFIG].0, Query::AccountConfig));
+            assert!(matches!(queries[OPENING_SYMBOL_CONFIG].0, Query::SymbolConfig));
+            assert!(matches!(queries[OPENING_FUNDING_INFO].0, Query::FundingInfo));
         }
     }
 

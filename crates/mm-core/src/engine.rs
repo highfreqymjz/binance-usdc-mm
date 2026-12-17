@@ -2791,9 +2791,20 @@ impl Engine {
         // travel with the next durable account snapshot: on crash the
         // saved attempt remains charged and restart marks it Unknown.
         // Never defer a write response, throttle, or reconciliation.
-        let read_completion = matches!(&event, Event::ServiceResponse { .. }
+        // The usage counters on an account query's own answer are part of
+        // that completion: its attempt, already saved, keeps the request
+        // charged in every window it could fall in, and the counters only
+        // raise `observed` to the venue's count of requests this ledger has
+        // charged. Published on their own they doubled the account-file
+        // rewrites of every recovery read (Tokyo 2026-12-17: 19 reads, a
+        // full cycle at 0.96–1.0 s of its 0.95 s bound).
+        let read_completion = (matches!(&event, Event::ServiceResponse { .. }
             | Event::ServiceResult { .. } | Event::WsAccountAnswered { .. })
-            && self.observation_only(&event);
+            && self.observation_only(&event))
+            || matches!(&event, Event::RequestObserved { request: Some(request), .. }
+                if request.strip_prefix("service/").and_then(|id| id.parse::<u64>().ok())
+                    .and_then(|id| self.state.services.get(&id))
+                    .is_some_and(|record| record.attempt.kind.is_query()));
         // A pure pong advances only this connection's overlap cursor.
         // Persist the first frame of each epoch, all private facts and the
         // reconciliation that consumes the cursor. A restart requires a

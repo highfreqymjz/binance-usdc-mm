@@ -235,6 +235,9 @@ pub(crate) struct AsyncReads {
     completed_id: Option<u64>,
     capacity: usize,
     ws_worker: TaskPool,
+    /// Set for the one step of a cycle past its time bound
+    /// (`driver::RecoveryTransport::collect_only`).
+    collect_only: bool,
 }
 impl Default for AsyncReads {
     fn default() -> Self {
@@ -257,7 +260,14 @@ impl AsyncReads {
             completed_id: None,
             capacity: capacity.max(1),
             ws_worker: TaskPool::new("account-read-ws"),
+            collect_only: false,
         }
+    }
+    pub(crate) fn set_collect_only(&mut self, collect_only: bool) {
+        self.collect_only = collect_only;
+    }
+    pub(crate) fn collect_only(&self) -> bool {
+        self.collect_only
     }
 
     fn dispatch_ws(&mut self, task: impl FnOnce() + Send + 'static) -> Result<()> {
