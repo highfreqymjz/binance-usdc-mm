@@ -1,0 +1,35 @@
+{
+  "service": 2808317,
+  "windows": 18,
+  "authorized_ns": 172700200682,
+  "reverse_missing_ns": 25371800867,
+  "percent": {
+    "both_resting_ns": 1.3878,
+    "flat_both_resting_ns": 0.0,
+    "inventory_both_resting_ns": 5.9584,
+    "reverse_resting_ns": 36.9249,
+    "decisions_unknown": 33.5533,
+    "unknown_conditional_deadline": 48.2834,
+    "fills_with_reverse_resting": 33.3333,
+    "economic_known_ns": 41.1003,
+    "economic_dual_ns": 1.9226,
+    "desired_known_ns": 40.2436,
+    "desired_dual_ns": 0.123
+  },
+  "missing_by_primary_ns": {
+    "reverse_gap_conditional_deadline_ns": 10212251800,
+    "reverse_gap_depth_missing_ns": 10190831678,
+    "reverse_gap_decision_unknown_ns": 2660217761,
+    "reverse_gap_command_in_flight_ns": 957632759,
+    "reverse_gap_solver_budget_ns": 384572971,
+    "reverse_gap_pending_entry_ns": 280154338,
+    "reverse_gap_condition_missing_ns": 253853285,
+    "reverse_gap_account_ns": 151235230,
+    "reverse_placing_ns": 104309323,
+    "reverse_gap_decision_pending_ns": 64731024,
+    "reverse_changing_ns": 44029357,
+    "reverse_gap_no_review_due_ns": 41362083,
+    "reverse_gap_path_missing_ns": 26619258
+  },
+  "legacy_decision_unknown_equivalent_ns": 13257042532
+}

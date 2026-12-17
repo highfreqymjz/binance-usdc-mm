@@ -13,7 +13,7 @@
 | 入口 | 数据流 | 责任边界 |
 | --- | --- | --- |
 | Real | `deploy/bin/mm-mkconfig.py` 读取发布包的 `live.json` 和同版 CLI 的交易所证据生成配置，`mm-service real start mm` 启动进程。CLI 读取批准配置，`daemon::run → run_claimed` | 服务身份、目录占用、引擎绑定 |
-| 新建与恢复 | `Engine::create` 或 `resume_with_handback`，恢复涉及 `checkpoint.rs`、`journal::Scan` 和 `RecordReader` | 分段日志校验、状态重放、未决订单交接。保留检查点时由 `Engine::verify_checkpoint_anchor` 验证文件和对应日志位置 |
+| 启动 | Engine::create 或 Engine::start_account | 读取交易责任，创建空模型，重新向 Binance 核账。 |
 | 行情与私有流 | `stream::run → daemon::Ingress → Session::{public_decoded_at, private_decoded_at}` | `market.rs`、`private.rs` 解码，接收时刻随事件进入会话 |
 | 状态提交 | `Engine::apply → commit_payload`，核心 `State::apply_frame → apply_scoped` | 订单、账户账本和经营账本分别见 `orders.rs`、`ledger.rs`、`operating_ledger.rs` |
 | 账户恢复与刷新 | `Driver::tick_with_ingress → Recovery::step / Refresh::step → RecoveryTransport::{account_read, poll_read}` | `service.rs` 的 `AsyncReads` 管理读请求，`reconcile.rs` 核账。普通轻量读取走 WS，失败返回 WS_READ_FAILED。完整对账与看门狗保留独立 REST 读取职责 |
@@ -46,7 +46,7 @@
 
 ## 回调、策略与宏
 
-- `Engine::set_observer` 注册 `model_lifecycle/host.rs` 的 `commit_observer`。引擎按提交顺序传递事件和状态。队列满时，观察线程从 WAL 补读。
+- `Engine::set_observer` 注册 `model_lifecycle/host.rs` 的 `commit_observer`。引擎按提交顺序传递事件和状态。队列满时，停止交付旧结果并在下一个实时切点重新预热。
 - `Driver::check_clock` 调用 `ClockCheck::poll` 和 `start`。准入回调经 `Driver::admit_stream` 持久化请求，工作线程在票据有效期内调用 `measure`。
 - `cut_domain` 把当前订单的成交量、剩余量和两侧容量交给 `CandidateDomain::of` 的数量回调。策略分派见 `ReactivePolicy` 的 `Held`、`ReferencePolicy`、`DisposalPolicy` 和 `AbsorbingContinuation` 实现。
 - `runlog.rs` 的 `latency_stages!` 同时定义阶段、直方图顺序和日志字段，`segment!` 生成分位数字段。`operating_metrics.rs` 的 `gap_fields!` 按优先级生成缺报原因和买卖两侧的主因、并发原因字段。`daemon.rs` 的 `declare_overload_gap!` 在积压处理分支记录数据缺口。
@@ -59,7 +59,7 @@
 - 查看 `public-learner.json` 时，用 `trainer_parameters_sha256` 定位初始拟合，用 `estimated_parameters_sha256` 定位当前递推估计，用 `candidate.parameters_sha256` 定位候选。Wald 距离、自由度与 `estimated_departure` 描述估计相对当前候选的偏离。仅获得前瞻资格时，保留原训练水位，单列 `qualification_only_publications`。旧运行累计数不能由此反推。
 - 用 `model_lifecycle.json` 的 `published_hawkes` 与 `installed_hawkes` 比较已交付和已安装版本。模型 SHA 还覆盖执行参数等内容。参数 SHA、训练序号和验证序号分别可查。决策日志的 `hawkes` 来自搜索线程读取的不可变状态。拒绝日志的 `evaluated_hawkes` 为空时，不能认定已运行求解。
 - 同基候选复用连续记忆和已识别的条件停留。换基候选优先使用已逐笔递推的观测记忆，核对 Core 成交状态序号、接收时间和记忆基底。新基底从保留的真实成交初始化，绑定已认证的 Core 切面。Trader 复验结清、费用、核账、桥接覆盖、盘口和参数后，以单条 `InstallModel` 记录追平并替换模型及记忆。拒绝时继续保留旧状态。换基后清除旧控制快照，等待匹配新模型的控制发布，通过复验前不能据新模型报价。
-- 版本兼容性需单独验收。旧二进制会拒绝已安装模型时的换基记录，也可能拒绝验证水位晚于训练水位的模型。升级前应覆盖完整 WAL 回放、检查点恢复与接管，不能假设旧版可直接读取新版历史。源码变更尚未证明生产资格或前瞻收益。
+- 当前版本只读取单一永久账本。切换前核清全部交易义务并归档旧账本。
 
 ### Hawkes 冷启动与交付
 

@@ -54,7 +54,7 @@ rejected_index 是通过完整准入但未确认正改善且效用差最高的�
 
 ## 发布与保护
 
-深度差分的完整统计保留在学习检查点。队列距离诊断只发布与当前外部价差下报价网格对应的退价距离。计算区间曝光仍需累加所有中间距离的差分，每侧最多发布两个距离。缺失距离不推断为零。该投影不改变全簿接收、FIFO 追踪、资金风险或终点逐档估值。
+深度差分的完整统计保留在实时学习状态。队列距离诊断只发布与当前外部价差下报价网格对应的退价距离。计算区间曝光仍需累加所有中间距离的差分，每侧最多发布两个距离。缺失距离不推断为零。该投影不改变全簿接收、FIFO 追踪、资金风险或终点逐档估值。
 
 异步决策提交时记录冻结时刻。遇到时间较早的紧急复核，结果留在唯一工作线程的收件通道，等待写线程时钟到达冻结时刻后再按原期限复验。保护续期调度、服务尝试写入前及未发请求复核均调用 State::renewal_health_deadline。账户、行情和安全证据须覆盖准入，已经在途的续期不再申请第二个名额。入场前证据过期触发刷新，不提交虚构请求结果。实际请求仍经 Core 独立复验。
 
@@ -93,7 +93,7 @@ scan_pair_quantities_domain 统计进入联合候选列表的组合，已剔除�
 ### 运行切面与归因
 
 - 持单、释放、Post、价差及在场价位仍须精确匹配。操作证据按真实时间边界读取。撤单可读取同时刻的 Post 或 Amend 前缀，改单可读取同时刻的 Post 排队快照。禁用操作不约束无关候选。部分路径可能重叠，起点选择和市场非平稳性仍会影响估计。
-- 非原子发送逐腿检查风险和可估值性，经济排名只看完整方案。scan_positive_cash_over_keep 统计相对 Keep 的净现金增量为正的候选，scan_positive_utility 统计效用增量为正且算术符号确定的候选。逐候选诊断仅供运行日志使用，决策持久化记录是否访问过提案，以便重放买卖侧轮换。
+- 非原子发送逐腿检查风险和可估值性，经济排名只看完整方案。scan_positive_cash_over_keep 统计相对 Keep 的净现金增量为正的候选，scan_positive_utility 统计效用增量为正且算术符号确定的候选。逐候选诊断仅供运行日志使用，决策持久化记录是否访问过提案，用于审计买卖侧轮换。
 - cash_parts_pico 与 rejected_cash_parts_pico 分别对应当前展示方案及未确认正改善且效用差最高的方案。按顺序为起始清算基准抵扣、进入价差、持单及剩余库存价格变动、反向 Maker 释放价差、负末端清算压力。五项均为现金乘 10¹² 后取整，取整之前合计等于净现金。压力估值不生成 Taker 指令。marked_gain 与压力后 gain 的差额用于核对相对 Keep 的效用影响。
 - scan_fifo_atoms、scan_fifo_classes 分别累计合并前后排位数。scan_lag_changes、scan_hold_changes、scan_release_changes 比较相邻已识别扫描窗口。market_apply_cpu_ns 和 market_max_apply_cpu_ns 只统计事件线程应用公开帧的 CPU 时间，分母为 market_cpu_samples。ingress_to_applied_decision 与 decision_commit_to_send 区分输入至决策应用、已写入意图至发送的耗时。
 - flow_cache_hits、flow_operator_builds、flow_build_errors、flow_build_ns 是跨工作线程累计量在报告期间的增量，flow_process_max_build_ns 是进程历史峰值。常驻算子按每线程 SCRATCH_BYTES 逻辑预算逐出，临时构建工作区单独受限。无可用算子时返回未知，不替换为静态预测。

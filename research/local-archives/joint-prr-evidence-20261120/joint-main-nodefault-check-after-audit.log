@@ -1,0 +1,12 @@
+    Checking mm-core v0.1.0 (/Users/jackyzhang/Desktop/high freq/binance-usdc-mm-main-integration/crates/mm-core)
+    Checking exchange-connectors v0.1.0 (/Users/jackyzhang/Desktop/high freq/binance-usdc-mm-main-integration/crates/exchange-connectors)
+warning: function `create` is never used
+   --> crates/exchange-connectors/src/main.rs:401:4
+    |
+401 | fn create(path: &PathBuf) -> Result<std::fs::File> {
+    |    ^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `exchange-connectors` (bin "exchange-connectors") generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.87s

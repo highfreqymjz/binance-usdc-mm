@@ -1,0 +1,1039 @@
+diff --git a/crates/exchange-connectors/src/auto_recovery.rs b/crates/exchange-connectors/src/auto_recovery.rs
+--- a/crates/exchange-connectors/src/auto_recovery.rs
++++ b/crates/exchange-connectors/src/auto_recovery.rs
+@@ -288,6 +288,7 @@
+     /// (diagnostics of a cycle that runs past its bound).
+     stage_trace: Vec<(Stage, u64, u64)>,
+     end_ms: u64,
++    fill_history_start_ms: Option<u64>,
+     account_config: Option<Response>,
+     account_before: Option<Response>,
+     positions_before: Option<Response>,
+@@ -388,6 +389,7 @@
+             stage: Stage::Proof,
+             started_ns,
+             end_ms,
++            fill_history_start_ms: None,
+             account_config: None,
+             account_before: None,
+             positions_before: None,
+@@ -686,8 +688,10 @@
+                 if bound == 0 {
+                     return Err("zero recovery fact bound".into());
+                 }
++                let mut all_trade_owners_identified = true;
+                 for chunk in fills.chunks(bound) {
+-                    session.apply_history(engine, chunk, &trade_history_hash, vec![], now)?;
++                    let external = session.apply_history(engine, chunk, &trade_history_hash, vec![], now)?;
++                    all_trade_owners_identified &= external == 0;
+                 }
+                 if !extra.is_empty() {
+                     let cash_rows = serde_json::to_vec(&self.cash_rows).map_err(|e| e.to_string())?;
+@@ -738,6 +742,9 @@
+                         completed_ns: now,
+                         private_watermarks: watermarks,
+                         fills_complete: !self.incomplete.contains("fills"),
++                        fill_history_ms: self.fill_history_start_ms
++                            .filter(|_| all_trade_owners_identified && !self.incomplete.contains("fills"))
++                            .map(|start| [start, self.end_ms]),
+                         cash_complete: !self.incomplete.contains("cash"),
+                         orders_complete: !self.incomplete.contains("orders"),
+                         equivalent_cash: after.equivalent_cash,
+@@ -825,6 +832,7 @@
+             Stage::Proof => {
+                 if self.plan.is_none() {
+                     let since = history_since(&self.policy, engine.state(), self.end_ms)?;
++                    self.fill_history_start_ms = Some(since);
+                     let mut plan = VecDeque::new();
+                     for kind in [Kind::Orders, Kind::Fills, Kind::Cash] {
+                         for (a, b) in crate::binance_history::binance_windows(since, self.end_ms)? {
+@@ -1818,6 +1826,7 @@
+                         completed_ns: now,
+                         private_watermarks: watermarks,
+                         fills_complete: true,
++                        fill_history_ms: None,
+                         cash_complete: true,
+                         orders_complete: true,
+                         equivalent_cash: observed.equivalent_cash,
+diff --git a/crates/exchange-connectors/src/binance_history.rs b/crates/exchange-connectors/src/binance_history.rs
+--- a/crates/exchange-connectors/src/binance_history.rs
++++ b/crates/exchange-connectors/src/binance_history.rs
+@@ -243,9 +243,9 @@
+     pub complete: bool,
+     pub evidence_hashes: Vec<String>,
+     next_id: Option<u64>,
+-    /// Binance income: inclusive [startTime, endTime] ranges still to read,
++    /// Binance income and user trades: inclusive ranges still to read,
+     /// the next one last. The endpoint has no page cursor.
+-    cash_ranges: Vec<(u64, u64)>,
++    time_ranges: Vec<(u64, u64)>,
+     seen: BTreeMap<String, String>,
+ }
+ impl Pager {
+@@ -274,7 +274,7 @@
+             complete: false,
+             evidence_hashes: vec![],
+             next_id: None,
+-            cash_ranges: vec![(since_ms, before_ms - 1)],
++            time_ranges: vec![(since_ms, before_ms - 1)],
+             seen: BTreeMap::new(),
+         })
+     }
+@@ -290,12 +290,9 @@
+                     self.binding.contract.identity.instrument.clone(),
+                 );
+                 p.insert("limit".into(), "1000".into());
+-                if let Some(id) = self.next_id {
+-                    p.insert("fromId".into(), id.to_string());
+-                } else {
+-                    p.insert("startTime".into(), self.since_ms.to_string());
+-                    p.insert("endTime".into(), (self.before_ms - 1).to_string());
+-                }
++                let (start, end) = *self.time_ranges.last().ok_or("history complete")?;
++                p.insert("startTime".into(), start.to_string());
++                p.insert("endTime".into(), end.to_string());
+                 "/fapi/v1/userTrades"
+             }
+             Kind::Orders => {
+@@ -321,7 +318,7 @@
+                 // Get Income History has symbol, incomeType, startTime,
+                 // endTime (inclusive), limit (max 1000), recvWindow and
+                 // timestamp; no page cursor.
+-                let (start, end) = *self.cash_ranges.last().ok_or("history complete")?;
++                let (start, end) = *self.time_ranges.last().ok_or("history complete")?;
+                 p.insert("startTime".into(), start.to_string());
+                 p.insert("endTime".into(), end.to_string());
+                 p.insert("limit".into(), "1000".into());
+@@ -372,8 +369,8 @@
+             };
+             {
+                 let t = row["time"].as_u64().ok_or("missing history time")?;
+-                if matches!(self.kind, Kind::Cash) {
+-                    let (start, end) = *self.cash_ranges.last().ok_or("history complete")?;
++                if matches!(self.kind, Kind::Cash | Kind::Fills) {
++                    let (start, end) = *self.time_ranges.last().ok_or("history complete")?;
+                     if t < start || t > end {
+                         return Err("history outside requested range".into());
+                     }
+@@ -407,25 +404,25 @@
+             }
+         }
+         match self.kind {
+-            Kind::Cash => {
+-                // Fewer rows than `limit`: this range is complete. A full
+-                // page proves nothing about the rest of the range (the page
+-                // documents no row order), so read both halves of it again;
++            Kind::Cash | Kind::Fills => {
++                // Fewer rows than the limit certifies this time range.
++                // A saturated page does not establish a contiguous ID prefix,
++                // so split the range and require both bounded halves;
+                 // rows already seen are deduplicated by `seen`.
+-                let (start, end) = next.cash_ranges.pop().ok_or("history complete")?;
++                let (start, end) = next.time_ranges.pop().ok_or("history complete")?;
+                 if rows.len() >= 1000 {
+                     if start == end {
+                         return Err(
+-                            "1000 or more income rows in one millisecond; cannot page".into()
++                            "1000 or more history rows in one millisecond; cannot certify coverage".into()
+                         );
+                     }
+                     let middle = start + (end - start) / 2;
+-                    next.cash_ranges.push((middle + 1, end));
+-                    next.cash_ranges.push((start, middle));
+-                }
+-                next.complete = next.cash_ranges.is_empty();
+-            }
+-            Kind::Fills | Kind::Orders => {
++                    next.time_ranges.push((middle + 1, end));
++                    next.time_ranges.push((start, middle));
++                }
++                next.complete = next.time_ranges.is_empty();
++            }
++            Kind::Orders => {
+                 next.complete = rows.len() < 1000 || reached_end;
+                 if !next.complete {
+                     next.next_id = Some(
+@@ -437,8 +434,8 @@
+                 }
+             }
+         }
+-        // Binance income progresses by narrowing its range, not by new rows.
+-        let narrowing = matches!(self.kind, Kind::Cash);
++        // Time pagination progresses even when a child page repeats parent rows.
++        let narrowing = matches!(self.kind, Kind::Cash | Kind::Fills);
+         if !next.complete && out.is_empty() && !narrowing {
+             return Err("history pagination made no progress".into());
+         }
+diff --git a/crates/exchange-connectors/src/driver.rs b/crates/exchange-connectors/src/driver.rs
+--- a/crates/exchange-connectors/src/driver.rs
++++ b/crates/exchange-connectors/src/driver.rs
+@@ -1444,6 +1444,17 @@
+             .contains_key("private/transport");
+         let book_usable = recovery_book_usable(engine.state(), now);
+         if private_ready && book_usable {
++            // The local wall clock can lead the venue clock. A fill-history
++            // interval must end no later than the earliest exchange time
++            // supported by the live accounting-clock proof, or a clean
++            // history read could incorrectly certify a future interval.
++            let history_end_ms = engine
++                .state()
++                .authority_sources
++                .get("/fapi/v1/time")
++                .filter(|_| !engine.state().authority_faults.contains_key("/fapi/v1/time"))
++                .and_then(|proof| proof.request_accounting_range(now))
++                .map(|range| range.lower_ms);
+             let interval = self
+                 .config
+                 .recovery
+@@ -1458,21 +1469,23 @@
+             if self.recovery.is_none() && self.refresh.is_none() {
+                 match self.next_cycle(engine, session, now, due)? {
+                     Some(Cycle::Full) => {
+-                        let mut recovery = crate::auto_recovery::Recovery::new(
+-                            session.binding.clone(),
+-                            self.config.recovery.clone(),
+-                            now,
+-                            timestamp,
+-                        )?;
+-                        if !self.commission_due(now)? {
+-                            recovery = recovery.without_commission();
++                        if let Some(history_end_ms) = history_end_ms {
++                            let mut recovery = crate::auto_recovery::Recovery::new(
++                                session.binding.clone(),
++                                self.config.recovery.clone(),
++                                now,
++                                history_end_ms,
++                            )?;
++                            if !self.commission_due(now)? {
++                                recovery = recovery.without_commission();
++                            }
++                            if !self.rules_due(engine, now)? {
++                                recovery = recovery.without_rules();
++                            }
++                            self.recovery = Some(recovery);
++                            self.last_full_started_ns = Some(now);
++                            self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
+                         }
+-                        if !self.rules_due(engine, now)? {
+-                            recovery = recovery.without_rules();
+-                        }
+-                        self.recovery = Some(recovery);
+-                        self.last_full_started_ns = Some(now);
+-                        self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
+                     }
+                     Some(Cycle::Light) => {
+                         self.refresh = Some(crate::auto_recovery::Refresh::new(
+diff --git a/crates/exchange-connectors/src/model_lifecycle/learner.rs b/crates/exchange-connectors/src/model_lifecycle/learner.rs
+--- a/crates/exchange-connectors/src/model_lifecycle/learner.rs
++++ b/crates/exchange-connectors/src/model_lifecycle/learner.rs
+@@ -3313,7 +3313,7 @@
+         // sufficient statistics stay and nothing is consumed twice. A fee
+         // booked in the unobserved span was not seen arriving: the trades
+         // waiting for it are settled from the ledger when it next changes.
+-        self.execution.labels.observe(cut.0, state, &interruption, state);
++        self.execution.labels.observe(cut.0, state, &interruption, state, None);
+         self.execution.interrupt(state);
+         // An order still open rested through records that were not observed
+         // (its fills there are not counted): its exposure is not counted
+@@ -3448,7 +3448,7 @@
+             execution.consume(record);
+         }
+         execution.queue_removal.observe(before, event, after);
+-        execution.labels.observe(sequence, before, event, after);
++        execution.labels.observe(sequence, before, event, after, execution.entry.fill_integrity.as_ref());
+         execution.commands.observe_channel(event);
+         execution.revaluations.observe(before, event, after);
+         if matches!(event, Event::Restart) {
+diff --git a/crates/exchange-connectors/src/model_lifecycle/learner/private_calibration.rs b/crates/exchange-connectors/src/model_lifecycle/learner/private_calibration.rs
+--- a/crates/exchange-connectors/src/model_lifecycle/learner/private_calibration.rs
++++ b/crates/exchange-connectors/src/model_lifecycle/learner/private_calibration.rs
+@@ -1319,7 +1319,7 @@
+     fn contains_trade(&self, fill: UnplacedFill) -> bool {
+         match self {
+             Self::Print(ranges) => ranges.iter().any(|range| {
+-                (range.first..=range.last).contains(&fill.native_trade_id)
++                fill.native_trade_id.is_some_and(|id| (range.first..=range.last).contains(&id))
+                     && range.price == fill.price
+                     && -i64::from(range.aggressor) == fill.side
+             }),
+@@ -1335,6 +1335,8 @@
+     end: StepEnd,
+     /// The latest local instant included in the frozen step.
+     observed_ns: u64,
++    #[serde(default)]
++    exchange_end_ms: Option<[u64; 2]>,
+     effect_pending: bool,
+     /// The step needs no print reconciliation, or Core has settled all
+     /// orders that contributed to its fill forecast.
+@@ -1360,6 +1362,12 @@
+     /// the decision sequence that first froze them).
+     decision_sequence: u64,
+     decided_ns: u64,
++    #[serde(default)]
++    exchange_start_ms: Option<[u64; 2]>,
++    #[serde(default)]
++    exchange_horizon_ms: Option<[u64; 2]>,
++    #[serde(default)]
++    amend_price_ticks: Option<i64>,
+     version: u64,
+     /// The chosen action and its order.
+     action: LabelAction,
+@@ -1393,6 +1401,8 @@
+     filled_lots: i64,
+     /// Ledger ids of the step's fills.
+     fills: Vec<u64>,
++    #[serde(default)]
++    opposite_fills: Vec<u64>,
+     closed: Option<Closed>,
+ }
+ 
+@@ -1433,8 +1443,10 @@
+     order_id: u64,
+     #[serde(deserialize_with = "Option::deserialize")]
+     generation: Option<u64>,
+-    native_trade_id: u64,
++    native_trade_id: Option<u64>,
+     trade_id: u64,
++    #[serde(default)]
++    execution_ms: Option<u64>,
+     price: i64,
+     side: i64,
+     lots: i64,
+@@ -1458,6 +1470,9 @@
+     }
+ 
+     fn attribute_fill(&mut self, fill: UnplacedFill) -> bool {
++        if self.fills.contains(&fill.trade_id) || self.opposite_fills.contains(&fill.trade_id) {
++            return true;
++        }
+         let Some(generation) = fill.generation else { return false };
+         if fill.order_id == self.order_id
+             && (self.generation == Some(generation) || self.amend_generation == Some(generation))
+@@ -1470,6 +1485,7 @@
+             other.order_id == fill.order_id && other.generation == Some(generation)
+         }) {
+             other.filled_lots = other.filled_lots.saturating_add(fill.lots);
++            self.opposite_fills.push(fill.trade_id);
+             return true;
+         }
+         false
+@@ -1794,30 +1810,21 @@
+     fn fill(&mut self, sequence: u64, order_id: u64, generation: Option<u64>, trade: &mm_core::ledger::Trade, lot: i64) {
+         self.counts.fills_without_generation = self.counts.fills_without_generation
+             .saturating_add(u64::from(generation.is_none()));
+-        let Some(native_trade_id) = trade.native_trade_id else {
+-            self.counts.fills_without_identity = self.counts.fills_without_identity.saturating_add(1);
+-            let before = self.labels.len();
+-            self.labels.retain(|label| !label.covers_order(order_id)
+-                || label.closed.as_ref().is_some_and(|closed| closed.fills_final));
+-            self.counts.unidentified_print = self.counts.unidentified_print
+-                .saturating_add((before - self.labels.len()) as u64);
+-            return;
+-        };
++        self.counts.fills_without_identity = self.counts.fills_without_identity
++            .saturating_add(u64::from(trade.native_trade_id.is_none()));
+         let fill = UnplacedFill {
+-            sequence, order_id, generation, native_trade_id, trade_id: trade.id,
++            sequence, order_id, generation, native_trade_id: trade.native_trade_id, trade_id: trade.id,
++            execution_ms: trade.execution_ms,
+             price: trade.price, side: trade.side, lots: trade.quantity / lot,
+         };
+-        if let Some(index) = self.labels.iter().position(|label| label.covers_order(order_id)
+-            && label.closed.as_ref().is_some_and(|closed| !closed.fills_final && closed.end.contains_trade(fill))
+-            && label.prints_through.is_none_or(|through| native_trade_id > through))
++        if let Some(held) = self.unplaced_fills.iter_mut().find(|held| held.trade_id == fill.trade_id) {
++            // Metadata repairs retain the original booking cut.
++            *held = UnplacedFill { sequence: held.sequence, ..fill };
++        } else if self.labels.iter().any(|label| label.covers_order(order_id)
++            && sequence > label.decision_sequence
++            && label.prints_through.zip(fill.native_trade_id).is_none_or(|(through, id)| id > through)
++            && label.closed.as_ref().is_none_or(|closed| !closed.fills_final))
+         {
+-            if generation.is_none() {
+-                self.drop_label(index);
+-                self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
+-            } else if !self.labels[index].attribute_fill(fill) {
+-                self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
+-            }
+-        } else if self.last_print_id.is_none_or(|printed| native_trade_id > printed) {
+             self.unplaced_fills.push(fill);
+         } else {
+             self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
+@@ -1935,9 +1942,19 @@
+                 sequence
+             }
+         };
++        let endpoint_ns = decided_ns.saturating_add(horizon_ns as u64);
++        let clock = before.authority_sources.get("/fapi/v1/time")
++            .filter(|_| !before.authority_faults.contains_key("/fapi/v1/time"));
++        let amend_price_ticks = command.and_then(|command| match &command.action {
++            Action::Amend { key, .. } => before.execution.orders.get(key).map(|order| order.price_ticks),
++            _ => None,
++        });
+         self.labels.push(DecisionLabel {
+             decision_sequence: sequence,
+             decided_ns,
++            exchange_start_ms: clock.and_then(|clock| clock.exchange_time_bounds_ms(decided_ns)),
++            exchange_horizon_ms: clock.and_then(|clock| clock.exchange_time_bounds_ms(endpoint_ns)),
++            amend_price_ticks,
+             version,
+             action,
+             command_id: command.map(|command| command.id),
+@@ -1947,7 +1964,7 @@
+             side: frozen.side,
+             price_ticks: frozen.price_ticks,
+             lots: frozen.lots,
+-            endpoint_ns: decided_ns.saturating_add(horizon_ns as u64),
++            endpoint_ns,
+             endpoint_reference_ticks: None,
+             corrected,
+             base,
+@@ -1960,12 +1977,15 @@
+             prints_through: self.last_print_id,
+             filled_lots: 0,
+             fills: Vec::new(),
++            opposite_fills: Vec::new(),
+             closed: None,
+         });
+     }
+ 
+     /// One committed record and the states around it, in WAL order.
+-    pub(super) fn observe(&mut self, sequence: u64, before: &State, event: &Event, after: &State) {
++    pub(super) fn observe(&mut self, sequence: u64, before: &State, event: &Event, after: &State,
++        integrity: Option<&super::queue_entry::FillIntegrity>,
++    ) {
+         self.settle_fees(before, after);
+         let units = *after.config.contract.units();
+         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+@@ -1979,25 +1999,31 @@
+             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => Some(frame),
+             _ => None,
+         };
+-        let new_fill = |trade: &mm_core::ledger::Trade| matches!(before.ledger.lookup_trade(trade.id), Ok(None))
+-            && after.ledger.recorded_trade(trade.id).is_some();
+-        // The prints of this frame: the ids they cover, whether every one
+-        // is identified, and the ordinary lots by price and aggressor.
++        let mut seen = BTreeSet::new();
++        let mut observe_fill = |order_id, trade_id| {
++            if !seen.insert(trade_id) {
++                return;
++            }
++            let Some(booked) = after.ledger.recorded_trade(trade_id) else { return };
++            let Ok(previous) = before.ledger.lookup_trade(trade_id) else { return };
++            if booked.managed_order_id == Some(order_id) && (previous.is_none()
++                || self.unplaced_fills.iter().any(|held| held.trade_id == trade_id
++                    && (held.generation != booked.managed_order_generation
++                        || held.execution_ms != booked.execution_ms
++                        || held.native_trade_id != booked.native_trade_id)))
++            {
++                self.fill(sequence, order_id, booked.managed_order_generation, &booked, units.lot);
++            }
++        };
+         let mut print_ranges = Vec::new();
+         let (mut printed, mut identified) = (false, true);
+         let mut served: Vec<(i64, i8, Option<i64>)> = Vec::new();
+-        match event {
+-            Event::Fill { order_id, generation, trade } if new_fill(trade) => {
+-                self.fill(sequence, *order_id, *generation, trade, units.lot);
+-            }
+-            _ => {}
+-        }
+-        let mut seen = BTreeSet::new();
++        if let Event::Fill { order_id, trade, .. } = event {
++            observe_fill(*order_id, trade.id);
++        }
+         for fact in frame.map_or(&[][..], |frame| &frame.facts) {
+             match fact {
+-                Fact::Fill { order_id, generation, trade } if seen.insert(trade.id) && new_fill(trade) => {
+-                    self.fill(sequence, *order_id, *generation, trade, units.lot);
+-                }
++                Fact::Fill { order_id, trade, .. } => observe_fill(*order_id, trade.id),
+                 Fact::PublicTrade(trade) => {
+                     printed = true;
+                     match trade.trade_ids {
+@@ -2029,12 +2055,8 @@
+         let resting = |label: &DecisionLabel| after.execution.orders.values()
+             .any(|order| order.order_id == label.order_id && order.resting && order.remaining_lots > 0
+                 && (label.generation == Some(order.generation) || label.amend_generation == Some(order.generation)));
+-        // Core reconciles the cumulative terminal quantity against its
+-        // booked trades. An absent order or abandoned command cannot prove
+-        // the fill history complete.
+-        let settled = |order_id: u64| after.orders.get(&order_id).is_some_and(|managed| {
+-            managed.order.terminal && managed.order.pending == mm_core::orders::Pending::None
+-        });
++        let clock = after.authority_sources.get("/fapi/v1/time")
++            .filter(|_| !after.authority_faults.contains_key("/fapi/v1/time"));
+         let print_end = (printed && identified).then_some(StepEnd::Print(print_ranges));
+         let mut index = 0;
+         while index < self.labels.len() {
+@@ -2107,45 +2129,26 @@
+                     let reachable = |side: i8, limit: i64| served.iter().any(|&(price, aggressor, _)| {
+                         aggressor == -side && if side > 0 { price <= limit } else { price >= limit }
+                     });
+-                    let own_reachable = reachable(label.side, price_atoms);
++                    let own_reachable = reachable(label.side, price_atoms)
++                        || label.amend_price_ticks.is_some_and(|old| {
++                            reachable(label.side, old.saturating_mul(units.tick))
++                        });
+                     let other_reachable = label.other.is_some_and(|other| {
+                         other.price_ticks.is_none_or(|price| reachable(-label.side, price.saturating_mul(units.tick)))
+                     });
+                     let print = matches!(&end, StepEnd::Print(_));
+-                    if print {
+-                        let mut unknown_generation = false;
+-                        self.unplaced_fills.retain(|fill| {
+-                            if !label.covers_order(fill.order_id) || !end.contains_trade(*fill) {
+-                                return true;
+-                            }
+-                            if fill.sequence <= label.decision_sequence
+-                                || label.prints_through.is_some_and(|through| fill.native_trade_id <= through)
+-                            {
+-                                self.counts.fills_before_cut = self.counts.fills_before_cut.saturating_add(1);
+-                            } else if fill.generation.is_none() {
+-                                unknown_generation = true;
+-                            } else if !label.attribute_fill(*fill) {
+-                                self.counts.fills_outside_labels = self.counts.fills_outside_labels.saturating_add(1);
+-                            }
+-                            false
+-                        });
+-                        if unknown_generation {
+-                            self.counts.unidentified_generation_labels = self.counts.unidentified_generation_labels.saturating_add(1);
+-                            self.drop_label(index);
+-                            continue;
+-                        }
+-                    } else if self.unplaced_fills.iter().any(|fill| {
+-                        fill.sequence > label.decision_sequence && label.covers_order(fill.order_id)
+-                    }) {
+-                        self.counts.unmatched_at_non_print_end = self.counts.unmatched_at_non_print_end.saturating_add(1);
+-                        self.drop_label(index);
+-                        continue;
+-                    }
++                    let exchange_end_ms = match end {
++                        StepEnd::Horizon => label.exchange_horizon_ms,
++                        // The observation endpoint is local. A venue event
++                        // stamp alone cannot order executions during delivery.
++                        _ => clock.and_then(|clock| clock.exchange_time_bounds_ms(observed_ns)),
++                    };
+                     label.closed = Some(Closed {
+                         end,
+                         observed_ns,
++                        exchange_end_ms,
+                         effect_pending,
+-                        fills_final: !(print && (own_reachable || other_reachable)),
++                        fills_final: print && !(own_reachable || other_reachable),
+                         served_lots: served.iter().find(|entry| print && entry.0 == price_atoms && entry.1 == -label.side)
+                             .map_or(Some(0), |entry| entry.2),
+                         resting: resting(label),
+@@ -2157,13 +2160,49 @@
+                 index += 1;
+                 continue;
+             };
+-            // TRADE_LITE, ORDER_TRADE_UPDATE and recovery can book fills
+-            // in different orders. A higher trade id proves no watermark.
+-            if !closed.fills_final && settled(label.order_id)
+-                && label.other.is_none_or(|other| settled(other.order_id))
+-            {
+-                closed.fills_final = true;
+-            }
++            if !closed.fills_final {
++                let interval = label.exchange_start_ms.zip(closed.exchange_end_ms);
++                let print = matches!(closed.end, StepEnd::Print(_));
++                let Some(([first, start], [end, last])) = interval else {
++                    self.counts.unordered_public_end = self.counts.unordered_public_end.saturating_add(1);
++                    self.drop_label(index);
++                    continue;
++                };
++                if integrity.is_some_and(|proof| proof.covers(first, last)) {
++                    let end_kind = closed.end.clone();
++                    let mut ambiguous = false;
++                    for &fill in &self.unplaced_fills {
++                        if !label.covers_order(fill.order_id) || fill.sequence <= label.decision_sequence
++                            || label.prints_through.zip(fill.native_trade_id).is_some_and(|(through, id)| id <= through)
++                            || matches!(fill.execution_ms, Some(ms) if ms < first || ms > last)
++                        {
++                            continue;
++                        }
++                        let belongs = if print {
++                            end_kind.contains_trade(fill)
++                        } else {
++                            matches!(fill.execution_ms, Some(ms) if start < ms && ms < end)
++                        };
++                        if belongs && fill.generation.is_some() {
++                            label.attribute_fill(fill);
++                        } else if belongs || !print || fill.native_trade_id.is_none() {
++                            ambiguous = true;
++                        }
++                    }
++                    if ambiguous {
++                        let counter = if print {
++                            &mut self.counts.unidentified_generation_labels
++                        } else {
++                            &mut self.counts.unmatched_at_non_print_end
++                        };
++                        *counter = counter.saturating_add(1);
++                        self.drop_label(index);
++                        continue;
++                    }
++                    label.closed.as_mut().unwrap().fills_final = true;
++                }
++            }
++            let closed = label.closed.as_mut().unwrap();
+             closed.effect_pending = effect_pending;
+             if !sent_by_end {
+                 use mm_core::engine::CommandStatus;
+@@ -2192,14 +2231,13 @@
+             let endpoint_reference_ticks = label.endpoint_reference_ticks;
+             self.mature(label, endpoint_reference_ticks, after);
+         }
+-        // Retire unmatched fills at the public trade watermark without
+-        // treating ids between the frame's ranges as observed executions.
+-        if let Some(printed) = self.last_print_id.filter(|_| printed) {
+-            let held = self.unplaced_fills.len();
+-            self.unplaced_fills.retain(|fill| fill.native_trade_id > printed);
+-            self.counts.fills_outside_labels = self.counts.fills_outside_labels
+-                .saturating_add((held - self.unplaced_fills.len()) as u64);
+-        }
++        // The public cursor alone cannot retire an execution still needed
++        // by a touch or horizon label.
++        self.unplaced_fills.retain(|fill| self.labels.iter().any(|label| {
++            label.covers_order(fill.order_id) && fill.sequence > label.decision_sequence
++                && label.prints_through.zip(fill.native_trade_id).is_none_or(|(through, id)| id > through)
++                && label.closed.as_ref().is_none_or(|closed| !closed.fills_final)
++        }));
+         // A residual block is complete once no immature label can still
+         // overlap it.
+         for (side, residual) in self.price.iter_mut().enumerate() {
+diff --git a/crates/exchange-connectors/src/model_lifecycle/learner/queue_entry.rs b/crates/exchange-connectors/src/model_lifecycle/learner/queue_entry.rs
+--- a/crates/exchange-connectors/src/model_lifecycle/learner/queue_entry.rs
++++ b/crates/exchange-connectors/src/model_lifecycle/learner/queue_entry.rs
+@@ -50,6 +50,50 @@
+     /// correction-index budget could not reserve a durable generation slot.
+     #[serde(default)]
+     memory_paused_samples: u64,
++    #[serde(default)]
++    pub(super) fill_integrity: Option<FillIntegrity>,
++    #[serde(default)]
++    reclaimed_corrections: u64,
++}
++
++/// A clean reconciliation binds the covered exchange interval to the private
++/// overlap that was committed after its history rows.
++#[derive(Clone, Serialize, Deserialize)]
++pub(super) struct FillIntegrity {
++    history_ms: [u64; 2],
++    private_watermarks: std::collections::BTreeMap<String, u64>,
++    snapshot_hash: String,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    earlier_history_ms: Vec<[u64; 2]>,
++}
++
++impl FillIntegrity {
++    fn extend(&mut self, next: Self) {
++        if self.private_watermarks.iter().any(|(source, watermark)| {
++            next.private_watermarks.get(source).is_none_or(|current| current < watermark)
++        }) {
++            return;
++        }
++        let mut ranges = std::mem::take(&mut self.earlier_history_ms);
++        ranges.extend([self.history_ms, next.history_ms]);
++        ranges.sort_unstable();
++        for [start, end] in ranges {
++            if let Some(last) = self.earlier_history_ms.last_mut().filter(|last| start <= last[1]) {
++                last[1] = last[1].max(end);
++            } else {
++                self.earlier_history_ms.push([start, end]);
++            }
++        }
++        self.history_ms = self.earlier_history_ms.pop().expect("nonempty history");
++        self.private_watermarks = next.private_watermarks;
++        self.snapshot_hash = next.snapshot_hash;
++    }
++
++    pub(super) fn covers(&self, first_ms: u64, last_ms: u64) -> bool {
++        first_ms <= last_ms && self.earlier_history_ms.iter().copied()
++            .chain([self.history_ms])
++            .any(|[start, end]| start <= first_ms && last_ms < end)
++    }
+ }
+ 
+ type CohortKey = (i8, i64, i64, bool);
+@@ -123,10 +167,66 @@
+         }
+     }
+ 
++    fn observe_reconciliation(&mut self, state: &State, snapshot: &mm_core::recovery::Snapshot) {
++        let Some(report) = state.recovery.as_ref().filter(|report| {
++            report.issues.is_empty() && report.completed_ns == snapshot.completed_ns
++        }) else { return };
++        let Some(history_ms) = snapshot.fill_history_ms else { return };
++        let next = FillIntegrity {
++            history_ms,
++            private_watermarks: snapshot.private_watermarks.clone(),
++            snapshot_hash: report.snapshot_hash.clone(),
++            earlier_history_ms: vec![],
++        };
++        match self.fill_integrity.as_mut() {
++            Some(held) => held.extend(next),
++            None => self.fill_integrity = Some(next),
++        }
++    }
++
++    fn reclaim_corrections(&mut self, state: &State, snapshot: &mm_core::recovery::Snapshot) {
++        let Some(integrity) = self.fill_integrity.as_ref() else { return };
++        let Some(report) = state.recovery.as_ref() else { return };
++        if report.snapshot_hash != integrity.snapshot_hash || snapshot.fill_history_ms.is_none() {
++            return;
++        }
++        let before = self.censored_keys.len();
++        self.censored_keys.retain(|key, _| {
++            if state.unsettled_terminal_reports().any(|(_, report)| report.order == *key) {
++                return true;
++            }
++            if snapshot.orders.iter().any(|order| order.id == key.id
++                && order.generation == key.generation && order.terminal && order.filled == 0)
++            {
++                return false;
++            }
++            let Some(start) = state.generation_effective_ms(key.id, key.generation) else {
++                return true;
++            };
++            // A same-millisecond execution may belong to either generation.
++            // Require coverage of that millisecond too.
++            let end = state.order_generation_commands(key.id).find_map(|intent| {
++                if intent.status != CommandStatus::Confirmed
++                    || !matches!(&intent.command.action, Action::Amend { key: old, .. } if old == key)
++                {
++                    return None;
++                }
++                intent.receipt.as_ref().filter(|r| r.outcome == ReceiptOutcome::Accepted)?.effective_ms
++            });
++            end.is_none_or(|end| !integrity.covers(start, end))
++        });
++        self.reclaimed_corrections = self.reclaimed_corrections.saturating_add(
++            (before - self.censored_keys.len()) as u64
++        );
++    }
++
+     pub(super) fn observe(&mut self, before: &State, event: &Event, after: &State, decision_cut: Option<&State>) {
+         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) || after.clock_ns < before.clock_ns {
+             self.interrupt();
+             return;
++        }
++        if let Event::Reconciliation(snapshot) = event {
++            self.observe_reconciliation(after, snapshot);
+         }
+         let units = before.config.contract.units();
+         if let Event::Decision { record, .. } = event {
+@@ -308,6 +408,9 @@
+             }
+             self.last = Some((entry, outcome.into()));
+         }
++        if let Event::Reconciliation(snapshot) = event {
++            self.reclaim_corrections(after, snapshot);
++        }
+     }
+ }
+ 
+@@ -326,6 +429,8 @@
+     refused: u64,
+     interrupted: u64,
+     fill_outcome_unidentified: u64,
++    reclaimed_corrections: u64,
++    fill_integrity: Option<&'a FillIntegrity>,
+ }
+ 
+ impl EntryFeedback {
+@@ -344,6 +449,8 @@
+             refused: self.refused,
+             interrupted: self.interrupted,
+             fill_outcome_unidentified: self.fill_outcome_unidentified,
++            reclaimed_corrections: self.reclaimed_corrections,
++            fill_integrity: self.fill_integrity.as_ref(),
+         }
+     }
+ }
+@@ -354,20 +461,23 @@
+     use mm_core::input::Fact;
+     let mut fills = std::collections::BTreeMap::new();
+     let mut seen = std::collections::BTreeSet::new();
+-    let mut add = |id: u64, generation: Option<u64>, trade: &mm_core::ledger::Trade| {
+-        if let Some(generation) = generation
+-            && seen.insert(trade.id) && matches!(before.ledger.lookup_trade(trade.id), Ok(None))
++    let mut add = |id: u64, trade: &mm_core::ledger::Trade| {
++        if seen.insert(trade.id)
+             && let Some(booked) = after.ledger.recorded_trade(trade.id)
+-            && booked.managed_order_id == Some(id) {
++            && booked.managed_order_id == Some(id)
++            && let Some(generation) = booked.managed_order_generation
++            && let Ok(previous) = before.ledger.lookup_trade(trade.id)
++            && previous.is_none_or(|old| old.managed_order_generation.is_none())
++        {
+             *fills.entry(OrderKey { id, generation }).or_default() += booked.quantity / after.config.contract.units().lot;
+         }
+     };
+     match event {
+-        Event::Fill { order_id, generation, trade } => add(*order_id, *generation, trade),
++        Event::Fill { order_id, trade, .. } => add(*order_id, trade),
+         Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => {
+             for fact in &frame.facts {
+-                if let Fact::Fill { order_id, generation, trade } = fact {
+-                    add(*order_id, *generation, trade);
++                if let Fact::Fill { order_id, trade, .. } = fact {
++                    add(*order_id, trade);
+                 }
+             }
+         }
+diff --git a/crates/exchange-connectors/src/private.rs b/crates/exchange-connectors/src/private.rs
+--- a/crates/exchange-connectors/src/private.rs
++++ b/crates/exchange-connectors/src/private.rs
+@@ -440,6 +440,7 @@
+                 id: trade_id,
+                 native_trade_id: Some(native_id),
+                 managed_order_id: Some(id),
++                managed_order_generation: None,
+                 side: fill.side,
+                 quantity: fill.quantity,
+                 price: fill.price,
+diff --git a/crates/exchange-connectors/src/reconcile.rs b/crates/exchange-connectors/src/reconcile.rs
+--- a/crates/exchange-connectors/src/reconcile.rs
++++ b/crates/exchange-connectors/src/reconcile.rs
+@@ -194,6 +194,8 @@
+     pub completed_ns: u64,
+     pub private_watermarks: BTreeMap<String, u64>,
+     pub fills_complete: bool,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub fill_history_ms: Option<[u64; 2]>,
+     pub cash_complete: bool,
+     pub orders_complete: bool,
+     /// Independent account valuation in the contract money unit; not a copy of core cash.
+@@ -253,6 +255,7 @@
+         private_watermarks: coverage.private_watermarks,
+         complete_orders: coverage.orders_complete,
+         complete_fills: coverage.fills_complete,
++        fill_history_ms: coverage.fill_history_ms,
+         complete_cash: coverage.cash_complete,
+         position: coverage.position,
+         equivalent_cash: coverage.equivalent_cash,
+diff --git a/crates/exchange-connectors/src/session.rs b/crates/exchange-connectors/src/session.rs
+--- a/crates/exchange-connectors/src/session.rs
++++ b/crates/exchange-connectors/src/session.rs
+@@ -1569,7 +1569,7 @@
+         evidence_hash: &str,
+         mut extra: Vec<mm_core::input::Fact>,
+         now_ns: u64,
+-    ) -> Result<u64> {
++    ) -> Result<usize> {
+         self.binding.bind_engine(engine)?;
+         let private::FillBatch {
+             mut facts,
+@@ -1588,7 +1588,7 @@
+             _ => true,
+         });
+         if carried_facts && extra.is_empty() && fills.is_empty() {
+-            return Ok(engine.state().sequence);
++            return Ok(0);
+         }
+         facts.extend(extra);
+         let source = "private/history";
+@@ -1599,7 +1599,7 @@
+             .map_or(Ok(1), |s| {
+                 s.0.checked_add(1).ok_or("history sequence overflow")
+             })?;
+-        let sequence = self.apply_frame(
++        self.apply_frame(
+             engine,
+             Frame {
+                 epoch: 1,
+@@ -1618,14 +1618,12 @@
+         )?;
+         // As on the stream: the reconciliation that follows decides whether
+         // the account still agrees with the ledger.
+-        let sequence = if external > 0 {
++        if external > 0 {
+             engine.apply(Event::Trip {
+                 reason: "account_refresh_required".into(),
+-            })?
+-        } else {
+-            sequence
+-        };
+-        Ok(sequence)
++            })?;
++        }
++        Ok(external)
+     }
+     /// Preserve the original posterior before a query changes canonical facts.
+     /// Query timing is neither a spontaneous notification hazard nor proof
+diff --git a/crates/mm-core/src/engine.rs b/crates/mm-core/src/engine.rs
+--- a/crates/mm-core/src/engine.rs
++++ b/crates/mm-core/src/engine.rs
+@@ -4215,7 +4215,7 @@
+         })
+     }
+ 
+-    fn generation_effective_ms(&self, id: u64, generation: u64) -> Option<u64> {
++    pub fn generation_effective_ms(&self, id: u64, generation: u64) -> Option<u64> {
+         self.generation_receipt(id, generation).and_then(|r| r.effective_ms.or(r.placed_ms))
+     }
+ 
+@@ -8883,7 +8883,11 @@
+                 if trade.managed_order_id != Some(*order_id) {
+                     return Err("fill evidence lacks its canonical managed-order identity".into());
+                 }
+-                let booked = trade.clone();
++                let mut booked = trade.clone();
++                if booked.managed_order_generation.is_some() && booked.managed_order_generation != *generation {
++                    return Err("fill evidence conflicts with its order generation".into());
++                }
++                booked.managed_order_generation = *generation;
+                 // Booked to the ledger for this very order while the order
+                 // could not take it (a reduce fill seen before its generation
+                 // was known): the order still owes the execution.
+diff --git a/crates/mm-core/src/input.rs b/crates/mm-core/src/input.rs
+--- a/crates/mm-core/src/input.rs
++++ b/crates/mm-core/src/input.rs
+@@ -169,6 +169,25 @@
+         Some((u64::try_from(lower).ok()?, u64::try_from(upper).ok()?))
+     }
+ 
++    /// Exchange millisecond bins that could contain this monotonic instant.
++    pub fn exchange_time_bounds_ms(&self, at_ns: u64) -> Option<[u64; 2]> {
++        const NS_PER_MS: u64 = 1_000_000;
++        let elapsed = at_ns.checked_sub(self.receive_ns)?;
++        if at_ns >= self.valid_until_ns? {
++            return None;
++        }
++        let wall_ms = self.wall_time_ns?.checked_add(elapsed)? / NS_PER_MS;
++        // Invert the full enclosure used for exchange transaction timestamps.
++        let (lower, upper) = self.exchange_clock_bounds_ns(wall_ms)?;
++        let wall_ns = wall_ms.checked_mul(NS_PER_MS)?;
++        let center = self.receive_ns.checked_add(elapsed)?.checked_sub(
++            self.wall_time_ns?.checked_add(elapsed)?.checked_sub(wall_ns)?
++        )?;
++        let early = center.checked_sub(lower)? / NS_PER_MS;
++        let late = upper.checked_sub(center)? / NS_PER_MS;
++        Some([wall_ms.checked_sub(late)?, wall_ms.checked_add(early)?.checked_add(1)?])
++    }
++
+     /// Conservative hull from current admission to the last dispatch under
+     /// this proof. Core callers must also reject a latched endpoint fault.
+     pub fn request_accounting_range(
+diff --git a/crates/mm-core/src/ledger.rs b/crates/mm-core/src/ledger.rs
+--- a/crates/mm-core/src/ledger.rs
++++ b/crates/mm-core/src/ledger.rs
+@@ -16,6 +16,11 @@
+     /// Managed order identified by the canonical fill evidence.
+     #[serde(deserialize_with = "required_option")]
+     pub managed_order_id: Option<u64>,
++    /// Local order generation when private fill evidence identifies it.
++    /// The trade identity and booked cash remain authoritative before this
++    /// optional attribution arrives, and a later report can complete it.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub managed_order_generation: Option<u64>,
+     pub side: i64,
+     pub quantity: i64,
+     pub price: i64,
+@@ -149,6 +154,7 @@
+                 || ![-1, 1].contains(&trade.side)
+                 || trade.quantity <= 0
+                 || trade.price <= 0
++                || (trade.managed_order_generation.is_some() && trade.managed_order_id.is_none())
+                 || (trade.fee.is_none() && trade.fee_residual != 0)
+             {
+                 return Err("invalid recovered ledger trade identity or amount".into());
+@@ -278,6 +284,9 @@
+         if t.fee.is_none() && t.fee_residual != 0 {
+             return Err("fee residual without a fee".into());
+         }
++        if t.managed_order_generation.is_some() && t.managed_order_id.is_none() {
++            return Err("trade generation lacks its managed order identity".into());
++        }
+         if let Some(old) = self.lookup_trade(t.id)? {
+             if old.side != t.side || old.quantity != t.quantity || old.price != t.price {
+                 return Err("conflicting trade ID".into());
+@@ -293,21 +302,25 @@
+             }
+             if matches!((old.managed_order_id, t.managed_order_id), (Some(a), Some(b)) if a != b) {
+                 return Err("conflicting managed trade order".into());
++            }
++            if matches!((old.managed_order_generation, t.managed_order_generation), (Some(a), Some(b)) if a != b) {
++                return Err("conflicting managed trade generation".into());
+             }
+             if let (Some(a), Some(b)) = (old.fee, t.fee)
+                 && (a != b || old.fee_residual != t.fee_residual)
+             {
+                 return Err("conflicting fee".into());
+             }
+-            if old.complete() { return Ok(0); }
+             let mut merged = old.as_ref().clone();
+             merged.maker = old.maker.or(t.maker);
+             merged.execution_ms = old.execution_ms.or(t.execution_ms);
+             merged.native_trade_id = old.native_trade_id.or(t.native_trade_id);
+             merged.managed_order_id = old.managed_order_id.or(t.managed_order_id);
++            merged.managed_order_generation = old.managed_order_generation.or(t.managed_order_generation);
+             let changed = merged.maker != old.maker || merged.execution_ms != old.execution_ms
+                 || merged.native_trade_id != old.native_trade_id
+-                || merged.managed_order_id != old.managed_order_id;
++                || merged.managed_order_id != old.managed_order_id
++                || merged.managed_order_generation != old.managed_order_generation;
+             if merged.fee.is_none()
+                 && let Some(fee) = t.fee
+             {
+@@ -331,9 +344,9 @@
+                 self.fee_residual_total = residual;
+                 merged.fee = Some(fee);
+                 merged.fee_residual = t.fee_residual;
+-                self.store_trade(merged);
++                self.store_existing_trade(merged)?;
+             } else if changed {
+-                self.store_trade(merged);
++                self.store_existing_trade(merged)?;
+             }
+             return Ok(0);
+         }
+@@ -537,6 +550,15 @@
+         self.trades.insert(trade.id, trade);
+     }
+ 
++    fn store_existing_trade(&mut self, trade: Trade) -> Result<()> {
++        if self.trades.contains_key(&trade.id) {
++            self.store_trade(trade);
++            Ok(())
++        } else {
++            self.archived_trades.replace(&trade.id, &trade)
++        }
++    }
++
+     pub(crate) fn prepare_trade_frame(&mut self, incoming: usize) -> Result<()> {
+         const HOT_TRADES: usize = 256;
+         let moving = self.complete_trades.len().saturating_add(incoming).saturating_sub(HOT_TRADES)
+@@ -627,6 +649,7 @@
+             id: 17,
+             native_trade_id: None,
+             managed_order_id: None,
++            managed_order_generation: None,
+             side: 1,
+             quantity: 2,
+             price: 3,
+diff --git a/crates/mm-core/src/recovery.rs b/crates/mm-core/src/recovery.rs
+--- a/crates/mm-core/src/recovery.rs
++++ b/crates/mm-core/src/recovery.rs
+@@ -26,6 +26,9 @@
+     pub private_watermarks: BTreeMap<String, u64>,
+     pub complete_orders: bool,
+     pub complete_fills: bool,
++    /// Exhaustively paged venue fill history in exchange milliseconds, [start, end).
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub fill_history_ms: Option<[u64; 2]>,
+     pub complete_cash: bool,
+     pub position: i64,
+     /// Account-adapter derived self-financing equivalent cash, with explicit
+@@ -103,6 +106,9 @@
+     }
+     if !snapshot.complete_fills {
+         issues.push("fills_not_complete".into());
++    }
++    if snapshot.fill_history_ms.is_some_and(|[start, end]| start >= end) {
++        issues.push("invalid_fill_history_range".into());
+     }
+     if !snapshot.complete_cash {
+         issues.push("cash_not_complete".into());

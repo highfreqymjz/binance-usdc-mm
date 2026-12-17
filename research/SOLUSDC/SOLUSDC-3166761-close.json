@@ -1,0 +1,158 @@
+{
+  "opening_wal_sequence": 2382669,
+  "closing_wal_sequence": 2420440,
+  "opened_ns": 1797458074804679350,
+  "closed_ns": 1797458262821585822,
+  "elapsed_seconds": 188.016906472,
+  "money_decimals": 8,
+  "booked_fills": 2,
+  "maker_fills": 2,
+  "taker_fills": 0,
+  "booked_trade_fees_18": 0,
+  "booked_gross_execution_cash_18": -195300000000000000,
+  "booked_notional_atoms": 23459870000,
+  "maker_notional_atoms": 23459870000,
+  "exact_trading_cash_change_18": -195300000000000000,
+  "recomputed_trading_cash_change_18": -195300000000000000,
+  "opening_position_atoms": 0,
+  "closing_position_atoms": 0,
+  "trading_wealth_change_18": -195300000000000000,
+  "venue_net_equity_change_18": -195300000000000000,
+  "venue_minus_ledger_pnl_18": 0,
+  "observed_marked_drawdown_18": 219676087400000000,
+  "observed_marked_drawdown_skipped_cuts": 3,
+  "booked_funding_18": 0,
+  "booked_other_trading_cash_18": 0,
+  "booked_external_capital_18": 0,
+  "net_profit_per_booked_notional": -0.0008324854315049486,
+  "decisions": 8643,
+  "decisions_with_plan": 13,
+  "commands_attempted": 13,
+  "unresolved_evidence": [
+    "the ledger keys by venue trade ID and cannot establish both own legs of a self-trade"
+  ],
+  "command_totals": {
+    "rows": 15,
+    "economic": 13,
+    "exit_or_protection": 2,
+    "fills": 2,
+    "net_cash_18": -195300000000000000,
+    "unattributed_fill_cash_18": 0,
+    "booked_funding_18": 0,
+    "booked_other_trading_cash_18": 0,
+    "exact_trading_cash_change_18": -195300000000000000,
+    "residual_quantity": 0,
+    "unresolved_commands": 0
+  },
+  "continuity": {
+    "closed_intervals": 6,
+    "missing_intervals": 0,
+    "proven_dual_ms": 0,
+    "proven_dual_inventory_ms": 0,
+    "proven_dual_flat_ms": 0,
+    "full_fill_to_same_side_effect_ms": [
+      463,
+      55895
+    ],
+    "unmatched_full_fills": 0,
+    "cancel_handoffs": {
+      "economic": 2,
+      "protection_unspecified": 1,
+      "safe_exit": 1
+    }
+  },
+  "post_outcomes": {
+    "bid": {
+      "created": 3,
+      "socket_writes": 2,
+      "rejected": 0,
+      "abandoned": 1,
+      "delivery_unresolved": 0,
+      "accepted": 2,
+      "accepted_with_fill": 1,
+      "terminal_without_fill": 1,
+      "censored_without_fill": 0,
+      "eventual_fill_fraction_bounds": [
+        0.5,
+        0.5
+      ],
+      "complete_filled_orders": 1,
+      "filled_orders_awaiting_cash_or_close": 0,
+      "complete_net_execution_cash_18": -117397000000000000000,
+      "mean_net_execution_cash_per_complete_fill_order": -117.397
+    },
+    "ask": {
+      "created": 5,
+      "socket_writes": 4,
+      "rejected": 0,
+      "abandoned": 1,
+      "delivery_unresolved": 0,
+      "accepted": 4,
+      "accepted_with_fill": 1,
+      "terminal_without_fill": 3,
+      "censored_without_fill": 0,
+      "eventual_fill_fraction_bounds": [
+        0.25,
+        0.25
+      ],
+      "complete_filled_orders": 1,
+      "filled_orders_awaiting_cash_or_close": 0,
+      "complete_net_execution_cash_18": 117201700000000000000,
+      "mean_net_execution_cash_per_complete_fill_order": 117.2017
+    },
+    "combined": {
+      "created": 8,
+      "socket_writes": 6,
+      "rejected": 0,
+      "abandoned": 2,
+      "delivery_unresolved": 0,
+      "accepted": 6,
+      "accepted_with_fill": 2,
+      "terminal_without_fill": 4,
+      "censored_without_fill": 0,
+      "eventual_fill_fraction_bounds": [
+        0.3333333333333333,
+        0.3333333333333333
+      ],
+      "complete_filled_orders": 2,
+      "filled_orders_awaiting_cash_or_close": 0,
+      "complete_net_execution_cash_18": -195300000000000000,
+      "mean_net_execution_cash_per_complete_fill_order": -0.09765
+    },
+    "joint": {
+      "prepared_pairs": 0,
+      "both_socket_writes": 0,
+      "one_socket_write": 0,
+      "neither_socket_write": 0,
+      "both_confirmed": 0,
+      "one_confirmed": 0,
+      "neither_confirmed": 0,
+      "pending_delivery_evidence": 0,
+      "closed_confirmed_pairs": 0,
+      "both_filled": 0,
+      "one_filled": 0,
+      "neither_filled": 0,
+      "matched_quantity_pairs_with_fees": 0,
+      "matched_pair_net_execution_cash_18": 0
+    }
+  },
+  "service": 3166761,
+  "fills": [
+    {
+      "side": 1,
+      "quantity": 217,
+      "price": 5410,
+      "maker": true,
+      "execution_ms": 1797458191962,
+      "fee_18": 0
+    },
+    {
+      "side": -1,
+      "quantity": 217,
+      "price": 5401,
+      "maker": true,
+      "execution_ms": 1797458245469,
+      "fee_18": 0
+    }
+  ]
+}

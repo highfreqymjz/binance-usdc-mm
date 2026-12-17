@@ -1,0 +1,13 @@
+{
+  "base_commit": "cea587289403ff58b4c6481720e055dce9e8a071",
+  "worktree": "/Users/jackyzhang/Desktop/high freq/binance-usdc-mm-main-integration",
+  "code_status": "uncommitted",
+  "kernel_version": "4766fb6ef0e04084847082a57d6476852e930f593288da7cfef51826b28f2c01",
+  "state_version": 59,
+  "release_schema_version": 33,
+  "evidence_grade": "NumericallyChecked",
+  "other_agent_changes_in_workspace_patch": true,
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+  "platform": "Darwin arm64"
+}

@@ -1,0 +1,19 @@
+    Finished `release` profile [optimized] target(s) in 0.09s
+     Running `/tmp/joint-main-integration-target/release/joint-prr-check`
+stationary filtering errors JointOperatorError { observation_likelihood: Some(1.9221569613758764e-9), transition: Some(8.72038438721971e-9), escaped_tail: Some(5.813279691762111e-9), kernel_version: Some("4766fb6ef0e04084847082a57d6476852e930f593288da7cfef51826b28f2c01"), certified: false }, immigration escape Interval { lower: 4.2901698377577465e-10, upper: 6.90841878874253e-10 }, stiff tail 0.000000024621485295028962
+PASS posterior mass, additive reward mean, two-state reward cycle at capacity two, persisted blocks, exact-payoff guard, reward enclosures, stationary production filtering, immigration FSP bounds, stiff semigroup, conditional value, zero-hazard CME, extreme odds
+PGF full remaining-count posterior max_absolute_error=1.110e-16 max_arrival_relative_error=1.283e-16 mass_conservation_error=0.000e0
+PGF factors=2 input_atoms=1 bytes=816 outcomes=2 peak_atoms=1 elapsed_us=119 absolute_error=4.510e-17
+PGF full remaining-count posterior max_absolute_error=5.551e-17 max_arrival_relative_error=1.637e-16 mass_conservation_error=0.000e0
+PGF factors=4 input_atoms=1 bytes=1052 outcomes=2 peak_atoms=2 elapsed_us=47 absolute_error=4.163e-17
+PGF full remaining-count posterior max_absolute_error=5.551e-17 max_arrival_relative_error=4.366e-16 mass_conservation_error=0.000e0
+PGF factors=8 input_atoms=1 bytes=1524 outcomes=2 peak_atoms=4 elapsed_us=75 absolute_error=8.327e-17
+PGF full remaining-count posterior max_absolute_error=8.327e-17 max_arrival_relative_error=8.511e-16 mass_conservation_error=0.000e0
+PGF factors=16 input_atoms=1 bytes=2468 outcomes=2 peak_atoms=8 elapsed_us=202 absolute_error=4.996e-16
+PASS 16 successive anonymous public receipts retain one physical atom through the empty count law
+PASS correlated joint PGF mixture, persisted 2/4/8/16-factor production first-arrival and exact public-receipt posterior
+large-count explicit budget refusal elapsed_us=8
+PASS short-interval log survival at counts 1/100/1e9, rare and nearly certain presence, explicit large-count first-arrival budget refusal
+PASS correlated hidden-theta mixture, unequal conditional delivery rates 3/7, first-arrival law, silence posterior, public-receipt joint posterior
+PASS derivative-product conditioning at subnormal presence, unit presence and adjacent binary64 parameters
+PASS unrepresentable derivative presence rejects explicitly before erasing positive zero-count support

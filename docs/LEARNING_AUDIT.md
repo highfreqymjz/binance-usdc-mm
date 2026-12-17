@@ -1,10 +1,12 @@
-# 学习、执行与统计的静态审计
+# 学习、执行与统计的静态审计（前一轮快照）
+
+后续公式合并及学习恢复路径变化见[深入审计](DEEP_AUDIT.md)。
 
 本轮以本地 main 工作区开始时的 crates 副本为基线。[逐文件差异](STATIC_CLEANUP_FILES.tsv) 包括同期其他改动。下列次数来自调用路径，不能推算实测延迟。
 
 ## 参数与观测
 
-- Learner → candidate_stays → condition_exposure_for → market_law。筛选和发布在同一回放切面复用已检查的候选市场。control/model.rs 的 matches_memory_basis 统一检查记忆基。盘口层数从参数读取。保留证据水位、来源、条件点和覆盖时间校验，换基不能用总秒数替代条件点。
+- Learner → candidate_stays → condition_exposure_for → market_law。筛选和发布在同一提交切面复用已检查的候选市场。control/model.rs 的 matches_memory_basis 统一检查记忆基。盘口层数从参数读取。保留证据水位、来源、条件点和覆盖时间校验，换基不能用总秒数替代条件点。
 - control/surface/projection.rs 的 Projection 只保存投影依赖的模型参数，避免克隆包含完整条件历史的 MarketLaw。control/surface.rs 仅在同一共享对象上复用失配结果。历史超限时按插入顺序一次清退多条不兼容记录。投影仍有效的行按当前年龄和跨度重新选择，避免用过期顺序淘汰。
 - learner/service.rs 的 register 同时累计各候选的折扣权重及导数，aged 只计算所需的权重。identified 共用一次内部概率后验计算信息量和对数似然。两个端点只读有序、不相交的正似然段首尾，缺失时为负无穷。牛顿迭代仍计算舍入界。分组状态由七次遍历收敛到一次。
 - learner.rs 的 native_risk → control/reward.rs 的 economic_batch_risk。逐笔检查库存加法，一次产生绝对库存极值和带符号持仓范围。跨零成交不会虚构零库存。相同毫秒成交共用盯市报价定位。

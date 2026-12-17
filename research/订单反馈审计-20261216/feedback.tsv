@@ -1,0 +1,238 @@
+文件	行	字段	分组	同组观测	同组更新入口	同组消费或证据入口	同名标识符次数	属性
+crates/mm-core/src/control/model.rs	19	Watermark::sequence	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	517	
+crates/mm-core/src/control/model.rs	20	Watermark::chain_sha256	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	38	
+crates/mm-core/src/control/model.rs	55	MarketFeature::levels	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	203	
+crates/mm-core/src/control/model.rs	74	MarketQualification::events	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	161	
+crates/mm-core/src/control/model.rs	75	MarketQualification::exposure_seconds	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	37	
+crates/mm-core/src/control/model.rs	77	MarketQualification::log_likelihood	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	26	
+crates/mm-core/src/control/model.rs	78	MarketQualification::poisson_log_likelihood	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	13	
+crates/mm-core/src/control/model.rs	79	MarketQualification::scored_through	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	25	
+crates/mm-core/src/control/model.rs	98	PrehistoryCut::evidence_sha256	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	35	
+crates/mm-core/src/control/model.rs	101	PrehistoryCut::assumption_parameters_sha256	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	5	
+crates/mm-core/src/control/model.rs	102	PrehistoryCut::through	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	244	
+crates/mm-core/src/control/model.rs	103	PrehistoryCut::formed_from_ns	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	17	
+crates/mm-core/src/control/model.rs	104	PrehistoryCut::formed_through_ns	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	10	
+crates/mm-core/src/control/model.rs	105	PrehistoryCut::method	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	57	
+crates/mm-core/src/control/model.rs	136	MarketMemoryInitialization::evidence_sha256	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	35	
+crates/mm-core/src/control/model.rs	137	MarketMemoryInitialization::through	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	244	
+crates/mm-core/src/control/model.rs	138	MarketMemoryInitialization::formed_ns	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	44	
+crates/mm-core/src/control/model.rs	139	MarketMemoryInitialization::last_recovery_ns	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	23	
+crates/mm-core/src/control/model.rs	140	MarketMemoryInitialization::memory_h	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	25	
+crates/mm-core/src/control/model.rs	141	MarketMemoryInitialization::trades	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	109	
+crates/mm-core/src/control/model.rs	142	MarketMemoryInitialization::last_trade_receive_ns	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	21	
+crates/mm-core/src/control/model.rs	192	MarketLaw::time_origin_ns	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	57	
+crates/mm-core/src/control/model.rs	193	MarketLaw::instrument	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	111	
+crates/mm-core/src/control/model.rs	194	MarketLaw::parameters	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	242	
+crates/mm-core/src/control/model.rs	195	MarketLaw::parameters_sha256	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	108	
+crates/mm-core/src/control/model.rs	198	MarketLaw::conditional_exposure	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	12	
+crates/mm-core/src/control/model.rs	199	MarketLaw::features	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	192	
+crates/mm-core/src/control/model.rs	200	MarketLaw::trained_through	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	46	
+crates/mm-core/src/control/model.rs	201	MarketLaw::qualification	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	27	
+crates/mm-core/src/control/model.rs	202	MarketLaw::memory_initialization	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	14	
+crates/mm-core/src/control/model.rs	204	MarketLaw::prehistory_cut	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	30	"#[serde(deserialize_with = ""Option::deserialize"")]"
+crates/mm-core/src/control/model.rs	212	ConditionExposurePoint::memory	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	189	
+crates/mm-core/src/control/model.rs	214	ConditionExposurePoint::features	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	192	
+crates/mm-core/src/control/model.rs	215	ConditionExposurePoint::seconds	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	190	
+crates/mm-core/src/control/model.rs	219	ConditionExposurePoint::events	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	161	
+crates/mm-core/src/control/model.rs	227	ConditionalExposureEvidence::parameters_sha256	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	108	
+crates/mm-core/src/control/model.rs	228	ConditionalExposureEvidence::through	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	244	
+crates/mm-core/src/control/model.rs	229	ConditionalExposureEvidence::covered_seconds	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	20	
+crates/mm-core/src/control/model.rs	232	ConditionalExposureEvidence::complete	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	98	
+crates/mm-core/src/control/model.rs	234	ConditionalExposureEvidence::points	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	56	
+crates/mm-core/src/control/model.rs	288	ReplacementMarket::basis_sha256	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	33	
+crates/mm-core/src/control/model.rs	289	ReplacementMarket::trained_law_sha256	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	8	
+crates/mm-core/src/control/model.rs	290	ReplacementMarket::trained_through	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	46	
+crates/mm-core/src/control/model.rs	499	ExecutionEvidence::legacy_attempts	恢复兼容	历史序列化字段	反序列化	历史模型兼容检查	3	"#[serde(rename = ""attempts"", default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	501	ExecutionEvidence::legacy_fills	恢复兼容	历史序列化字段	反序列化	历史模型兼容检查	3	"#[serde(rename = ""fills"", default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	503	ExecutionEvidence::legacy_partial_fills	恢复兼容	历史序列化字段	反序列化	历史模型兼容检查	3	"#[serde(rename = ""partial_fills"", default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	505	ExecutionEvidence::legacy_cancels	恢复兼容	历史序列化字段	反序列化	历史模型兼容检查	3	"#[serde(rename = ""cancels"", default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	507	ExecutionEvidence::legacy_rejections	恢复兼容	历史序列化字段	反序列化	历史模型兼容检查	3	"#[serde(rename = ""rejections"", default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	509	ExecutionEvidence::exposure_seconds	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	37	
+crates/mm-core/src/control/model.rs	512	ExecutionEvidence::touch_shifts	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	10	
+crates/mm-core/src/control/model.rs	513	ExecutionEvidence::touch_shift_up	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	10	
+crates/mm-core/src/control/model.rs	517	ExecutionEvidence::touch_shift_marks	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	15	
+crates/mm-core/src/control/model.rs	519	ExecutionEvidence::touch_shift_unresolved	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	5	
+crates/mm-core/src/control/model.rs	520	ExecutionEvidence::touch_exposure_seconds	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	14	
+crates/mm-core/src/control/model.rs	521	ExecutionEvidence::tracked_orders	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	8	
+crates/mm-core/src/control/model.rs	522	ExecutionEvidence::through	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	244	
+crates/mm-core/src/control/model.rs	560	QueueRemovalLaw::per_lot_second	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	5	
+crates/mm-core/src/control/model.rs	563	QueueRemovalLaw::ahead_odds	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	11	
+crates/mm-core/src/control/model.rs	564	QueueRemovalLaw::evidence	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	442	
+crates/mm-core/src/control/model.rs	573	QueueRemovalEvidence::entry_cohorts	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	3	
+crates/mm-core/src/control/model.rs	576	QueueRemovalEvidence::removed_lots	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	22	
+crates/mm-core/src/control/model.rs	577	QueueRemovalEvidence::lot_seconds	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	24	
+crates/mm-core/src/control/model.rs	581	QueueRemovalEvidence::added_lots	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	22	
+crates/mm-core/src/control/model.rs	582	QueueRemovalEvidence::level_seconds	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	24	
+crates/mm-core/src/control/model.rs	585	QueueRemovalEvidence::depth	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	401	
+crates/mm-core/src/control/model.rs	588	QueueRemovalEvidence::reached_generations	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	13	
+crates/mm-core/src/control/model.rs	589	QueueRemovalEvidence::unreached_generations	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	13	
+crates/mm-core/src/control/model.rs	594	QueueRemovalEvidence::informative_generations	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	13	
+crates/mm-core/src/control/model.rs	595	QueueRemovalEvidence::odds_score	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	7	
+crates/mm-core/src/control/model.rs	596	QueueRemovalEvidence::odds_information	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	8	
+crates/mm-core/src/control/model.rs	601	QueueRemovalEvidence::information	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	107	
+crates/mm-core/src/control/model.rs	615	DepthLevelEvidence::distance	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	57	
+crates/mm-core/src/control/model.rs	616	DepthLevelEvidence::removed_lots	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	22	
+crates/mm-core/src/control/model.rs	617	DepthLevelEvidence::lot_seconds	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	24	
+crates/mm-core/src/control/model.rs	618	DepthLevelEvidence::added_lots	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	22	
+crates/mm-core/src/control/model.rs	619	DepthLevelEvidence::level_seconds	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	24	
+crates/mm-core/src/control/model.rs	654	EntryCohort::side	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	1162	
+crates/mm-core/src/control/model.rs	655	EntryCohort::depth	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	401	
+crates/mm-core/src/control/model.rs	656	EntryCohort::offset_from_touch	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	7	
+crates/mm-core/src/control/model.rs	657	EntryCohort::amend	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	100	
+crates/mm-core/src/control/model.rs	658	EntryCohort::observed	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	239	
+crates/mm-core/src/control/model.rs	659	EntryCohort::accepted	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	57	
+crates/mm-core/src/control/model.rs	663	EntryCohort::bridge_mass	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	10	
+crates/mm-core/src/control/model.rs	664	EntryCohort::reached	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	68	
+crates/mm-core/src/control/model.rs	665	EntryCohort::censored	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	79	
+crates/mm-core/src/control/model.rs	674	CalibrationInformation::prior_information	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	3	
+crates/mm-core/src/control/model.rs	675	CalibrationInformation::prior_vector	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	3	
+crates/mm-core/src/control/model.rs	676	CalibrationInformation::information	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	107	
+crates/mm-core/src/control/model.rs	677	CalibrationInformation::vector	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	45	
+crates/mm-core/src/control/model.rs	679	CalibrationInformation::forgetting_per_second	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	17	
+crates/mm-core/src/control/model.rs	681	CalibrationInformation::labels	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	162	
+crates/mm-core/src/control/model.rs	709	FillPriceResidualLaw::tilt	Markout	成交与后续触价	sample_price / price_tilt_reading	Cut::integrate_ranks / Query::tilted_metered	64	
+crates/mm-core/src/control/model.rs	711	FillPriceResidualLaw::labels	Markout	成交与后续触价	sample_price / price_tilt_reading	Cut::integrate_ranks / Query::tilted_metered	162	
+crates/mm-core/src/control/model.rs	714	FillPriceResidualLaw::identified	Markout	成交与后续触价	sample_price / price_tilt_reading	Cut::integrate_ranks / Query::tilted_metered	78	
+crates/mm-core/src/control/model.rs	813	PlacementRisk::pairs	Fill	真实成交、拒绝、同窗双腿结果	DecisionLabels::mature / finish_pair	PlacementRisk::shift / association / Query::calibrated	57	
+crates/mm-core/src/control/model.rs	815	PlacementRisk::cells	Fill	真实成交、拒绝、同窗双腿结果	DecisionLabels::mature / finish_pair	PlacementRisk::shift / association / Query::calibrated	72	
+crates/mm-core/src/control/model.rs	821	PlacementCell::counts	Fill	真实成交、拒绝、同窗双腿结果	DecisionLabels::mature / finish_pair	PlacementRisk::shift / association / Query::calibrated	261	
+crates/mm-core/src/control/model.rs	822	PlacementCell::mass	Fill	真实成交、拒绝、同窗双腿结果	DecisionLabels::mature / finish_pair	PlacementRisk::shift / association / Query::calibrated	229	
+crates/mm-core/src/control/model.rs	823	PlacementCell::fills	Fill	真实成交、拒绝、同窗双腿结果	DecisionLabels::mature / finish_pair	PlacementRisk::shift / association / Query::calibrated	233	
+crates/mm-core/src/control/model.rs	824	PlacementCell::expected	Fill	真实成交、拒绝、同窗双腿结果	DecisionLabels::mature / finish_pair	PlacementRisk::shift / association / Query::calibrated	130	
+crates/mm-core/src/control/model.rs	830	PairCalibration::count	Fill	真实成交、拒绝、同窗双腿结果	DecisionLabels::mature / finish_pair	PlacementRisk::shift / association / Query::calibrated	462	
+crates/mm-core/src/control/model.rs	831	PairCalibration::expected	Fill	真实成交、拒绝、同窗双腿结果	DecisionLabels::mature / finish_pair	PlacementRisk::shift / association / Query::calibrated	130	
+crates/mm-core/src/control/model.rs	915	ExecutionLaw::placement_risk	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	18	
+crates/mm-core/src/control/model.rs	916	ExecutionLaw::service	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	203	
+crates/mm-core/src/control/model.rs	920	ExecutionLaw::queue_removal	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	44	"#[serde(deserialize_with = ""Option::deserialize"")]"
+crates/mm-core/src/control/model.rs	924	ExecutionLaw::price_residual	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	13	
+crates/mm-core/src/control/model.rs	930	ExecutionLaw::confirmation_latency	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	13	"#[serde(deserialize_with = ""Option::deserialize"")]"
+crates/mm-core/src/control/model.rs	934	ExecutionLaw::disposal_depth	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	8	"#[serde(deserialize_with = ""Option::deserialize"")]"
+crates/mm-core/src/control/model.rs	937	ExecutionLaw::touch_depth	恢复兼容	历史序列化字段	反序列化	历史模型兼容检查	4	"#[serde(deserialize_with = ""Option::deserialize"")]"
+crates/mm-core/src/control/model.rs	940	ExecutionLaw::report_delay	恢复兼容	历史序列化字段	反序列化	历史模型兼容检查	3	"#[serde(deserialize_with = ""Option::deserialize"")]"
+crates/mm-core/src/control/model.rs	941	ExecutionLaw::evidence	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	442	
+crates/mm-core/src/control/model.rs	954	ReportDelayLaw::aggregate_probes	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	3	
+crates/mm-core/src/control/model.rs	955	ReportDelayLaw::private_probes	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	3	
+crates/mm-core/src/control/model.rs	956	ReportDelayLaw::aggregate_rtt_ns	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	3	
+crates/mm-core/src/control/model.rs	957	ReportDelayLaw::private_rtt_ns	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	5	
+crates/mm-core/src/control/model.rs	959	ReportDelayLaw::reports	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	10	
+crates/mm-core/src/control/model.rs	959	ReportDelayLaw::immediate	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	7	
+crates/mm-core/src/control/model.rs	959	ReportDelayLaw::delayed_seconds	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	7	
+crates/mm-core/src/control/model.rs	1000	TouchDepthLaw::lot_atoms	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	16	
+crates/mm-core/src/control/model.rs	1001	TouchDepthLaw::after_shift	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	2	
+crates/mm-core/src/control/model.rs	1002	TouchDepthLaw::observations	证据或兼容	水位、旧模型或统计	模型发布与解码	证据覆盖或兼容检查，非直接报价参数	57	
+crates/mm-core/src/control/model.rs	1036	DisposalDepthLaw::tick_atoms	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	18	
+crates/mm-core/src/control/model.rs	1037	DisposalDepthLaw::lot_atoms	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	16	
+crates/mm-core/src/control/model.rs	1038	DisposalDepthLaw::sides	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	91	
+crates/mm-core/src/control/model.rs	1040	DisposalDepthLaw::forgetting_per_second	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	17	
+crates/mm-core/src/control/model.rs	1053	MeasuredDepth::probability	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	125	
+crates/mm-core/src/control/model.rs	1054	MeasuredDepth::cost_support	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	10	
+crates/mm-core/src/control/model.rs	1060	IndexedDepth::measured	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	49	
+crates/mm-core/src/control/model.rs	1062	IndexedDepth::positive	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	34	#[serde(skip)]
+crates/mm-core/src/control/model.rs	1068	DepthPoint::lots	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	517	
+crates/mm-core/src/control/model.rs	1069	DepthPoint::tail	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	94	
+crates/mm-core/src/control/model.rs	1070	DepthPoint::moment_before	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	4	
+crates/mm-core/src/control/model.rs	1149	SweepCostSupport::covered	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	53	
+crates/mm-core/src/control/model.rs	1151	SweepCostSupport::partial	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	22	
+crates/mm-core/src/control/model.rs	1153	SweepCostSupport::maximum_request_lots	Inventory	退出可见深度、分档成本	exit_depth.published	engine::funding / 退出能力约束	4	
+crates/mm-core/src/control/model.rs	1174	ConfirmationLatencyPoint::seconds	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	190	
+crates/mm-core/src/control/model.rs	1178	ConfirmationLatencyPoint::point	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	259	
+crates/mm-core/src/control/model.rs	1181	ConfirmationLatencyPoint::mean_seconds	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	3	"#[serde(default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	1183	ConfirmationLatencyPoint::variance	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	56	"#[serde(default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	1215	CommandLawBasis::source	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	289	
+crates/mm-core/src/control/model.rs	1217	CommandLawBasis::channel_samples	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	12	
+crates/mm-core/src/control/model.rs	1219	CommandLawBasis::own_samples	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	13	
+crates/mm-core/src/control/model.rs	1222	CommandLawBasis::hazard_ratio	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	8	
+crates/mm-core/src/control/model.rs	1226	CommandLawBasis::local_samples	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	7	
+crates/mm-core/src/control/model.rs	1229	CommandLawBasis::legacy_outcome_share_known	恢复兼容	历史序列化字段	反序列化	历史模型兼容检查	3	"#[serde(rename = ""outcome_share_known"", default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	1234	CommandLawBasis::rejection_share	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	18	"#[serde(deserialize_with = ""Option::deserialize"")]"
+crates/mm-core/src/control/model.rs	1236	CommandLawBasis::termination_share	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	14	"#[serde(deserialize_with = ""Option::deserialize"")]"
+crates/mm-core/src/control/model.rs	1238	CommandLawBasis::rejection_source	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	11	
+crates/mm-core/src/control/model.rs	1314	ConfirmationLatencyLaw::operations	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	10	"#[serde(default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	1321	ConfirmationLatencyLaw::answered	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	29	
+crates/mm-core/src/control/model.rs	1322	ConfirmationLatencyLaw::basis	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	131	
+crates/mm-core/src/control/model.rs	1324	ConfirmationLatencyLaw::amend_terminated	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	6	"#[serde(default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	1326	ConfirmationLatencyLaw::rejected	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	63	"#[serde(default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	1329	ConfirmationLatencyLaw::thinning	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	10	
+crates/mm-core/src/control/model.rs	1330	ConfirmationLatencyLaw::resolution	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	25	
+crates/mm-core/src/control/model.rs	1339	ConfirmationLatencyLaw::answered_tail_seconds	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	6	
+crates/mm-core/src/control/model.rs	1342	ConfirmationLatencyLaw::phase_breakpoints	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	3	"#[serde(default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	1344	ConfirmationLatencyLaw::phase_selection	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	3	"#[serde(default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	1346	ConfirmationLatencyLaw::formed_through_ns	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	10	"#[serde(default, skip_serializing_if = ""Option::is_none"", deserialize_with = ""legacy_field"")]"
+crates/mm-core/src/control/model.rs	1386	ScoreGain::samples	Market	预测分数差	mark_partitions / depth_levels	分组和深度选择	87	
+crates/mm-core/src/control/model.rs	1387	ScoreGain::weight	Market	预测分数差	mark_partitions / depth_levels	分组和深度选择	314	
+crates/mm-core/src/control/model.rs	1388	ScoreGain::weight_squared	Market	预测分数差	mark_partitions / depth_levels	分组和深度选择	18	
+crates/mm-core/src/control/model.rs	1389	ScoreGain::sum	Market	预测分数差	mark_partitions / depth_levels	分组和深度选择	366	
+crates/mm-core/src/control/model.rs	1390	ScoreGain::squares	Market	预测分数差	mark_partitions / depth_levels	分组和深度选择	28	
+crates/mm-core/src/control/model.rs	1391	ScoreGain::at_ns	Market	预测分数差	mark_partitions / depth_levels	分组和深度选择	61	
+crates/mm-core/src/control/model.rs	1454	PhaseSelection::phases	恢复兼容	历史时钟证据	历史解码	phase_selection 有效性校验	10	
+crates/mm-core/src/control/model.rs	1457	PhaseSelection::samples	恢复兼容	历史时钟证据	历史解码	phase_selection 有效性校验	87	
+crates/mm-core/src/control/model.rs	1461	PhaseSelection::gain	恢复兼容	历史时钟证据	历史解码	phase_selection 有效性校验	168	
+crates/mm-core/src/control/model.rs	1462	PhaseSelection::standard_error	恢复兼容	历史时钟证据	历史解码	phase_selection 有效性校验	13	
+crates/mm-core/src/control/model.rs	1692	MarketSupport::minimum_mark_ticks	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	6	
+crates/mm-core/src/control/model.rs	1693	MarketSupport::maximum_mark_ticks	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	5	
+crates/mm-core/src/control/model.rs	1726	Model::sha256_cache	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	13	#[serde(skip)]
+crates/mm-core/src/control/model.rs	1730	Model::basis_sha256_cache	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	4	#[serde(skip)]
+crates/mm-core/src/control/model.rs	1733	Model::market_scope_cache	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	4	#[serde(skip)]
+crates/mm-core/src/control/model.rs	1734	Model::schema_version	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	13	
+crates/mm-core/src/control/model.rs	1736	Model::contract_sha256	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	22	
+crates/mm-core/src/control/model.rs	1737	Model::market	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	482	
+crates/mm-core/src/control/model.rs	1738	Model::execution	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	339	
+crates/mm-core/src/control/model.rs	1739	Model::support	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	114	
+crates/mm-core/src/control/model.rs	1741	Model::review_at_ns	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	30	
+crates/mm-core/src/control/model.rs	1742	Model::built_through	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	17	
+crates/mm-core/src/control/model.rs	1747	Model::queue_filter_budget	跨组	公私观测及折扣信息	模型发布	模型绑定、校准及控制输入	22	"#[serde(deserialize_with = ""Option::deserialize"")]"
+crates/mm-core/src/control/model.rs	1765	QueueFilterBudget::states	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	59	
+crates/mm-core/src/control/model.rs	1766	QueueFilterBudget::work	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	503	
+crates/mm-core/src/control/model/service.rs	46	ServiceCondition::side	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	1162	
+crates/mm-core/src/control/model/service.rs	47	ServiceCondition::distance_ticks	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	6	
+crates/mm-core/src/control/model/service.rs	48	ServiceCondition::order_lots	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	8	
+crates/mm-core/src/control/model/service.rs	49	ServiceCondition::ordinary_lots	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	46	
+crates/mm-core/src/control/model/service.rs	55	ServiceRow::condition	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	79	
+crates/mm-core/src/control/model/service.rs	56	ServiceRow::allocation_probability	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	9	
+crates/mm-core/src/control/model/service.rs	57	ServiceRow::observations	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	57	
+crates/mm-core/src/control/model/service.rs	58	ServiceRow::censored	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	79	
+crates/mm-core/src/control/model/service.rs	64	ConditionalServiceLaw::rows	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	303	
+crates/mm-core/src/control/model/service.rs	67	ConditionalServiceLaw::public	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	69	
+crates/mm-core/src/control/model/service.rs	81	PublicServiceLaw::strength	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	43	
+crates/mm-core/src/control/model/service.rs	82	PublicServiceLaw::cells	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	72	
+crates/mm-core/src/control/model/service.rs	88	PublicServiceCell::side	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	1162	
+crates/mm-core/src/control/model/service.rs	89	PublicServiceCell::ordinary_lots	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	46	
+crates/mm-core/src/control/model/service.rs	90	PublicServiceCell::served	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	79	
+crates/mm-core/src/control/model/service.rs	91	PublicServiceCell::ordinary	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	67	
+crates/mm-core/src/control/model/service.rs	94	PublicServiceCell::effective_blocks	Queue	公开深度变化、真实队列服务和过滤工作量	QueueRemovalCalibration / service_law	refresh_execution / allocation_probability / integrate_ranks	5	
+crates/mm-core/src/engine.rs	454	Delivery::protection	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	28	
+crates/mm-core/src/engine.rs	455	Delivery::protection_ns	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	21	
+crates/mm-core/src/engine.rs	456	Delivery::single	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	37	
+crates/mm-core/src/engine.rs	457	Delivery::paired	Execution	已发命令时钟、回执、同决策第二腿	observe_execution / remove_pending_command	prepare / Delivery::predict / integrate_ranks	12	
+crates/mm-core/src/joint/hawkes.rs	191	Mark::quantity	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	331	
+crates/mm-core/src/joint/hawkes.rs	193	Mark::offset	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	192	
+crates/mm-core/src/joint/hawkes.rs	197	MarkBin::lower	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	320	
+crates/mm-core/src/joint/hawkes.rs	198	MarkBin::upper	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	350	
+crates/mm-core/src/joint/hawkes.rs	199	MarkBin::offset	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	192	
+crates/mm-core/src/joint/hawkes.rs	200	MarkBin::probability	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	125	
+crates/mm-core/src/joint/hawkes.rs	204	MarkLaw::bins	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	55	
+crates/mm-core/src/joint/hawkes.rs	206	MarkLaw::tail_start	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	26	
+crates/mm-core/src/joint/hawkes.rs	207	MarkLaw::tail_probability	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	23	
+crates/mm-core/src/joint/hawkes.rs	208	MarkLaw::tail_success	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	26	
+crates/mm-core/src/joint/hawkes.rs	209	MarkLaw::tail_offset	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	15	
+crates/mm-core/src/joint/hawkes.rs	216	MarkLaw::fit_events	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	11	
+crates/mm-core/src/joint/hawkes.rs	217	MarkLaw::fit_tail_events	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	11	
+crates/mm-core/src/joint/hawkes.rs	417	Channel::kind	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	237	
+crates/mm-core/src/joint/hawkes.rs	418	Channel::cap	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	110	
+crates/mm-core/src/joint/hawkes.rs	419	Channel::weights	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	94	
+crates/mm-core/src/joint/hawkes.rs	420	Channel::mark_scale	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	32	
+crates/mm-core/src/joint/hawkes.rs	421	Channel::marks	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	155	
+crates/mm-core/src/joint/hawkes.rs	469	Parameters::packet_sizes	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	21	
+crates/mm-core/src/joint/hawkes.rs	470	Parameters::shared_direction	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	18	
+crates/mm-core/src/joint/hawkes.rs	471	Parameters::beta	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	98	
+crates/mm-core/src/joint/hawkes.rs	472	Parameters::excitation	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	79	
+crates/mm-core/src/joint/hawkes.rs	473	Parameters::channels	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	225	
+crates/mm-core/src/joint/hawkes.rs	658	MemoryBasis::beta	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	98	
+crates/mm-core/src/joint/hawkes.rs	659	MemoryBasis::channels	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	225	
+crates/mm-core/src/joint/hawkes.rs	680	Memory::time	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	525	
+crates/mm-core/src/joint/hawkes.rs	681	Memory::h	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	553	
+crates/mm-core/src/joint/hawkes.rs	683	Memory::basis	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	131	
+crates/mm-core/src/joint/hawkes.rs	861	ExactEvent::time	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	525	
+crates/mm-core/src/joint/hawkes.rs	862	ExactEvent::channel	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	278	
+crates/mm-core/src/joint/hawkes.rs	863	ExactEvent::mark	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	286	
+crates/mm-core/src/joint/hawkes.rs	896	MarkContext::bounds	Market	盘口、普通成交、停留时间	public_learner / joint::online	condition::intensities / conditional_marks / Query::reservations	54	

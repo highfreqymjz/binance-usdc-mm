@@ -1,0 +1,101 @@
+{
+  "service": 3041573,
+  "windows": 54,
+  "authorized_ns": 530876281664,
+  "reverse_missing_ns": 34015460810,
+  "percent": {
+    "both_resting_ns": 9.8476,
+    "flat_both_resting_ns": 6.4103,
+    "inventory_both_resting_ns": 13.1622,
+    "reverse_resting_ns": 87.4139,
+    "decisions_unknown": 12.8555,
+    "unknown_conditional_deadline": 58.4258,
+    "fills_with_reverse_resting": 57.1429,
+    "economic_known_ns": 23.3757,
+    "economic_dual_ns": 0.3479,
+    "desired_known_ns": 31.0182,
+    "desired_dual_ns": 0.0981
+  },
+  "missing_by_primary_ns": {
+    "reverse_gap_depth_missing_ns": 11660220471,
+    "reverse_gap_account_ns": 7536062399,
+    "reverse_gap_no_candidate_ns": 5770743252,
+    "reverse_gap_no_service_ns": 2054559755,
+    "reverse_gap_conditional_deadline_ns": 1902228396,
+    "reverse_gap_command_in_flight_ns": 1512918583,
+    "reverse_gap_pending_entry_ns": 1472129894,
+    "reverse_gap_decision_unknown_ns": 920230461,
+    "reverse_changing_ns": 454983996,
+    "reverse_placing_ns": 323313847,
+    "reverse_gap_decision_pending_ns": 187511057,
+    "reverse_gap_solver_budget_ns": 165895488,
+    "reverse_gap_no_review_due_ns": 31639733,
+    "reverse_gap_deadman_ns": 12352519,
+    "reverse_gap_funding_refused_ns": 10670959
+  },
+  "legacy_decision_unknown_equivalent_ns": 2988354345,
+  "counts_and_ns": {
+    "decisions_applied": 22434,
+    "decisions_unknown": 2884,
+    "unknown_conditional_deadline": 1685,
+    "fills_reverse_observed": 14,
+    "fills_with_reverse_resting": 8,
+    "reverse_refill_count": 3,
+    "reverse_refill_ns": 1199478049,
+    "both_resting_ns": 52278706268,
+    "single_resting_ns": 319488992198,
+    "economic_dual_ns": 1846682160,
+    "desired_dual_ns": 520574993,
+    "interval_query_ns": 7709114982,
+    "scan_elapsed_ns": 21262999077
+  },
+  "accounting": {
+    "missing_mark_windows": [
+      71,
+      42811,
+      43479,
+      53306
+    ],
+    "missing_cash_windows": [],
+    "unchecked_or_nonzero_residual_windows": [
+      71,
+      42811,
+      43479,
+      53306
+    ],
+    "cash_change_18": -159000000000000000,
+    "wealth_change_18": null
+  },
+  "latency": {
+    "decision_compute": {
+      "samples": 23784,
+      "max_ns": 179614008,
+      "last_observed_window": {
+        "n": 49,
+        "p50_ns": 327679,
+        "p99_ns": 7149181,
+        "max_ns": 7149181
+      }
+    },
+    "receive_to_decision": {
+      "samples": 3212,
+      "max_ns": 222115008,
+      "last_observed_window": {
+        "n": 5,
+        "p50_ns": 2097151,
+        "p99_ns": 30122493,
+        "max_ns": 30122493
+      }
+    },
+    "refill_to_resting": {
+      "samples": 38,
+      "max_ns": 215096986372,
+      "last_observed_window": {
+        "n": 1,
+        "p50_ns": 39985650825,
+        "p99_ns": 39985650825,
+        "max_ns": 39985650825
+      }
+    }
+  }
+}
