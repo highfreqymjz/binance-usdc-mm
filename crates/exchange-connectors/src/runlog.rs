@@ -1110,6 +1110,7 @@ impl Stage {
 pub(crate) struct ApplicationWindow {
     pub throughput_room_ns: u64,
     pub other_p99_ns: u64,
+    pub other_cpu_p99_ns: u64,
 }
 
 static APPLICATION_WINDOW: std::sync::Mutex<Option<ApplicationWindow>> =
@@ -1192,6 +1193,7 @@ impl ResourceSample {
 pub struct Latency {
     window: Duration,
     started: Instant,
+    other_cpu: Histogram,
     stages: [Histogram; STAGES.len()],
     batches: Batches,
     /// The Core batch fsync total and the total at the last window's end.
@@ -1229,6 +1231,7 @@ impl Latency {
         Self {
             window: Duration::from_millis(window_ms.max(1)),
             started: Instant::now(),
+            other_cpu: Histogram::default(),
             stages: std::array::from_fn(|_| Histogram::default()),
             batches: Batches::default(),
             fsyncs: 0,
@@ -1263,6 +1266,7 @@ impl Latency {
         b.records = b.records.saturating_add(records);
         b.max = b.max.max(records);
     }
+    pub(crate) fn record_other_cpu(&mut self, ns: u64) { self.other_cpu.record(ns); }
     pub fn record(&mut self, stage: Stage, ns: u64) {
         let i = stage as usize;
         self.stages[i].record(ns);
@@ -1304,6 +1308,7 @@ impl Latency {
         let applied = self.stages[Stage::SessionApply as usize].count;
         let other_index = Stage::ApplyBesidesQueueFilter as usize;
         let mut other_quantiles = None;
+        let cpu = std::mem::take(&mut self.other_cpu);
         if applied != 0 {
             let other = &self.stages[other_index];
             let elapsed = self.started.elapsed().as_nanos();
@@ -1317,6 +1322,7 @@ impl Latency {
                 *latest = Some(ApplicationWindow {
                     throughput_room_ns: u64::try_from(room).unwrap_or(u64::MAX),
                     other_p99_ns: quantiles[2],
+                    other_cpu_p99_ns: if cpu.count == applied { cpu.quantiles([990])[0] } else { u64::MAX },
                 });
             }
         }

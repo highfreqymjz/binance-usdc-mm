@@ -495,12 +495,12 @@ pub(crate) fn ingress_description() -> String {
         ingress.used[0], ingress.used[1], ingress.peak[1], ingress.recent)
 }
 
-/// Enforce the single-event tail ceiling independently of sustainable
+/// Enforce the single-event CPU tail ceiling independently of sustainable
 /// throughput. Before the first active window only the driver ceiling exists.
 pub(crate) fn queue_filter_share_ns(window: Option<crate::runlog::ApplicationWindow>) -> Option<u64> {
     let ceiling = APPLICATION_CEILING.load(std::sync::atomic::Ordering::Acquire);
     let share = window.map_or(ceiling, |w| {
-        ceiling.saturating_sub(w.other_p99_ns).min(w.throughput_room_ns)
+        ceiling.saturating_sub(w.other_cpu_p99_ns).min(w.throughput_room_ns)
     });
     (share > 0).then_some(share)
 }

@@ -1227,8 +1227,8 @@ pub(crate) fn run_claimed(
                             stream::Body::Public(_) | stream::Body::Heartbeat { private: false, .. }
                         );
                         let (units_before, cpu_before) = engine.state().execution.filter_totals();
-                        let cpu_start = matches!(&record.body, stream::Body::Public(_))
-                            .then(crate::model_lifecycle::resource_pressure::thread_cpu_ns).flatten();
+                        let is_market = matches!(&record.body, stream::Body::Public(_));
+                        let cpu_start = crate::model_lifecycle::resource_pressure::thread_cpu_ns();
                         let applying = Instant::now();
                         // A venue frame arrives decoded by its stream worker
                         // and is handed to the Core as it is.
@@ -1278,14 +1278,20 @@ pub(crate) fn run_claimed(
                             }
                         };
                         let apply_ns = u64::try_from(applying.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        if let Some(start) = cpu_start { operating.note_market_cpu(start); }
+                        let elapsed_cpu = cpu_start.and_then(|start| {
+                            crate::model_lifecycle::resource_pressure::thread_cpu_ns()?.checked_sub(start)
+                        });
+                        if let Some(start) = cpu_start.filter(|_| is_market) { operating.note_market_cpu(start); }
                         latency.record(Stage::SessionApply, apply_ns);
                         if public_alive { operating.note_depth(engine.state(), now); }
-                        // Keep scheduler waits and unmeasured work in the
-                        // non-filter budget. Never subtract projected CPU.
+                        // Charge stalls to wall throughput. Only measured thread work
+                        // competes for filter CPU. Missing clocks pay full wall time.
                         let (units, cpu) = engine.state().execution.filter_totals();
                         let used = cpu.saturating_sub(cpu_before);
-                        if used > 0 && used <= apply_ns && units > units_before {
+                        let measured = used > 0 && used <= apply_ns && units > units_before;
+                        let cpu = elapsed_cpu.unwrap_or(apply_ns);
+                        latency.record_other_cpu(if measured && used <= cpu { cpu - used } else { cpu });
+                        if measured {
                             crate::model_lifecycle::resource_pressure::record_live_filter(units-units_before,used);
                             latency.record(Stage::ApplyBesidesQueueFilter, apply_ns-used);
                         } else {
