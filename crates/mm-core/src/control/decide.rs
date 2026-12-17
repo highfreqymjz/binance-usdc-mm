@@ -1088,7 +1088,7 @@ impl BranchValues {
                 return Err("Unknown: conditional branch resource budget".into());
             }
             if let Err(reason @ ("Unknown: conditional execution deadline"
-                | "Unknown: release work budget" | "Unknown: incomplete opening support")) = value {
+                | "Unknown: release work budget")) = value {
                 // Some work meters have no refusal counter. Incomplete
                 // integration is never reusable as a structural refusal.
                 return Err(reason.into());
@@ -1118,7 +1118,7 @@ fn branch_values_share_only_the_same_outcome_and_rank() {
     assert!(cache.value(repeated, 1, 7, &mut work, |_| panic!()).is_err());
     let mut exhausted = 0usize;
     assert!(cache.value(ask, 0, 7, &mut exhausted, priced).is_err());
-    assert!(cache.value(ask, 0, 7, &mut work, |_| Err("Unknown: incomplete opening support")).is_err());
+    assert!(cache.value(ask, 0, 7, &mut work, |_| Err("Unknown: release work budget")).is_err());
     assert!(cache.value(ask, 0, 7, &mut work, priced).is_ok());
 }
 
@@ -1283,11 +1283,12 @@ impl Cut {
                     });
                     let evaluate = |budget: &mut dyn SolverWork| {
                         if baseline.is_some() && self.q.bounded_post(actions) {
-                            self.q.opening_interval(actions,self.e,self.tilt,self.placement_shift,budget)
-                                .map_err(|reason| if budget.time_left().is_some_and(|d| d.is_zero())
-                                    || reason == "Unknown: conditional execution deadline" {
+                            // The interval names what it could not bound.
+                            // An expired budget is never that evidence.
+                            self.q.opening_interval(actions,self.e,self.tilt,self.placement_shift,baseline,budget)
+                                .map_err(|reason| if budget.time_left().is_some_and(|d| d.is_zero()) {
                                     "Unknown: conditional execution deadline"
-                                } else { "Unknown: incomplete opening support" })
+                                } else { reason })
                         } else {
                             self.q.tilted_metered(actions,self.e,self.tilt,self.placement_shift,baseline,budget)
                         }
