@@ -2130,11 +2130,6 @@ impl ExecutionStatistics {
             touch_depth: None,
             report_delay: None,
             evidence: ExecutionEvidence {
-                legacy_attempts: None,
-                legacy_fills: None,
-                legacy_partial_fills: None,
-                legacy_cancels: None,
-                legacy_rejections: None,
                 exposure_seconds: self.exposure_seconds,
                 touch_shifts: market.touch_shifts,
                 touch_shift_up: market.touch_shift_up,

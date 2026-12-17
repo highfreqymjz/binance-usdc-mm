@@ -1129,7 +1129,6 @@ impl CommandCalibration {
                 own_samples: self.own_samples(operation),
                 hazard_ratio: ratio,
                 local_samples: self.local.count,
-                legacy_outcome_share_known: None,
                 rejection_share: rejection,
                 termination_share: if operation == 2 { termination } else { None },
                 rejection_source,

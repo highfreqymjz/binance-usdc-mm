@@ -1324,10 +1324,10 @@ pub(crate) fn run_claimed(
                                     ),
                             );
                         }
-                        // No commit here: the turn's flush hands the batch to
-                        // the journal's durability worker at its end, and
-                        // every risk-adding send's durable attempt covers all
-                        // before it, the canonical fact prefix included.
+                        // No commit here. Every record that must persist is
+                        // published by the journal on this thread when it is
+                        // accepted (`Journal::publish`), so a risk-adding
+                        // send's durable attempt covers all before it.
                         if let Err(reason) = applied {
                             runlog.emit(
                                 Log::new(Category::Connection, Reason::ApplyFailed)
@@ -1373,10 +1373,9 @@ pub(crate) fn run_claimed(
                     }
                 }
             }
-            // The batch is applied. Its records are staged in the journal:
-            // facts are already with the durability worker, observations
-            // leave with this turn's flush. No send that can add risk
-            // precedes its own durable attempt, which covers them.
+            // The batch is applied. Each record that changes persisted state
+            // was published by the journal as it was accepted. No send that
+            // can add risk precedes its own durable attempt.
             latency.record_batch(drained);
             {
                 // Separated operational rates (#111), as deltas of the
@@ -1599,11 +1598,9 @@ pub(crate) fn run_claimed(
             {
                 // The last check of an order write still held back (K8):
                 // its attempt durable, then the hard facts as this turn
-                // left them. A write that passes leaves when the turn ends;
-                // the records staged after its attempt (public evidence,
-                // health, later decisions) follow on the durability worker
-                // and are not waited for, the attempt and everything
-                // before it being durable.
+                // left them. A write that passes leaves when the turn ends.
+                // The attempt and everything before it are durable: the
+                // journal publishes each persisted record synchronously.
                 driver.revalidate_pending(&mut engine, &session)?;
             }
             // The final permit follows all fact mutations and the flush

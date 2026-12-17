@@ -63,6 +63,14 @@ Trader 启动后因决策时序故障触发模型退役，随后安全证据缺�
 - 删除编译器报告无调用者的 `OperatingLedger::earliest_gap`、`Book::validate_restored`、`Information::holds`、reward.rs 的未用导入和 `Recovery::new` 的未用参数。
 - 更正 `queue_entering`、`QueueRest::Waiting` 和决策预算的注释。
 
+### 第二批：删除无消费者的兼容代码
+
+东京实际部署过的版本模型格式号均为 79，模型不随账户文件持久化，每次启动重新预热。main 上保留的 80、81 格式读取路径没有任何数据来源，已删除：ExecutionEvidence 的五个 legacy 计数、ConfirmationLatencyPoint 的箱内矩、CommandLawBasis.outcome_share_known、ConfirmationLatencyLaw 的 operations、amend_terminated、rejected、phase_breakpoints、phase_selection、formed_through_ns 及 PhaseSelection 类型和对应校验。`Model::supported_schema` 只接受当前格式 82。`Event::WithdrawUnsent.delivery_timeout_ns` 及其旧记录回放分支同时删除。DEEP_AUDIT.md 中关于 80、81 兼容的描述不再适用。
+
+daemon.rs、engine.rs、runlog.rs 中提到 durability worker 的注释改为实际行为，即账户文件在事件线程同步发布。
+
+已挂单场景的缺证区间估值本批没有做。`opening_interval` 的现金包络假定没有旧单，加入旧单后要同时包住旧单在持单期的成交、在释放段的续持和与 Keep 的配对，包络错误会给出不保守的下界。在只做编译检查的约束下不改这一处。
+
 ### 下一步
 
 1. 恢复东京主机访问，读取当前部署版本的决策日志，按 `robust_fifo`、`fifo_classes`、`posts[].uncovered`、`pending_deferred`、`surface_reset_*` 和 `Stage::WalCommit` 分布给上表各项定量。
