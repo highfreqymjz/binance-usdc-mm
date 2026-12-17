@@ -2439,7 +2439,9 @@ impl Engine {
         }
         Self {
             state:Arc::new(state), journal, handback,
-            persisted: Default::default(),
+            // Read once: a verification mode of the ledger writer, on
+            // unless explicitly turned off.
+            persisted: account::Persisted::new(std::env::var_os(account::VERIFY_DELTAS).is_none_or(|value| value != "0")),
             taken_commands: 0,
             appended,
             observer: None,
@@ -2486,7 +2488,7 @@ impl Engine {
     pub fn create(path:&Path,config:Config,max_record:usize)->Result<Self> {
         let state = State::new(config)?;
         let mut journal = Journal::new(path,max_record,(1,[0;32]));
-        let body = account::encode(&state, &mut account::Persisted::default(), None, true)?;
+        let body = account::encode(&state, &mut account::Persisted::new(false), None, true)?;
         let hash = crate::joint::controller::fingerprint(&state.config)?;
         let (sequence,hash) = journal.propose(&[&hash])?;
         journal.accept(sequence,hash,Class::Safety,Some(body))?;
@@ -2520,6 +2522,13 @@ impl Engine {
     }
     pub fn journal_fsyncs(&self) -> u64 {
         self.journal.fsyncs()
+    }
+    /// Deltas this writer did not append because they could not be formed
+    /// or, in verification mode (`MM_LEDGER_VERIFY_DELTAS`), did not
+    /// rebuild the account: each was replaced by a base and reported on
+    /// stderr. Anything but zero is a defect of the delta encoder.
+    pub fn journal_delta_mismatches(&self) -> u64 {
+        self.persisted.mismatches()
     }
     fn observation_only(&self, event: &Event) -> bool {
         match event {

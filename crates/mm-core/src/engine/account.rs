@@ -278,14 +278,34 @@ struct Image {
 /// The writer's image of its own file. Empty until this process has
 /// published a base, and again after any failed write: the next record
 /// then carries a base.
-#[derive(Default)]
 pub(super) struct Persisted {
     last: Option<Image>,
+    /// Verification mode: every delta is applied to `body` and compared
+    /// with the whole account before it may be written.
+    verify: bool,
+    /// The body of the file, kept in verification mode only.
+    body: Option<Vec<u8>>,
+    /// Deltas that were not written because they could not be formed or
+    /// did not rebuild the account.
+    mismatches: u64,
 }
 
+/// Turns off the verification of every delta before it is appended
+/// (`Persisted::verify`) when set to `0`. The verification encodes the
+/// whole account for every persisted record, so it costs what the deltas
+/// save; it is on until a live run has shown no mismatch.
+pub(super) const VERIFY_DELTAS: &str = "MM_LEDGER_VERIFY_DELTAS";
+
 impl Persisted {
+    pub(super) fn new(verify: bool) -> Self {
+        Self { last: None, verify, body: None, mismatches: 0 }
+    }
     pub(super) fn reset(&mut self) {
         self.last = None;
+        self.body = None;
+    }
+    pub(super) fn mismatches(&self) -> u64 {
+        self.mismatches
     }
 }
 
@@ -609,16 +629,19 @@ impl Changes {
         image.previous = operating.previous.clone();
         // One identity per attempted command of the period: appended, and
         // emptied when the period closes.
-        if self.fresh || (operating.attempted.is_empty() && !image.attempted.is_empty()) {
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
+        for change in image.attempted.diff(&operating.attempted) {
+            match change {
+                imbl::ordset::DiffItem::Add(id) => added.push(*id),
+                imbl::ordset::DiffItem::Remove(id) => removed.push(*id),
+            }
+        }
+        // The file lists the set in ascending order, as a base does. An
+        // append keeps that order only for identities above all it holds.
+        let appended = added.first().is_none_or(|first| image.attempted.get_max().is_none_or(|last| last < first));
+        if self.fresh || !appended || (operating.attempted.is_empty() && !image.attempted.is_empty()) {
             self.patch.put(&[OPERATING_LEDGER, ATTEMPTED], &raw(&operating.attempted)?)?;
         } else {
-            let (mut added, mut removed) = (Vec::new(), Vec::new());
-            for change in image.attempted.diff(&operating.attempted) {
-                match change {
-                    imbl::ordset::DiffItem::Add(id) => added.push(*id),
-                    imbl::ordset::DiffItem::Remove(id) => removed.push(*id),
-                }
-            }
             if !removed.is_empty() {
                 self.patch.pull(&[OPERATING_LEDGER, ATTEMPTED], &raw(&removed)?)?;
             }
@@ -651,27 +674,55 @@ impl Changes {
 /// Without an image of the file a base is written whatever `base` says. A
 /// delta that cannot be formed is reported and replaced by a base, which
 /// states the account whole and refuses whatever a delta must refuse.
+///
+/// In verification mode a delta is returned only after it has rebuilt the
+/// account: it is applied to the body the file holds and the result must
+/// have the members and values of the whole account encoded from `s`. One
+/// that does not is counted, reported with the member that differs, and
+/// replaced by that whole account as a base, so the file never holds it.
 pub(super) fn encode(
     s: &State,
     persisted: &mut Persisted,
     handback: Option<&crate::control::model::Watermark>,
     base: bool,
 ) -> Result<crate::journal::Body> {
-    if !base && let Some(image) = persisted.last.as_mut() {
-        let mut changes = Changes { patch: Default::default(), fresh: false };
-        match changes.account(s, image, handback) {
-            Ok(()) => return Ok(crate::journal::Body::Delta(changes.patch.delta())),
-            Err(reason) => eprintln!("account ledger delta refused, writing a base: {reason}"),
+    let whole = |persisted: &mut Persisted| -> Result<crate::journal::Body> {
+        // An image a failed delta has half advanced describes no file.
+        persisted.reset();
+        let mut image = Image::default();
+        let mut changes = Changes { patch: Default::default(), fresh: true };
+        changes.account(s, &mut image, handback)?;
+        let body = changes.patch.base()?;
+        persisted.last = Some(image);
+        persisted.body = persisted.verify.then(|| body.clone());
+        Ok(crate::journal::Body::Base(body))
+    };
+    let Some(image) = persisted.last.as_mut().filter(|_| !base) else { return whole(persisted) };
+    let mut changes = Changes { patch: Default::default(), fresh: false };
+    let refused = match changes.account(s, image, handback) {
+        Ok(()) if !persisted.verify => return Ok(crate::journal::Body::Delta(changes.patch.delta())),
+        Ok(()) => {
+            let delta = changes.patch.delta();
+            let mut account = Image::default();
+            let mut all = Changes { patch: Default::default(), fresh: true };
+            all.account(s, &mut account, handback)?;
+            let expected = all.patch.base()?;
+            let rebuilt = persisted.body.as_deref().ok_or_else(|| "the file body is not held".to_owned())
+                .and_then(|body| crate::journal::patched(body, &delta));
+            match rebuilt.and_then(|rebuilt| Ok((crate::journal::difference(&rebuilt, &expected)?, rebuilt))) {
+                Ok((None, rebuilt)) => {
+                    persisted.body = Some(rebuilt);
+                    return Ok(crate::journal::Body::Delta(delta));
+                }
+                Ok((Some(member), _)) => format!("it rebuilds a different account at {}", if member.is_empty() { "the root" } else { &member }),
+                Err(reason) => format!("it does not apply: {reason}"),
+            }
         }
-    }
-    // An image a failed delta has half advanced describes no file.
-    persisted.last = None;
-    let mut image = Image::default();
-    let mut changes = Changes { patch: Default::default(), fresh: true };
-    changes.account(s, &mut image, handback)?;
-    let body = changes.patch.base()?;
-    persisted.last = Some(image);
-    Ok(crate::journal::Body::Base(body))
+        Err(reason) => format!("it cannot be formed: {reason}"),
+    };
+    persisted.mismatches = persisted.mismatches.saturating_add(1);
+    eprintln!("account ledger delta not written ({} so far), writing a base: {refused}", persisted.mismatches);
+    whole(persisted)
 }
 
 pub(super) fn open(
@@ -871,4 +922,281 @@ fn validate_bookings(state: &State, sequence_limit: u64, hash: [u8; 32]) -> Resu
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::{Class, Journal, difference};
+    use std::path::Path;
+
+    fn config() -> Config {
+        serde_json::from_value(serde_json::json!({
+            "contract": {
+                "identity": {
+                    "venue": "test", "account": "a", "instrument": "SOLUSDC", "settlement_currency": "USDC",
+                    "rules_version": 1, "model_version": 1, "mandate_version": 1
+                },
+                "limits": {
+                    "symbol": "SOLUSDC", "version": 1,
+                    "units": { "price_decimals": 2, "quantity_decimals": 2, "tick": 1, "lot": 1 },
+                    "min_price": 1, "max_price": 1000000, "min_quantity": 1, "max_quantity": 100000,
+                    "min_notional_product_atoms": 0
+                },
+                "market_limits": null,
+                "multiplier_numerator": 1, "multiplier_denominator": 1, "money_decimals": 8,
+                "capabilities": {
+                    "post_only": false, "cancel": false, "amend_loses_priority": false,
+                    "reduce_only_limit": false, "reduce_only_market": false
+                },
+                "account_policy": { "leverage": 5, "margin_mode": "isolated", "position_mode": "one_way", "auto_add_margin": false },
+                "maintenance": []
+            },
+            "mandate": { "provenance": "test", "quote_sides": null, "exit_policy": null },
+            "requests": {
+                "budget": {
+                    "token_buckets": {}, "token_states": {}, "version": 1, "last_serial": 0, "limits": { "ORDERS": { "window_ms": 10000, "capacity": 300 } },
+                    "protected": {}, "usage": {}, "reservations": {}, "latest_server_lower_ms": 0,
+                    "blocked_until_ms": 0, "throttle": { "margin_ms": 1000, "maximum_ms": 259200000 },
+                    "throttle_streak": 0
+                },
+                "command_costs": {}
+            },
+            "safety_policy": { "provenance": "test", "health_ttl_ms": 10000, "countdown_ms": 60000, "delivery_budget_ms": 1000 }
+        })).unwrap()
+    }
+
+    fn whole(state: &State) -> Vec<u8> {
+        match encode(state, &mut Persisted::new(false), None, true).unwrap() {
+            crate::journal::Body::Base(body) => body,
+            crate::journal::Body::Delta(_) => panic!("a writer without an image wrote a delta"),
+        }
+    }
+
+    /// Persist a state as the record after the current one, the way
+    /// `Engine::committed` does, without the reducer.
+    fn persist(engine: &mut Engine, next: State, base: bool, deltas: &std::cell::Cell<usize>) {
+        let (sequence, hash) = engine.journal.propose(&["test"]).unwrap();
+        let body = encode(&next, &mut engine.persisted, None, base || engine.journal.base_due()).unwrap();
+        deltas.set(deltas.get() + usize::from(matches!(body, crate::journal::Body::Delta(_))));
+        engine.journal.accept(sequence, hash, Class::Safety, Some(body)).unwrap();
+        engine.state = Arc::new(next);
+    }
+
+    /// The file holds the account a base of the current state would, and
+    /// reopens to the state that base reopens to.
+    fn check(engine: &Engine, path: &Path, step: &str) {
+        let (sequence, hash, body) = Journal::read(path).unwrap();
+        assert_eq!((sequence + 1, hash), engine.journal.head(), "{step}");
+        let expected = whole(&engine.state);
+        assert_eq!(difference(&body, &expected).unwrap(), None, "{step}");
+        assert_eq!(engine.journal_delta_mismatches(), 0, "{step}");
+        let (reopened, _) = open(&body, sequence, hash).unwrap_or_else(|reason| panic!("{step}: {reason}"));
+        let (reference, _) = open(&expected, sequence, hash).unwrap_or_else(|reason| panic!("{step}: {reason}"));
+        assert_eq!(String::from_utf8(whole(&reopened)).unwrap(), String::from_utf8(whole(&reference)).unwrap(), "{step}");
+    }
+
+    fn intent(id: u64, order: u64, status: CommandStatus) -> Intent {
+        serde_json::from_value(serde_json::json!({
+            "origin": "protective", "decision_sequence": null, "decision_certificate": null,
+            "command": { "id": id, "action": { "Post": { "key": { "id": order, "generation": 1 }, "side": 1, "price": 100, "lots": 10 } } },
+            "status": status, "created_ns": 1, "attempted_ns": null, "expires_ns": 2, "rule_version": 1,
+            "account_version": 1, "resolved_evidence": null, "receipt": null, "request_serial": null,
+            "previous_price": null, "economic_cancel_filled": null
+        })).unwrap()
+    }
+
+    fn report(order: u64, filled: i64) -> TerminalReport {
+        serde_json::from_value(serde_json::json!({
+            "order": { "id": order, "generation": 1 }, "total": 10, "filled": filled, "status": "FILLED",
+            "receipt": null, "evidence": "e"
+        })).unwrap()
+    }
+
+    fn sections(verify: bool) {
+        let dir = std::env::temp_dir().join(format!("mm-account-{}-{verify}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core.wal");
+        let mut engine = Engine::create(&path, config(), 1 << 20).unwrap();
+        engine.persisted = Persisted::new(verify);
+        let deltas = std::cell::Cell::new(0);
+        let step = |engine: &mut Engine, name: &str, base: bool, change: &mut dyn FnMut(&mut State)| {
+            let mut next = engine.state.as_ref().clone();
+            next.sequence += 1;
+            next.clock_ns += 1_000;
+            let before = engine.state.as_ref().clone();
+            change(&mut next);
+            // Any event: the bookings are read from the two ledgers.
+            let sequence = engine.journal.head().0;
+            if before.operating_opening.is_some() {
+                next.record_operating_bookings(sequence, &before, &Event::Trip { reason: "test".into() });
+            }
+            persist(engine, next, base, &deltas);
+            check(engine, &path, name);
+        };
+
+        // The reducer itself, through `Engine::committed`.
+        engine.apply(Event::Trip { reason: "test halt".into() }).unwrap();
+        check(&engine, &path, "trip");
+
+        // A flat operating period anchored at the record above.
+        step(&mut engine, "operating period", false, &mut |s| {
+            s.operating_opening = Some(serde_json::from_value(serde_json::json!({
+                "reconciliation_sha256": "0".repeat(64), "completed_ns": 1, "trading_cash_18": 0, "position": 0,
+                "mark": null, "marked_position_18": 0,
+                "venue": { "ledger_cash_18": 0, "venue_cash_18": 0, "cash_tolerance_18": 0, "equity": null },
+                "wal_anchor": { "sequence": 2, "chain_sha256": "0".repeat(64) }
+            })).unwrap());
+        });
+        step(&mut engine, "order and command", false, &mut |s| {
+            s.orders.insert(1, ManagedOrder { order: Order::new(1, 10).unwrap(), generation: 1, price: 100, reduce_only: false });
+            s.commands.insert(1, intent(1, 1, CommandStatus::Prepared));
+            s.pending_command_index = OnceLock::new();
+            s.order_indexes = OnceLock::new();
+        });
+        step(&mut engine, "attempt, evidence, request", false, &mut |s| {
+            let command = s.commands.get_mut(&1).unwrap();
+            command.status = CommandStatus::Attempted;
+            command.attempted_ns = Some(5);
+            s.pending_command_index = OnceLock::new();
+            s.transport_evidence.insert(1, "evidence".into());
+            s.operating_ledger.attempted.insert(1);
+            s.requests.budget.last_serial = 1;
+            s.requests.budget.usage.insert("ORDERS".into(), imbl::OrdMap::unit(20_000, crate::request_budget::Usage { observed: 3, attempted: 0, reserved: 0 }));
+            s.source_sequences.insert("private/orders".into(), (3, "x".into()));
+            s.source_sequences.insert("public/depth".into(), (9, "y".into()));
+        });
+        step(&mut engine, "service", false, &mut |s| {
+            s.last_service_id = 4;
+            s.services.insert(4, serde_json::from_value(serde_json::json!({
+                "attempt": { "id": 4, "kind": "WsMessage", "request_hash": "0".repeat(64), "now_ns": 6,
+                    "accounting_time": { "lower_ms": 1, "upper_ms": 2 } },
+                "serial": 2, "deadman_generation": null, "evidence_hash": null, "unknown": false
+            })).unwrap());
+            s.requests.budget.usage.get_mut("ORDERS").unwrap().insert(30_000, crate::request_budget::Usage { observed: 1, attempted: 0, reserved: 0 });
+        });
+        step(&mut engine, "second command of the order", false, &mut |s| {
+            s.commands.insert(2, intent(2, 1, CommandStatus::Waiting));
+            // Out of order: the set is then written whole.
+            s.operating_ledger.attempted.insert(0);
+            s.pending_command_index = OnceLock::new();
+        });
+        step(&mut engine, "fill and terminal report", false, &mut |s| {
+            let mut managed = s.orders.get(&1).unwrap().clone();
+            managed.order.fill(77, 10).unwrap();
+            managed.order.terminal = true;
+            managed.order.pending = Pending::None;
+            s.orders.insert(1, managed);
+            s.ledger.trade(Trade {
+                symbol: "SOLUSDC".into(), id: 77, native_trade_id: Some(77), managed_order_id: Some(1),
+                managed_order_generation: Some(1), forced_close_reason: None, side: 1, quantity: 10, price: 100,
+                maker: Some(true), execution_ms: Some(1), fee: Some(1), fee_residual: 0,
+            }).unwrap();
+            s.terminal_reports.insert(1, report(1, 10));
+            for id in [1, 2] {
+                s.commands.get_mut(&id).unwrap().status = CommandStatus::Confirmed;
+            }
+            s.pending_command_index = OnceLock::new();
+            s.order_indexes = OnceLock::new();
+            s.unsettled_terminal_ids = OnceLock::new();
+        });
+        step(&mut engine, "report settles: its commands leave the file", false, &mut |s| {
+            let report = s.terminal_reports.remove(&1).unwrap();
+            s.settled_reports.insert(&1, &report).unwrap();
+            s.services.remove(&4);
+            s.unsettled_terminal_ids = OnceLock::new();
+        });
+        assert!(!engine.state.commands.is_empty() && engine.persisted.last.as_ref().unwrap().durable.is_empty());
+        // Cash events past the hot bound: the cash archive grows, booking
+        // batches are sealed into blocks, and bases come due on their own.
+        for event in 0..300 {
+            step(&mut engine, &format!("cash {event}"), false, &mut |s| {
+                s.ledger.prepare_cash_frame(1).unwrap();
+                s.ledger.cash_flow(format!("cash/{event:04}"), 5, 0, event % 7 == 0).unwrap();
+                s.settled_reports.replace(&1, &report(1, 10)).unwrap();
+                if event % 50 == 0 {
+                    let mut order = Order::new(-1, 10).unwrap();
+                    order.pending = Pending::None;
+                    order.terminal = true;
+                    s.orders.insert(100 + event, ManagedOrder { order, generation: 1, price: 100, reduce_only: false });
+                    s.settled_reports.insert(&(100 + event), &report(100 + event, 0)).unwrap();
+                    s.order_indexes = OnceLock::new();
+                }
+            });
+        }
+        assert!(engine.state.ledger.archived_cash.len() > 0);
+        assert!(serde_json::to_value(&engine.state.operating_ledger).unwrap().get(SEALED_BOOKINGS).is_some());
+        // Most records append; bases come due on their own as the deltas
+        // reach the size of the base.
+        let records = engine.journal.fsyncs() as usize;
+        eprintln!("{} deltas of {records} records, {} file bytes", deltas.get(), engine.retained_wal_bytes());
+        assert!(deltas.get() * 2 > records && records - deltas.get() > 3);
+
+        // A forced base, then deltas on it.
+        step(&mut engine, "forced base", true, &mut |s| { s.halted.insert("again".into()); });
+        assert!(!engine.journal.base_due());
+        step(&mut engine, "delta after the base", false, &mut |s| { s.reduce_halts.insert("r".into()); });
+        let before_last = Journal::read(&path).unwrap();
+        let length = std::fs::metadata(&path).unwrap().len();
+        step(&mut engine, "last delta", false, &mut |s| { s.orders.insert(9, ManagedOrder { order: Order::new(-1, 3).unwrap(), generation: 1, price: 101, reduce_only: false }); });
+        let expected = whole(&engine.state);
+        let head = engine.journal.head();
+        let grown = std::fs::metadata(&path).unwrap().len();
+        assert!(grown > length);
+        drop(engine);
+
+        // Reopened whole: the state the dropped engine held.
+        let reopened = Engine::inspect_account(&path).unwrap();
+        let (reference, _) = open(&expected, head.0 - 1, head.1).unwrap();
+        assert_eq!(whole(&reopened), whole(&reference));
+        // Cut in the middle of the last frame: the record before it.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len((length + grown) / 2).unwrap();
+        drop(file);
+        assert_eq!(Journal::read(&path).unwrap(), before_last);
+        Engine::inspect_account(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_delta_that_does_not_rebuild_the_account_is_replaced_by_a_base() {
+        let dir = std::env::temp_dir().join(format!("mm-account-{}-refused", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core.wal");
+        let mut engine = Engine::create(&path, config(), 1 << 20).unwrap();
+        engine.persisted = Persisted::new(true);
+        let deltas = std::cell::Cell::new(0);
+        let mut next = engine.state.as_ref().clone();
+        next.halted.insert("one".into());
+        persist(&mut engine, next.clone(), false, &deltas);
+        next.halted.insert("two".into());
+        persist(&mut engine, next.clone(), false, &deltas);
+        assert_eq!((deltas.get(), engine.journal_delta_mismatches()), (1, 0));
+        // The image no longer describes the file: the delta formed from it
+        // leaves out a change the file never received.
+        engine.persisted.last.as_mut().unwrap().orders.insert(5, ManagedOrder {
+            order: Order::new(1, 1).unwrap(), generation: 1, price: 1, reduce_only: false,
+        });
+        next.orders.insert(5, engine.persisted.last.as_ref().unwrap().orders[&5].clone());
+        next.halted.insert("three".into());
+        let length = std::fs::metadata(&path).unwrap().len();
+        persist(&mut engine, next, false, &deltas);
+        assert_eq!((deltas.get(), engine.journal_delta_mismatches()), (1, 1));
+        assert!(std::fs::metadata(&path).unwrap().len() != length && !engine.journal.base_due());
+        let (_, _, body) = Journal::read(&path).unwrap();
+        assert_eq!(difference(&body, &whole(&engine.state)).unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deltas_rebuild_every_section_of_the_account() {
+        sections(false);
+    }
+
+    #[test]
+    fn verified_deltas_rebuild_every_section_of_the_account() {
+        sections(true);
+    }
 }

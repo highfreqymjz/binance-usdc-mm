@@ -14,10 +14,12 @@
 //! Its check covers the check of the frame before it, so a delta is valid
 //! only directly after the frame it was written after. A reader applies
 //! every complete delta whose check holds, in order, and stops at the first
-//! that does not: an append is one write of one frame after the previous
-//! one was synced, so only the last frame can be torn, and what follows a
-//! valid prefix is not part of the state. The body a reader returns is the
-//! base with the patches applied: the account a full base would carry.
+//! that does not. An append is one write of one frame after the previous
+//! one was synced, so an interrupted append leaves at most one incomplete
+//! or unchecked frame at the end of the file, and only that is dropped: a
+//! failed frame that is not the last one is damage, and the file is
+//! refused (`only_torn`). The body a reader returns is the base with the
+//! patches applied: the account a full base would carry.
 use crate::Result;
 use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize, de::{MapAccess, Visitor}, ser::{SerializeMap, SerializeSeq}};
@@ -381,6 +383,71 @@ fn frame<'a>(bytes: &'a [u8], magic: &[u8; 8], previous: Option<&[u8; 32]>) -> O
     })
 }
 
+/// What may follow the valid frames: the remains of one interrupted append.
+///
+/// Records accepted after a damaged frame must not be dropped with it, so
+/// the tail is refused when it holds more than one frame can: when its
+/// first frame has an intact header and ends before the file does, or when
+/// a later frame in it checks. A delta's check covers the check of the
+/// frame before it, which is the 32 bytes in front of it, so a frame that
+/// was once valid is recognised wherever it lies. An interrupted append
+/// wrote one frame and nothing behind it, so neither holds for it.
+fn only_torn(tail: &[u8]) -> Result<()> {
+    let damaged = || Err("account ledger damaged before its last frame".to_owned());
+    if tail.len() >= HEADER && &tail[..8] == DELTA
+        && usize::try_from(word(&tail[8..])).ok().and_then(|patch| patch.checked_add(FRAME))
+            .is_some_and(|end| end < tail.len())
+    {
+        return damaged();
+    }
+    for at in 32..tail.len().saturating_sub(FRAME - 1) {
+        if &tail[at..at + 8] == DELTA {
+            let mut previous = [0; 32];
+            previous.copy_from_slice(&tail[at - 32..at]);
+            if frame(&tail[at..], DELTA, Some(&previous)).is_some() {
+                return damaged();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The body a delta payload produces from a body.
+pub(crate) fn patched(body: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
+    let mut account = Node::Raw(serde_json::from_slice(body).map_err(err)?);
+    account.apply(patch)?;
+    serde_json::to_vec(&account).map_err(err)
+}
+
+/// Where two bodies differ, by member names from the root; `None` when
+/// they hold the same members with the same values in any member order.
+/// Numbers compare as written.
+pub(crate) fn difference(left: &[u8], right: &[u8]) -> Result<Option<String>> {
+    fn locate(left: &serde_json::Value, right: &serde_json::Value, depth: usize) -> Option<String> {
+        if left == right {
+            return None;
+        }
+        if let (serde_json::Value::Object(left), serde_json::Value::Object(right), 1..) = (left, right, depth) {
+            for (key, value) in left {
+                match right.get(key) {
+                    Some(other) => {
+                        if let Some(inner) = locate(value, other, depth - 1) {
+                            return Some(if inner.is_empty() { key.clone() } else { format!("{key}.{inner}") });
+                        }
+                    }
+                    None => return Some(key.clone()),
+                }
+            }
+            return right.keys().find(|key| !left.contains_key(*key)).cloned();
+        }
+        Some(String::new())
+    }
+    let left: serde_json::Value = serde_json::from_slice(left).map_err(err)?;
+    let right: serde_json::Value = serde_json::from_slice(right).map_err(err)?;
+    // Account, composite, member, entry.
+    Ok(locate(&left, &right, 4))
+}
+
 /// The account a ledger file carries: sequence and chain hash of its last
 /// valid frame, the body, and the bytes of the base frame.
 fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>, u64)> {
@@ -410,6 +477,7 @@ fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>, u64)> {
         (sequence, hash, check) = (next, chain, checked);
         at += patch.len() + FRAME;
     }
+    only_torn(&bytes[at..])?;
     let body = match account {
         Some(account) => serde_json::to_vec(&account).map_err(err)?,
         None => body.to_vec(),
@@ -582,7 +650,10 @@ impl Journal {
         let (frame, check) = Self::encode(DELTA, Some(&self.check), seq, hash, &patch);
         let file = self.owner.as_mut().ok_or("ledger delta without its base")?;
         file.write_all(&frame).map_err(err)?;
-        // The size change is metadata the data needs: a data sync covers it.
+        // fdatasync(2) flushes the data and the metadata needed to read it
+        // back, which includes the file size an append changed; it leaves
+        // out only the timestamps. The frame is therefore durable on
+        // return, as the frame of a base is after fsync.
         file.sync_data().map_err(err)?;
         self.check = check;
         Ok(())
@@ -735,6 +806,26 @@ mod tests {
         moved.extend_from_slice(&whole[base.len()..]);
         std::fs::write(&copy, &moved).unwrap();
         assert_eq!(Journal::read(&copy).unwrap().0, second);
+
+        // Damage to a frame that is not the last one is not a torn tail:
+        // the records behind it were accepted, and the file is refused.
+        let mut patch = Patch::default();
+        patch.put(&["clock"], &raw("9")).unwrap();
+        let (later, later_hash) = journal.propose(&["e"]).unwrap();
+        journal.accept(later, later_hash, Class::Safety, Some(Body::Delta(patch.delta()))).unwrap();
+        let longer = std::fs::read(&path).unwrap();
+        assert!(longer.starts_with(&whole));
+        for at in base.len()..whole.len() {
+            let mut damaged = longer.clone();
+            damaged[at] ^= 1;
+            std::fs::write(&copy, &damaged).unwrap();
+            assert!(Journal::read(&copy).is_err(), "byte {at}");
+        }
+        for cut in whole.len()..longer.len() {
+            std::fs::write(&copy, &longer[..cut]).unwrap();
+            assert_eq!(Journal::read(&copy).unwrap().0, second);
+        }
+        assert_eq!(Journal::read(&path).unwrap().0, later);
 
         // A new writer reads the deltas and replaces the file with a base.
         drop(journal);
