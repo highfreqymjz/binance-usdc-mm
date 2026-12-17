@@ -105,6 +105,18 @@ bb792d3b 在 04:30 UTC 前后锁定 recovery_not_converging，此时持仓 197 �
 
 在账户文件有界之前重启只会重复这一过程。
 
+### 2026-12-17 05:15 UTC 之后：四项修复上线后的运行
+
+合并并部署的改动：#957 账户文件只写仍有后续作用的命令；#959 完整核账首三波读取合为一波，周期上限只放弃仍需等待的周期，读应答的用量计数不单独落盘；#960 开仓方向 Maker 成交后保留账户下界，在其上只放行纯减仓命令；#961 入队排位在成交水位封口前给出临时后验。#958（部署脚本的 upgrade-watchdog、status 显示各单元实际运行的发布包、操作不因连接断开而中断）已合并，新的 status 已在主机上只读运行过，upgrade-watchdog 和改动后的 start、stop 尚未在主机上运行。
+
+b61bd108（只含 #957，05:15:15 起 1206 秒）：core.wal 从 1303167 降到 503146 字节，wal_commit p50 11.5 ms，轻量刷新 0.36 至 0.38 秒，完整核账 0.89 秒，account_gap 5.9%，没有再锁定 recovery_not_converging。32 笔成交，两侧确认 9.3%，无单 63.8%，持仓时反向确认 33.8%，PendingEntry 占应用决策 30.9%，条件估值截止 10.4%。
+
+9b75827d（另含 #959、#960、#961，05:38:43 起，1039 秒时）：17 笔成交，出命令 103 次，两侧确认 5.4%，无单 56.9%，持仓时反向确认 41.8%，PendingEntry 20.8%，条件估值截止 10.7%，account_gap 3.0%。两次运行行情不同，不能据此认定各项的单独效果。
+
+同一次运行的成交现金为 −0.2399 USDC。逐笔成交显示主要来自一段库存：以 55.65 至 55.67 买入约 1.9 SOL，约 400 秒后以 55.52 卖出，其间多数时间没有反向单在簿。单笔成交数量多次达到约 1.9 至 2.05 SOL 的容量上限。
+
+估值侧的剩余阻塞：同一次运行 scan_score_unavailable 为 246094，scan_nonpositive_gain 9622，scan_positive_gain 182，scan_reverse_queue_missing 27957。一分钟逐决策日志中的略过原因为 incomplete opening support 612 次、conditional execution deadline 316 次、reverse queue coverage 138 次、entry queue coverage 88 次。这些候选没有得到分数，原因是某条历史路径缺排位证据。对应的有界估值正在另一分支上实现，未合并。
+
 ### 账户文件只增不减
 
 04:25 UTC 前后 core.wal 为 1303167 字节。JSON 各部分占比：commands 62.9%（735 条，每条约 1.1 KB），settled_reports 9.1%（398 条），services 5.8%，orders 5.4%（455 张），requests 4.3%，ledger 4.3%，operating_ledger 4.1%，transport_evidence 3.7%（656 条）。源码里没有任何删除 commands、orders、settled_reports 或 transport_evidence 的路径。每条持久化记录重写整份文件，空载 Watchdog 上每次 14.7 至 15.7 ms。一轮完整对账 19 个请求，各自的 ServiceAttempt 都触发一次重写。实盘记录里一条命令从 Attempt 到可发送的 durable_wait_ns 为 24.6 ms，同一条命令的发送到应答为 1.5 ms。
