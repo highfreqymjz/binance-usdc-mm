@@ -1,6 +1,6 @@
 //! Learning consumes immutable live commits in sequence. A discontinuity
 //! retires the affected generation, including outstanding solve results.
-//! The observer never opens the journal or restores historical samples.
+//! The observer never opens the journal or replays market samples. Completed operation measurements survive restart.
 use super::{
     background::{self, BackgroundStatus, Kind, Shortage},
     learner::{Awaits, CommandReconciliation, QuotePublisher, ExecutionInputs, LearnerState, Publication},
@@ -94,7 +94,9 @@ impl Learning {
         }
         if matches!(event, Event::BeginWarmup) {
             if self.control.observed().is_some() {
-                *self = Self::new(Arc::clone(&self.config))?;
+                let mut next=Self::new(Arc::clone(&self.config))?;
+                next.control.carry_measurements(&self.control)?;
+                *self=next;
             }
         } else {
             self.control.track_candidate(self.public.incumbent(), before);
@@ -256,7 +258,9 @@ fn commit_observer(records: mpsc::Sender<Record>, flow: Arc<Flow>)
     }
 }
 
+type MeasurementSlot=Arc<Mutex<Option<super::learner::Checkpoint>>>;
 enum Job {
+    Measurements(MeasurementSlot),
     /// A warmup fit of learning generation `.0`.
     Fit(u64, FitJob),
     /// A solve of statistics of learning generation `.0`.
@@ -606,7 +610,7 @@ fn serve_waiting(
     // so a continuous stream of renewals cannot starve the public fit.
     if let Ok(job) = jobs.try_recv() {
         match job {
-            Job::Solve(..) | Job::Status => match unit {
+            Job::Solve(..) | Job::Measurements(..) | Job::Status => match unit {
                 Some(unit) => unit.exclude(|| thread.serve(job)),
                 None => thread.serve(job),
             },
@@ -661,6 +665,13 @@ impl LearningThread {
                     release_metrics: solver.take_release_metrics(),
                 };
                 self.deliver(outcome);
+            }
+            Job::Measurements(slot) => {
+                let pending=slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                if let Some(data)=pending && let Err(e)=data.save(&self.config) {
+                    self.flow.status_errors.fetch_add(1,Ordering::Relaxed);
+                    eprintln!("execution observations not saved: {e}");
+                }
             }
             Job::Status => {
                 let latest = self.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -831,6 +842,7 @@ struct Driver {
     generation: u64,
     jobs: mpsc::Sender<Job>,
     status_slot: StatusSlot,
+    measurements:MeasurementSlot,
     solving: bool,
     /// The running or last pass. The next one starts when an input changed
     /// since its start, or when the reference in force needs a successor
@@ -963,7 +975,15 @@ impl Driver {
         let previous = self.follower.cut().0;
         if sequence <= previous { return false; }
         if let Some(before) = self.follower.adopt(sequence, hash, Arc::clone(&after)) {
+            let counts=self.learning.control.measurement_counts();
             self.learning.observe(sequence, hash, &before, &event, &after, &self.contract);
+            if self.learning.failure.is_none() && counts!=self.learning.control.measurement_counts() {
+                let next=self.learning.control.checkpoint(&after);
+                let old=self.measurements.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(next);
+                if old.is_none() && self.jobs.send(Job::Measurements(Arc::clone(&self.measurements))).is_err(){
+                    self.flow.status_errors.fetch_add(1,Ordering::Relaxed);
+                }
+            }
         } else {
             self.learning.failure = Some(format!("live observation gap after {previous}, next {sequence}"));
             self.follower = Follower::at(Arc::clone(&after), (sequence, hash));
@@ -1081,6 +1101,11 @@ impl Driver {
             self.flow.stopped.store(true, Ordering::Release);
             return;
         };
+        if let Err(e)=fresh.control.carry_measurements(&self.learning.control){
+            self.flow.stopped.store(true, Ordering::Release);
+            eprintln!("invalid measured clocks: {e}");
+            return;
+        }
         fresh.cost = self.learning.cost;
         fresh.control.begin_live(cut);
         fresh.public.begin_live(cut);
@@ -1438,6 +1463,11 @@ impl Host {
         let forming = Instant::now();
         let mut learning = Learning::new(Arc::clone(&config))?;
         learning.observe_record(sequence, hash, &before, &Event::BeginWarmup, &engine.shared_state())?;
+        let restored=match learning.control.restore_measurements(&config,&engine.shared_state()){
+            Ok(source)=>source.to_owned(),
+            Err(reason)=>format!("rejected ({reason})"),
+        };
+        let measured=learning.control.measurement_counts();
         learning.started_at = sequence;
         let state = engine.shared_state();
         let flow = Arc::new(Flow::default());
@@ -1446,7 +1476,7 @@ impl Host {
         flow.cut.store(sequence, Ordering::Release);
         flow.cut_clock_ns.store(state.clock_ns, Ordering::Release);
         let status = LearningStatus {
-            formed: format!("fresh learning at fenced cut {sequence}, ledger position {}", state.ledger.position),
+            formed: format!("fresh learning at fenced cut {sequence}, restored={restored}, post/cancel/amend/residence={measured:?}, ledger position {}", state.ledger.position),
             formation_ns: u64::try_from(forming.elapsed().as_nanos()).unwrap_or(u64::MAX),
             ..LearningStatus::default()
         };
@@ -1474,6 +1504,7 @@ impl Host {
             generation: 0,
             jobs,
             status_slot,
+            measurements:MeasurementSlot::default(),
             solving: false,
             solved: None,
             awaiting: None,

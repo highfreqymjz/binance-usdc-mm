@@ -298,15 +298,18 @@ pub struct Parameters {
     pub channels: Vec<Channel>,
 }
 impl Parameters {
-    /// A quiet level contributes its compensator. Directional trade evidence
-    /// is required across the observed ladder. Pricing checks impact per row.
-    pub fn scored_trade_directions(&self,events:impl ExactSizeIterator<Item=u64>)->bool{
-        if events.len()!=self.channels.len(){return false}
-        let mut seen=[false;2];
-        for (c,n) in self.channels.iter().zip(events){
-            if n>0 && let Some(side)=c.kind.trade_direction(){seen[side]=true;}
-        }
-        seen==[true,true]
+    pub fn scored_ladder(&self, mut events: impl ExactSizeIterator<Item=u64>) -> bool {
+        events.len()==self.channels.len() && events.all(|n| n>0)
+    }
+
+    /// Per-target L2 displacement from the accepted batch seed in physical A.
+    pub fn excitation_changes(&self,seed:&Self)->Vec<f64> {
+        if seed.beta!=self.beta || seed.channels.len()!=self.channels.len()
+            || seed.excitation.len()!=self.excitation.len() {return Vec::new();}
+        self.excitation.iter().zip(&seed.excitation).map(|(row,base)| {
+            if row.len()!=base.len() || row.iter().zip(base).any(|(a,b)|a.len()!=b.len()) {return 0.;}
+            row.iter().flatten().zip(base.iter().flatten()).fold(0_f64,|norm,(x,y)|norm.hypot(x-y))
+        }).collect()
     }
 
     pub fn joint_support(&self) -> bool {

@@ -2,6 +2,7 @@
 use super::{model::Model, select::ControlInputs, snapshot::LocalContinuation};
 use crate::Result;
 mod calibration;
+mod joint_covariance;
 pub(crate) use calibration::Calibration;
 
 /// All variances and covariances are in tick². Signed innovation components
@@ -10,7 +11,12 @@ pub(crate) use calibration::Calibration;
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceRisk {
+    pub joint_parameter_covariance:[[f64;7];7],
+    pub joint_parameter_variance:f64,
+    pub joint_parameter_samples:u64,
     /// Upper cross contribution for unidentified dependence across estimators.
+    pub estimator_sigma_ticks: [f64; 7],
+    pub variance_bounds: [f64; 2],
     pub dependence_upper: f64,
     pub parameter: f64,
     /// Online weights and excitation, mark law, multiplicity, joint batch shape.
@@ -72,10 +78,8 @@ pub struct Fair {
     /// Empty for public as-of pricing. Execution requires measured command clocks.
     pub timing: Vec<Timing>,
     pub measured_entry: [bool; 2],
-    pub startup: [bool; 2],
     pub service_ns: u64,
     pub entry_ns: [u64; 2],
-    pub entry_windows: [Vec<(u64,f64)>;2],
     pub side_lag_ns: [u64; 2],
     pub ladder: Vec<LevelForecast>,
     pub lag_ns: u64,
@@ -162,10 +166,7 @@ impl LevelForecast {
         } else {
             Vec::new()
         };
-        let mut lo = 0;
-        while hi - lo > 1 {
-            let t = lo + (hi - lo) / 2;
-            let n = clock.count(j, t)?;
+        let reached = |n: f64| {
             let available = if planned {
                 delays
                     .iter()
@@ -174,7 +175,22 @@ impl LevelForecast {
             } else {
                 n
             };
-            if available * per_event >= lots {
+            available * per_event >= lots
+        };
+        // The count curve is monotone. Reuse the exact bracket already
+        // measured for latency, queue and inventory on the same cut.
+        let mut lo = 0;
+        for (&t, counts) in clock.counts.borrow().range(..=hi) {
+            if reached(*counts.get(j)?) {
+                hi = t;
+                break;
+            }
+            lo = t;
+        }
+        if lo == hi {return None;}
+        while hi - lo > 1 {
+            let t = lo + (hi - lo) / 2;
+            if reached(clock.count(j,t)?) {
                 hi = t
             } else {
                 lo = t
@@ -183,26 +199,29 @@ impl LevelForecast {
         Some(hi as f64 * 1e-9)
     }
 }
+pub(super) type Integrals = std::collections::BTreeMap<u64, std::sync::Arc<[f64]>>;
+
 pub(crate) struct ServiceClock<'a> {
     operator: std::sync::Arc<crate::joint::response::ResponseOperator>,
     memory: &'a [Vec<f64>],
     base: Vec<f64>,
     delays: [&'a [(f64, f64)]; 2],
-    counts: std::cell::RefCell<std::collections::BTreeMap<u64, Vec<f64>>>,
+    pub(super) restart_ns: Option<u64>,
+    counts: std::cell::RefCell<Integrals>,
 }
 impl<'a> ServiceClock<'a> {
-    fn count(&self, j: usize, t: u64) -> Option<f64> {
+    pub(super) fn count(&self, j: usize, t: u64) -> Option<f64> {
         let mut cache = self.counts.borrow_mut();
         if let std::collections::btree_map::Entry::Vacant(slot) = cache.entry(t) {
             slot.insert(
                 self.operator
                     .conditional_marks(self.memory, &self.base, t)
-                    .ok()?,
+                    .ok()?.into(),
             );
         }
         cache.get(&t)?.get(j).copied()
     }
-    pub fn new(i: &'a ControlInputs<'_>, model: &'a Model, f: &Fair) -> Result<Self> {
+    pub fn new(i: &'a ControlInputs<'_>, model: &'a Model, f: &Fair, integrals: Integrals) -> Result<Self> {
         let operator = model
             .public_response
             .as_deref()
@@ -227,16 +246,23 @@ impl<'a> ServiceClock<'a> {
             memory: &i.memory,
             base,
             delays,
-            counts: Default::default(),
+            // No current queue credit. Budget the in-flight operation,
+            // a confirmed withdrawal and a new Post in sequence.
+            restart_ns: (|| {
+                let latest = |op| latency.clock(op).last().map(|v| (v.0*1e9).ceil() as u64);
+                let pending = (0..3).filter_map(latest).max()?;
+                pending.checked_add(latest(1)?)?.checked_add(latest(0)?)
+            })(),
+            counts: std::cell::RefCell::new(integrals),
         })
     }
 }
 
 /// Mix the observed joint marks within each ordinary class, then apply
-/// exactly the same frozen class probabilities as conditional price impact.
+/// the full ordinary distribution, including prints without aligned price labels.
 fn level_service(
     model: &Model,
-    features: &[f64],
+    cut:&crate::joint::response::ImpactCut,
     d: usize,
     s: usize,
 ) -> Result<(Option<(f64, f64, f64)>, Option<f64>)> {
@@ -259,33 +285,38 @@ fn level_service(
     if !(all.is_finite() && identified > 0.) {
         return Ok((None, None));
     }
-    let classified = identified / all;
-    let weights: Vec<_> = classes.iter().map(|c| c.weight).collect();
-    let logits: Vec<_> = classes
+    if joint
         .iter()
-        .map(|c| c.tilt.iter().zip(features).map(|(a, b)| a * b).sum())
-        .collect();
-    let mut probabilities = Vec::new();
-    crate::joint::online::tilted_probabilities(&weights, &logits, &mut probabilities)
-        .ok_or("unidentified conditional service mix")?;
+        .any(|c| c.ordinary_lower_lots.is_none() || c.unresolved_quantity_weight > 0.)
+    {
+        return Ok((None, None));
+    }
+    let classified = identified / all;
+    let mut complete = true;
+    let probabilities=cut.ordinary_probabilities.get(row).filter(|p|p.len()==classes.len())
+        .ok_or("price and service class coordinates differ")?;
     let mut total = 0.;
     let mut ordinary = 0.;
     let mut served = 0.;
     let mut supported = 0.;
 
     let offset = if s == 0 { -(d as i64) } else { d as i64 };
-    for (class, p) in classes.iter().zip(probabilities) {
+    for (class, &p) in classes.iter().zip(probabilities) {
         let mut mass = 0.;
         let mut volume = 0.;
         let mut normal = 0.;
         let mut allocated = 0.;
         let mut covered = 0.;
+        let mut exposure = 0.;
         for cell in joint
             .iter()
             .filter(|j| j.ordinary_lower_lots == Some(class.lower_lots))
         {
             // Unaligned and unresolved observations remain in exposure.
-            mass += cell.weight;
+            if cell.aligned_marks.is_empty() {
+                return Ok((None, None));
+            }
+            exposure += cell.weight;
             for (mark, w) in &cell.aligned_marks {
                 if mark.price_offset_ticks != offset {
                     return Err("misaligned service price level".into());
@@ -293,6 +324,7 @@ fn level_service(
                 let Some(n) = mark.ordinary_lots else {
                     return Ok((None, None));
                 };
+                mass += *w;
                 let v = *w * mark.total_lots as f64;
 
                 volume += v;
@@ -304,22 +336,24 @@ fn level_service(
                 if let Some(probability) = law.public_print(s, d as i64, n as u64) {
                     allocated += *w * n as f64 * probability;
                     covered += *w;
+                } else {
+                    complete = false;
                 }
             }
         }
         if !(mass > 0.) {
-            continue;
+            return Ok((None, None));
         }
         total += p * volume / mass;
         ordinary += p * normal / mass;
         served += p * allocated / mass;
-        supported += p * covered / mass;
+        supported += p * covered / exposure;
     }
     if !(total.is_finite() && total > 0.) {
         return Ok((None, None));
     }
-    if supported <= 0. {
-        return Ok((None, Some(supported / total)));
+    if !complete || supported <= 0. {
+        return Ok((None, Some((classified * supported).min(1.))));
     }
     if !(0.0..=1.0).contains(&(served / total)) || !(0.0..=1.0).contains(&(ordinary / total)) {
         return Err("invalid conditional service moments".into());
@@ -334,7 +368,7 @@ fn level_service(
     ))
 }
 
-pub(crate) fn project(i: &ControlInputs<'_>, model: &Model, c: &LocalContinuation) -> Result<Fair> {
+pub(crate) fn project(i: &ControlInputs<'_>, model: &Model, c: &LocalContinuation) -> Result<(Fair, Integrals)> {
     let mid = (i.touch.bid_ticks as f64 + i.touch.ask_ticks as f64) * 0.5;
     let limit = c.operating_end_ns.saturating_sub(c.table_ns(i.now_ns)).min(
         i.earliest_funding_ns
@@ -346,7 +380,7 @@ pub(crate) fn project(i: &ControlInputs<'_>, model: &Model, c: &LocalContinuatio
             .iter()
             .any(|o| o.remaining_lots > 0 && usize::from(o.side < 0) == s)
     });
-    let mut f = projection(
+    let (mut f,integrals) = projection(
         model,
         mid,
         &i.memory,
@@ -374,7 +408,7 @@ pub(crate) fn project(i: &ControlInputs<'_>, model: &Model, c: &LocalContinuatio
             level.projected_depth[s] = Some(ahead);
         }
     }
-    Ok(f)
+    Ok((f,integrals))
 }
 
 pub(crate) fn projection(
@@ -385,7 +419,7 @@ pub(crate) fn projection(
     calibration: &Calibration,
     amend: Option<[bool; 2]>,
     limit: u64,
-) -> Result<Fair> {
+) -> Result<(Fair, Integrals)> {
     let law = &model.market;
     if !law.adaptive_joint() {
         return Err("missing adaptive joint Hawkes law".into());
@@ -402,8 +436,9 @@ pub(crate) fn projection(
         law.channel_for_aggressor(1)?,
     ];
     let op = response.operator(&law.parameters)?;
-    let conditional = response.conditioned(features)?;
-    op.numerical_check(memory, &base, &conditional)?;
+    let cut = response.impact_cut(features)?;
+    let conditional = &cut.moments;
+    op.numerical_check(memory, &base, conditional)?;
     let mut timing = Vec::new();
     let mut side_lag_ns = [0; 2];
     let mut early = vec![0.; base.len()];
@@ -411,56 +446,26 @@ pub(crate) fn projection(
 
     let upper = limit.min((response.maximum_seconds * 1e9) as u64);
     // Economic clocks use the empirical law. Bounds on actual writes stay separate.
-    let mean_clock = |operation| {
-        let atoms = model
-            .execution
-            .confirmation_latency
-            .as_ref()?
-            .clock(operation);
-        let mass = atoms.iter().map(|a| a.1).sum::<f64>();
-        let ns = atoms
-            .iter()
-            .map(|&(t, w)| (t * 1e9).ceil() * (w / mass))
-            .sum::<f64>();
-        (ns.is_finite() && ns > 0.).then(|| ns.ceil() as u64)
-    };
-    let lower = if amend.is_some() {
-        let law = model
-            .execution
-            .confirmation_latency
-            .as_ref()
-            .ok_or("missing cancellation timing")?;
-        let &(last, _) = law.clock(1).last().ok_or("missing cancel clock")?;
-        (last * 1e9).ceil() as u64
-    } else {
-        0
-    };
-    let entry = [0, 1].map(|s| {
-        let operation = if amend?[s] { 2 } else { 0 };
-        let &(last, _) = model
-            .execution
-            .confirmation_latency
-            .as_ref()?
-            .clock(operation)
-            .last()?;
-        if (last * 1e9).ceil() as u64 >= upper {
-            return None;
+    // Cancel exposure has its own measured distribution and hard lifetime.
+    let (horizon_ns, scores) = calibration.select(model, &base, &rates, amend, upper)?;
+    let mut integrals = std::collections::BTreeMap::new();
+    let mut integrate = |ns| -> Result<std::sync::Arc<[f64]>> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = integrals.entry(ns) {
+            slot.insert(std::sync::Arc::<[f64]>::from(op.conditional_marks(memory, &base, ns)?));
         }
-        mean_clock(operation)
-    });
-    let (horizon_ns, scores) = calibration.select(model, &base, &rates, lower, entry, upper)?;
+        Ok(std::sync::Arc::clone(&integrals[&ns]))
+    };
     let service_ns = if amend.is_some() {
         ((model.service_seconds().ok_or("missing service clock")? * 1e9).ceil() as u64).min(upper)
     } else {
         0
     };
     let public = if service_ns > 0 {
-        op.conditional_marks(memory, &base, service_ns)?
+        integrate(service_ns)?
     } else {
-        vec![0.; base.len()]
+        vec![0.; base.len()].into()
     };
     let mut entry_ns = [0; 2];
-    let mut entry_windows=[Vec::new(),Vec::new()];
     let mut active = vec![0.; base.len()];
     let mut measured_entry = [false; 2];
     if let Some(amend) = amend {
@@ -476,8 +481,10 @@ pub(crate) fn projection(
             }
             let atoms = latency.clock(operation);
             if operation != 1
-                && (mean_clock(operation).is_none_or(|ns| ns >= horizon_ns)
-                    || atoms.iter().any(|a| (a.0 * 1e9).ceil() as u64 >= upper))
+                && (atoms.is_empty()
+                    || atoms
+                        .iter()
+                        .any(|a| (a.0 * 1e9).ceil() as u64 >= horizon_ns))
             {
                 continue;
             }
@@ -499,14 +506,11 @@ pub(crate) fn projection(
                     return Err("command outside execution horizon".into());
                 }
                 let probability = w / mass;
-                let counts = op.conditional_marks(memory, &base, ns)?;
+                let counts = integrate(ns)?;
                 if operation != 1 {
                     let interval = service_ns.min(upper.saturating_sub(ns));
                     duration += probability * interval as f64;
-                    for s in 0..2 {
-                        if operations[s]==operation {entry_windows[s].push((interval,probability));}
-                    }
-                    let end = op.conditional_marks(memory, &base, ns + interval)?;
+                    let end = integrate(ns + interval)?;
                     for j in 0..counts.len() {
                         let n = end[j] - counts[j];
                         if !n.is_finite() || n < 0. {
@@ -518,7 +522,7 @@ pub(crate) fn projection(
                 mean_ns += probability * ns as f64;
                 last_ns = last_ns.max(ns);
                 let mut change = 0.;
-                for (j, n) in counts.into_iter().enumerate() {
+                for (j, n) in counts.iter().copied().enumerate() {
                     integrated[j] += probability * n;
                     if let Some(row) = law.parameters.channels[j].kind.impact_index() {
                         change += n * conditional[row].jump_ticks;
@@ -565,11 +569,11 @@ pub(crate) fn projection(
         }
     }
     let lag_ns = side_lag_ns[0].max(side_lag_ns[1]);
-    let total = op.conditional_marks(memory, &base, horizon_ns)?;
+    let total = integrate(horizon_ns)?;
     if amend.is_none() {
-        active.clone_from(&total);
+        active.copy_from_slice(&total);
     }
-    let parameter =
+    let (parameter,mut gradients) =
         op.parameter_variance(law, memory, features, &base, horizon_ns, &conditional)?;
     let excitation_dominant = rates.iter().sum::<f64>() > 2. * base.iter().sum::<f64>();
     let aggregate = |n: &[f64]| {
@@ -582,9 +586,9 @@ pub(crate) fn projection(
         sums
     };
     let terminal = if amend.is_some() {
-        op.conditional_marks(memory, &base, upper)?
+        integrate(upper)?
     } else {
-        Vec::new()
+        std::sync::Arc::from([])
     };
     let mut ordinary_fraction = [None; 2];
     let mut ladder = Vec::new();
@@ -619,7 +623,7 @@ pub(crate) fn projection(
         }
         if amend.is_some() {
             for s in 0..2 {
-                let (fractions, coverage) = level_service(model, features, level, s)?;
+                let (fractions, coverage) = level_service(model, &cut, level, s)?;
                 row.service_coverage[s] = coverage;
 
                 if let Some((per_event, ordinary, total)) = fractions {
@@ -660,11 +664,11 @@ pub(crate) fn projection(
         .parameters
         .channels
         .iter()
-        .zip(&total)
+        .zip(total.iter())
         .filter_map(|(c, n)| c.kind.impact_index().map(|_| *n))
         .collect();
-    let (impact_diagonal, impact_cross, side_impact_se_ticks, _) =
-        response.impact_variance(features, &impact_counts)?;
+    let (impact_diagonal, impact_cross, side_impact_se_ticks) =
+        cut.variance(&impact_counts)?;
     let impact_se_ticks = (impact_diagonal + impact_cross).max(0.).sqrt();
     let mut side_lag_qv = [0.; 2];
     for (j, channel) in law.parameters.channels.iter().enumerate() {
@@ -710,19 +714,10 @@ pub(crate) fn projection(
     let mut f = Fair {
         amend,
         risk: PriceRisk::default(),
-        startup: [0, 1].map(|s| {
-            let entry = if amend.is_some_and(|a| a[s]) { 2 } else { 0 };
-            model.execution.evidence.tracked_orders == 0
-                || timing.iter().any(|t| {
-                    (t.operation == 1 || t.operation == entry)
-                        && t.source == super::model::CommandLawSource::ChannelMeasurement
-                })
-        }),
         timing,
         measured_entry,
         service_ns,
         entry_ns,
-        entry_windows,
         side_lag_ns,
         excitation_dominant,
         ladder,
@@ -762,8 +757,9 @@ pub(crate) fn projection(
         flow_lots,
         ordinary_fraction,
     };
-    scores.apply(&mut f, parameter)?;
+    gradients[4]=cut.gradient(&response.classes,features,&impact_counts);
+    scores.apply(&mut f, parameter,model,gradients)?;
     f.risk.impact_diagonal = impact_diagonal;
     f.risk.impact_cross = impact_cross;
-    Ok(f)
+    Ok((f,integrals))
 }

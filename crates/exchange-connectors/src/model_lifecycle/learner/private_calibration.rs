@@ -231,12 +231,12 @@ impl Information {
 /// the fraction of stale observations goes to zero. Never synthesize atoms.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClockSketch {
+pub(super) struct ClockSketch {
     recent:std::collections::VecDeque<f64>,
     count:u64,
 }
 impl ClockSketch {
-    fn insert(&mut self,seconds:f64){
+    pub(super) fn insert(&mut self,seconds:f64){
         if !seconds.is_finite() || seconds<=0. {return;}
         self.count=self.count.saturating_add(1);
         self.recent.push_back(seconds);
@@ -294,6 +294,21 @@ pub(super) fn crossing_refusal(rule: Option<&str>) -> bool {
 const OWN_ACTION_CENSORING: &str =
     "Exposure ends at confirmed command effect. Ambiguous fill timing stays unattributed.";
 impl CommandCalibration {
+    pub(super) fn measured(&self)->[ClockSketch;3] {
+        self.own.each_ref().map(|c|c.resolved.clone())
+    }
+    pub(super) fn restore_measured(&mut self, clocks:[ClockSketch;3])->Result<()> {
+        for (own,clock) in self.own.iter_mut().zip(clocks) {
+            let root=clock.count.isqrt();
+            let expected=root+u64::from(root*root<clock.count);
+            if clock.recent.len() as u64 != expected || clock.recent.iter().any(|x|!x.is_finite() || *x<=0.) {
+                return Err("invalid operation measurement history".into());
+            }
+            own.resolved=clock;
+        }
+        Ok(())
+    }
+
     /// One committed record: a real request on the order-entry channel
     /// whose producer measured when it was sent gives one round trip.
     pub(super) fn observe_channel(&mut self, event: &Event) {
@@ -323,8 +338,6 @@ impl CommandCalibration {
             if !self.own[operation].resolved.recent.is_empty() {
                 return CommandLawSource::OperationMeasurement;
             }
-        } else if self.channel.count > 0 && self.request_timeout_ns.is_some() {
-            return CommandLawSource::ChannelMeasurement;
         }
         CommandLawSource::Missing
     }
@@ -2034,9 +2047,9 @@ fn channel_is_distinct_from_operation_measurements() {
     c.channel_samples=1;
     c.channel.insert(1e-8);
     c.request_timeout_ns=Some(20);
-    assert_eq!(c.source(2),CommandLawSource::ChannelMeasurement);
-    assert_eq!(c.source(0),CommandLawSource::ChannelMeasurement);
+    assert_eq!(c.source(2),CommandLawSource::Missing);
+    assert_eq!(c.source(0),CommandLawSource::Missing);
     c.own[0].resolved.insert(0.01);
     assert_eq!(c.source(0),CommandLawSource::OperationMeasurement);
-    assert_eq!(c.source(2),CommandLawSource::ChannelMeasurement);
+    assert_eq!(c.source(2),CommandLawSource::Missing);
 }

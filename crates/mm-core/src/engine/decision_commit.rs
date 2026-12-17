@@ -77,6 +77,32 @@ impl State {
         {
             return Err("decision did not advance physical time".into());
         }
+        // On the same cut the decision derived its review
+        // deadline and plan from exactly these inputs
+        // (`decide`): they are not recomputed. A later cut
+        // derives them again from the current state.
+        if deferred && (record.certificate.is_some() || matches!(record.decision.choice,Choice::Quote{..})) {
+            let market = self.market.as_deref().ok_or("no market state")?;
+            let (inputs, market_until) = self.control_inputs_for_model(&model, market, now_ns, &account, memory_h)?;
+            if record.review_ns > market_until.min(Self::economic_review_deadline(control, inputs.funding_review_limit_ns)) {
+                return Err("economic decision exceeds its review deadline".into());
+            }
+            if matches!(record.decision.choice,Choice::Quote{..}) {
+                let original = record.decision.target.as_ref().ok_or("missing quote target")?;
+                let mut remaining = original.external_bounds.map_or(0, |(_, count)| count);
+                let next = crate::control::select::current_target(&inputs,&model,&control.continuation,|| {
+                    remaining = remaining.checked_sub(1).ok_or("expanded external support")?;
+                    Ok(())
+                })?;
+                if original.fair.horizon_ns!=next.fair.horizon_ns || original.fair.excitation_dominant!=next.fair.excitation_dominant || (0..2).any(|s| original.deferred[s].is_none() && (original.sides[s] != next.sides[s]
+                    || original.eligibility[s] != next.eligibility[s])) {
+                    return Err("deferred quote target changed".into());
+                }
+            }
+            if record.decision.selected_plan(&inputs)? != record.plan {
+                return Err("economic plan does not match the committed desired state".into());
+            }
+        }
         match &record.certificate {
             Some(certificate) => {
                 if record.decision.intent_plan()? != record.plan
@@ -94,31 +120,6 @@ impl State {
                     return Err("decision certificate does not describe its plan".into());
                 }
                 {
-                    // On the same cut the decision derived its review
-                    // deadline and plan from exactly these inputs
-                    // (`decide`): they are not recomputed. A later cut
-                    // derives them again from the current state.
-                    if deferred {
-                        let market = self.market.as_deref().ok_or("no market state")?;
-                        let (inputs, _) = self.control_inputs_for_model(&model, market, now_ns, &account, memory_h)?;
-                        if record.review_ns > Self::economic_review_deadline(control, inputs.funding_review_limit_ns) {
-                            return Err("economic decision exceeds its review deadline".into());
-                        }
-                        if matches!(record.decision.choice,Choice::Quote{..}) {
-                            let original = record.decision.target.as_ref().ok_or("missing quote target")?;
-                            let mut remaining = original.external_bounds.map_or(0, |(_, count)| count);
-                            let next = crate::control::select::current_target(&inputs,&model,&control.continuation,|| {
-                                remaining = remaining.checked_sub(1).ok_or("expanded external support")?;
-                                Ok(())
-                            })?;
-                            if (0..2).any(|s| original.deferred[s].is_none() && original.sides[s] != next.sides[s]) {
-                                return Err("deferred quote target changed".into());
-                            }
-                        }
-                        if record.decision.selected_plan(&inputs)? != record.plan {
-                            return Err("economic plan does not match the committed desired state".into());
-                        }
-                    }
                     let risk_increasing = record.plan.commands.iter().any(|command| {
                         matches!(command.action, Action::Post { .. } | Action::Amend { .. })
                     });
@@ -143,8 +144,7 @@ impl State {
                 let deadline = record.review_ns;
                 let maker_deadline=if certificate.risk_increasing {
                     let proof=certificate.pricing.as_ref().ok_or("missing pricing evidence")?;
-                    let end=deadline.min(evaluated_ns.saturating_add(proof.horizon_ns))
-                        .saturating_sub(proof.cancel_ns);
+                    let end=super::maker_cutoff(evaluated_ns,proof.horizon_ns,deadline,proof.cancel_ns);
                     if end<=now_ns {return Err("maker no longer has time to withdraw".into());}
                     Some(end)
                 } else {None};
@@ -205,7 +205,8 @@ impl State {
             && let Some(t)=record.decision.target.as_deref()
         {
             use crate::control::quote::{Eligibility,Side};
-            let deadline=record.review_ns.min(evaluated_ns.saturating_add(t.fair.horizon_ns));
+            let cancel=t.fair.timing.iter().find(|t| t.operation==1).ok_or("missing withdrawal evidence")?;
+            let deadline=super::maker_cutoff(evaluated_ns,t.fair.horizon_ns,record.review_ns,cancel.last_ns);
             if deadline>now_ns && t.external_bounds.is_none()
                 && let (Ok(basis),Ok(response),Some(ms),Ok(view))=(model.market_basis_sha256(),
                     model.public_response.as_deref(),self.execution.depth_ms,self.public_mid(now_ns)) {

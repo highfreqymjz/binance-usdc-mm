@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 266;
+pub const STATE_VERSION: u32 = 267;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -551,21 +551,23 @@ pub struct MakerPricing {
     horizon_ns: u64,
     amend: [bool;2],
     endogenous: bool,
-    fair_bits: u64,
-    uncertainty_bits: u64,
-    boundary_bits: [u64;2],
-    volume_factor_bits:[u64;2],
-    inventory_width_bits:[u64;2],
-    inventory_factor_bits:[u64;2],
-    half_width_bits:[u64;2],
-    other_exposure_lots:[i64;2],
     planned_prices:[i64;2],
     check_planned:[bool;2],
-    previous_ticks:[Option<i64>;2],
-    external_depth_lots:[Option<i64>;2],
-    observed_ahead_bits:[Option<u64>;2],
     cancel_ns:u64,
 }
+// Latest permissible start of withdrawal. A forecast expires on its own
+// clock. Reserve the measured cancel tail against the hard deadline once.
+fn maker_cutoff(origin: u64, horizon: u64, hard: u64, cancel: u64) -> u64 {
+    origin.saturating_add(horizon).min(hard.saturating_sub(cancel))
+}
+
+#[test]
+fn cancel_reserve_is_not_subtracted_from_the_prediction() {
+    assert_eq!(maker_cutoff(100, 30, 400, 150), 130);
+    assert_eq!(maker_cutoff(100, 30, 270, 150), 120);
+    assert!(maker_cutoff(100, 30, 240, 150) <= 100);
+}
+
 impl MakerPricing {
     fn of(decision: &crate::control::select::Decision) -> Option<Self> {
         let target=decision.target.as_deref()?;
@@ -574,20 +576,8 @@ impl MakerPricing {
             external_cases:target.external_bounds.map(|(_,n)|n),
             horizon_ns:fair.horizon_ns, amend:fair.amend?, endogenous:fair.excitation_dominant,
             cancel_ns:fair.timing.iter().find(|t|t.operation==1)?.last_ns,
-            inventory_width_bits:target.risk.map(|r|r.inventory_width.to_bits()),
-            inventory_factor_bits:[1.-target.inventory_fraction,1.+target.inventory_fraction].map(f64::to_bits),
-            half_width_bits:target.risk.map(|r|r.half_width.to_bits()),
-            volume_factor_bits:[0,1].map(|s| (target.risk[s].size_factor*
-                [1.-target.inventory_fraction,1.+target.inventory_fraction][s]).to_bits()),
-            other_exposure_lots:target.other_exposure_lots,
             planned_prices:target.price_ticks,
             check_planned:target.check_planned,
-            previous_ticks:target.previous_ticks,
-            external_depth_lots:target.external_depth_lots,
-            observed_ahead_bits:target.risk.map(|r|r.queue_ahead.map(f64::to_bits)),
-            fair_bits:fair.price.to_bits(), uncertainty_bits:fair.uncertainty_ticks.to_bits(),
-            boundary_bits:[(target.center-target.risk[0].half_width).to_bits(),
-                           (target.center+target.risk[1].half_width).to_bits()],
         })
     }
 }

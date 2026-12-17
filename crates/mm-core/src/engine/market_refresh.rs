@@ -91,7 +91,7 @@ impl State {
         let m=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("market degraded")?;
         let memory=Self::decayed_memory(model,m,now)?;
         crate::control::fair::projection(model,mid,&memory,m.features.as_deref().ok_or("missing market features")?,
-            &m.calibration,amend,limit)
+            &m.calibration,amend,limit).map(|(fair,_)|fair)
     }
 
     fn ahead_mid_label(&self, now: u64) -> Option<(f64, u64)> {

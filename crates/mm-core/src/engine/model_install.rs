@@ -75,7 +75,6 @@ impl State {
             && !self.has_model_input_gap() && !self.has_depth_gap()
             && let Some(old)=self.model.as_ref()
             && old.market_basis_sha256()? == model.market_basis_sha256()? {
-            market.inside=previous.inside.clone();
             market.calibration=previous.calibration.clone();
             market.evaluation=previous.evaluation.clone();
         }

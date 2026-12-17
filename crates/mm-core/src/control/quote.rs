@@ -11,7 +11,16 @@ pub enum Side {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ScenarioRisk {
+    pub price_limits: [i64; 2],
+    pub uncertainty_ticks: f64,
+    pub exit_limit_lots: [i64; 2],
+    pub size_factor: [f64; 2],
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Target {
+    pub scenario_risk: Option<ScenarioRisk>,
     pub external_bounds: Option<([f64; 2], usize)>,
     pub price_ticks: [i64; 2],
     pub size_lots: [i64; 2],
@@ -46,6 +55,7 @@ pub enum Eligibility {
     DepthUnavailable,
     ServiceUnavailable,
     ReverseLimited,
+    QueueLost,
     BelowMinimum,
     RetainPriority,
     CancelBeforeRepost,
@@ -73,9 +83,8 @@ pub(crate) fn display_lots(flow: f64, depth: f64, factor: f64, minimum: i64) -> 
     if capacity < minimum {
         return 0;
     }
-    // One executable block is feasible only when the independent depth,
-    // risk, reverse, exchange and joint constraints all admit that block.
-    ((flow * factor).floor() as i64).max(minimum).min(capacity)
+    let allowed = ((flow * factor).floor() as i64).min(capacity);
+    if allowed >= minimum { allowed } else { 0 }
 }
 
 // Compare time to the first lot at the two actual levels. A less passive
@@ -128,13 +137,24 @@ fn priority(
     })
 }
 
+fn passive_prices(raw: [i64;2], external: [i64;2], visible: [i64;2]) -> [i64;2] {
+    [raw[0].min(external[0]).min(visible[0]), raw[1].max(external[1]).max(visible[1])]
+}
+
+#[test]
+fn passive_projection_does_not_improve_or_pull_deeper_quotes_inward() {
+    assert_eq!(passive_prices([101,102],[100,103],[100,103]), [100,103]);
+    assert_eq!(passive_prices([99,105],[100,103],[100,103]), [99,105]);
+    assert_eq!(passive_prices([101,102],[99,104],[100,103]), [99,104]);
+}
+
 pub(crate) fn target(
     i: &ControlInputs<'_>,
     c: &LocalContinuation,
     model: &super::model::Model,
-    fair: Fair,
+    (fair, integrals): (Fair, super::fair::Integrals),
 ) -> Result<Target> {
-    let clock = super::fair::ServiceClock::new(i, model, &fair)?;
+    let clock = super::fair::ServiceClock::new(i, model, &fair, integrals)?;
     let q = i.inventory_lots;
     let bbo = i.economic_bbo.ok_or("missing passive boundaries")?;
     let top = [bbo.bid, bbo.ask];
@@ -180,16 +200,14 @@ pub(crate) fn target(
         cash,
         wealth,
     )?;
-    // Preserve economic improvements. Never relabel an improvement as a touch.
+    // Project onto the passive external ladder before pricing service or inventory.
     let bid = (center - risk[0].half_width).round();
     let ask = (center + risk[1].half_width).round();
     if !(bid >= 1. && ask > bid && ask < (1_u64 << 53) as f64) {
         return Err("quote grid out of range".into());
     }
-    let mut prices = [
-        (bid as i64).min((top[1] - 1) / tick),
-        (ask as i64).max(top[0] / tick + 1),
-    ];
+    let mut prices = passive_prices([bid as i64,ask as i64],
+        [i.touch.bid_ticks,i.touch.ask_ticks],[top[0]/tick,top[1]/tick]);
     if let Some(o) = old[1] {
         prices[0] = prices[0].min(o.price_ticks - 1);
     }
@@ -205,34 +223,19 @@ pub(crate) fn target(
             .price_ticks
             .checked_mul(tick)
             .is_some_and(|p| i.depth.permits(s, p, top));
-        let distance = if s == 0 {
-            i.touch.bid_ticks - o.price_ticks
-        } else {
-            o.price_ticks - i.touch.ask_ticks
-        };
-        let supported = if distance < 0 {
-            i.inside.estimate(
-                s,
-                i.touch.spread_ticks(),
-                -distance,
-                &[(fair.service_ns, 1.)],
-            )
-        } else {
-            let d = distance as usize;
-            fair.ladder.get(d).and_then(|row| {
+        let supported = super::risk::distance(i, s, o.price_ticks)
+            .and_then(|d| {
+                let row = fair.ladder.get(d)?;
                 row.public_service[s].zip(i.external_ladder.get(d)?[s].map(|q| q as f64))
             })
-        }
-        .is_some_and(|(flow, depth)| {
-            o.price_ticks
-                .checked_mul(tick)
-                .and_then(|p| i.contract.minimum_post_lots(p).ok())
-                .is_some_and(|min| {
-                    (distance >= 0 || flow * keep[s].1 * [1. - x, 1. + x][s] >= held[s] as f64)
-                        && held[s]
-                            <= display_lots(flow, depth, keep[s].1 * [1. - x, 1. + x][s], min)
-                })
-        });
+            .is_some_and(|(flow, depth)| {
+                o.price_ticks
+                    .checked_mul(tick)
+                    .and_then(|p| i.contract.minimum_post_lots(p).ok())
+                    .is_some_and(|min| {
+                        held[s] <= display_lots(flow, depth, keep[s].1 * [1. - x, 1. + x][s], min)
+                    })
+            });
         safe && covered && supported && held[s] <= limit
     };
     let mut priority_checks = [None; 2];
@@ -245,6 +248,12 @@ pub(crate) fn target(
             || old[s].is_some_and(|o| !o.resting || o.command_pending || o.awaiting_rank())
         {
             eligibility[s] = Eligibility::Pending;
+            continue;
+        }
+        if old[s].is_some_and(super::select::missing_queue) {
+            size[s] = 0;
+            sides[s] = Side::Withdraw;
+            eligibility[s] = Eligibility::QueueLost;
             continue;
         }
         if risk[s].exit_limit_lots == 0 {
@@ -277,19 +286,9 @@ pub(crate) fn target(
             .saturating_sub(old[s].map_or(0, |o| o.filled_lots))
             .max(0)
             .min(held[s].saturating_add(cap[s]));
-        let distance = if s == 0 {
-            i.touch.bid_ticks - prices[s]
-        } else {
-            prices[s] - i.touch.ask_ticks
-        };
-        let evidence = if distance < 0 {
-            i.inside
-                .estimate(s, i.touch.spread_ticks(), -distance, &fair.entry_windows[s])
-        } else {
-            fair.ladder
-                .get(distance as usize)
-                .and_then(|row| row.service[s].zip(row.projected_depth[s]))
-        };
+        let evidence = super::risk::distance(i, s, prices[s])
+            .and_then(|d| fair.ladder.get(d))
+            .and_then(|row| row.service[s].zip(row.projected_depth[s]));
         let Some((service, projected_depth)) = evidence else {
             eligibility[s] = Eligibility::ServiceUnavailable;
             continue;
@@ -298,10 +297,6 @@ pub(crate) fn target(
             eligibility[s] = Eligibility::EntryUnavailable;
             continue;
         };
-        if distance < 0 && service * risk[s].size_factor * [1. - x, 1. + x][s] < minimum as f64 {
-            eligibility[s] = Eligibility::BelowMinimum;
-            continue;
-        }
         minimum_lots[s] = Some(minimum);
         size[s] = display_lots(
             service,
@@ -311,9 +306,6 @@ pub(crate) fn target(
         )
         .min(limit)
         .min(risk[s].exit_limit_lots);
-        if fair.startup[s] {
-            size[s] = size[s].min(minimum);
-        }
     }
     // A missing or retained opposite target creates no hypothetical
     // replacement obligation. Current reachable liabilities remain charged.
@@ -459,7 +451,46 @@ pub(crate) fn target(
             }
         };
     }
+    // If an exit is withdrawn, or never admitted, only certain inventory
+    // reduction remains feasible. A newly withdrawn side can bind its peer.
+    for _ in 0..2 {
+        for s in 0..2 {
+            let r = 1 - s;
+            if eligibility[s] == Eligibility::Pending
+                || matches!(eligibility[r], Eligibility::Pending | Eligibility::QueueLost)
+                || matches!(sides[r], Side::Quote { .. })
+                || (sides[r] == Side::Hold && eligibility[r] == Eligibility::RetainPriority)
+            {
+                continue;
+            }
+            let other = if s == 0 { high } else { low.saturating_neg() }.saturating_sub(held[s]);
+            let limit = other.saturating_neg().max(0);
+            risk[s].exit_limit_lots = risk[s].exit_limit_lots.min(limit);
+            if size[s] <= limit {
+                continue;
+            }
+            if let Side::Quote { price, .. } = sides[s]
+                && minimum_lots[s].is_some_and(|m| limit >= m)
+            {
+                sides[s] = Side::Quote { price, lots: limit };
+                size[s] = limit;
+            } else {
+                sides[s] = Side::Withdraw;
+                size[s] = 0;
+                eligibility[s] = Eligibility::ReverseLimited;
+            }
+        }
+    }
+    for s in 0..2 {
+        if eligibility[s] == Eligibility::RetainPriority {
+            risk[s].selection = keep[s].2;
+            risk[s].calibrated_variance = keep[s].3;
+            risk[s].half_width = keep[s].0;
+            risk[s].size_factor = keep[s].1;
+        }
+    }
     Ok(Target {
+        scenario_risk: None,
         external_bounds: None,
         deferred: [None, None],
         priority: priority_checks,

@@ -41,6 +41,9 @@ pub struct ConfigFile {
     pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
     /// The key type the ordinary command connection (ws-fapi) signs with.
     pub command_key: crate::auth::CommandKey,
+    /// Exact approved bytes of a same-deployment observation archive.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub execution_observation_sha256:Option<String>,
     /// Disk-derived WAL budget generated for this instance.
     pub maximum_core_wal_bytes: u64,
     pub control_socket: Option<PathBuf>,

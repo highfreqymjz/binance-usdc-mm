@@ -38,6 +38,7 @@ struct Origin {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Scores {
+    joint: joint_covariance::Joint,
     windows: u64,
     last_end: u64,
     mass: f64,
@@ -62,6 +63,7 @@ pub(super) struct Scores {
     fair_bias: f64,
     downside: [f64; 2],
     gain_square: f64,
+    proposal_mass: f64,
     proposal_xy: f64,
     proposal_xx: f64,
 }
@@ -81,30 +83,26 @@ impl Scores {
         if !(self.effective() > 2. && variance.is_finite() && self.yy > 0.) {
             return None;
         }
-        // A constant regressor identifies only the conditional mean.
         if variance <= 0. {
-            return Some((0., self.y));
+            return None;
         }
         let weight = ((self.xy - self.x * self.y) / variance).clamp(0., 1.);
         let offset = self.y - weight * self.x;
-        (weight.is_finite() && offset.is_finite()).then_some((weight, offset))
+        (weight.is_finite() && weight > 0. && offset.is_finite()).then_some((weight, offset))
     }
 
-    // Prequential least-squares projection of the *frozen* proposal onto
-    // the realized return. The identified boundary w=0 is admissible.
+    // Proposals learn independently before any production price exists.
     fn coefficients(&self) -> Option<(f64, f64)> {
         let (w, b) = self.proposal()?;
-        if self.validation_mass <= 0. || self.proposal_xx <= 0. {
-            return Some((0., 0.));
+        if !(self.proposal_mass > 0.
+            && self.proposal_xx > 0.
+            && 2. * self.proposal_xy > self.proposal_xx)
+        {
+            return None;
         }
-        // A proposal that loses to zero return stays in shadow until
-        // the same frozen observations demonstrate positive paired skill.
-        let gain = if 2. * self.proposal_xy <= self.proposal_xx {
-            0.
-        } else {
-            (self.proposal_xy / self.proposal_xx).clamp(0., 1.)
-        };
-        Some((w * gain, b * gain))
+        let gain = (self.proposal_xy / self.proposal_xx).min(1.);
+        let weight = w * gain;
+        (weight > 0. && weight.is_finite()).then_some((weight, b * gain))
     }
     fn rank(&self, horizon: u64) -> Option<f64> {
         self.coefficients()?;
@@ -120,7 +118,7 @@ impl Scores {
         let gain = self.mid_loss - self.fair_loss;
         let se = ((self.gain_square - gain * gain).max(0.) / (n - 1.)).sqrt();
         let value = (gain - se) * 1e9 / horizon as f64;
-        value.is_finite().then_some(value)
+        (value.is_finite() && value > 0.).then_some(value)
     }
 
     fn record(&mut self, o: Origin) {
@@ -143,16 +141,18 @@ impl Scores {
         ] {
             *mean += (value - *mean) / self.mass;
         }
+        self.proposal_mass *= decay;
+        if let Some(p) = o.proposal {
+            self.proposal_mass += 1.;
+            self.proposal_xy += (p * y - self.proposal_xy) / self.proposal_mass;
+            self.proposal_xx += (p * p - self.proposal_xx) / self.proposal_mass;
+        }
         self.validation_mass *= decay;
         self.validation_square *= decay * decay;
         if let Some(price) = o.prediction {
             self.validated = self.validated.saturating_add(1);
             self.validation_mass += 1.;
             self.validation_square += 1.;
-            if let Some(p) = o.proposal {
-                self.proposal_xy += (p * y - self.proposal_xy) / self.validation_mass;
-                self.proposal_xx += (p * p - self.proposal_xx) / self.validation_mass;
-            }
             let e = o.last - price;
             let v = [
                 flow,
@@ -185,7 +185,13 @@ impl Scores {
         }
     }
 
-    pub(super) fn apply(&self, f: &mut Fair, parameter_parts: [f64; 4]) -> Result<()> {
+    pub(super) fn apply(
+        &self,
+        f: &mut Fair,
+        parameter_parts: [f64; 4],
+        model: &Model,
+        mut gradients: joint_covariance::Blocks,
+    ) -> Result<()> {
         let parameter: f64 = parameter_parts.iter().sum();
         let (weight, bias) = self
             .coefficients()
@@ -204,7 +210,25 @@ impl Scores {
         let covariance = std::array::from_fn(|i| {
             std::array::from_fn(|j| self.products[i][j] - self.components[i] * self.components[j])
         });
+        for block in &mut gradients[..5] {
+            for v in block {
+                *v *= weight;
+            }
+        }
+        gradients[5].push(x);
+        gradients[6].push(1.);
+        let joint = self.joint.project(model, &gradients)?;
+        let sum = joint.iter().flatten().sum::<f64>();
+        let scale = joint.iter().flatten().map(|v| v.abs()).sum::<f64>();
+        if !scale.is_finite() || sum < -49. * f64::EPSILON * scale {
+            return Err("invalid joint parameter risk".into());
+        }
         f.risk = PriceRisk {
+            joint_parameter_covariance: joint,
+            joint_parameter_variance: sum.max(0.),
+            joint_parameter_samples: self.joint.samples,
+            estimator_sigma_ticks: [0.; 7],
+            variance_bounds: [0.; 2],
             dependence_upper: 0.,
             parameter,
             parameter_parts,
@@ -236,10 +260,27 @@ impl Scores {
         // The separate learners do not identify their mutual correlations.
         // The sharp supremum over all PSD correlation matrices is attained
         // when the signed forecast perturbations are perfectly aligned.
-        let sigma = parameter_parts.map(f64::sqrt).iter().sum::<f64>() + impact.sqrt();
-        f.uncertainty_ticks = weight.abs() * sigma + calibration.sqrt() + bias_variance.sqrt();
+        let [a, b, c, d] = parameter_parts.map(|v| weight.abs() * v.sqrt());
+        let parts = [
+            a,
+            b,
+            c,
+            d,
+            weight.abs() * impact.sqrt(),
+            calibration.sqrt(),
+            bias_variance.sqrt(),
+        ];
+        if parts.iter().any(|x| !x.is_finite()) {
+            return Err("invalid estimator dispersion".into());
+        }
+        let upper = parts.iter().sum::<f64>();
+        let largest = parts.into_iter().fold(0., f64::max);
+        f.risk.estimator_sigma_ticks = parts;
+        // Sharp PSD bounds with fixed marginal variances and unknown correlations.
+        f.risk.variance_bounds = [(2. * largest - upper).max(0.).powi(2), upper.powi(2)];
+        f.uncertainty_ticks = upper.max(f.risk.joint_parameter_variance.sqrt());
         let diagonal = weight.powi(2) * (parameter + impact) + calibration + bias_variance;
-        f.risk.dependence_upper = (f.uncertainty_ticks.powi(2) - diagonal).max(0.);
+        f.risk.dependence_upper = (upper.powi(2) - diagonal).max(0.);
         f.volatility_scale = (self.yy - self.y.powi(2)) / self.qv;
         f.horizon_qv *= f.volatility_scale;
         for v in &mut f.side_lag_qv {
@@ -283,8 +324,7 @@ impl Calibration {
         model: &Model,
         base: &[f64],
         rates: &[f64],
-        lower: u64,
-        entry: [Option<u64>; 2],
+        operations: Option<[bool; 2]>,
         upper: u64,
     ) -> Result<(u64, &Scores)> {
         if self.basis != model.market_basis_sha256()? {
@@ -293,18 +333,60 @@ impl Calibration {
         self.scores[regime(base, rates)]
             .iter()
             .filter(|(h, _)| {
-                **h > lower && **h <= upper && (lower > 0 || self.public_ns.contains(h))
+                **h > 0 && **h <= upper && (operations.is_some() || self.public_ns.contains(h))
             })
             .filter_map(|(&h, s)| {
-                let score = s.rank(h)?;
-                score.is_finite().then_some((h, s, score))
+                if operations.is_some() {
+                    let cancel = model
+                        .execution
+                        .confirmation_latency
+                        .as_ref()?
+                        .clock(1)
+                        .last()?
+                        .0;
+                    if (cancel * 1e9).ceil() as u64 >= h {
+                        return None;
+                    }
+                }
+                if !s.joint.ready() {
+                    return None;
+                }
+                let mut score = s.rank(h)?;
+                if let Some(ops) = operations {
+                    let clocks = model.execution.confirmation_latency.as_ref()?;
+                    let residence = model.service_seconds()?;
+                    let seconds = h as f64 * 1e-9;
+                    let mut share = 0.;
+                    let mut eligible = 0;
+                    for amend in ops {
+                        let atoms = clocks.clock(if amend { 2 } else { 0 });
+                        if atoms.is_empty() || atoms.iter().any(|a| (a.0 * 1e9).ceil() as u64 >= h)
+                        {
+                            // Existing residence is observable without an Amend.
+                            // This never marks the missing operation as measured.
+                            if amend {
+                                share += seconds.min(residence) / seconds;
+                                eligible += 1;
+                            }
+                            continue;
+                        }
+                        let mass = atoms.iter().map(|a| a.1).sum::<f64>();
+                        let active = atoms
+                            .iter()
+                            .map(|&(lag, w)| w * (seconds - lag).min(residence))
+                            .sum::<f64>();
+                        share += active / (seconds * mass);
+                        eligible += 1;
+                    }
+                    if eligible == 0 {
+                        return None;
+                    }
+                    // Credit prediction only during measured usable exposure.
+                    score *= share / 2.;
+                }
+                (score.is_finite() && score > 0.).then_some((h, s, score))
             })
-            .max_by(|a, b| {
-                let supported = |h: u64| entry.iter().flatten().filter(|&&v| v < h).count();
-                supported(a.0)
-                    .cmp(&supported(b.0))
-                    .then_with(|| a.2.total_cmp(&b.2))
-            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
             .map(|(h, s, _)| (h, s))
             .ok_or_else(|| "no identified forward Fair Value horizon in this regime".into())
     }
@@ -418,8 +500,7 @@ impl Calibration {
                 model,
                 &base,
                 &rates,
-                0,
-                [None; 2],
+                None,
                 (response.maximum_seconds * 1e9) as u64,
             )
             .ok()
@@ -436,6 +517,11 @@ impl Calibration {
             }
             let x = -errors.iter().sum::<f64>();
             let sensitivity = op.imbalance_sensitivity(&law.parameters, features, h, &jumps)?;
+            if let Some(s) = self.scores[regime].get_mut(&h)
+                && let Some(coeff) = s.coefficients()
+            {
+                s.joint.observe(model, now, coeff)?;
+            }
             let prediction = self.scores[regime]
                 .get(&h)
                 .and_then(Scores::coefficients)
@@ -484,7 +570,7 @@ impl Calibration {
             .flat_map(|(regime, map)| {
                 map.iter().map(move |(&ns, s)| {
                     serde_json::json!({"excitation_dominant":regime==1,"horizon_ns":ns,
-                "closed":s.windows,"paired":s.validated,"gain_lower_ticks2_per_second":s.rank(ns)})
+                "joint_samples":s.joint.samples,"joint_ready":s.joint.ready(),"closed":s.windows,"proposal_mass":s.proposal_mass,"coefficients":s.coefficients(),"paired":s.validated,"gain_lower_ticks2_per_second":s.rank(ns)})
                 })
             })
             .collect();
@@ -515,7 +601,9 @@ impl Calibration {
     pub(crate) fn advance_labels(&mut self, now: u64, mid: f64, until: u64) {
         self.opened = None;
         self.pending.retain(|_, o| {
-            if o.valid_until <= now.min(o.end) { return false; }
+            if o.valid_until <= now.min(o.end) {
+                return false;
+            }
             if now <= o.end {
                 o.last = mid;
                 o.valid_until = until;

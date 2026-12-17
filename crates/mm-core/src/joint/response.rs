@@ -477,7 +477,7 @@ pub struct ConditionalImpact {
 
 // Conditional moments on aligned observations. Counts of unaligned prints
 // remain in the size law; they do not constitute zero price jumps.
-fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(ConditionalImpact, Vec<f64>)> {
+fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(ConditionalImpact, Vec<f64>, Vec<f64>)> {
     if classes.iter().any(|c| c.tilt.len() != features.len()) {
         return Err("conditional size covariates changed".into());
     }
@@ -492,81 +492,142 @@ fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(Conditio
     super::online::tilted_probabilities(&jumps, &linear, &mut aligned)
         .ok_or("no aligned price response in trade row")?;
     let mut result = ConditionalImpact::default();
-    for ((c,p),&q) in classes.iter().zip(all).zip(&aligned) {
+    for ((c,p),&q) in classes.iter().zip(all.iter().copied()).zip(&aligned) {
         result.ordinary_lots += p * c.mean_lots;
         result.supported_mass += p * (c.jump_weight / c.weight);
         result.jump_ticks += q * c.jump_ticks;
         result.second += q * c.jump_ticks_squared;
     }
-    Ok((result, aligned))
+    Ok((result, aligned, all))
 }
 
-impl PriceResponse {
-    /// Cluster sandwich for the weighted conditional price. Several prints
-    /// from the same exchange timestamp contribute one vector score.
-    pub(crate) fn impact_variance(&self, features:&[f64], counts:&[f64])->Result<(f64,f64,[f64;2],Vec<f64>)> {
-        if counts.len()!=self.classes.len(){return Err("impact exposure mismatch".into());}
-        let mut influence=std::collections::BTreeMap::new();
-        for (row,classes) in self.classes.iter().enumerate() {
-            let (moment, probabilities) = aligned_row(classes, features)?;
-            for (c,p) in classes.iter().zip(probabilities) {
-                if p == 0. { continue; }
-                let key = (row,c.category);
-                self.cluster_products.binary_search_by_key(&[key,key],|pair|pair.0)
-                    .map_err(|_|"missing independent price clusters")?;
-                influence.insert(key,(p / c.jump_weight, moment.jump_ticks));
+pub(crate) struct ImpactCut {
+    pub moments:Vec<ConditionalImpact>,
+    terms:Vec<(usize,usize,f64)>,
+    probabilities:Vec<Vec<f64>>,
+    contrast: Vec<f64>,
+    pub(crate) ordinary_probabilities: Vec<Vec<f64>>,
+}
+impl ImpactCut {
+    pub(crate) fn gradient(&self,classes:&[Vec<QuantityImpact>],features:&[f64],counts:&[f64])->Vec<f64>{
+        let mut g=Vec::new();
+        for (i,row) in classes.iter().enumerate(){
+            for (c,&p) in row.iter().zip(&self.probabilities[i]){
+                if c.jump_weight <= 0. {continue;}
+                let d=counts[i]*p*(c.jump_ticks-self.moments[i].jump_ticks);
+                g.push(d);
+                g.extend(features.iter().map(|x|d*x));
+                g.push(counts[i]*p);
             }
         }
-        // For a whole row, h_g is cluster g's normalized tilted weight.
-        // Compute sum_g h_g² including shared timestamps across classes.
-        let mut concentration = vec![0.; counts.len()];
-        for ([a,b],[ww,_,_,_]) in &self.cluster_products {
-            if a.0 != b.0 { continue; }
-            if let (Some(&(p,_)),Some(&(q,_))) = (influence.get(a),influence.get(b)) {
-                concentration[a.0] += (if a == b {1.} else {2.}) * p * q * ww;
-            }
+        g
+    }
+    pub(crate) fn variance(&self,counts:&[f64])->Result<(f64,f64,[f64;2])>{
+        if counts.len()!=self.moments.len(){return Err("impact exposure mismatch".into());}
+        let mut side=[0_f64;2];
+        let (mut diagonal,mut cross,mut scale)=(0.,0.,0.);
+        for &(i,j,v) in &self.terms {
+            let term=counts[i]*counts[j]*v;
+            scale+=term.abs();
+            if i==j {diagonal+=term;} else {cross+=term;}
+            if i%2==j%2 {side[1-i%2]+=term;}
         }
-        for (&(row,_), (scale,_)) in &mut influence {
-            let h = concentration[row];
-            if !(h > 0. && h < 1.) {
-                return Err(format!("insufficient independent price clusters in trade row {row}"));
-            }
-            *scale *= counts[row] / (1. - h).sqrt();
-        }
-        let mut by_side=[0_f64;2];
-        let mut rows=vec![0_f64;counts.len()];
-        let (mut diagonal,mut cross,mut magnitude)=(0.,0.,0.);
-        for ([a,b],[ww,xw,wy,xy]) in &self.cluster_products {
-            let (Some(&(p,x)),Some(&(q,y)))=(influence.get(a),influence.get(b)) else {continue};
-            let term=p*q*(xy-x*wy-y*xw+x*y*ww);
-            magnitude+=2.*p*q*(xy.abs()+(x*wy).abs()+(y*xw).abs()+(x*y*ww).abs());
-            if a.0==b.0 {rows[a.0]+=if a==b {term} else {2.*term};}
-            if a.0%2==b.0%2 {by_side[1-a.0%2]+=if a==b {term} else {2.*term};}
-            if a==b {diagonal+=term;} else {cross+=2.*term;}
-        }
-        if !magnitude.is_finite() || !f64::is_finite(diagonal+cross)
-            || diagonal+cross < -magnitude*f64::EPSILON*(self.cluster_products.len()+8) as f64 {
+        let tol=scale*f64::EPSILON*(self.terms.len()+8) as f64;
+        if !scale.is_finite() || diagonal+cross < -tol || side.iter().any(|v|*v< -tol){
             return Err("invalid joint impact covariance".into());
         }
-        Ok((diagonal,cross,by_side.map(|x|x.max(0.).sqrt()),rows))
+        let mut error = [0.;2];
+        for (i, (&n, &contrast)) in counts.iter().zip(&self.contrast).enumerate() {
+            error[1-i%2] += n.abs()*contrast;
+        }
+        let residual = error[0]+error[1];
+        diagonal += residual*(2.*(diagonal+cross).max(0.).sqrt()+residual);
+        Ok((diagonal,cross,[0,1].map(|s| side[s].max(0.).sqrt()+error[s])))
     }
-
-    /// Freeze the learner's ordinary-size distribution at this public cut.
-    /// A shared book update can label several classes, so do not assume
-    /// independent errors when combining their standard errors.
+}
+impl PriceResponse {
+    pub(crate) fn impact_cut(&self,features:&[f64])->Result<ImpactCut>{
+        if self.classes.is_empty() || self.classes.len()!=self.impacts.len(){return Err("missing per-level impacts".into());}
+        let mut moments=Vec::new();
+        let mut probabilities=Vec::new();
+        let mut ordinary_probabilities=Vec::new();
+        let mut influence=std::collections::BTreeMap::new();
+        for (i,row) in self.classes.iter().enumerate(){
+            let (moment,probs,ordinary)=aligned_row(row,features)?;
+            ordinary_probabilities.push(ordinary);
+            for (c,&p) in row.iter().zip(&probs) {
+                if p == 0. {continue;}
+                let key=(i,c.category);
+                self.cluster_products.binary_search_by_key(&[key,key],|pair|pair.0)
+                    .map_err(|_|"missing price cluster")?;
+                influence.insert(key,p/c.jump_weight);
+            }
+            moments.push(moment);
+            probabilities.push(probs);
+        }
+        // Contract category pairs into same-timestamp row scores once.
+        let n = moments.len();
+        let mut concentration = vec![0.;n];
+        let mut pairs = Vec::new();
+        for ([a,b],[ww,xw,wy,xy]) in &self.cluster_products {
+            let (Some(&p),Some(&q))=(influence.get(a),influence.get(b)) else {continue};
+            let factor = p*q*if a==b {1.} else {2.};
+            if a.0==b.0 {concentration[a.0]+=factor*ww;}
+            pairs.push((a.0,b.0,factor,[*ww,*xw,*wy,*xy]));
+        }
+        // A depth with only one cluster cannot identify a separate variance.
+        // Fit the shared directional risk on actual aligned observations
+        // (including that depth), keeping the original price means for drift.
+        let eps=f64::EPSILON*(self.cluster_products.len()+8) as f64;
+        let mut source:Vec<_>=(0..n).collect();
+        let mut mass=vec![0.;n];
+        let mut mean=vec![0.;n];
+        let mut weights=vec![0.;n];
+        for (i,&h) in concentration.iter().enumerate() {
+            if !(h>0. && h<=1.+eps) {return Err("invalid price cluster weights".into());}
+            if 1.-h<=eps {source[i]=i%2;}
+            let g=source[i];
+            weights[i]=self.classes[i].iter().map(|c|c.jump_weight).sum();
+            mass[g]+=weights[i];
+            mean[g]+=weights[i]*moments[i].jump_ticks;
+        }
+        let mut contrast=vec![0.;n];
+        for (i,&g) in source.iter().enumerate() {
+            if i==g {mean[g]/=mass[g];}
+            weights[i]/=mass[g];
+            contrast[i]=(moments[i].jump_ticks-mean[g]).abs();
+        }
+        concentration.fill(0.);
+        for &(i,j,k,[ww,_,_,_]) in &pairs {
+            if source[i]==source[j] {
+                concentration[source[i]]+=weights[i]*weights[j]*k*ww;
+            }
+        }
+        for (i,&g) in source.iter().enumerate() {
+            let h=concentration[g];
+            if !(h>0. && 1.-h>eps) {return Err(format!("insufficient independent clusters in price group {g}"));}
+            weights[i]/=(1.-h).sqrt();
+        }
+        let mut cov=std::collections::BTreeMap::new();
+        for (i,j,k,[ww,xw,wy,xy]) in pairs {
+            let (a,b)=(source[i],source[j]);
+            let (x,y)=(mean[a],mean[b]);
+            let value=weights[i]*weights[j]*k*(xy-x*wy-y*xw+x*y*ww);
+            *cov.entry((a.min(b),a.max(b))).or_insert(0.)+=value;
+        }
+        let mut terms=Vec::new();
+        for (i,&a) in source.iter().enumerate() {
+            for (j,&b) in source.iter().enumerate().skip(i) {
+                if let Some(&v)=cov.get(&(a.min(b),a.max(b))) {
+                    if i==j {moments[i].standard_error=v.max(0.).sqrt()+contrast[i];}
+                    terms.push((i,j,if i!=j && a==b {2.*v} else {v}));
+                }
+            }
+        }
+        Ok(ImpactCut{moments,terms,probabilities,ordinary_probabilities,contrast})
+    }
     pub fn conditioned(&self, features: &[f64]) -> Result<Vec<ConditionalImpact>> {
-        if self.classes.len() != self.impacts.len() || self.impacts.is_empty() {
-            return Err("missing per-level impact classes".into());
-        }
-        let mut out = vec![ConditionalImpact::default(); self.impacts.len()];
-        for (j, result) in out.iter_mut().enumerate() {
-            *result = aligned_row(&self.classes[j], features)?.0;
-        }
-        let rows=self.impact_variance(features,&vec![1.;out.len()])?.3;
-        for (result,var) in out.iter_mut().zip(rows) {
-            result.standard_error=var.max(0.).sqrt();
-        }
-        Ok(out)
+        Ok(self.impact_cut(features)?.moments)
     }
 }
 
@@ -773,6 +834,9 @@ struct Node {
 /// cᵀ∫₀ᵛe^{Ds}ds on the dyadic nodes v₀2^m, with D and c for the remainder
 /// below v₀. Coordinates are (channel j, decay k) ↦ j·K + k.
 pub struct ResponseOperator {
+    // Immutable operator owns the cache. Only the adjoint is reusable:
+    // information roots, observations, service and risk are read every cut.
+    adjoint:std::sync::Mutex<Option<Arc<Adjoint>>>,
     // Cache all joint channels at each scored public horizon.
     evaluation_rows: Vec<Vec<Vec<f64>>>,
     refresh: f64,
@@ -861,19 +925,26 @@ fn dyadic(drift: &[f64], n: usize, step_seconds: f64, doublings: usize) -> Resul
     Ok((nodes, defect))
 }
 
-fn multiply(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
-    let mut out = vec![0.0; n * n];
-    for i in 0..n {
-        for k in 0..n {
-            let x = a[i * n + k];
-            if x == 0.0 {
-                continue;
-            }
-            for j in 0..n {
-                out[i * n + j] += x * b[k * n + j];
-            }
+struct Adjoint {
+    ns:u64,
+    jumps:Vec<u64>,
+    state:Vec<f64>,
+    exponential:Vec<f64>,
+    derivative:Vec<f64>,
+}
+
+fn multiply_into(a:&[f64],b:&[f64],n:usize,out:&mut [f64]){
+    for (source,dest) in a.chunks_exact(n).zip(out.chunks_exact_mut(n)){
+        dest.fill(0.);
+        for (&scale,row) in source.iter().zip(b.chunks_exact(n)){
+            if scale==0. {continue;}
+            for (d,&x) in dest.iter_mut().zip(row){*d+=scale*x;}
         }
     }
+}
+fn multiply(a:&[f64],b:&[f64],n:usize)->Vec<f64>{
+    let mut out=vec![0.;n*n];
+    multiply_into(a,b,n,&mut out);
     out
 }
 
@@ -916,7 +987,8 @@ impl ResponseOperator {
     /// includes all descendants, not only the first excitation.
     pub(crate) fn parameter_variance(&self, law: &crate::control::model::MarketLaw,
         memory: &[Vec<f64>], features: &[f64], base: &[f64], ns: u64,
-        impacts: &[ConditionalImpact]) -> Result<[f64;4]> {
+        impacts: &[ConditionalImpact]) -> Result<([f64;4],[Vec<f64>;7])> {
+        let mut gradients:[Vec<f64>;7]=Default::default();
         let n = self.rates[0].len();
         let m = n + 1;
         let h = self.beta.len() * self.rates.len();
@@ -925,51 +997,66 @@ impl ResponseOperator {
             || memory.iter().any(|r| r.len()!=self.beta.len()) {
             return Err("incomplete Hawkes sensitivity coordinates".into());
         }
-        let mut a = vec![0.; m*m];
-        for i in 0..n {
-            for j in 0..n { a[j*m+i] = self.drift[i*n+j]; }
-        }
         let jump = |i:usize| self.directions[i].map_or(0., |k| impacts[k].jump_ticks);
-        for (i,row) in self.rates.iter().enumerate() {
-            for j in 0..n { a[j*m+n] += jump(i)*row[j]; }
-        }
-        let mut dt = ns as f64 * 1e-9;
-        let norm = a.chunks_exact(m).map(|r| r.iter().map(|x| x.abs()).sum::<f64>()).fold(0.,f64::max);
-        if !norm.is_finite() || dt<=0. { return Err("invalid sensitivity horizon".into()); }
-        let mut steps = 0;
-        while dt*norm > 0.5 { dt *= 0.5; steps+=1; }
-        for v in &mut a { *v *= dt; }
-        let mut e = vec![0.; m*m];
-        for i in 0..m { e[i*m+i]=1.; }
-        let mut u = e.clone();
-        let mut v = vec![0.; m*m];
-        let mut g = v.clone();
         let x: Vec<_> = memory.iter().flatten().chain(base).copied().chain([1.]).collect();
-        let mut converged = false;
-        for k in 1..=64 {
-            let mut next = multiply(&v,&a,m);
-            for i in 0..m {
-                for j in 0..n { next[i*m+j] += u[i*m+n]*x[j]*dt; }
+        let jumps:Vec<_>=impacts.iter().map(|c|c.jump_ticks.to_bits()).collect();
+        let hit=self.adjoint.try_lock().ok().and_then(|cache|cache.as_ref().filter(|a|
+            a.ns==ns && a.jumps==jumps && a.state.len()==x.len() &&
+            a.state.iter().zip(&x).all(|(v,w)|v.to_bits()==w.to_bits())).cloned());
+        let adjoint=if let Some(hit)=hit {hit} else {
+            let mut a = vec![0.; m*m];
+            for i in 0..n {
+                for j in 0..n { a[j*m+i] = self.drift[i*n+j]; }
             }
-            u = multiply(&u,&a,m);
-            v = next;
-            let mut changed=false;
-            for l in 0..m*m {
-                u[l]/=k as f64;
-                v[l]/=k as f64;
-                let old=(e[l],g[l]);
-                e[l]+=u[l]; g[l]+=v[l];
-                changed |= old!=(e[l],g[l]);
+            for (i,row) in self.rates.iter().enumerate() {
+                for j in 0..n { a[j*m+n] += jump(i)*row[j]; }
             }
-            if !changed { converged=true; break; }
-        }
-        if !converged { return Err("Hawkes sensitivity series failed".into()); }
-        for _ in 0..steps {
-            let left=multiply(&e,&g,m);
-            let right=multiply(&g,&e,m);
-            for l in 0..m*m { g[l]=left[l]+right[l]; }
-            e=multiply(&e,&e,m);
-        }
+            let mut dt = ns as f64 * 1e-9;
+            let norm = a.chunks_exact(m).map(|r| r.iter().map(|x| x.abs()).sum::<f64>()).fold(0.,f64::max);
+            if !norm.is_finite() || dt<=0. { return Err("invalid sensitivity horizon".into()); }
+            let mut steps = 0;
+            while dt*norm > 0.5 { dt *= 0.5; steps+=1; }
+            for v in &mut a { *v *= dt; }
+            let mut e = vec![0.; m*m];
+            for i in 0..m { e[i*m+i]=1.; }
+            let mut u = e.clone();
+            let mut v = vec![0.; m*m];
+            let mut g = v.clone();
+            let mut next=vec![0.;m*m];
+            let mut other=vec![0.;m*m];
+            let mut converged = false;
+            for k in 1..=64 {
+                multiply_into(&v,&a,m,&mut next);
+                for i in 0..m {
+                    for j in 0..n { next[i*m+j] += u[i*m+n]*x[j]*dt; }
+                }
+                multiply_into(&u,&a,m,&mut other);
+                std::mem::swap(&mut u,&mut other);
+                std::mem::swap(&mut v,&mut next);
+                let mut changed=false;
+                for l in 0..m*m {
+                    u[l]/=k as f64;
+                    v[l]/=k as f64;
+                    let old=(e[l],g[l]);
+                    e[l]+=u[l]; g[l]+=v[l];
+                    changed |= old!=(e[l],g[l]);
+                }
+                if !changed { converged=true; break; }
+            }
+            if !converged { return Err("Hawkes sensitivity series failed".into()); }
+            for _ in 0..steps {
+                multiply_into(&e,&g,m,&mut next);
+                multiply_into(&g,&e,m,&mut other);
+                for l in 0..m*m {g[l]=next[l]+other[l];}
+                multiply_into(&e,&e,m,&mut next);
+                std::mem::swap(&mut e,&mut next);
+            }
+            let computed=Arc::new(Adjoint{ns,jumps,state:x,exponential:e,derivative:g});
+            if let Ok(mut slot)=self.adjoint.try_lock(){*slot=Some(computed.clone());}
+            computed
+        };
+        let e=&adjoint.exponential;
+        let g=&adjoint.derivative;
         let channels=self.rates.len();
         let mut shape=vec![0.;2*channels+self.beta.len()];
         let mut variance=0.;
@@ -992,6 +1079,7 @@ impl ResponseOperator {
                 strength_grad+=b*dot(row,&self.rates[i]);
             }
             let (var,derivative)=c.marks.strength_risk(c.mark_scale)?;
+            gradients[1].push(strength_grad);
             marks+=strength_grad.powi(2)*var;
             shape[i]=strength_grad*derivative;
             shape[channels+i]=e[(h+i)*m+n]*base[i];
@@ -1004,6 +1092,7 @@ impl ResponseOperator {
                 }
                 z.push(self.multiplicity*derivative);
             }
+            gradients[0].extend_from_slice(&z);
             // I=R'R. Solve R' z = gradient without constructing an inverse.
             for j in 0..dim {
                 let d=r[j*dim+j];
@@ -1023,7 +1112,14 @@ impl ResponseOperator {
             x*shape.iter().zip(row).map(|(y,c)|y*c).sum::<f64>()).sum::<f64>();
         let parts=[variance,marks,packet,fixed];
         if parts.iter().any(|v|!v.is_finite() || *v<0.) {return Err("invalid Hawkes uncertainty".into());}
-        Ok(parts)
+        gradients[2].push(packet_grad);
+        // Strength is itself an observed coordinate. Its scale derivative
+        // belongs only in the fixed-fit block, never twice in joint risk.
+        shape[..channels].fill(0.);
+        gradients[3]=shape;
+        gradients[3].push((0..channels).map(|i|g[(h+i)*m+n-1]*self.mean_baseline[i]-g[(h+i)*m+h+i]).sum());
+        gradients[3].extend((0..channels).map(|i|g[(h+i)*m+n-1]*self.refresh));
+        Ok((parts,gradients))
     }
 
     pub fn numerical_check(&self, memory: &[Vec<f64>], base: &[f64], impacts: &[ConditionalImpact]) -> Result<()> {
@@ -1140,6 +1236,7 @@ impl ResponseOperator {
             propagator, counts: integrate(&integral),
         }).collect();
         let mut op = Self {
+            adjoint:Default::default(),
             evaluation_rows: Vec::new(), directions,
             beta: law.beta.clone(), excitation: law.excitation.clone(), multiplicity,
             strengths,
@@ -1327,10 +1424,43 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
         forecast_error_ticks: 0., forecast_error_ticks_squared: 0.,
     };
     let sample = [class(0, 2., 0., 0.), class(1, 1., 1., 2.), class(2, 1., 1., 4.)];
-    let (row, _) = aligned_row(&sample, &[1.]).unwrap();
+    let (row, aligned, ordinary) = aligned_row(&sample, &[1.]).unwrap();
+    assert_eq!(aligned[0], 0.);
+    assert_eq!(ordinary[0], 0.5);
     assert_eq!(row.jump_ticks, 3.);
     assert_eq!(row.second, 10.);
     assert_eq!(row.supported_mass, 0.5);
     assert_eq!(row.ordinary_lots, 1.75);
     assert!(aligned_row(&sample[..1], &[1.]).is_err());
+
+    // Two independent touch events and one deep print in the first
+    // cluster. Sharing that timestamp must not create a third cluster.
+    let impact = EventImpact {
+        weight: 2., excitation_strength: 0.5, jump_weight: 2.,
+        effective_jump_events: 2., jump_ticks: 3., jump_ticks_squared: 10.,
+        shared_node_weight: 0., class_forecast_weight: 0.,
+        class_log_likelihood: 0., class_frequency_log_likelihood: 0.,
+    };
+    let mut r = PriceResponse {
+        market_parameters_sha256: "a".repeat(64),
+        impacts: vec![impact;3],
+        classes: vec![sample.to_vec(), sample.to_vec(), vec![class(0,1.,1.,6.)]],
+        joint_classes: vec![], maximum_seconds: 1., forgetting_per_second: 0.,
+        prospective: vec![], operator: CachedOperator::default(),
+        cluster_products: vec![
+            ([(0,1),(0,1)], [1.,2.,2.,4.]),
+            ([(0,1),(2,0)], [1.,2.,6.,12.]),
+            ([(0,2),(0,2)], [1.,4.,4.,16.]),
+            ([(1,1),(1,1)], [1.,2.,2.,4.]),
+            ([(1,2),(1,2)], [1.,4.,4.,16.]),
+            ([(2,0),(2,0)], [1.,6.,6.,36.]),
+        ],
+    };
+    let cut = r.impact_cut(&[1.]).unwrap();
+    assert_eq!(cut.moments[2].jump_ticks,6.);
+    assert!(cut.moments[2].standard_error >= 2.);
+    let (diag,cross,side)=cut.variance(&[0.,1.,0.]).unwrap();
+    assert!((diag+cross-1.).abs()<1e-12 && (side[0]-1.).abs()<1e-12);
+    r.cluster_products.retain(|(key,_)| key[0] != (2,0));
+    assert!(r.impact_cut(&[1.]).is_err());
 }

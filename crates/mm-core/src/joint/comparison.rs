@@ -1,5 +1,5 @@
 //! Predictable log likelihood differences. Shared packet-size and unordered
-//! mark factorials cancel. QR and Poisson retain the adaptive quantity law.
+//! mark factorials cancel. Both sides use the full joint Hawkes law.
 use super::{
     hawkes::{Mark, Memory, Parameters, packet::DirectionScore},
     online::OnlineStats,
@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Comparison {
     live_rates: Vec<f64>,
-    rates: [Vec<f64>; 3],
-    gains: [f64; 3],
+    frozen_rates: Vec<f64>,
+    gain: f64,
     labels: Vec<Vec<(i64, u64)>>,
     directions: Vec<DirectionScore>,
     size: u64,
@@ -22,8 +22,8 @@ impl Default for Comparison {
     fn default() -> Self {
         Self {
             live_rates: vec![],
-            rates: Default::default(),
-            gains: [0.; 3],
+            frozen_rates: Vec::new(),
+            gain: 0.,
             labels: vec![],
             directions: vec![],
             size: 0,
@@ -32,13 +32,16 @@ impl Default for Comparison {
     }
 }
 impl Comparison {
-    pub fn per_event(&self, stats: &OnlineStats) -> Option<[f64; 3]> {
+    pub fn per_event(&self, stats: &OnlineStats) -> Option<f64> {
         let n = stats.channels.iter().map(|c| c.events as f64).sum::<f64>();
-        if n == 0. || self.failure.is_some() || stats.unsupported_events != 0 || stats.exposure_seconds <= 0.
+        if n == 0.
+            || self.failure.is_some()
+            || stats.unsupported_events != 0
+            || stats.exposure_seconds <= 0.
         {
             return None;
         }
-        Some(self.gains.map(|x| x / n))
+        Some(self.gain / n)
     }
     pub fn observe(
         &mut self,
@@ -79,8 +82,6 @@ impl Comparison {
             {
                 return Err("frozen memory basis changed".into());
             }
-            let dt = time - memory.time;
-            let qr = live.baseline(&stats.features)?;
             let integrate = |p: &Parameters, mut mu: Vec<f64>| -> Result<(Vec<f64>, f64)> {
                 let mut h = memory.clone();
                 let mut integral = mu.clone();
@@ -88,39 +89,20 @@ impl Comparison {
                 mu = Memory::excited_rates(p, &h.h, mu)?;
                 Ok((mu, integral.iter().sum()))
             };
-            let (adaptive, area) = integrate(live, qr.clone())?;
+            let (adaptive, area) = integrate(live, live.baseline(&stats.features)?)?;
             let (frozen, seed_area) = integrate(seed, seed.baseline(&stats.features)?)?;
-            // Fix the constant-rate reference once at the first predictable
-            // state, including stationary offspring, with no future data.
-            if self.rates[0].is_empty() {
-                let h = seed.stationary_mean_memory(&stats.features)?;
-                self.rates[0] = Memory::excited_rates(seed, &h, seed.baseline(&stats.features)?)?;
-            }
-            self.rates[1] = qr;
-            self.rates[2] = frozen;
-            for j in 0..3 {
-                let other = if j == 2 {
-                    seed_area
-                } else {
-                    dt * self.rates[j].iter().sum::<f64>()
-                };
-                self.gains[j] += other - area;
-            }
-            self.directions = vec![
-                DirectionScore::new(live),
-                DirectionScore::new(live),
-                DirectionScore::new(live),
-                DirectionScore::new(seed),
-            ];
+            self.frozen_rates = frozen;
+            self.gain += seed_area - area;
+            self.directions = vec![DirectionScore::new(live), DirectionScore::new(seed)];
             self.labels = vec![Vec::new(); adaptive.len()];
             self.size = 0;
             self.live_rates = adaptive;
         }
         for &(side, lots) in events {
             self.size += 1;
-            let mut scores = [0.; 4];
-            for (i, rates) in std::iter::once(&self.live_rates)
-                .chain(self.rates.iter())
+            let mut scores = [0.; 2];
+            for (i, rates) in [&self.live_rates, &self.frozen_rates]
+                .into_iter()
                 .enumerate()
             {
                 let rate = *rates.get(side).ok_or("comparison channel missing")?;
@@ -138,16 +120,14 @@ impl Comparison {
                 quantity: lots,
                 offset: 0,
             };
-            for j in 0..3 {
-                self.gains[j] += scores[0] - scores[j + 1];
-            }
-            self.gains[2] += live.channels[side].marks.log_category_probability(&mark)
+            self.gain += scores[0] - scores[1];
+            self.gain += live.channels[side].marks.log_category_probability(&mark)
                 - seed.channels[side].marks.log_category_probability(&mark);
             if self.labels[side].is_empty() {
                 self.labels[side].push((lots, 1));
             }
         }
-        if self.gains.iter().any(|v| !v.is_finite()) {
+        if !self.gain.is_finite() {
             return Err("unsupported likelihood reference".into());
         }
         Ok(())

@@ -10,15 +10,14 @@ use serde::{Deserialize, Serialize};
 /// committed facts. Prices in ticks, quantities in lots.
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
-    pub(crate) displayed_touch:[Option<i64>;2],
+    pub(crate) displayed_touch: [Option<i64>; 2],
     pub(crate) external_ladder: Vec<[Option<i64>; 2]>,
     pub(crate) calibration: super::fair::Calibration,
     pub(crate) memory: Vec<Vec<f64>>,
     pub(crate) features: Option<Vec<f64>>,
-    pub(crate) inside: super::market::Inside,
     pub(crate) displays: Option<super::market::Displays<'a>>,
     pub(crate) joint_extra_lots: i64,
-    pub(crate) holding_by_side: [Option<f64>;2],
+    pub(crate) holding_by_side: [Option<f64>; 2],
     pub(crate) feedback: super::risk::Feedback,
     pub(crate) lattice: [i64; 2],
     pub(crate) entry: [bool; 2],
@@ -119,8 +118,11 @@ pub struct DesiredState {
 }
 
 impl DesiredState {
-    pub(crate) fn resting_key(&self,s:usize)->Option<OrderKey>{
-        self.orders.iter().find(|o| usize::from(o.side<0)==s).map(|o|o.key)
+    pub(crate) fn resting_key(&self, s: usize) -> Option<OrderKey> {
+        self.orders
+            .iter()
+            .find(|o| usize::from(o.side < 0) == s)
+            .map(|o| o.key)
     }
     pub fn dual(&self) -> bool {
         self.quote_coordinates().iter().all(Option::is_some)
@@ -178,7 +180,7 @@ impl DesiredState {
     }
 }
 
-fn missing_queue(o: &OrderBelief) -> bool {
+pub(super) fn missing_queue(o: &OrderBelief) -> bool {
     o.remaining_lots > 0
         && o.resting
         && !o.reduce_only
@@ -209,10 +211,16 @@ fn reconcile(i: &ControlInputs<'_>, target: &super::quote::Target) -> Result<(De
     let mut plan = Plan::default();
     let mut posts = 0;
     let mut sides = if i.inventory_lots > 0 { [1, 0] } else { [0, 1] };
-    sides.sort_by_key(|&s| !matches!(target.sides[s], Side::Withdraw));
+    sides.sort_by_key(|&s| (
+        !matches!(target.eligibility[s], super::quote::Eligibility::QueueLost),
+        !matches!(target.sides[s], Side::Withdraw),
+    ));
     for s in sides {
         let side = if s == 0 { 1_i8 } else { -1 };
-        let mut orders = i.orders.iter().filter(|o| o.side == side && o.remaining_lots > 0);
+        let mut orders = i
+            .orders
+            .iter()
+            .filter(|o| o.side == side && o.remaining_lots > 0);
         let old = orders.next();
         if orders.next().is_some() {
             return Err("duplicate working side".into());
@@ -221,7 +229,9 @@ fn reconcile(i: &ControlInputs<'_>, target: &super::quote::Target) -> Result<(De
             continue;
         }
         if i.locked[s]
-            || old.is_some_and(|o| o.command_pending || !o.resting || o.awaiting_rank() || o.reduce_only)
+            || old.is_some_and(|o| {
+                o.command_pending || !o.resting || o.awaiting_rank() || o.reduce_only
+            })
         {
             return Err("working side changed".into());
         }
@@ -242,7 +252,10 @@ fn reconcile(i: &ControlInputs<'_>, target: &super::quote::Target) -> Result<(De
                 }
                 let (next, action) = if let (Some(key), Some(o)) = (key, old) {
                     let generation = key.generation.checked_add(1).ok_or("generation overflow")?;
-                    let total_lots = o.filled_lots.checked_add(lots).ok_or("amend quantity overflow")?;
+                    let total_lots = o
+                        .filled_lots
+                        .checked_add(lots)
+                        .ok_or("amend quantity overflow")?;
                     (
                         OrderKey {
                             id: key.id,
@@ -353,7 +366,10 @@ impl Decision {
         let Choice::Cancel { key, command_id } = self.choice else {
             return Err("no protective withdrawal".into());
         };
-        if command_id != inputs.next_command_id || !inputs.cancel_allowed || !inputs.admits_cancel()? {
+        if command_id != inputs.next_command_id
+            || !inputs.cancel_allowed
+            || !inputs.admits_cancel()?
+        {
             return Err("withdrawal admission changed".into());
         }
         let target = DesiredState::at_cut(inputs).withdraw(inputs, key)?;
@@ -494,7 +510,8 @@ pub(crate) fn continuous_decision(
         let check_reachable = |state: &DesiredState| {
             continuation.check_portfolio(inputs.inventory_lots, state.reachable_inventory_lots)
         };
-        if let Some(o) = inputs.orders.iter().find(|o| missing_queue(o)) {
+        if let Some(o) = inputs.orders.iter().filter(|o| missing_queue(o))
+            .min_by_key(|o| (o.side < 0) != (inputs.inventory_lots > 0)) {
             if !inputs.cancel_allowed || !inputs.admits_cancel()? {
                 return Err("Unknown: mandatory queue withdrawal lacks command capacity".into());
             }
@@ -509,8 +526,12 @@ pub(crate) fn continuous_decision(
                 command_id: inputs.next_command_id,
             };
             decision.desired_state = Some(target);
-            quote_legal(&decision.intent_plan()?, review_ns, &mut work)?;
-            return Ok(());
+            if let Err(reason) = quote_legal(&decision.intent_plan()?, review_ns, &mut work) {
+                decision.choice = Choice::Unknown(reason.clone());
+                return Err(reason);
+            }
+            // The certified standalone withdrawal remains available if
+            // valuation or the combined prefix cannot be admitted.
         }
         let support = *inputs.unallocated.as_ref().map_err(Clone::clone)?;
         if review_ns >= inputs.earliest_funding_ns {
@@ -574,6 +595,14 @@ pub(crate) fn continuous_decision(
                     {
                         continue;
                     }
+                    // No new exit exists when its Post is deferred. A live exit
+                    // was already charged at its current rank in assess().
+                    if let Side::Quote { lots, .. } = target.sides[keep]
+                        && target.previous_ticks[skip].is_none()
+                        && lots > target.other_exposure_lots[keep].saturating_neg().max(0)
+                    {
+                        continue;
+                    }
                     target.deferred[skip] = Some(reason.clone());
                     let planned = target.check_planned[skip];
                     target.check_planned[skip] = false;
@@ -594,13 +623,22 @@ pub(crate) fn continuous_decision(
         if work.expired() {
             return Err("Unknown: quote review budget elapsed".into());
         }
+        if let Choice::Cancel { key, .. } = decision.choice
+            && !matches!(plan.commands.first().map(|x| &x.action), Some(Action::Cancel { key: first }) if *first == key)
+        {
+            return Err("mandatory withdrawal must precede quote changes".into());
+        }
         decision.choice = Choice::Quote { plan };
         decision.desired_state = Some(desired);
         Ok(())
     })();
     if let Err(reason) = execute {
-        decision.choice = Choice::Unknown(reason);
-        decision.desired_state = None;
+        if matches!(decision.choice, Choice::Cancel { .. }) {
+            decision.target = None;
+        } else {
+            decision.choice = Choice::Unknown(reason);
+            decision.desired_state = None;
+        }
     }
     Ok(decision)
 }
@@ -628,6 +666,12 @@ pub(crate) fn current_target(
         let mut cut = (*inputs).clone();
         let mut common: Option<super::quote::Target> = None;
         let mut bounds = [f64::INFINITY, f64::NEG_INFINITY];
+        let mut envelope = super::quote::ScenarioRisk {
+            price_limits: [i64::MAX, i64::MIN],
+            uncertainty_ticks: 0.,
+            exit_limit_lots: [i64::MAX; 2],
+            size_factor: [f64::INFINITY; 2],
+        };
         for s in 0..2 {
             if set.affected[s] {
                 cut.locked[s] = true;
@@ -637,12 +681,34 @@ pub(crate) fn current_target(
                 }
             }
         }
+        let mut previous_cut = None;
         for j in 0..set.count {
             charge()?;
             let (touch, features) = set.at(j, &model.market, inputs.official_mark)?;
+            if previous_cut.as_ref().is_some_and(|(t,z)| t == &touch && z == &features) {
+                continue;
+            }
+            previous_cut = Some((touch.clone(), features.clone()));
+            for s in 0..2 {
+                if set.affected[s] {
+                    cut.displayed_touch[s] = set.displayed_lots(s, &touch);
+                    if let Some(row) = cut.external_ladder.first_mut() {
+                        row[s] = Some(touch.depth_lots[s]);
+                    }
+                }
+            }
             cut.touch = touch;
             cut.features = Some(features);
             let mut next = evaluate(&cut)?;
+            envelope.price_limits[0] = envelope.price_limits[0].min(next.price_ticks[0]);
+            envelope.price_limits[1] = envelope.price_limits[1].max(next.price_ticks[1]);
+            envelope.uncertainty_ticks =
+                envelope.uncertainty_ticks.max(next.fair.uncertainty_ticks);
+            for s in 0..2 {
+                envelope.exit_limit_lots[s] =
+                    envelope.exit_limit_lots[s].min(next.risk[s].exit_limit_lots);
+                envelope.size_factor[s] = envelope.size_factor[s].min(next.risk[s].size_factor);
+            }
             bounds = [bounds[0].min(next.fair.mid), bounds[1].max(next.fair.mid)];
             for s in 0..2 {
                 if cut.locked[s] || next.eligibility[s] == super::quote::Eligibility::Pending {
@@ -655,23 +721,7 @@ pub(crate) fn current_target(
                     .map(|o| o.remaining_lots)
                     .max()
                     .unwrap_or(0);
-                let reduce = next.other_exposure_lots[s].saturating_neg().max(0);
-                let side = match next.sides[s] {
-                    Side::Quote { price, lots } => {
-                        let n = lots.min(reduce);
-                        if n >= inputs.contract.minimum_post_lots(
-                            price
-                                .checked_mul(inputs.tick_atoms)
-                                .ok_or("scenario price overflow")?,
-                        )? {
-                            Side::Quote { price, lots: n }
-                        } else {
-                            Side::Withdraw
-                        }
-                    }
-                    Side::Hold if held > reduce => Side::Withdraw,
-                    side => side,
-                };
+                let side = next.sides[s];
                 next.sides[s] = if let Some(prev) = &common {
                     match (prev.sides[s], side) {
                         (Side::Quote { price, lots }, Side::Quote { price: p, lots: n })
@@ -685,7 +735,14 @@ pub(crate) fn current_target(
                                 lots: lots.min(n),
                             }
                         }
-                        (Side::Hold, Side::Hold) => Side::Hold,
+                        (Side::Hold, Side::Hold)
+                            if prev.eligibility[s] == next.eligibility[s]
+                                && prev.fair.horizon_ns == next.fair.horizon_ns
+                                && prev.fair.excitation_dominant
+                                    == next.fair.excitation_dominant =>
+                        {
+                            Side::Hold
+                        }
                         _ => Side::Withdraw,
                     }
                 } else {
@@ -704,6 +761,14 @@ pub(crate) fn current_target(
             common = Some(next);
         }
         let mut t = common.ok_or("empty external support")?;
+        for s in 0..2 {
+            if let Side::Quote { price, lots } = t.sides[s]
+                && (price != envelope.price_limits[s] || lots > envelope.exit_limit_lots[s])
+            {
+                return Err("quote outside scenario bounds".into());
+            }
+        }
+        t.scenario_risk = Some(envelope);
         t.external_bounds = Some((bounds, set.count));
         t
     } else {

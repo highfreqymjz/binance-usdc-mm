@@ -34,7 +34,7 @@ const WINDOW_FORMAT: &str = "joint-ladder-runs-v6";
 const BATCH_OBSERVATION: &str = "joint-ladder-packets-v9";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 43;
+const CANDIDATE_VERSION: u32 = 44;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -161,7 +161,7 @@ mod mark_partitions;
 pub struct OnlineEvidence {
     seed_parameters_sha256: String,
     /// Frozen law from which the incremental estimator started.
-    seed_parameters: Parameters,
+    pub(super) seed_parameters: Parameters,
     seed_cut: CoreWatermark,
     pub(super) updates: u64,
     pub(super) shape_covariance: Vec<Vec<f64>>,
@@ -450,7 +450,7 @@ struct Status<'a> {
     trainer_accepted_updates: Option<u64>,
     missing_prospective_channels: Option<Vec<EventKind>>,
     trainer_log_likelihood: Option<f64>,
-    gain_nats_per_event_poisson_qr_frozen: Option<[f64;3]>,
+    gain_nats_per_event_vs_frozen_hawkes: Option<f64>,
     comparison_failure: Option<&'a str>,
     trainer_online: Option<&'a mm_core::joint::online::OnlineStats>,
     /// The public layer of the own-service allocation: the learner's
@@ -480,10 +480,12 @@ struct DepthLevelsReport {
     scoring: &'static str,
 }
 
-fn adaptive_evidence(learned: &Parameters, stats: &mm_core::joint::online::OnlineStats) -> bool {
-    learned.joint_support() && learned.has_excitation() && learned.book_refresh_hz > 0.
+fn adaptive_evidence(seed:&Parameters, learned: &Parameters, stats: &mm_core::joint::online::OnlineStats) -> bool {
+    let changes=learned.excitation_changes(seed);
+    learned.connected_ladder() && changes.len()==learned.channels.len()
+        && changes.iter().all(|x|x.is_finite() && *x>0.) && learned.book_refresh_hz > 0.
         && stats.estimator.updates > 0 && stats.unsupported_events == 0
-        && learned.scored_trade_directions(stats.channels.iter().map(|c|c.events))
+        && learned.scored_ladder(stats.channels.iter().map(|c|c.events))
         && stats.exposure_seconds > 0. && stats.log_likelihood().is_finite()
 }
 
@@ -1107,7 +1109,7 @@ impl PublicState {
         let stats = &seed.score.filter.stats;
         let Some(exposure_seconds) = seed.score.filter.completed_learning_exposure() else { return Ok(false) };
         let estimator = &stats.estimator;
-        if !adaptive_evidence(learned, stats) { return Ok(false); }
+        if !adaptive_evidence(&seed.candidate.parameters, learned, stats) { return Ok(false); }
         let prior = self.incumbent.as_ref().filter(|_| self.qualified)
             .map_or(&seed.candidate.parameters, |c| &c.parameters);
         let (distance, degrees) = estimator.information_distance(learned, prior)?;
@@ -1237,14 +1239,14 @@ impl PublicState {
                 trainer_accepted_updates: self.trainer.as_ref().map(|(seed, _)| seed.score.filter.stats.estimator.updates),
                 missing_prospective_channels: self.trainer.as_ref().map(|(seed, learned)| {
                     learned.channels.iter().enumerate().filter_map(|(i, c)| {
-                        (c.kind.trade_direction().is_some() && !seed.score.filter.stats.channels.get(i).is_some_and(|v| v.events > 0)).then_some(c.kind)
+                        (!seed.score.filter.stats.channels.get(i).is_some_and(|v| v.events > 0)).then_some(c.kind)
                     }).collect()
                 }),
                 trainer_accepted_seconds: self.trainer.as_ref().and_then(|(seed, _)| seed.score.filter.completed_learning_exposure()),
                 trainer_connected: self.trainer.as_ref().map(|(_, p)| p.connected_ladder()),
                 trainer_adapting: self.trainer.as_ref().is_some_and(|(seed, learned)|
                     seed.score.filter.completed_learning_exposure().is_some()
-                    && adaptive_evidence(learned, &seed.score.filter.stats)),
+                    && adaptive_evidence(&seed.candidate.parameters, learned, &seed.score.filter.stats)),
                 estimated_wald_distance: distance.map(|(d, _)| d).filter(|d| d.is_finite()),
                 estimated_wald_degrees: distance.map(|(_, k)| k),
                 estimated_departure: distance.map(|(d, k)| departure_identified(d, k)),
@@ -1259,7 +1261,7 @@ impl PublicState {
                 trainer_parameters_sha256: self.trainer.as_ref()
                     .map(|(trainer, _)| trainer.candidate.parameters_sha256.as_str()),
                 trainer_log_likelihood,
-                gain_nats_per_event_poisson_qr_frozen: self.trainer.as_ref().and_then(|(t,_)|
+                gain_nats_per_event_vs_frozen_hawkes: self.trainer.as_ref().and_then(|(t,_)|
                     t.score.comparison.per_event(&t.score.filter.stats)),
                 comparison_failure:self.trainer.as_ref().and_then(|(t,_)|t.score.comparison.failure.as_deref()),
                 trainer_online: self

@@ -10,7 +10,7 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 96;
+pub const MODEL_SCHEMA_VERSION: u32 = 97;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +201,7 @@ pub struct MarketLaw {
     pub qualification: Option<MarketQualification>,
     /// Accepted updates from the trainer that actually produced this revision.
     pub adaptive_updates: u64,
+    pub excitation_changes: Vec<f64>,
     /// Per-target upper triangular online information roots, in (w, A) order.
     pub shape_covariance: Vec<Vec<f64>>,
     pub information: Vec<Vec<f64>>,
@@ -329,12 +330,14 @@ impl ReplacementMarket {
 
 impl MarketLaw {
     pub fn adaptive_joint(&self) -> bool {
-        self.parameters.joint_support() && self.parameters.has_excitation()
+        self.parameters.connected_ladder()
+            && self.excitation_changes.len()==self.parameters.channels.len()
+            && self.excitation_changes.iter().all(|v|v.is_finite() && *v>0.)
             && self.parameters.book_refresh_hz > 0. && self.adaptive_updates > 0
             && matches!(self.features.last(), Some(MarketFeature::DepthImbalance { levels })
                 if *levels>0 && self.parameters.channels.len()/6-1 <= *levels)
             && self.qualification.as_ref().is_some_and(|q| q.events > 0
-                && self.parameters.scored_trade_directions(q.channel_events.iter().copied())
+                && self.parameters.scored_ladder(q.channel_events.iter().copied())
                 && q.channel_events.iter().try_fold(0u64, |n, v| n.checked_add(*v)) == Some(q.events)
                 && q.exposure_seconds.is_finite() && q.exposure_seconds > 0.
                 && q.log_likelihood.is_finite())
@@ -349,7 +352,7 @@ impl MarketLaw {
     fn trained_law_sha256(&self) -> Result<String> {
         crate::joint::controller::fingerprint(&(
             "trained-market-law-v3",
-            self.adaptive_updates,
+            (self.adaptive_updates,&self.excitation_changes),
             (&self.information,&self.shape_covariance),
             self.basis_sha256()?,
             &self.parameters_sha256,
@@ -983,7 +986,6 @@ impl DisposalDepthLaw {
 pub enum CommandLawSource {
     #[default]
     Missing,
-    ChannelMeasurement,
     OperationMeasurement,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -1080,7 +1082,6 @@ impl ConfirmationLatencyLaw {
     pub(crate) fn clock(&self, op: usize) -> &[(f64, f64)] {
         match self.basis[op].source {
             CommandLawSource::OperationMeasurement => &self.observed_seconds[op],
-            CommandLawSource::ChannelMeasurement => &self.channel_seconds,
             CommandLawSource::Missing => &[],
         }
     }
@@ -1102,12 +1103,6 @@ impl ConfirmationLatencyLaw {
         for (op, b) in self.basis.iter().enumerate() {
             let valid = match b.source {
                 CommandLawSource::Missing => self.observed_seconds[op].is_empty(),
-                CommandLawSource::ChannelMeasurement => {
-                    b.own_samples == 0
-                        && self.observed_seconds[op].is_empty()
-                        && b.channel_samples > 0
-                        && !self.channel_seconds.is_empty()
-                }
                 CommandLawSource::OperationMeasurement => {
                     b.own_samples > 0 && !self.observed_seconds[op].is_empty()
                 }
@@ -1513,6 +1508,7 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
         features: MarketFeature::law(1).to_vec(),
         trained_through: cut(5, "a"),
         adaptive_updates: 1,
+        excitation_changes: vec![1.; 12],
         shape_covariance: vec![vec![0.;26];26],
         information: vec![(0..26*26).map(|i| if i%27==0 {1.} else {0.}).collect();12],
         qualification: Some(MarketQualification {
@@ -1563,11 +1559,8 @@ impl Model {
     }
     pub(crate) fn service_seconds(&self) -> Option<f64> {
         let e = &self.execution.evidence;
-        let seconds = if e.tracked_orders > 0 {
-            e.restricted_residence_seconds?
-        } else {
-            1. / self.market.parameters.book_refresh_hz
-        };
+        if e.tracked_orders==0 {return None;}
+        let seconds=e.restricted_residence_seconds?;
         (seconds.is_finite() && seconds > 0.).then_some(seconds)
     }
 }

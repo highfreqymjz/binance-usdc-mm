@@ -106,7 +106,6 @@ impl State {
             calibration: market.calibration.clone(),
             joint_extra_lots, holding_by_side:[1,-1].map(|q|self.holding.seconds(q,self.ledger.position,now_ns)),
             feedback:self.realized.feedback.for_basis(&model.market_basis_sha256()?),
-            inside:market.inside.clone(),
             displays: if scope.book_matches() && own!=certain && (features.is_none() || uncertain_touch){
                 Some(crate::control::market::Displays::new(&self.book,own,certain)?)
             }else{None},
@@ -321,11 +320,11 @@ impl State {
             && matches!(decision.choice,Choice::Quote{..}) {
             let cancel=target.fair.timing.iter().find(|t|t.operation==1)
                 .ok_or("quote without measured cancellation time")?;
-            let expiry=review_ns.min(now_ns.saturating_add(target.fair.horizon_ns));
-            if expiry.saturating_sub(now_ns)<=cancel.last_ns && certificate.as_ref().is_some_and(|c|c.risk_increasing) {
+            let expiry=super::maker_cutoff(now_ns,target.fair.horizon_ns,review_ns,cancel.last_ns);
+            if expiry<=now_ns && certificate.as_ref().is_some_and(|c|c.risk_increasing) {
                 return Err("insufficient review time for measured withdrawal".into());
             }
-            reevaluate_ns=reevaluate_ns.min(expiry.saturating_sub(cancel.last_ns).max(now_ns.saturating_add(1)));
+            reevaluate_ns=reevaluate_ns.min(expiry.max(now_ns.saturating_add(1)));
         }
         Ok(DecisionRecord {
             reevaluate_ns,

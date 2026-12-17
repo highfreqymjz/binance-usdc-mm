@@ -6,6 +6,8 @@ mod exit_value;
 mod depth_statistics;
 use depth_statistics::DepthLevelStatistics;
 mod private_calibration;
+mod measured_history;
+pub(super) use measured_history::Checkpoint;
 mod queue_entry;
 mod removal_observations;
 mod funding;
@@ -1670,7 +1672,7 @@ struct ExecutionStatistics {
     #[serde(skip)]
     decision_cuts: VecDeque<((u64, [u8; 32]), Arc<State>)>,
     tracked_orders: u64,
-    closed_durations: BTreeMap<u64,u64>,
+    closed_durations: imbl::OrdMap<u64,u64>,
     /// Private calibration of the removal allocation ahead of own orders.
     queue_removal: QueueRemovalCalibration,
     /// Commands sent and unanswered when the process that timed them
@@ -1907,7 +1909,7 @@ impl ExecutionStatistics {
             match intent.status {
                 CommandStatus::Attempted => {
                     if let Some(entry) = self.attempts.get_mut(&id) {
-                        entry.1 = intent.attempted_ns.unwrap_or(clock_ns);
+                        if let Some(attempted)=intent.attempted_ns {entry.1=attempted;}
                     }
                 }
                 CommandStatus::Confirmed => {
@@ -2977,6 +2979,10 @@ fn market_law(
         information: match &candidate.evidence {
             super::public_learner::CandidateEvidence::Online(e) => e.information.clone(),
             super::public_learner::CandidateEvidence::Warmup(_) => Vec::new(),
+        },
+        excitation_changes: match &candidate.evidence {
+            super::public_learner::CandidateEvidence::Online(e)=>candidate.parameters.excitation_changes(&e.seed_parameters),
+            super::public_learner::CandidateEvidence::Warmup(_)=>Vec::new(),
         },
         adaptive_updates: match &candidate.evidence {
             super::public_learner::CandidateEvidence::Online(e) => e.updates,
