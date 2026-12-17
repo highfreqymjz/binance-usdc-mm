@@ -1460,6 +1460,17 @@ pub struct ScanEvidence {
     pub rejected_attribution_pico: Option<[i64;4]>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub fills_ppm: Option<[u64; 3]>,
+    /// The estimated best single opening Post when a path origin opened
+    /// at this cut, whether or not its class may add risk.
+    #[serde(default)]
+    pub prospect: Option<super::surface::prospect::Intent>,
+    /// Frozen intents of matured origins, valued on their own paths.
+    #[serde(default)]
+    pub prospect_outcomes: [Option<super::surface::prospect::Outcome>; super::surface::prospect::REPORT],
+    /// Estimated improvements whose price class has no positive
+    /// prospective record. They add no risk.
+    #[serde(default)]
+    pub unqualified: u64,
 }
 
 /// Exclusive reason for a priced candidate, before transport checks.

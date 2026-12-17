@@ -2316,6 +2316,9 @@ pub(crate) fn select(
     let envelope_only_when_dependent = pending_law.iter().flatten()
         .any(|&(op, share)| op == 0 || share == Some(0.));
     let end = 2 + pairs.len();
+    use super::surface::prospect::{Intent, CLASSES};
+    let opening_cut = cut.e.inventory == 0 && cut.old == [None, None] && surface.origin_at(b.at);
+    let mut prospect = None::<((f64, f64), Intent)>;
     'search: for phase in 0.. {
         if phase == 1 {
             // Order refinements by full joint floor/seed value. Unpriced
@@ -2798,7 +2801,31 @@ pub(crate) fn select(
             // arithmetic_bounds encloses gain, including conservative FIFO.
             // Pending envelopes use the lower endpoint itself. Keep the rate
             // check because a positive gain can underflow on division.
-            let improves = score.lower > 0. && rate > 0.;
+            let estimated = score.lower > 0. && rate > 0.;
+            // The estimate is the maximum of a search over a few overlapping
+            // windows. Freeze the best single opening Post of an origin cut
+            // before its class is consulted, so the record measures the
+            // estimate itself and can reopen a class which is not trading.
+            if estimated && opening_cut && let Some(s) = single
+                && let Some(leg) = a[s].and_then(|m| m.new) && leg.k < CLASSES
+                && prospect.is_none_or(|(best, _)| objective > best)
+                && let Some(gain_pico) = fixed(value)
+            {
+                prospect = Some((objective, Intent { at: b.at, side: s as u8, slot: leg.k as u8,
+                    lots: leg.n, gain_pico }));
+            }
+            // A Post which can increase the absolute position needs the
+            // prospective record of its price class. Reductions, Cancels
+            // and Keep stand on the estimate alone.
+            let qualified = a.iter().enumerate().all(|(s, m)| {
+                let Some(leg) = m.and_then(|m| m.new) else { return true };
+                let held = if s == 0 { -cut.e.inventory } else { cut.e.inventory };
+                if leg.n <= held { return true; }
+                (0..CLASSES).find(|&j| b.px(s, j) == b.px(s, leg.k))
+                    .is_some_and(|class| surface.qualified(class))
+            });
+            evidence.unqualified += u64::from(estimated && !qualified);
+            let improves = estimated && qualified;
             let turnover = if moments.bounded { 0. } else { moments.maker_notional };
             let duration = (!moments.unobserved_service.contains(&true)
                 && moments.inventory_lot_seconds.is_finite()).then_some(moments.inventory_lot_seconds);
@@ -3064,6 +3091,8 @@ pub(crate) fn select(
     if result.coverage.sides.iter().any(|s| s.uncovered > 0) {
         result.model_unidentified = true
     }
+    evidence.prospect = prospect.map(|(_, intent)| intent);
+    evidence.prospect_outcomes = cut.q.scored_prospects();
     // Diagnostics are outside the search. Hold price, other leg, FIFO and
     // path law fixed. Do not compare plans that differ in two dimensions.
     if let Some((plan, chosen, index, coords, score, legs, gains, interaction)) = winning {

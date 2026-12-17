@@ -145,6 +145,18 @@ b61bd108（只含 #957，05:15:15 起 1206 秒）：core.wal 从 1303167 降到 
 
 可行的第一步是在 `capture_operating_boundary` 的 reopen 之后删除命令，条件为：状态是 Confirmed、Rejected 或 Abandoned；目标订单已终结且报告已结清，或订单不在 orders；不是仍在 orders 里的订单的 Reduce；created_ns 早于当前运营期开始；标识不大于 `learning_origin.command`。同时重建 `pending_command_index` 并删除对应的 transport_evidence。这只清掉跨重启的累积，非干净停止的轮次没有 reopen。一轮运行内的增长要等学习器和收盘报告不再依赖全量命令后才能处理。本轮没有实现。
 
+### 2026-12-17 08:25 UTC 停机与前瞻资格
+
+695b4614 运行 56 分钟，118 笔成交，成交额约 5148 USDC，空仓时点已实现现金最低 −0.34 USDC，触及我给自己定的 −0.3 停机线，08:25 执行 `stop`，干净停机，持仓 0，权益约 45.2 USDC。
+
+三轮运行 178 笔可配对成交按挂单时长、挂单位置、估值高低、有效样本量分组，成交后 1 秒相对中价的结果都在 −0.2 至 −0.5 跳之间，没有一组为正。模型设定的发单延迟 134 ms，实际中位约 100 ms，不是原因。`operating_window` 的累计值显示，全部已定价候选的估值合计为负（约 1.2 万行合计 −0.78），其中估值为正的不到 3%，下单的正是这一部分。每次估值的有效路径数中位约 7。结论是估值均值本身接近事实，亏损来自在噪声里取最大值。
+
+本批新增 `control/surface/prospect.rs`，规则见规范第 2 节末段。实现点：`Census::window` 把按原样读取的成熟路径和它的冻结意向绑到 `Query`，`tilted_metered` 与 `opening_interval` 在空仓单侧开仓估值时把这条路径自身的配对效用写入 `Query.scored`，`decide::select` 在候选循环里先冻结意向再看资格，结果经 `ScanEvidence.prospect` 和 `prospect_outcomes` 随决策记录回到 `State::apply_decision`，由 `Surface::record_prospects` 入账。`operating_window` 新增 `prospect_*`（冻结意向的前瞻记录，按价位槽）和 `always_*`（每个起点的对照记录，按方向和价位槽）。
+
+没有资格的价位槽不新增风险，所以新版本启动后先不下单，只累计记录。Linux 目标 `cargo check --workspace --all-features --all-targets` 退出码 0，警告 0。核心库测试 113 项通过，连接器测试未运行。
+
+未验证：前瞻记录用的是模型自己的路径成交规则，不是真实成交。它能去掉择优偏差，去不掉排位模型的偏差，需要和取得资格后的真实成交对照。
+
 ### 下一步
 
 1. 账户文件有界化。先做上面 reopen 时删除上一轮已结命令，再让学习器和收盘报告改读自己的摘要。

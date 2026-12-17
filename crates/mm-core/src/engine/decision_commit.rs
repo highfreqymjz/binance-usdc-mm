@@ -7,6 +7,11 @@ impl State {
     /// Apply a committed decision record at `now_ns`.
     pub(super) fn apply_decision(&mut self, record: &Arc<DecisionRecord>, now_ns: u64) -> Result<()> {
         self.clock(now_ns)?;
+        // Public path facts of the evaluated cut. They hold whether or not
+        // this record still binds the current account and orders.
+        if let Some(scan) = &record.decision.live_scan {
+            self.surface.record_prospects(scan.evidence.prospect, &scan.evidence.prospect_outcomes);
+        }
         let model = self.model.clone().ok_or("decision without an installed model")?;
         let execution_signature = self.execution_signature()?;
         // A decision evaluated off the event thread binds the earlier cut it
