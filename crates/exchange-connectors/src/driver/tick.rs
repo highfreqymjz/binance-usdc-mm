@@ -480,6 +480,24 @@ impl Driver {
                     }
                     Err(reason) => {
                         if reason != crate::execution::WRITE_NOT_COVERED {
+                            // The scheduler chose this command at the tick's
+                            // clock and Attempt checks it at a later one. A
+                            // ticker received in between can put a prepared
+                            // quote at or through the opposite touch. Attempt
+                            // then refuses it and nothing was written: the
+                            // unsent quote is withdrawn, as the scheduler
+                            // would at its next turn (Tokyo 2026-12-17 02:40
+                            // UTC: this refusal stopped the Trader). Any
+                            // other failure of the dispatch stays fatal.
+                            let checked = self.clock.now_ns()?;
+                            let refused_quote = engine.state().commands.get(&command_id)
+                                .is_some_and(|intent| intent.status == mm_core::engine::CommandStatus::Prepared
+                                    && is_maker_write(intent)
+                                    && engine.state().quote_gate(&intent.command.action, checked).is_err());
+                            if refused_quote {
+                                self.withdraw_command(engine, command_id, checked)?;
+                                return Ok(None);
+                            }
                             return Err(reason);
                         }
                         // Expired intents follow the normal ExpireUnsent path.
