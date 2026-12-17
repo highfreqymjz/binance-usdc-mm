@@ -40,23 +40,80 @@ struct Account<C = imbl::OrdMap<u64, Intent>> {
     last_reduce_refusal: Option<(i64, u64, Action)>,
 }
 
-// A single writer-local entry. Holding the persistent map forces
+impl State {
+    /// Whether a command is an obligation or a fact a later process needs.
+    ///
+    /// The account file is rewritten whole for every persisted record, so
+    /// whatever it carries is paid for on each order write and each account
+    /// read. It kept every command ever issued (Tokyo 2026-12-17: 735
+    /// commands were 63% of a 1.3 MB file, 15 ms per publication, and the
+    /// reconciliation cycle no longer fit its time bound).
+    ///
+    /// A command stays durable while it is unresolved, while its order can
+    /// still change (not terminal, a command of it pending, or its terminal
+    /// report not yet settled), and, for a reduction, while its order is
+    /// known at all: `venue_order_price` reads the reduction of a reduce-only
+    /// order whenever the venue lists it. Every other resolved command is
+    /// read only inside the run that issued it (the learner from its warm-up
+    /// origin, the decision's sibling checks, diagnostics) and stays in
+    /// memory for that run. A new process never reads it: its learner starts
+    /// at its own origin, unsent commands do not survive a restart, and
+    /// `identity_watermarks` refuses a reused id.
+    fn durable_command(&self, intent: &Intent) -> bool {
+        if matches!(intent.status,
+            CommandStatus::Waiting | CommandStatus::Prepared | CommandStatus::Attempted | CommandStatus::Unknown)
+        {
+            return true;
+        }
+        let order_id = Self::command_order_id(&intent.command);
+        let Some(managed) = self.orders.get(&order_id) else { return false };
+        matches!(intent.command.action, Action::Reduce { .. })
+            || !managed.order.terminal
+            || managed.order.pending != Pending::None
+            || self.terminal_reports.contains_key(&order_id)
+            || self.pending_commands_for_order(order_id).next().is_some()
+    }
+}
+
+// A single writer-local entry. Holding the persistent maps forces
 // copy-on-write for any later mutation, including status and receipts.
 // Only typed, finite-checked values produced here supply raw JSON.
-// The durable snapshot and the typed recovery decoder remain unchanged.
+// The typed recovery decoder is unchanged: it reads the commands present.
 #[derive(Default)]
 pub(super) struct CommandEncoding {
-    last: Option<(imbl::OrdMap<u64, Intent>, Box<serde_json::value::RawValue>)>,
+    last: Option<Encoded>,
+}
+
+struct Encoded {
+    commands: imbl::OrdMap<u64, Intent>,
+    orders: imbl::OrdMap<u64, ManagedOrder>,
+    terminal_reports: imbl::OrdMap<u64, TerminalReport>,
+    durable: BTreeSet<u64>,
+    bytes: Box<serde_json::value::RawValue>,
 }
 
 impl CommandEncoding {
-    fn get(&mut self, commands: &imbl::OrdMap<u64, Intent>) -> Result<&serde_json::value::RawValue> {
-        if !self.last.as_ref().is_some_and(|(old, _)| old.ptr_eq(commands)) {
-            crate::finite::check(commands)?;
-            let bytes = serde_json::value::to_raw_value(commands).map_err(crate::journal::err)?;
-            self.last = Some((commands.clone(), bytes));
+    /// The durable commands of `s` as JSON, and their ids.
+    fn get(&mut self, s: &State) -> Result<(&serde_json::value::RawValue, &BTreeSet<u64>)> {
+        if !self.last.as_ref().is_some_and(|old| old.commands.ptr_eq(&s.commands)
+            && old.orders.ptr_eq(&s.orders) && old.terminal_reports.ptr_eq(&s.terminal_reports))
+        {
+            let kept: BTreeMap<u64, &Intent> = s.commands.iter()
+                .filter(|(_, intent)| s.durable_command(intent))
+                .map(|(&id, intent)| (id, intent))
+                .collect();
+            crate::finite::check(&kept)?;
+            let bytes = serde_json::value::to_raw_value(&kept).map_err(crate::journal::err)?;
+            self.last = Some(Encoded {
+                commands: s.commands.clone(),
+                orders: s.orders.clone(),
+                terminal_reports: s.terminal_reports.clone(),
+                durable: kept.keys().copied().collect(),
+                bytes,
+            });
         }
-        self.last.as_ref().map(|(_, bytes)| bytes.as_ref()).ok_or_else(|| "missing command encoding".into())
+        self.last.as_ref().map(|old| (old.bytes.as_ref(), &old.durable))
+            .ok_or_else(|| "missing command encoding".into())
     }
 }
 
@@ -65,6 +122,7 @@ pub(super) fn encode(
     cache: &mut CommandEncoding,
     handback: Option<&crate::control::model::Watermark>,
 ) -> Result<Vec<u8>> {
+    let (commands, durable) = cache.get(s)?;
     let account = Account {
         config: s.config.clone(),
         config_ready: s.config.requests.budget.ready,
@@ -92,7 +150,7 @@ pub(super) fn encode(
         orders: s.orders.clone(),
         terminal_reports: s.terminal_reports.clone(),
         settled_reports: s.settled_reports.clone(),
-        commands: cache.get(&s.commands)?,
+        commands,
         identity_watermarks: s.identity_watermarks,
         protective_cancel_ttl_ns: s.protective_cancel_ttl_ns,
         consumed_loss: s.safety.consumed_loss,
@@ -110,7 +168,11 @@ pub(super) fn encode(
         handback_sequence: s.handback_sequence,
         operating_opening: s.operating_opening.clone(),
         operating_ledger: s.operating_ledger.clone(),
-        transport_evidence: s.transport_evidence.clone(),
+        // Read only for the command it belongs to (`TransportResponse`).
+        transport_evidence: s.transport_evidence.iter()
+            .filter(|(id, _)| durable.contains(id))
+            .map(|(&id, evidence)| (id, evidence.clone()))
+            .collect(),
         requests: s.requests.clone(),
         reduce_halts: s.reduce_halts.clone(),
         last_reduce_refusal: s.last_reduce_refusal.clone(),
