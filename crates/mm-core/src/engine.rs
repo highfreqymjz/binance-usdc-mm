@@ -2795,7 +2795,15 @@ impl Engine {
         let read_completion = matches!(&event, Event::ServiceResponse { .. }
             | Event::ServiceResult { .. } | Event::WsAccountAnswered { .. })
             && self.observation_only(&event);
-        let transient = observation_only || read_completion || class == Class::Routine || matches!(&event,
+        // A pure pong advances only this connection's overlap cursor.
+        // Persist the first frame of each epoch, all private facts and the
+        // reconciliation that consumes the cursor. A restart requires a
+        // new epoch and fresh overlap after its own account reads.
+        let transport_only = matches!(&event, Event::EvidenceApplied { frame, .. }
+            if frame.source == "private/transport" && frame.facts.is_empty()
+                && self.state.source_epochs.get(&frame.source) == Some(&frame.epoch));
+        let transient = observation_only || read_completion || transport_only
+            || class == Class::Routine || matches!(&event,
             Event::InstallModel {..} | Event::SwitchModel {..} | Event::InstallControl {..}
             | Event::WithdrawControl {..} | Event::RetireModel {..} | Event::HealthSystem {..}
             | Event::CalibrationIndexBudget {..});
