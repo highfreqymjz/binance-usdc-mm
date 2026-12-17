@@ -475,6 +475,32 @@ pub struct ConditionalImpact {
     pub ordinary_lots: f64,
 }
 
+// Conditional moments on aligned observations. Counts of unaligned prints
+// remain in the size law; they do not constitute zero price jumps.
+fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(ConditionalImpact, Vec<f64>)> {
+    if classes.iter().any(|c| c.tilt.len() != features.len()) {
+        return Err("conditional size covariates changed".into());
+    }
+    let linear: Vec<f64> = classes.iter().map(|c|
+        c.tilt.iter().zip(features).map(|(a,b)| a*b).sum()).collect();
+    let mut all = Vec::new();
+    let mut aligned = Vec::new();
+    let weights: Vec<_> = classes.iter().map(|c| c.weight).collect();
+    let jumps: Vec<_> = classes.iter().map(|c| c.jump_weight).collect();
+    super::online::tilted_probabilities(&weights, &linear, &mut all)
+        .ok_or("invalid conditional size distribution")?;
+    super::online::tilted_probabilities(&jumps, &linear, &mut aligned)
+        .ok_or("no aligned price response in trade row")?;
+    let mut result = ConditionalImpact::default();
+    for ((c,p),&q) in classes.iter().zip(all).zip(&aligned) {
+        result.ordinary_lots += p * c.mean_lots;
+        result.supported_mass += p * (c.jump_weight / c.weight);
+        result.jump_ticks += q * c.jump_ticks;
+        result.second += q * c.jump_ticks_squared;
+    }
+    Ok((result, aligned))
+}
+
 impl PriceResponse {
     /// Cluster sandwich for the weighted conditional price. Several prints
     /// from the same exchange timestamp contribute one vector score.
@@ -482,19 +508,30 @@ impl PriceResponse {
         if counts.len()!=self.classes.len(){return Err("impact exposure mismatch".into());}
         let mut influence=std::collections::BTreeMap::new();
         for (row,classes) in self.classes.iter().enumerate() {
-            let mut probabilities=Vec::new();
-            let weights:Vec<_>=classes.iter().map(|c|c.weight).collect();
-            let linear:Vec<_>=classes.iter().map(|c|c.tilt.iter().zip(features).map(|(a,b)|a*b).sum()).collect();
-            super::online::tilted_probabilities(&weights,&linear,&mut probabilities).ok_or("invalid impact probabilities")?;
+            let (moment, probabilities) = aligned_row(classes, features)?;
             for (c,p) in classes.iter().zip(probabilities) {
-                let key=(row,c.category);
-                let index=self.cluster_products.binary_search_by_key(&[key,key],|pair|pair.0)
+                if p == 0. { continue; }
+                let key = (row,c.category);
+                self.cluster_products.binary_search_by_key(&[key,key],|pair|pair.0)
                     .map_err(|_|"missing independent price clusters")?;
-                let square=self.cluster_products[index].1[0];
-                let df=c.jump_weight*c.jump_weight-square;
-                if !(df>0.) {return Err(format!("insufficient independent price clusters at {key:?}"));}
-                influence.insert(key,(counts[row]*p/df.sqrt(),c.jump_ticks));
+                influence.insert(key,(p / c.jump_weight, moment.jump_ticks));
             }
+        }
+        // For a whole row, h_g is cluster g's normalized tilted weight.
+        // Compute sum_g h_g² including shared timestamps across classes.
+        let mut concentration = vec![0.; counts.len()];
+        for ([a,b],[ww,_,_,_]) in &self.cluster_products {
+            if a.0 != b.0 { continue; }
+            if let (Some(&(p,_)),Some(&(q,_))) = (influence.get(a),influence.get(b)) {
+                concentration[a.0] += (if a == b {1.} else {2.}) * p * q * ww;
+            }
+        }
+        for (&(row,_), (scale,_)) in &mut influence {
+            let h = concentration[row];
+            if !(h > 0. && h < 1.) {
+                return Err(format!("insufficient independent price clusters in trade row {row}"));
+            }
+            *scale *= counts[row] / (1. - h).sqrt();
         }
         let mut by_side=[0_f64;2];
         let mut rows=vec![0_f64;counts.len()];
@@ -523,30 +560,7 @@ impl PriceResponse {
         }
         let mut out = vec![ConditionalImpact::default(); self.impacts.len()];
         for (j, result) in out.iter_mut().enumerate() {
-            let classes = &self.classes[j];
-            let mut weights = Vec::with_capacity(classes.len());
-            let mut logits = Vec::with_capacity(classes.len());
-            for c in classes {
-                if c.tilt.len() != features.len() {
-                    return Err("conditional size covariates changed".into());
-                }
-                weights.push(c.weight);
-                logits.push(c.tilt.iter().zip(features).map(|(a,b)| a*b).sum::<f64>());
-            }
-            let mut probabilities = Vec::new();
-            super::online::tilted_probabilities(&weights, &logits, &mut probabilities)
-                .ok_or("invalid conditional size distribution")?;
-            for (c, p) in classes.iter().zip(probabilities) {
-                result.ordinary_lots += p * c.mean_lots;
-                if c.jump_standard_error().is_some() {
-                    result.supported_mass += p;
-                    result.jump_ticks += p * c.jump_ticks;
-                    result.second += p * c.jump_ticks_squared;
-
-                } else {
-                    return Err(format!("missing observed jump uncertainty at trade row {j}, class {}", c.lower_lots));
-                }
-            }
+            *result = aligned_row(&self.classes[j], features)?.0;
         }
         let rows=self.impact_variance(features,&vec![1.;out.len()])?.3;
         for (result,var) in out.iter_mut().zip(rows) {
@@ -1300,4 +1314,23 @@ pub(crate) mod conditional_flow_tests {
             }).to_vec(),
         }
     }
+}
+
+#[test]
+fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
+    let class = |category, weight, jump_weight, jump_ticks| QuantityImpact {
+        category, lower_lots: category as i64 + 1, weight, tilt: vec![0.],
+        mean_lots: category as f64 + 1., excitation_strength: 0.5,
+        jump_weight, effective_jump_events: jump_weight, jump_ticks,
+        jump_ticks_squared: jump_ticks * jump_ticks, touch_weight: jump_weight,
+        touch_changed_weight: jump_weight, forecast_weight: 0.,
+        forecast_error_ticks: 0., forecast_error_ticks_squared: 0.,
+    };
+    let sample = [class(0, 2., 0., 0.), class(1, 1., 1., 2.), class(2, 1., 1., 4.)];
+    let (row, _) = aligned_row(&sample, &[1.]).unwrap();
+    assert_eq!(row.jump_ticks, 3.);
+    assert_eq!(row.second, 10.);
+    assert_eq!(row.supported_mass, 0.5);
+    assert_eq!(row.ordinary_lots, 1.75);
+    assert!(aligned_row(&sample[..1], &[1.]).is_err());
 }

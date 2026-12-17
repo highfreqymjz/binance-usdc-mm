@@ -66,15 +66,12 @@ pub const ONLINE_STATS_VERSION: u32 = 16;
 /// discount, H' = ρ H + s_t². Its reciprocal scales the bounded step.
 ///
 /// ```text
-///   κ' = max(0, κ + clamp(s_t / H', −1/τ, u)),  u = 1/τ
+///   τ = max(information age, covered book exposure, Δt)
+///   κ' = max(0, κ + clamp(s_t / H', −Δt/τ², Δt/τ²))
 /// ```
 ///
-/// τ is the largest information-weighted mean age of any discounted state
-/// (retained information and mark masses). The weights exp(−κ·age)
-/// are linear in κ only for |Δκ|·τ ≲ 1, so one e-fold of the oldest
-/// retained information per step is the region in which the propagated
-/// sensitivities hold.
-/// Blocks without measured information age do not veto the update.
+/// The trust region limits the change of log survival over one horizon
+/// in proportion to elapsed time, independently of receipt frequency.
 ///
 /// The sensitivities differentiate with κ held constant along the stream
 /// (real-time recurrent learning): the history of κ itself is not
@@ -221,6 +218,9 @@ pub struct ProjectedNaturalGradient {
     /// Discounted observed masses for the mark categories, including the
     /// open class as the final category for each channel.
     pub mark_category_mass: Vec<Vec<f64>>,
+    // Per-channel integrated hazard and elapsed seconds since the last mark.
+    // A common survival factor cancels exactly from conditional probabilities.
+    mark_clocks: Vec<[f64; 2]>,
     pub forgetting: Forgetting,
 }
 impl ProjectedNaturalGradient {
@@ -260,6 +260,7 @@ impl ProjectedNaturalGradient {
             stability_weights,
             information_factors,
             mark_category_mass,
+            mark_clocks: vec![[0.; 2]; channels],
             forgetting: Forgetting::default(),
         };
         estimator.forgetting = Forgetting::fresh(&estimator);
@@ -276,6 +277,8 @@ impl ProjectedNaturalGradient {
             && parameters.excitation.iter().all(|row| row.len() == parameters.channels.len()
                 && row.iter().all(|basis| basis.len() == parameters.beta.len()))
             && self.information_factors.len() == parameters.channels.len()
+            && self.mark_clocks.len() == parameters.channels.len()
+            && self.mark_clocks.iter().flatten().all(|x| x.is_finite() && *x >= 0.)
             && self.mark_category_mass.len() == parameters.channels.len()
             && self.mark_category_mass.iter().zip(&parameters.channels).all(|(mass, channel)| {
                 mass.len() == channel.marks.bins.len() + 1
@@ -402,6 +405,7 @@ impl ProjectedNaturalGradient {
             stability_weights,
             information_factors,
             mark_category_mass,
+            mark_clocks,
             forgetting,
         } = source;
         self.updates = *updates;
@@ -410,6 +414,7 @@ impl ProjectedNaturalGradient {
         self.observed_sizes.clone_from(observed_sizes);
         self.stability_weights.clone_from(stability_weights);
         self.information_factors.clone_from(information_factors);
+        self.mark_clocks.clone_from(mark_clocks);
         self.mark_category_mass.clone_from(mark_category_mass);
         self.forgetting.assign(forgetting);
     }
@@ -704,11 +709,25 @@ impl ProjectedNaturalGradient {
                 observed,
             );
             score+=s;
+            let clock = &mut self.mark_clocks[channel_index];
+            clock[0] += kappa * elapsed;
+            clock[1] += elapsed;
+            if !clock.iter().all(|x| x.is_finite()) {
+                return Err("invalid integrated mark decay".into());
+            }
+            if quantities[channel_index].is_empty() {
+                if observed.iter().any(|&n| n != 0) {
+                    return Err("mark histogram without observed quantities".into());
+                }
+                continue;
+            }
+            let [hazard, seconds] = std::mem::take(clock);
+            let survival = (-hazard).exp();
             for (mass, (sensitivity, count)) in self.mark_category_mass[channel_index]
                 .iter_mut()
                 .zip(forgetting.mark_category_sensitivity[channel_index].iter_mut().zip(observed))
             {
-                Forgetting::discount(mass, sensitivity, *count as f64, rho, elapsed);
+                Forgetting::discount(mass, sensitivity, *count as f64, survival, seconds);
             }
             let total = self.mark_category_mass[channel_index].iter().sum::<f64>();
             if !total.is_finite() || total <= 0.0 {
@@ -721,7 +740,7 @@ impl ProjectedNaturalGradient {
                 .last()
                 .ok_or("online estimator: missing mark tail category")? / total;
             let m=&mut channel.marks;
-            let prior=m.fit_events*rho;
+            let prior=m.fit_events*survival;
             for v in m.quantities.values_mut(){*v*=prior;}
             for &q in &quantities[channel_index]{*m.quantities.entry(q).or_insert(0.)+=1.;}
             m.quantities.retain(|_,v|{*v/=total;*v>0.});
@@ -1011,22 +1030,18 @@ impl ProjectedNaturalGradient {
                 age = age.max(forgetting.information_age[target] / retained);
             }
         }
-        let mut mark_age = |masses: &[f64], sensitivities: &[f64]| {
-            let excess = masses.iter().sum::<f64>();
-
-            let aged = -sensitivities.iter().sum::<f64>();
-            if excess > 0.0 && aged > 0.0 {
-                age = age.max(aged / excess);
-            }
-        };
         for channel in 0..channels {
-            mark_age(
-                &self.mark_category_mass[channel],
-                &forgetting.mark_category_sensitivity[channel],
-            );
+            let mass = self.mark_category_mass[channel].iter().sum::<f64>();
+            let moment = -forgetting.mark_category_sensitivity[channel].iter().sum::<f64>();
+            if mass > 0. {
+                age = age.max(moment / mass + self.mark_clocks[channel][1]);
+            }
         }
         if age > 0.0 && age.is_finite() && forgetting.rate_information > 0.0 {
-            let bound = age.recip();
+            // A burst of short packets must not move the rate by one
+            // inverse lifetime per receipt. Integrate the trust region in time.
+            let horizon = age.max(parameters.book_exposure_seconds).max(dt);
+            let bound = (dt / horizon) / horizon;
 
             let change = (score / forgetting.rate_information).clamp(-bound, bound);
             if change.is_finite() {
@@ -1897,4 +1912,17 @@ fn saturated_endpoint_retains_slope_and_incumbent_score() {
     assert_eq!(point.baseline, 4.);
     assert_eq!(point.slope, 4. * (-40_f64).exp());
     assert_eq!(fit.forgetting.forward_log_likelihood, -6.);
+}
+
+#[test]
+fn silent_channel_retains_the_conditional_law_after_survival_underflows() {
+    let mut p = crate::joint::response::conditional_flow_tests::parameters();
+    let mut fit = ProjectedNaturalGradient::new(&p, p.certified_weights(0., 10000).unwrap());
+    let memory = Memory::empty(&p, 0.).unwrap();
+    let original = p.channels[0].marks.clone();
+    fit.forgetting.rate = 1.;
+    assert!(fit.step(&mut p, &memory, &[1.,0.], 1000., &[0,0],
+        &[vec![0,0],vec![0,0]], &[vec![],vec![]], &mut StepWorkspace::default()).unwrap());
+    assert_eq!(p.channels[0].marks, original);
+    assert_eq!(fit.mark_clocks[0], [1000.,1000.]);
 }

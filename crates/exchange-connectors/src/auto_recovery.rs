@@ -540,19 +540,20 @@ impl Recovery {
         let expired = self.policy.cycle_expired(self.started_ns, now)?;
         // A wave whose reads all came back at once (a synchronous
         // transport, or answers already waiting) moves on in the same step;
-        // the commit is judged at a later step, at its own clock reading.
+        // the commit uses a fresh clock reading as soon as the wave completes.
         if !matches!(self.stage, Stage::Commit | Stage::Done) {
             io.collect_only(expired);
             let read = self.read_stages(engine, session, io);
             io.collect_only(false);
             read?;
-            if matches!(self.stage, Stage::Commit) {
-                return Ok(Progress::Pending);
+            if !matches!(self.stage, Stage::Commit) {
+                return self.wait(expired, now);
             }
-            return self.wait(expired, now);
         }
         match self.stage {
             Stage::Commit => {
+                let now = io.now_ns()?;
+                let expired = self.policy.cycle_expired(self.started_ns, now)?;
                 if !session.private_ready() {
                     return self.wait(expired, now);
                 }
