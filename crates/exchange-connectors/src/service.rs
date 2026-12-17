@@ -70,7 +70,7 @@ fn persist_response(
         eprintln!("service response {kind:?}: {bytes} payload bytes journaled in {} ms",
             started.elapsed().as_millis());
     }
-    // A read's response is group-committed (`Engine::deferrable`): every
+    // A read's response is group-committed (`Engine::committed`): every
     // later send's durable attempt and every reconciliation commits it
     // first. Synced here it held the event thread 70–150 ms per read on
     // Tokyo. A protective response stays durable at once.
@@ -455,15 +455,8 @@ impl AsyncReads {
                 });
                 let _ = sender.send((answer, arrived));
             };
-            // A read leaves at once; its attempt is group-committed. A read
-            // cannot change venue state, and a crash that loses its attempt
-            // loses nothing the budget needs: after a restart the budget is
-            // not ready until it is reconciled against the venue's own
-            // counters (`RequestBudget::after_restart`, `reconcile`), which
-            // include every request that left. Waiting for the attempt's
-            // fsync cost each recovery wave 70–150 ms on Tokyo (once 1.3 s)
-            // and pushed cycles past `maximum_cycle_ms`. A protective write
-            // never leaves before its attempt is durable.
+            // The atomic account snapshot already includes the attempt.
+            // Only read completions may wait for the next snapshot.
             if !kind.reads_only() {
                 engine.commit_pending()?;
             }

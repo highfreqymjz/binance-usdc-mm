@@ -2788,7 +2788,14 @@ impl Engine {
         let observation_only = matches!(&event, Event::Decision { record, .. }
             if record.certificate.is_none() && record.plan.commands.is_empty()
                 && next.protective_cancel_ttl_ns.is_none());
-        let transient = observation_only || class == Class::Routine || matches!(&event,
+        // Preserve every attempt before dispatch. Read completions can
+        // travel with the next durable account snapshot: on crash the
+        // saved attempt remains charged and restart marks it Unknown.
+        // Never defer a write response, throttle, or reconciliation.
+        let read_completion = matches!(&event, Event::ServiceResponse { .. }
+            | Event::ServiceResult { .. } | Event::WsAccountAnswered { .. })
+            && self.observation_only(&event);
+        let transient = observation_only || read_completion || class == Class::Routine || matches!(&event,
             Event::InstallModel {..} | Event::SwitchModel {..} | Event::InstallControl {..}
             | Event::WithdrawControl {..} | Event::RetireModel {..} | Event::HealthSystem {..}
             | Event::CalibrationIndexBudget {..});
