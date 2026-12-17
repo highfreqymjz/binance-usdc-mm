@@ -337,7 +337,7 @@ pub struct Recovery {
     /// The symbol's open conditional (algo) orders were read this cycle.
     algo_orders_read: bool,
     /// The account's maintenance brackets were read and matched this cycle.
-    brackets_read: bool,
+    brackets_hash: Option<String>,
     /// History pagers in flight, at most one per kind.
     pagers: Vec<Pager>,
     /// Evidence hashes of completed history shards, by plan position.
@@ -430,7 +430,7 @@ impl Recovery {
             lookup_answers: vec![],
             open_orders_read: false,
             algo_orders_read: false,
-            brackets_read: false,
+            brackets_hash: None,
             pagers: vec![],
             history_hashes: BTreeMap::new(),
             pager_slots: vec![],
@@ -1027,7 +1027,10 @@ impl Recovery {
                     }
                     return Ok(());
                 }
-                // Then the conditional orders, which `openOrders` does not
+                // After openOrders, launch independent probes alongside
+                // history. Apply each answer on arrival, but commit evidence
+                // in canonical order regardless of network completion order.
+                // The conditional orders, which `openOrders` does not
                 // list (SYSTEM_INVARIANTS §2.2 账户事实、命令合同与资源): any open one blocks new risk.
                 if !self.algo_orders_read {
                     match io.query(engine, binding, Query::OpenAlgoOrders, None) {
@@ -1041,13 +1044,14 @@ impl Recovery {
                             })?;
                             self.algo_orders_read = true;
                         }
-                        Err(reason) if reason == crate::service::READ_PENDING => return Ok(()),
+                        Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
+                        Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
                         Err(reason) => return Err(reason),
                     }
                 }
                 // The maintenance brackets the contract margins with must be
                 // the account's actual ones (§2.1: Leverage Bracket REST).
-                if !self.brackets_read {
+                if self.brackets_hash.is_none() && refused.is_none() {
                     match io.query(engine, binding, Query::LeverageBracket, None) {
                         Ok(response) => {
                             let actual =
@@ -1061,10 +1065,10 @@ impl Recovery {
                                         .into(),
                                 );
                             }
-                            self.hashes.push(response.body_sha256());
-                            self.brackets_read = true;
+                            self.brackets_hash = Some(response.body_sha256());
                         }
-                        Err(reason) if reason == crate::service::READ_PENDING => return Ok(()),
+                        Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
+                        Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
                         Err(reason) => return Err(reason),
                     }
                 }
@@ -1142,13 +1146,15 @@ impl Recovery {
                     return Err(reason);
                 }
                 let shards = self.plan.as_ref().map_or(0, VecDeque::len);
-                if !self.open_orders_read || self.history_hashes.len() < shards
+                if !self.open_orders_read || !self.algo_orders_read || self.brackets_hash.is_none()
+                    || self.history_hashes.len() < shards
                     || self.funding_pager.as_ref().is_some_and(|pager| {
                         !pager.complete
                     })
                 {
                     return Ok(());
                 }
+                self.hashes.push(self.brackets_hash.take().ok_or("missing verified bracket hash")?);
                 for hashes in std::mem::take(&mut self.history_hashes).into_values() {
                     self.hashes.extend(hashes);
                 }
