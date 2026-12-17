@@ -15,7 +15,8 @@ pub struct ControlInputs<'a> {
     pub(crate) calibration: super::fair::Calibration,
     pub(crate) memory: Vec<Vec<f64>>,
     pub(crate) features: Option<Vec<f64>>,
-    pub(crate) ambiguous: bool,
+    pub(crate) inside: super::market::Inside,
+    pub(crate) displays: Option<super::market::Displays<'a>>,
     pub(crate) joint_extra_lots: i64,
     pub(crate) holding_by_side: [Option<f64>;2],
     pub(crate) feedback: super::risk::Feedback,
@@ -527,7 +528,9 @@ pub(crate) fn continuous_decision(
                 || inputs.reduction_outstanding
                 || inputs.orders.iter().any(|order| order.remaining_lots > 0)
             {
-                return Err("Unknown: exact settled-flat continuation has unresolved obligations".into());
+                return Err(
+                    "Unknown: exact settled-flat continuation has unresolved obligations".into(),
+                );
             }
         }
         if support != [0, 0] || inputs.reduction_outstanding {
@@ -535,8 +538,7 @@ pub(crate) fn continuous_decision(
         }
         use super::inventory::SolverWork;
         work.charge(1)?;
-        let fair = super::fair::project(inputs, model, continuation)?;
-        let target = super::quote::target(inputs, continuation,model, fair)?;
+        let target = current_target(inputs, model, continuation, || work.charge(1))?;
         let target = decision.target.insert(Box::new(target)).as_mut();
         let mut admit = |t: &super::quote::Target| -> Result<(DesiredState, Plan)> {
             let (desired, plan) = reconcile(inputs, t)?;
@@ -552,23 +554,38 @@ pub(crate) fn continuous_decision(
                 use super::quote::Side;
                 // Each restricted diff starts from the same committed cut.
                 // Never rely on a deferred cancellation, new queue or margin credit.
-                let active=[0,1].map(|s|match target.sides[s]{
-                    Side::Hold=>false,
-                    Side::Quote{..}=>true,
-                    Side::Withdraw=>inputs.orders.iter().any(|o|o.remaining_lots>0 && usize::from(o.side<0)==s),
+                let active = [0, 1].map(|s| match target.sides[s] {
+                    Side::Hold => false,
+                    Side::Quote { .. } => true,
+                    Side::Withdraw => inputs
+                        .orders
+                        .iter()
+                        .any(|o| o.remaining_lots > 0 && usize::from(o.side < 0) == s),
                 });
-                if active!=[true,true]{return Err(reason)}
-                let first=usize::from(inputs.inventory_lots>0);
-                let mut accepted=None;
-                for keep in [first,1-first]{
-                    let skip=1-keep;
-                    if matches!(target.sides[skip],Side::Withdraw) && !matches!(target.sides[keep],Side::Withdraw){continue}
-                    target.deferred[skip]=Some(reason.clone());
-                    let planned=target.check_planned[skip];
-                    target.check_planned[skip]=false;
-                    match admit(target){
-                        Ok(result)=>{accepted=Some(result);break}
-                        Err(_)=>{target.deferred[skip]=None;target.check_planned[skip]=planned;}
+                if active != [true, true] {
+                    return Err(reason);
+                }
+                let first = usize::from(inputs.inventory_lots > 0);
+                let mut accepted = None;
+                for keep in [first, 1 - first] {
+                    let skip = 1 - keep;
+                    if matches!(target.sides[skip], Side::Withdraw)
+                        && !matches!(target.sides[keep], Side::Withdraw)
+                    {
+                        continue;
+                    }
+                    target.deferred[skip] = Some(reason.clone());
+                    let planned = target.check_planned[skip];
+                    target.check_planned[skip] = false;
+                    match admit(target) {
+                        Ok(result) => {
+                            accepted = Some(result);
+                            break;
+                        }
+                        Err(_) => {
+                            target.deferred[skip] = None;
+                            target.check_planned[skip] = planned;
+                        }
                     }
                 }
                 accepted.ok_or(reason)?
@@ -594,4 +611,103 @@ pub struct FundingAudit {
     pub reachable_atoms: [i64; 2],
     pub gross_atoms: i64,
     pub reserved_atoms: i64,
+}
+
+pub(crate) fn current_target(
+    inputs: &ControlInputs<'_>,
+    model: &super::model::Model,
+    continuation: &super::snapshot::LocalContinuation,
+    mut charge: impl FnMut() -> Result<()>,
+) -> Result<super::quote::Target> {
+    let evaluate = |cut: &ControlInputs<'_>| {
+        let fair = super::fair::project(cut, model, continuation)?;
+        super::quote::target(cut, continuation, model, fair)
+    };
+    let target = if let Some(set) = &inputs.displays {
+        use super::quote::Side;
+        let mut cut = (*inputs).clone();
+        let mut common: Option<super::quote::Target> = None;
+        let mut bounds = [f64::INFINITY, f64::NEG_INFINITY];
+        for s in 0..2 {
+            if set.affected[s] {
+                cut.locked[s] = true;
+                cut.displayed_touch[s] = None;
+                for row in &mut cut.external_ladder {
+                    row[s] = None;
+                }
+            }
+        }
+        for j in 0..set.count {
+            charge()?;
+            let (touch, features) = set.at(j, &model.market, inputs.official_mark)?;
+            cut.touch = touch;
+            cut.features = Some(features);
+            let mut next = evaluate(&cut)?;
+            bounds = [bounds[0].min(next.fair.mid), bounds[1].max(next.fair.mid)];
+            for s in 0..2 {
+                if cut.locked[s] || next.eligibility[s] == super::quote::Eligibility::Pending {
+                    continue;
+                }
+                let held = inputs
+                    .orders
+                    .iter()
+                    .filter(|o| usize::from(o.side < 0) == s)
+                    .map(|o| o.remaining_lots)
+                    .max()
+                    .unwrap_or(0);
+                let reduce = next.other_exposure_lots[s].saturating_neg().max(0);
+                let side = match next.sides[s] {
+                    Side::Quote { price, lots } => {
+                        let n = lots.min(reduce);
+                        if n >= inputs.contract.minimum_post_lots(
+                            price
+                                .checked_mul(inputs.tick_atoms)
+                                .ok_or("scenario price overflow")?,
+                        )? {
+                            Side::Quote { price, lots: n }
+                        } else {
+                            Side::Withdraw
+                        }
+                    }
+                    Side::Hold if held > reduce => Side::Withdraw,
+                    side => side,
+                };
+                next.sides[s] = if let Some(prev) = &common {
+                    match (prev.sides[s], side) {
+                        (Side::Quote { price, lots }, Side::Quote { price: p, lots: n })
+                            if p == price
+                                && prev.fair.horizon_ns == next.fair.horizon_ns
+                                && prev.fair.excitation_dominant
+                                    == next.fair.excitation_dominant =>
+                        {
+                            Side::Quote {
+                                price,
+                                lots: lots.min(n),
+                            }
+                        }
+                        (Side::Hold, Side::Hold) => Side::Hold,
+                        _ => Side::Withdraw,
+                    }
+                } else {
+                    side
+                };
+                next.check_planned[s] = matches!(next.sides[s], Side::Quote { .. });
+                next.size_lots[s] = match next.sides[s] {
+                    Side::Quote { lots, .. } => lots,
+                    Side::Withdraw => 0,
+                    Side::Hold => held,
+                };
+                if matches!(next.sides[s], Side::Withdraw) {
+                    next.eligibility[s] = super::quote::Eligibility::ExternalUncertain;
+                }
+            }
+            common = Some(next);
+        }
+        let mut t = common.ok_or("empty external support")?;
+        t.external_bounds = Some((bounds, set.count));
+        t
+    } else {
+        evaluate(inputs)?
+    };
+    Ok(target)
 }

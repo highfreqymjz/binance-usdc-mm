@@ -105,9 +105,13 @@ impl State {
                             return Err("economic decision exceeds its review deadline".into());
                         }
                         if matches!(record.decision.choice,Choice::Quote{..}) {
-                            let current=crate::control::fair::project(&inputs,&model,&control.continuation)?;
-                            let next=crate::control::quote::target(&inputs,&control.continuation,&model,current)?;
-                            if record.decision.target.as_ref().is_none_or(|t|(0..2).any(|s|t.deferred[s].is_none() && t.sides[s]!=next.sides)) {
+                            let original = record.decision.target.as_ref().ok_or("missing quote target")?;
+                            let mut remaining = original.external_bounds.map_or(0, |(_, count)| count);
+                            let next = crate::control::select::current_target(&inputs,&model,&control.continuation,|| {
+                                remaining = remaining.checked_sub(1).ok_or("expanded external support")?;
+                                Ok(())
+                            })?;
+                            if (0..2).any(|s| original.deferred[s].is_none() && original.sides[s] != next.sides[s]) {
                                 return Err("deferred quote target changed".into());
                             }
                         }
@@ -202,7 +206,7 @@ impl State {
         {
             use crate::control::quote::{Eligibility,Side};
             let deadline=record.review_ns.min(evaluated_ns.saturating_add(t.fair.horizon_ns));
-            if deadline>now_ns
+            if deadline>now_ns && t.external_bounds.is_none()
                 && let (Ok(basis),Ok(response),Some(ms),Ok(view))=(model.market_basis_sha256(),
                     model.public_response.as_deref(),self.execution.depth_ms,self.public_mid(now_ns)) {
                 let live=self.live_quality_keys();

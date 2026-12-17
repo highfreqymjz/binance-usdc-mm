@@ -141,8 +141,8 @@ impl Comparison {
             for j in 0..3 {
                 self.gains[j] += scores[0] - scores[j + 1];
             }
-            self.gains[2] += live.channels[side].marks.log_probability(&mark)
-                - seed.channels[side].marks.log_probability(&mark);
+            self.gains[2] += live.channels[side].marks.log_category_probability(&mark)
+                - seed.channels[side].marks.log_category_probability(&mark);
             if self.labels[side].is_empty() {
                 self.labels[side].push((lots, 1));
             }

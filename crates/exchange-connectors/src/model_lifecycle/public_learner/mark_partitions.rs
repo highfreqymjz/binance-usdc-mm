@@ -1,12 +1,8 @@
-//! Score every nested mark partition on the same held-out trades.
-//! A merge changes two leaves and the common normalization per channel.
-//! Centered moments suffice because log mass is constant in each finite
-//! bin and affine in quantity in the geometric tail.
+//! Compare held-out squared errors of conditional lot means on nested partitions.
 use super::*;
 use crate::model_lifecycle::resource_pressure::{check_solver_memory, release_solver_scratch};
 use mm_core::control::inventory::tree_bytes;
 use mm_core::control::model::ScoreGain;
-use mm_core::joint::hawkes::Mark;
 
 #[derive(Clone, Copy, Default)]
 struct Score {
@@ -37,28 +33,27 @@ impl Score {
 #[derive(Clone, Copy, Default)]
 struct Group {
     start: i64,
-    end: Option<i64>,
     train: u64,
     excess: u128,
-    // Held-out incumbent log mass, quantity above start and covariance.
+    // Held-out incumbent score, quantity and covariance.
     reference: Score,
     quantity: Score,
     covariance: f64,
 }
 
 impl Group {
-    fn observe(&mut self, lots: i64, log: f64, weight: f64) {
+    fn observe(&mut self, lots: i64, reference_score: f64, weight: f64) {
         if weight == 0. {
             return;
         }
-        let q = (lots - self.start) as f64;
+        let q = lots as f64;
         self.covariance += self.reference.weight
             * (weight / (self.reference.weight + weight))
             * (q - self.quantity.mean)
-            * (log - self.reference.mean);
+            * (reference_score - self.reference.mean);
         self.reference = self.reference.join(Score {
             weight,
-            mean: log,
+            mean: reference_score,
             scatter: 0.,
         });
         self.quantity = self.quantity.join(Score {
@@ -68,12 +63,11 @@ impl Group {
         });
     }
 
-    fn absorb(&mut self, mut right: Self) {
+    fn absorb(&mut self, right: Self) {
         let shift = right.start - self.start;
-        self.end = right.end;
         self.train += right.train;
         self.excess += right.excess + shift as u128 * u128::from(right.train);
-        right.quantity.mean += shift as f64;
+
         let weight = self.reference.weight + right.reference.weight;
         if weight > 0. {
             self.covariance += right.covariance
@@ -90,16 +84,11 @@ impl Group {
         if self.reference.weight == 0. {
             return Score::default();
         }
-        let (mass, excess) = (self.train as f64, self.excess as f64);
-        let (intercept, slope) = if let Some(end) = self.end {
-            (mass.ln() - ((end - self.start) as f64).ln(), 0.)
-        } else {
-            let success = mass / (mass + excess);
-            (
-                mass.ln() + success.ln(),
-                if excess == 0. { 0. } else { (-success).ln_1p() },
-            )
-        };
+        let center = self.start as f64 + self.excess as f64 / self.train as f64;
+        // The group score is the
+        // improvement over the incumbent in squared lot error.
+        let intercept = -center * center;
+        let slope = 2. * center;
         Score {
             weight: self.reference.weight,
             mean: intercept + slope * self.quantity.mean - self.reference.mean,
@@ -152,11 +141,16 @@ fn compare(
             continue;
         }
         let supported = fitting::supported_edges(&training, &earlier.finest)?;
-        let reference = fitting::mark_law(&training, &reference_edges)?;
+        let ref_edges = fitting::supported_edges(&training, &reference_edges)?;
+        let mut means = vec![(0., 0.); ref_edges.len() + 1];
+        for &q in &training {
+            let (sum, n) = &mut means[ref_edges.partition_point(|e| *e <= q)];
+            *sum += q as f64;
+            *n += 1.;
+        }
         let mut groups: Vec<_> = (0..=n)
             .map(|i| Group {
                 start: if i == 0 { 1 } else { earlier.finest[i - 1] },
-                end: earlier.finest.get(i).copied(),
                 ..Group::default()
             })
             .collect();
@@ -174,15 +168,9 @@ fn compare(
                 group.excess += (lots - group.start) as u128;
             } else {
                 let weight = (-rate * ((now - at) as f64 / 1e9)).exp();
-                let log = reference.log_probability(&Mark {
-                    quantity: lots,
-                    offset: 0,
-                });
-                if !log.is_finite() {
-                    // A point law has no partition contrast outside its support.
-                    continue;
-                }
-                group.observe(lots, log, weight);
+                let (sum, n) = means[ref_edges.partition_point(|e| *e <= lots)];
+                let c = sum / n;
+                group.observe(lots, c * (2. * lots as f64 - c), weight);
                 squared_weight += weight * weight;
                 samples += 1;
             }
@@ -218,8 +206,7 @@ fn compare(
             if cancelled() {
                 return Err("mark comparison superseded".into());
             }
-            let mut score = tree[1];
-            score.mean -= (training.len() as f64).ln();
+            let score = tree[1];
             scores[count] = scores[count].join(score);
             if count == 1 {
                 break;

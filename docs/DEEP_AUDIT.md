@@ -38,7 +38,7 @@
 
 ## 模型参数保留依据
 
-- MarketLaw 的品种、时间原点、features 和标记支持决定历史记忆是否可接续。weights、cap 和 excitation 决定当前强度。β 决定各记忆坐标的衰减。shared_direction 与 packet_sizes 分别描述同向关联和包大小。fit_events、fit_tail_events 决定新在线估计的先验质量。
+- MarketLaw 的品种、时间原点、features 和标记支持决定历史记忆是否可接续。weights、cap 和 excitation 决定当前强度。β 决定各记忆坐标的衰减。shared_direction 与 packet_sizes 分别描述同向关联和包大小。fit_events 记录折扣观测总量，quantities 保存实际手数的经验质量。
 - Watermark 的序号和链哈希绑定同一切面。trained_through、qualification、memory_initialization、prehistory_cut 与 conditional_exposure 分别覆盖训练、后续资格、起始记忆、历史边界和条件停留。总曝光时间不能还原逐点记忆与特征。
 - QueueRemovalLaw 的 per_lot_second 是触价移除强度，ahead_odds 区分前后排。DepthLevelEvidence 的移除量除以手秒，新增量除以档秒。档位均值需单独处理无曝光、零新增及正新增零移除。EntryCohort 的接受、观测、触及、删失和桥接质量约束样本支持。恢复覆盖还读各代次及标签数。
 - PlacementRisk 的单侧单元按方向与操作分开，双侧单元按时钟和操作对分开。单侧读实际与预期相对赔率，双侧读四格关联。原计数还用于 covers。FillPriceResidualLaw 的 tilt 和 identified 影响预测，分侧标签用于覆盖检查。

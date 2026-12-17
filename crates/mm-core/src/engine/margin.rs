@@ -154,103 +154,237 @@ impl State {
     pub(super) fn check_maker_send(&self, intent: &Intent, now_ns: u64) -> Result<()> {
         let model = self.check_maker_commitment(intent, now_ns)?;
         let (side, ticks, lots) = match &intent.command.action {
-            Action::Post { side, price, lots, .. } => (i64::from(*side), *price, *lots),
-            Action::Amend { key, price, total_lots, .. } => {
+            Action::Post {
+                side, price, lots, ..
+            } => (i64::from(*side), *price, *lots),
+            Action::Amend {
+                key,
+                price,
+                total_lots,
+                ..
+            } => {
                 let order = &self.orders.get(&key.id).ok_or("unknown amend order")?.order;
                 let lot = self.config.contract.units().lot;
-                if order.filled % lot != 0 { return Err("fractional fill at amend".into()); }
-                (order.side, *price, total_lots.checked_sub(order.filled / lot).ok_or("invalid amend size")?)
+                if order.filled % lot != 0 {
+                    return Err("fractional fill at amend".into());
+                }
+                (
+                    order.side,
+                    *price,
+                    total_lots
+                        .checked_sub(order.filled / lot)
+                        .ok_or("invalid amend size")?,
+                )
             }
             _ => return Err("expected maker action".into()),
         };
-        let touch = self.external_touch()?;
         let s = usize::from(side < 0);
-        let distance = if s == 0 { touch.bid_ticks.checked_sub(ticks) }
-            else { ticks.checked_sub(touch.ask_ticks) };
-        let d = distance.and_then(|v| usize::try_from(v).ok()).ok_or("outside joint ladder")?;
-        let pricing=intent.decision_certificate.as_ref().and_then(|c|c.pricing.as_ref())
+        let pricing = intent
+            .decision_certificate
+            .as_ref()
+            .and_then(|c| c.pricing.as_ref())
             .ok_or("missing maker pricing certificate")?;
-        if pricing.amend[s]!=matches!(intent.command.action,Action::Amend{..})
-            || self.maker_valid_until_ns[s].is_none_or(|end|end.saturating_sub(now_ns)<=pricing.cancel_ns) {
+        if pricing.amend[s] != matches!(intent.command.action, Action::Amend { .. })
+            || self.maker_valid_until_ns[s]
+                .is_none_or(|end| end.saturating_sub(now_ns) <= pricing.cancel_ns)
+        {
             return Err("expired or mismatched maker operation".into());
         }
-        let (_,_,(funding,_))=self.current_inventory_funding(now_ns)?;
-        let c=&self.control.as_ref().ok_or("missing active control")?.continuation;
-        let limit=c.operating_end_ns.saturating_sub(c.table_ns(now_ns))
+        let (_, _, (funding, _)) = self.current_inventory_funding(now_ns)?;
+        let c = &self
+            .control
+            .as_ref()
+            .ok_or("missing active control")?
+            .continuation;
+        let limit = c
+            .operating_end_ns
+            .saturating_sub(c.table_ns(now_ns))
             .min(funding.saturating_sub(now_ns).saturating_sub(1));
-        let fair=self.project_fair_until(now_ns,Some(pricing.amend),limit)?;
-        if fair.horizon_ns!=pricing.horizon_ns || fair.excitation_dominant!=pricing.endogenous {
-            return Err("maker pricing horizon or regime changed".into());
-        }
-        let feedback=self.realized.feedback.for_basis(&model.market_basis_sha256()?);
-        let (width,factor)=crate::control::risk::dispatch_risk(&fair,
-            (touch.ask_ticks-touch.bid_ticks) as f64*0.5,&feedback,now_ns,s,
-            f64::from_bits(pricing.inventory_width_bits[s]))?;
-        let widening=(width-f64::from_bits(pricing.half_width_bits[s]))
-            .max(fair.uncertainty_ticks-f64::from_bits(pricing.uncertainty_bits)).max(0.);
-        let boundary=f64::from_bits(pricing.boundary_bits[s])
-            + (fair.price-f64::from_bits(pricing.fair_bits))-side as f64*widening;
-        if !boundary.is_finite() || (ticks as f64-boundary.round())*side as f64>0. {
-            return Err("maker price exceeds current risk boundary".into());
-        }
-        let level = fair.ladder.get(d).ok_or("missing joint Hawkes level")?;
-        if lots <= 0 { return Err("empty maker size".into()); }
-        let service=|row:&crate::control::fair::LevelForecast,side:usize| -> Result<f64> {
-            row.service[side].filter(|v|v.is_finite() && *v>0.)
-                .ok_or_else(||"missing identified target-level Hawkes service".into())
-        };
-        let depth=|row:&crate::control::fair::LevelForecast,side:usize| -> Result<f64> {
-            let start=pricing.external_depth_lots[side].ok_or("missing certified external depth")?;
-            let ahead=start as f64+row.lag_increase[side]-row.lag_decrease[side];
-            if !(ahead.is_finite() && ahead>=0.) {return Err("invalid projected maker depth".into());}
-            Ok(ahead)
-        };
-        let flow=service(level,s)?;
-        let minimum=self.config.contract.minimum_post_lots(ticks.checked_mul(self.config.contract.units().tick).ok_or("maker price overflow")?)?;
-        let volume_factor=f64::from_bits(pricing.volume_factor_bits[s])
-            .min(factor*f64::from_bits(pricing.inventory_factor_bits[s]));
-        if ticks!=pricing.planned_prices[s] || !volume_factor.is_finite()
-            || (fair.startup[s] && lots>minimum) || crate::control::quote::display_lots(flow,depth(level,s)?,volume_factor,minimum)<lots {
-            return Err("maker size exceeds current risk-adjusted service".into());
-        }
-        let other=pricing.other_exposure_lots[s];
-        let added=lots.saturating_sub(other.saturating_neg().max(0));
-        if added>0 {
-            let r=1-s;
-            let previous=pricing.previous_ticks[r];
-            let observed=f64::from_bits(pricing.observed_ahead_bits[s].ok_or("missing reverse rank")?);
-            for planned in [false,true] {
-                if planned && !pricing.check_planned[r]{continue;}
+        let feedback = self
+            .realized
+            .feedback
+            .for_basis(&model.market_basis_sha256()?);
+        let check = |touch: &Touch, fair: crate::control::fair::Fair| -> Result<()> {
+            let distance = if s == 0 {
+                touch.bid_ticks.checked_sub(ticks)
+            } else {
+                ticks.checked_sub(touch.ask_ticks)
+            };
+            let d = distance.ok_or("distance overflow")?;
 
-                let index=if !planned && previous.is_none() {
-                    0 // The current external touch, with no own resting order.
-                } else {
-                    let opposite=if planned { pricing.planned_prices[r] }
-                        else { previous.ok_or("missing reverse generation")? };
-                    let distance=if r==0 {touch.bid_ticks.checked_sub(opposite)}
-                        else {opposite.checked_sub(touch.ask_ticks)};
-                    distance.and_then(|v|usize::try_from(v).ok()).ok_or("reverse price outside ladder")?
-                };
-                let row=fair.ladder.get(index).ok_or("missing reverse ladder")?;
-                let reverse=row.exit_volume(r,planned).ok_or("missing reverse integral")?;
-                let ahead=if planned {
-                    depth(row,r)?
-                } else {observed};
-                let clear=reverse-ahead;
-                if !clear.is_finite() || reverse.floor()<added as f64
-                    || clear.floor()<other.saturating_add(lots) as f64 {
-                    return Err("reverse release no longer covers maker exposure".into());
+            if fair.horizon_ns != pricing.horizon_ns
+                || fair.excitation_dominant != pricing.endogenous
+            {
+                return Err("maker pricing horizon or regime changed".into());
+            }
+            let (width, factor) = crate::control::risk::dispatch_risk(
+                &fair,
+                (touch.ask_ticks - touch.bid_ticks) as f64 * 0.5,
+                &feedback,
+                now_ns,
+                s,
+                f64::from_bits(pricing.inventory_width_bits[s]),
+            )?;
+            let widening = (width - f64::from_bits(pricing.half_width_bits[s]))
+                .max(fair.uncertainty_ticks - f64::from_bits(pricing.uncertainty_bits))
+                .max(0.);
+            let boundary = f64::from_bits(pricing.boundary_bits[s])
+                + (fair.price - f64::from_bits(pricing.fair_bits))
+                - side as f64 * widening;
+            if !boundary.is_finite() || (ticks as f64 - boundary.round()) * side as f64 > 0. {
+                return Err("maker price exceeds current risk boundary".into());
+            }
+
+            if lots <= 0 {
+                return Err("empty maker size".into());
+            }
+            let service = |row: &crate::control::fair::LevelForecast, side: usize| -> Result<f64> {
+                row.service[side]
+                    .filter(|v| v.is_finite() && *v > 0.)
+                    .ok_or_else(|| "missing identified target-level Hawkes service".into())
+            };
+            let depth = |row: &crate::control::fair::LevelForecast, side: usize| -> Result<f64> {
+                let start =
+                    pricing.external_depth_lots[side].ok_or("missing certified external depth")?;
+                let ahead = start as f64 + row.lag_increase[side] - row.lag_decrease[side];
+                if !(ahead.is_finite() && ahead >= 0.) {
+                    return Err("invalid projected maker depth".into());
+                }
+                Ok(ahead)
+            };
+            let (flow, capacity) = if d < 0 {
+                self.market
+                    .as_deref()
+                    .and_then(|m| {
+                        m.inside
+                            .estimate(s, touch.spread_ticks(), -d, &fair.entry_windows[s])
+                    })
+                    .ok_or("missing inside improvement evidence")?
+            } else {
+                let level = fair
+                    .ladder
+                    .get(d as usize)
+                    .ok_or("missing joint Hawkes level")?;
+                (service(level, s)?, depth(level, s)?)
+            };
+            let minimum = self.config.contract.minimum_post_lots(
+                ticks
+                    .checked_mul(self.config.contract.units().tick)
+                    .ok_or("maker price overflow")?,
+            )?;
+            let volume_factor = f64::from_bits(pricing.volume_factor_bits[s])
+                .min(factor * f64::from_bits(pricing.inventory_factor_bits[s]));
+            if ticks != pricing.planned_prices[s]
+                || !volume_factor.is_finite()
+                || (d < 0 && flow * volume_factor < lots as f64)
+                || (fair.startup[s] && lots > minimum)
+                || crate::control::quote::display_lots(flow, capacity, volume_factor, minimum)
+                    < lots
+            {
+                return Err("maker size exceeds current risk-adjusted service".into());
+            }
+            let other = pricing.other_exposure_lots[s];
+            let added = lots.saturating_sub(other.saturating_neg().max(0));
+            if added > 0 && pricing.external_cases.is_some() {
+                return Err("ambiguous quote adds exposure".into());
+            }
+            if added > 0 {
+                let r = 1 - s;
+                let previous = pricing.previous_ticks[r];
+                let observed =
+                    f64::from_bits(pricing.observed_ahead_bits[s].ok_or("missing reverse rank")?);
+                for planned in [false, true] {
+                    if planned && !pricing.check_planned[r] {
+                        continue;
+                    }
+
+                    let index = if !planned && previous.is_none() {
+                        0 // The current external touch, with no own resting order.
+                    } else {
+                        let opposite = if planned {
+                            pricing.planned_prices[r]
+                        } else {
+                            previous.ok_or("missing reverse generation")?
+                        };
+                        let distance = if r == 0 {
+                            touch.bid_ticks.checked_sub(opposite)
+                        } else {
+                            opposite.checked_sub(touch.ask_ticks)
+                        };
+                        distance
+                            .and_then(|v| usize::try_from(v).ok())
+                            .ok_or("reverse price outside ladder")?
+                    };
+                    let row = fair.ladder.get(index).ok_or("missing reverse ladder")?;
+                    let reverse = row
+                        .exit_volume(r, planned)
+                        .ok_or("missing reverse integral")?;
+                    let ahead = if planned { depth(row, r)? } else { observed };
+                    let clear = reverse - ahead;
+                    if !clear.is_finite()
+                        || reverse.floor() < added as f64
+                        || clear.floor() < other.saturating_add(lots) as f64
+                    {
+                        return Err("reverse release no longer covers maker exposure".into());
+                    }
                 }
             }
+            Ok(())
+        };
+        if let Some(approved) = pricing.external_cases {
+            self.public_cut_until(now_ns)?;
+            let displays = crate::control::market::Displays::new(
+                &self.book,
+                self.own_displayed_bounds()?,
+                self.own_displayed_certain()?,
+            )?;
+            if displays.count > approved || displays.affected[s] {
+                return Err("external uncertainty changed before dispatch".into());
+            }
+            let mark = self.official_mark.as_ref().ok_or("missing official mark")?;
+            let m = self
+                .market
+                .as_deref()
+                .filter(|m| m.degraded.is_none())
+                .ok_or("market degraded")?;
+            let memory = Self::decayed_memory(model, m, now_ns)?;
+            for j in 0..displays.count {
+                let (t, features) = displays.at(j, &model.market, mark)?;
+                self.check_touch_support(model, &t, None)?;
+                let mid = (t.bid_ticks as f64 + t.ask_ticks as f64) * 0.5;
+                check(
+                    &t,
+                    crate::control::fair::projection(
+                        model,
+                        mid,
+                        &memory,
+                        &features,
+                        &m.calibration,
+                        Some(pricing.amend),
+                        limit,
+                    )?,
+                )?;
+            }
+        } else {
+            check(
+                &self.external_touch()?,
+                self.project_fair_until(now_ns, Some(pricing.amend), limit)?,
+            )?;
         }
-        model.market.prehistory_cut_at(self.model_since_ns, now_ns)?;
+        model
+            .market
+            .prehistory_cut_at(self.model_since_ns, now_ns)?;
         self.check_risk_feeds(now_ns)?;
         // Time can advance without a ledger event. Recheck every deadline,
         // order generation and execution condition, even on a funding hit.
         let quote = |funded: &BTreeMap<u64, OwnDisplay>| {
             self.check_model_available()?;
-            self.quote_gate_for_model(&intent.command.action, &self.maker_market(now_ns), model,
-                Some(Obligations::of(funded)))
+            self.quote_gate_for_model(
+                &intent.command.action,
+                &self.maker_market(now_ns),
+                model,
+                Some(Obligations::of(funded)),
+            )
         };
         if let Some(funded) = self.maker_funding.verified() {
             self.basis_at(now_ns)?;
@@ -264,23 +398,31 @@ impl State {
         // reserve policy. Actual quota is charged by begin_command_attempt.
         self.authority_rate_gate(now_ns)?;
         quote(&funded)?;
-        if let Some(cache) = &self.maker_funding.0 { let _ = cache.set(Arc::new(funded)); }
+        if let Some(cache) = &self.maker_funding.0 {
+            let _ = cache.set(Arc::new(funded));
+        }
         Ok(())
     }
 
     fn fund_maker_obligations(&self, now_ns: u64) -> Result<BTreeMap<u64, OwnDisplay>> {
         let account = self.continuation_account(now_ns)?;
-        let (health, funding, price) = account.funded_account
+        let (health, funding, price) = account
+            .funded_account
             .ok_or("Unknown: missing reconciled account facts")?;
         let cut = self.risk_at_mark(account.depth, health)?;
         let obligations = Obligations::of(&account.obligations);
         let (reachable, gross) = self.check_prefix_exposure(
-            now_ns, obligations, self.active_orders().len(), Some(account.reachable))?;
+            now_ns,
+            obligations,
+            self.active_orders().len(),
+            Some(account.reachable),
+        )?;
         self.check_booked_scope(reachable)?;
         let mut base = cut.base;
         let mut sides = [false; 2];
         for (id, display) in obligations.iter() {
-            let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
+            let quantity =
+                i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
             self.add_exposure(&mut base, &mut sides, id, display, quantity)?;
         }
         base.check(self, &cut, reachable, gross, funding, price)?;
@@ -291,7 +433,12 @@ impl State {
     /// position: its margin, operating equity, the stress band
     /// and the held position's stress loss. Obligations are added one by
     /// one; the result equals evaluating them all in one pass.
-    pub(super) fn funded_exposure_base(&self, depth: &ExitDepth, health: &AccountHealth, position: i64) -> Result<FundedExposureBase> {
+    pub(super) fn funded_exposure_base(
+        &self,
+        depth: &ExitDepth,
+        health: &AccountHealth,
+        position: i64,
+    ) -> Result<FundedExposureBase> {
         let mark = health.mark_price;
         let held = position.checked_abs().ok_or("position overflow")?;
         let position_notional = self.config.contract.notional(mark, held)?;
@@ -303,16 +450,25 @@ impl State {
         if wealth <= 0 {
             return Err("no reconciled operating equity".into());
         }
-        if !self.position_confirmed || self.has_unsettled_terminal_reports()
+        if !self.position_confirmed
+            || self.has_unsettled_terminal_reports()
             || self.safety.health.is_none()
             || self.ledger.missing_fees() != 0
         {
-            return Err("Unknown: contingent loss requires reconciled inventory, orders and fees".into());
+            return Err(
+                "Unknown: contingent loss requires reconciled inventory, orders and fees".into(),
+            );
         }
         // The funded domain is priced at the reconciled Mark: no configured
         // price scenario widens it (solvency, margin tiers, exit liability
         // and pending duties carry the account's real risk).
-        Ok(FundedExposureBase { wealth, marks: self.risk_marks(health)?, position, held, fill_loss: 0 })
+        Ok(FundedExposureBase {
+            wealth,
+            marks: self.risk_marks(health)?,
+            position,
+            held,
+            fill_loss: 0,
+        })
     }
 
     /// The equity that margins the open position and what it must cover:
@@ -321,17 +477,36 @@ impl State {
     /// plus the safety exit liability of the held position at the Mark
     /// (`State::exit_liability`, slippage on the observed book). Err (Unknown) while that liability is not
     /// certifiable.
-    pub(super) fn position_margin(&self, h: &AccountHealth, notional: i128, depth: &ExitDepth) -> Result<(i128, i128)> {
+    pub(super) fn position_margin(
+        &self,
+        h: &AccountHealth,
+        notional: i128,
+        depth: &ExitDepth,
+    ) -> Result<(i128, i128)> {
         let (equity, margin) = self.position_margin_without_exit(h, notional)?;
-        let exit = depth.exit_cost(self, self.ledger.position, self.exit_reference(h, self.ledger.position)?)?;
-        Ok((equity, margin.checked_add(exit).ok_or("margin reserve overflow")?))
+        let exit = depth.exit_cost(
+            self,
+            self.ledger.position,
+            self.exit_reference(h, self.ledger.position)?,
+        )?;
+        Ok((
+            equity,
+            margin.checked_add(exit).ok_or("margin reserve overflow")?,
+        ))
     }
 
     /// `position_margin` before the exit liability.
-    pub(super) fn position_margin_without_exit(&self, h: &AccountHealth, notional: i128) -> Result<(i128, i128)> {
+    pub(super) fn position_margin_without_exit(
+        &self,
+        h: &AccountHealth,
+        notional: i128,
+    ) -> Result<(i128, i128)> {
         let contract = &self.config.contract;
         Ok(match h.position_equity {
-            Some(own) => (own, crate::risk::maintenance(notional, &contract.maintenance)?),
+            Some(own) => (
+                own,
+                crate::risk::maintenance(notional, &contract.maintenance)?,
+            ),
             None => (h.equity, contract.margin_requirement(notional)?),
         })
     }

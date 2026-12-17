@@ -12,6 +12,7 @@ pub enum Side {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
+    pub external_bounds: Option<([f64; 2], usize)>,
     pub price_ticks: [i64; 2],
     pub size_lots: [i64; 2],
     pub headroom_lots: [i64; 2],
@@ -39,6 +40,7 @@ pub struct Target {
 pub enum Eligibility {
     Ready,
     Pending,
+    ExternalUncertain,
     EntryUnavailable,
     TimingUnavailable,
     DepthUnavailable,
@@ -178,15 +180,15 @@ pub(crate) fn target(
         cash,
         wealth,
     )?;
-    // Project onto observed ladder distances. An inside level has no service law.
+    // Preserve economic improvements. Never relabel an improvement as a touch.
     let bid = (center - risk[0].half_width).round();
     let ask = (center + risk[1].half_width).round();
     if !(bid >= 1. && ask > bid && ask < (1_u64 << 53) as f64) {
         return Err("quote grid out of range".into());
     }
     let mut prices = [
-        (bid as i64).min(i.touch.bid_ticks).min((top[1] - 1) / tick),
-        (ask as i64).max(i.touch.ask_ticks).max(top[0] / tick + 1),
+        (bid as i64).min((top[1] - 1) / tick),
+        (ask as i64).max(top[0] / tick + 1),
     ];
     if let Some(o) = old[1] {
         prices[0] = prices[0].min(o.price_ticks - 1);
@@ -203,22 +205,34 @@ pub(crate) fn target(
             .price_ticks
             .checked_mul(tick)
             .is_some_and(|p| i.depth.permits(s, p, top));
-        let supported = super::risk::distance(i, s, o.price_ticks)
-            .and_then(|d| fair.ladder.get(d)?.public_service[s].zip(i.external_ladder.get(d)?[s]))
-            .is_some_and(|(flow, depth)| {
-                o.price_ticks
-                    .checked_mul(tick)
-                    .and_then(|p| i.contract.minimum_post_lots(p).ok())
-                    .is_some_and(|min| {
-                        held[s]
-                            <= display_lots(
-                                flow,
-                                depth as f64,
-                                keep[s].1 * [1. - x, 1. + x][s],
-                                min,
-                            )
-                    })
-            });
+        let distance = if s == 0 {
+            i.touch.bid_ticks - o.price_ticks
+        } else {
+            o.price_ticks - i.touch.ask_ticks
+        };
+        let supported = if distance < 0 {
+            i.inside.estimate(
+                s,
+                i.touch.spread_ticks(),
+                -distance,
+                &[(fair.service_ns, 1.)],
+            )
+        } else {
+            let d = distance as usize;
+            fair.ladder.get(d).and_then(|row| {
+                row.public_service[s].zip(i.external_ladder.get(d)?[s].map(|q| q as f64))
+            })
+        }
+        .is_some_and(|(flow, depth)| {
+            o.price_ticks
+                .checked_mul(tick)
+                .and_then(|p| i.contract.minimum_post_lots(p).ok())
+                .is_some_and(|min| {
+                    (distance >= 0 || flow * keep[s].1 * [1. - x, 1. + x][s] >= held[s] as f64)
+                        && held[s]
+                            <= display_lots(flow, depth, keep[s].1 * [1. - x, 1. + x][s], min)
+                })
+        });
         safe && covered && supported && held[s] <= limit
     };
     let mut priority_checks = [None; 2];
@@ -268,14 +282,15 @@ pub(crate) fn target(
         } else {
             prices[s] - i.touch.ask_ticks
         };
-        let Some(row) = usize::try_from(distance)
-            .ok()
-            .and_then(|d| fair.ladder.get(d))
-        else {
-            eligibility[s] = Eligibility::DepthUnavailable;
-            continue;
+        let evidence = if distance < 0 {
+            i.inside
+                .estimate(s, i.touch.spread_ticks(), -distance, &fair.entry_windows[s])
+        } else {
+            fair.ladder
+                .get(distance as usize)
+                .and_then(|row| row.service[s].zip(row.projected_depth[s]))
         };
-        let Some((service, projected_depth)) = row.service[s].zip(row.projected_depth[s]) else {
+        let Some((service, projected_depth)) = evidence else {
             eligibility[s] = Eligibility::ServiceUnavailable;
             continue;
         };
@@ -283,6 +298,10 @@ pub(crate) fn target(
             eligibility[s] = Eligibility::EntryUnavailable;
             continue;
         };
+        if distance < 0 && service * risk[s].size_factor * [1. - x, 1. + x][s] < minimum as f64 {
+            eligibility[s] = Eligibility::BelowMinimum;
+            continue;
+        }
         minimum_lots[s] = Some(minimum);
         size[s] = display_lots(
             service,
@@ -441,6 +460,7 @@ pub(crate) fn target(
         };
     }
     Ok(Target {
+        external_bounds: None,
         deferred: [None, None],
         priority: priority_checks,
         price_ticks: prices,

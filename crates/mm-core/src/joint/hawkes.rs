@@ -5,187 +5,6 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-// For d=a+s >= 16 use Euler-Maclaurin on [a,a+n), averaged
-// over n integer quantities. Through B12 the next digamma
-// remainder is <= 1/(12*d^14). Compute the integral as a/d +
-// (s/d)*(1-log1p(x)/x) so very large scales do not erase g.
-fn bin_strength(first: i64, count: i64, s: f64) -> f64 {
-    let mut head = 0.;
-    let mut used = 0;
-    while used < count && (count <= 16 || (first + used) as f64 + s < 16.) {
-        let q = (first + used) as f64;
-        head += q / (q + s);
-        used += 1;
-    }
-    if used == count {
-        return head / count as f64;
-    }
-    let a = (first + used) as f64;
-    let n = (count - used) as f64;
-    let d = a + s;
-    let x = n / d;
-    let log = x.ln_1p();
-    let integral = if x <= 0.5 {
-        // Alternating series, 53 powers suffice at x <= 1/2.
-        let mut sum = 0.;
-        for i in (1..=f64::MANTISSA_DIGITS).rev() {
-            sum = x * (1. / f64::from(i + 1) - sum);
-        }
-        sum
-    } else {
-        1. - log / x
-    };
-    let mut correction = -0.5 / (d + n);
-    let inv = 1. / d;
-    let mut power = inv;
-    for (k, c) in [
-        1. / 12.,
-        -1. / 120.,
-        1. / 252.,
-        -1. / 240.,
-        1. / 132.,
-        -691. / 32760.,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        correction += c * power * (-2. * (k + 1) as f64 * log).exp_m1() / n;
-        power *= inv * inv;
-    }
-    let average = a / d + (s / d) * (integral + correction);
-    (head + n * average) / count as f64
-}
-#[test]
-fn uniform_excitation_is_stable_on_wide_bins() {
-    for n in [1, 16, 17, 18, 100, 100_001] {
-        for a in [1, 16, 1000, 1_000_000_000] {
-            for scale in [0.25, 16., 1e6, 1e20, 1e200] {
-                let mut expected = 0.;
-                let mut carry = 0.;
-                for i in 0..n {
-                    let q = (a + i) as f64;
-                    let value = q / (q + scale) - carry;
-                    let next = expected + value;
-                    carry = (next - expected) - value;
-                    expected = next;
-                }
-                let ratio = bin_strength(a, n, scale) * n as f64 / expected;
-                assert!((ratio - 1.).abs() < 4e-15, "{a} {n} {scale} {ratio}");
-            }
-        }
-    }
-}
-// With Q = a + N, P(N=n) = p(1-p)^n, put d = a+s and y=d*t.
-// Integrate E[Q exp(-(Q+s)t)] over t >= 0 by the geometric generating
-// function. The integrand apart from exp(-y) is positive and decreasing.
-// Consequently the relative remainder past L is <= exp(-L). The first
-// pole is at d*log(1-p) <= -d*p. Double panels from min(1,d*p) to keep
-// it at least a panel width away. No work proportional to E[N].
-fn tail_strength(a: f64, s: f64, p: f64) -> f64 {
-    let d = a + s;
-    let r = 1.0 - p;
-    // When geometric weights decay by at least a factor two
-    // per step, sum directly. Bound the remaining strength by
-    // min(1, E[Q | N>=n] / d) times the surviving probability.
-    if r <= 0.5 {
-        let mut sum = 0.;
-        let mut carry = 0.;
-        let mut survival = 1.;
-        for n in 0..=f64::MAX_EXP {
-            let q = a + f64::from(n);
-            let term = survival * p * (q / (q + s)) - carry;
-            let next = sum + term;
-            carry = (next - sum) - term;
-            sum = next;
-            survival *= r;
-            if survival * ((q + 1. + r / p) / d).min(1.) <= f64::EPSILON * sum {
-                return sum;
-            }
-        }
-        return sum;
-    }
-    // If p*d is subnormal, E[s/(Q+s)] <= p*d*(-ln p)/(1-p)
-    // from Q >= 1+N, smaller than half an ulp at one.
-    if d * p < f64::MIN_POSITIVE {
-        return 1.;
-    }
-    // Positive nodes and weights of the symmetric 16-point Gauss rule.
-    const RULE: [(f64, f64); 8] = [
-        (0.09501250983763744, 0.1894506104550685),
-        (0.2816035507792589, 0.1826034150449236),
-        (0.4580167776572274, 0.16915651939500254),
-        (0.6178762444026438, 0.14959598881657673),
-        (0.755404408355003, 0.12462897125553387),
-        (0.8656312023878318, 0.09515851168249279),
-        (0.9445750230732326, 0.06225352393864789),
-        (0.9894009349916499, 0.027152459411754095),
-    ];
-    let limit = -(f64::EPSILON / 4.).ln();
-    let mut left = 0.;
-    let mut right = (d * p).min(1.);
-    let mut sum = 0.;
-    let mut carry = 0.;
-    while left < limit {
-        let half = (right - left) * 0.5;
-        let mid = left + half;
-        for (node, w) in RULE {
-            for y in [mid - half * node, mid + half * node] {
-                let t = -y / d;
-                let den = p - r * t.exp_m1();
-                let value = w
-                    * (-y).exp()
-                    * (p / den)
-                    * (half * (a / d) + (half / den) * (r * t.exp() / d));
-                let corrected = value - carry;
-                let next = sum + corrected;
-                carry = (next - sum) - corrected;
-                sum = next;
-            }
-        }
-        left = right;
-        right = (2. * right).min(limit);
-    }
-    sum
-}
-#[cfg(test)]
-mod strength_checks {
-    use super::tail_strength;
-    #[test]
-    fn geometric_tail_matches_direct_moments_and_extreme_scales() {
-        for a in [1., 7., 10_000.] {
-            for s in [0.25, 1., 25., 1e8, 1e20] {
-                for p in [0.001, 0.01, 0.1, 0.5, 0.95, 0.99999] {
-                    let mut expected = 0.;
-                    let mut weight = p;
-                    let mut comp = 0.;
-                    for i in 0..50_000 {
-                        let q = a + i as f64;
-                        let add = weight * (q / (q + s)) - comp;
-                        let next = expected + add;
-                        comp = (next - expected) - add;
-                        expected = next;
-                        weight *= 1. - p;
-                        if weight == 0. {
-                            break;
-                        }
-                    }
-                    let actual = tail_strength(a, s, p);
-                    assert!(
-                        (actual / expected - 1.).abs() < 2e-13,
-                        "a={a} s={s} p={p} estimate={actual} reference={expected}"
-                    );
-                }
-            }
-        }
-        for p in [1e-25, 1e-120, 1e-290, 1e-308] {
-            let value = tail_strength(1., 1. / p, p);
-            // Exponential limit, 1-e E1(1).
-            assert!((value - 0.4036526376768059).abs() < 3e-14, "{p} {value}");
-        }
-        assert!((tail_strength(1., 1., 1e-30) - 1.).abs() < 2e-15);
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Mark {
     pub quantity: i64,
@@ -200,50 +19,71 @@ pub struct MarkBin {
     pub probability: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct MarkLaw {
     pub bins: Vec<MarkBin>,
-    /// Geometric tail, a point mass when all observed sizes equal one.
+    /// Open scoring class. Physical moments use only observed quantities.
     pub tail_start: i64,
     pub tail_probability: f64,
-    pub tail_success: f64,
     pub tail_offset: i64,
-    /// The effective events the law rests on: the categories' counts sum
-    /// to it (each category's probability times it is its count), and the
-    /// tail successes use the same empirical, time-discounted evidence.
     pub fit_events: f64,
-    pub fit_tail_events: f64,
+    pub quantities: BTreeMap<i64, f64>,
 }
 impl MarkLaw {
     /// Compare the declared mark categories independently of fitted probabilities.
     pub fn same_support(&self, other: &Self) -> bool {
         self.tail_start == other.tail_start
-            && (self.tail_success==1.)==(other.tail_success==1.)
             && self.tail_offset == other.tail_offset
             && self.bins.len() == other.bins.len()
-            && self.bins.iter().zip(&other.bins).all(|(a, b)| {
-                (a.lower, a.upper, a.offset) == (b.lower, b.upper, b.offset)
-            })
+            && self
+                .bins
+                .iter()
+                .zip(&other.bins)
+                .all(|(a, b)| (a.lower, a.upper, a.offset) == (b.lower, b.upper, b.offset))
     }
     pub fn validate(&self) -> Result<()> {
         if self.tail_start <= 0
             || !(self.fit_events.is_finite() && self.fit_events > 0.0)
-            || !(self.fit_tail_events.is_finite() && self.fit_tail_events > 0.0)
-            || !self.tail_success.is_finite()
-            || self.tail_success <= 0.0
-            || self.tail_success > 1.0
+            || self.tail_offset != 0
+            || self.bins.iter().any(|b| b.offset != 0)
+            || self.quantities.keys().any(|q| *q <= 0)
+            || (positive_mass_of(self.quantities.values().copied())? - 1.).abs() > 1e-10
         {
-            return Err("invalid unbounded mark tail".into());
+            return Err("invalid empirical mark support".into());
+        }
+        let mut weights = vec![0.; self.bins.len() + 1];
+        for (&q, &w) in &self.quantities {
+            let k = if q >= self.tail_start {
+                self.bins.len()
+            } else {
+                self.bin_index(0, q).ok_or("unclassified size")?
+            };
+            weights[k] += w;
+        }
+        if weights
+            .iter()
+            .zip(
+                self.bins
+                    .iter()
+                    .map(|b| b.probability)
+                    .chain([self.tail_probability]),
+            )
+            .any(|(w, p)| (w - p).abs() > 1e-10)
+        {
+            return Err("inconsistent size classes".into());
         }
         for (i, b) in self.bins.iter().enumerate() {
             if b.lower <= 0
                 || b.upper < b.lower
                 || b.upper >= self.tail_start
-                || (i > 0 && (self.bins[i - 1].offset, self.bins[i - 1].upper) >= (b.offset, b.lower))
+                || (i > 0
+                    && (self.bins[i - 1].offset, self.bins[i - 1].upper) >= (b.offset, b.lower))
             {
                 return Err("overlapping/invalid mark bins".into());
             }
         }
-        let mass = std::iter::once(self.tail_probability).chain(self.bins.iter().map(|b| b.probability));
+        let mass =
+            std::iter::once(self.tail_probability).chain(self.bins.iter().map(|b| b.probability));
         if (positive_mass_of(mass)? - 1.0).abs() > 1e-10 {
             return Err("mark law is not normalized".into());
         }
@@ -251,166 +91,73 @@ impl MarkLaw {
     }
     /// Validated finite bins are ordered by offset, then quantity.
     pub fn bin_index(&self, offset: i64, quantity: i64) -> Option<usize> {
-        let i = self.bins.partition_point(|b| (b.offset, b.upper) < (offset, quantity));
-        self.bins.get(i).filter(|b| b.offset == offset && b.lower <= quantity).map(|_| i)
+        let i = self
+            .bins
+            .partition_point(|b| (b.offset, b.upper) < (offset, quantity));
+        self.bins
+            .get(i)
+            .filter(|b| b.offset == offset && b.lower <= quantity)
+            .map(|_| i)
     }
 
-    pub fn log_probability(&self, mark: &Mark) -> f64 {
-        if mark.quantity >= self.tail_start && mark.offset == self.tail_offset {
-            if self.tail_success==1. {
-                return if mark.quantity==self.tail_start {self.tail_probability.ln()}else{f64::NEG_INFINITY};
-            }
-            return self.tail_probability.ln()
-                + self.tail_success.ln()
-                + (mark.quantity - self.tail_start) as f64 * (-self.tail_success).ln_1p();
+    pub fn log_category_probability(&self, mark: &Mark) -> f64 {
+        if mark.offset == self.tail_offset && mark.quantity >= self.tail_start {
+            self.tail_probability.ln()
+        } else {
+            self.bin_index(mark.offset, mark.quantity)
+                .map_or(f64::NEG_INFINITY, |j| self.bins[j].probability.ln())
         }
-        self.bin_index(mark.offset, mark.quantity).map(|i| &self.bins[i])
-            .map_or(f64::NEG_INFINITY, |b| {
-                b.probability.ln() - ((b.upper - b.lower + 1) as f64).ln()
-            })
     }
-    /// P(offset, lower <= Q <= upper) for a validated physical mark law. None is
-    /// an open-ended upper limit. Integrate each component before summing: the
-    /// difference of two rounded tail CDFs can erase a positive sweep row.
     pub fn quantity_interval_mass(
         &self,
         offset: i64,
         lower: i64,
         upper: Option<i64>,
     ) -> Result<f64> {
-        let mut mass = 0.0;
-        self.visit_finite_quantities(offset, lower, upper, |_, _, part| {
-            mass += part;
-            Ok(())
-        })?;
-        if let Some((_, part)) = self.geometric_quantity_mass(offset, lower, upper) {
-            if part == 0.0 {
-                return Err("positive geometric mark mass underflows".into());
-            }
-            mass += part;
+        if lower < 1 || upper.is_some_and(|h| h < lower) {
+            return Err("invalid quantity interval".into());
         }
-        if !mass.is_finite() {
-            return Err("nonfinite physical mark interval mass".into());
+        if offset != 0 {
+            return Ok(0.);
         }
-        Ok(mass)
+        Ok(self
+            .quantities
+            .range(lower..=upper.unwrap_or(i64::MAX))
+            .map(|(_, p)| *p)
+            .sum())
     }
-    fn visit_finite_quantities(
-        &self,
-        offset: i64,
-        lower: i64,
-        upper: Option<i64>,
-        mut visit: impl FnMut(i64, i64, f64) -> Result<()>,
-    ) -> Result<()> {
-        if lower < 1 || upper.is_some_and(|hi| hi < lower) {
-            return Err("invalid physical quantity interval".into());
-        }
-        for bin in self.bins.iter().filter(|bin| bin.offset == offset && bin.probability > 0.0) {
-            let lo = lower.max(bin.lower);
-            let hi = upper.map_or(bin.upper, |hi| bin.upper.min(hi));
-            if hi >= lo {
-                let part = bin.probability
-                    * ((hi - lo + 1) as f64 / (bin.upper - bin.lower + 1) as f64);
-                if part == 0.0 {
-                    return Err("positive finite mark mass underflows".into());
-                }
-                visit(lo, hi, part)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn geometric_quantity_mass(
-        &self,
-        offset: i64,
-        lower: i64,
-        upper: Option<i64>,
-    ) -> Option<(i64, f64)> {
-        let lo = lower.max(self.tail_start);
-        if self.tail_offset == offset
-            && (self.tail_success<1. || lo==self.tail_start)
-            && self.tail_probability > 0.0
-            && upper.is_none_or(|hi| lo <= hi)
-        {
-            return Some((lo, self.tail_probability * self.geometric_weight(self.tail_start, lo, upper)));
-        }
-        None
-    }
-
-    /// P(lo <= Q <= hi | Q >= origin) inside the geometric component.
-    /// Cancel the common survival analytically, before either absolute
-    /// probability is rounded. A zero for a nonempty interval means the
-    /// caller must keep a coarser partition, never delete the interval.
-    fn geometric_weight(&self, origin: i64, lo: i64, hi: Option<i64>) -> f64 {
-        if self.tail_success==1. {return if lo==origin {1.}else{0.}}
-        let log_survival = (-self.tail_success).ln_1p();
-        let survival = ((lo - origin) as f64 * log_survival).exp();
-        let fraction = hi.map_or(1.0, |end| {
-            -((end - lo + 1) as f64 * log_survival).exp_m1()
-        });
-        survival * fraction
-    }
-
-
-    /// First moment in lots under the validated mark law. Each finite
-    /// interval is uniform. The geometric tail counts failures before success.
     pub fn mean_lots(&self) -> Result<f64> {
-        let finite: f64 = self.bins.iter().map(|bin|
-            bin.probability * (bin.lower as f64 + bin.upper as f64) * 0.5
-        ).sum();
-        let tail = if self.tail_probability > 0. {
-            self.tail_probability * (self.tail_start as f64 + (1. - self.tail_success) / self.tail_success)
-        } else { 0. };
-        let mean = finite + tail;
-        if mean.is_finite() && mean > 0. { Ok(mean) } else { Err("invalid mark mean in lots".into()) }
+        let m = self
+            .quantities
+            .iter()
+            .map(|(&q, p)| q as f64 * p)
+            .sum::<f64>();
+        if m.is_finite() && m > 0. {
+            Ok(m)
+        } else {
+            Err("invalid size mean".into())
+        }
     }
-
-    /// E[g(Q)] for g(q) = q/(q + s) (`Channel::excitation_strength`) under
-    /// this law, every offset together (g reads the quantity only). A bin
-    /// is uniform over its quantities. Integrate long geometric tails
-    /// using their generating function instead of walking every lot.
-    // Category mass and geometric tail uncertainty conditional on the fitted scale.
-    pub(super) fn strength_risk(&self,s:f64)->Result<(f64,f64)> {
-        let mean=self.mean_strength(s)?;
-        let eps=f64::EPSILON.cbrt();
-        let slope=(self.mean_strength(s*eps.exp())?-self.mean_strength(s*(-eps).exp())?)/(2.*eps);
-        let mut dispersion=self.bins.iter().filter(|b|b.probability>0.).map(|b|
-            b.probability*(bin_strength(b.lower,b.upper-b.lower+1,s)-mean).powi(2)).sum::<f64>();
-        let mut tail=0.;
-        if self.tail_probability>0. {
-            let p=self.tail_success;
-            let f=|q|tail_strength(self.tail_start as f64,s,q);
-            dispersion+=self.tail_probability*(f(p)-mean).powi(2);
-            if p<1. {
-                let lo=p*(1.-eps);
-                let hi=(p*(1.+eps)).min(1.);
-                let derivative=(f(hi)-f(lo))/(hi-lo);
-                tail=(self.tail_probability*derivative).powi(2)*p*(1.-p)/(self.fit_tail_events/p);
-            }
+    pub(super) fn strength_risk(&self, s: f64) -> Result<(f64, f64)> {
+        let mean = self.mean_strength(s)?;
+        let (mut v, mut slope) = (0., 0.);
+        for (&q, p) in &self.quantities {
+            let g = q as f64 / (q as f64 + s);
+            v += p * (g - mean).powi(2);
+            slope -= p * g * (1. - g);
         }
-        Ok((dispersion/self.fit_events+tail,slope))
+        Ok((v / self.fit_events, slope))
     }
-
-    pub fn mean_strength(&self, scale: f64) -> Result<f64> {
-        self.validate()?;
-        if !(scale.is_finite() && scale > 0.0) {
-            return Err("invalid excitation scale".into());
+    pub fn mean_strength(&self, s: f64) -> Result<f64> {
+        if !(s > 0. && s.is_finite()) {
+            return Err("invalid mark scale".into());
         }
-        let mut mean = 0.0;
-        for bin in self.bins.iter().filter(|bin| bin.probability > 0.0) {
-            let count = bin.upper - bin.lower + 1;
-            mean += bin.probability * bin_strength(bin.lower, count, scale);
-        }
-        if self.tail_probability > 0.0 {
-            mean += self.tail_probability * tail_strength(self.tail_start as f64, scale, self.tail_success);
-        }
-        if !(mean.is_finite() && (0.0..=1.0 + 1e-12).contains(&mean)) {
-            return Err("mean excitation strength is not a probability-weighted strength".into());
-        }
-        Ok(mean.min(1.0))
+        Ok(self
+            .quantities
+            .iter()
+            .map(|(&q, p)| p * (q as f64 / (q as f64 + s)))
+            .sum())
     }
-
-    /// Finite physical support, conditional on the current removable quantities.
-    /// The geometric tail is integrated analytically, not clipped at a sample cap.
     pub fn bounded_mass(&self, bounds: &BTreeMap<i64, i64>) -> Result<f64> {
         self.validate()?;
         if bounds.values().any(|n| *n < 0) {
@@ -1071,7 +818,13 @@ impl MarkContext {
         {
             return Ok(f64::NEG_INFINITY);
         }
-        Ok(law.log_probability(mark) - mass.ln())
+        if let Some(bounds)=&self.bounds[channel]{
+            let hi=bounds[&mark.offset];
+            let (lo,end)=if mark.quantity>=law.tail_start{(law.tail_start,hi)}else{
+              let b=&law.bins[law.bin_index(mark.offset,mark.quantity).ok_or("invalid category")?];(b.lower,b.upper.min(hi))};
+            return Ok(law.quantity_interval_mass(mark.offset,lo,Some(end))?.ln()-mass.ln())
+        }
+        Ok(law.log_category_probability(mark))
     }
 
 }

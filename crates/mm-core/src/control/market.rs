@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarketState {
+    pub(crate) inside: Inside,
     pub(crate) evaluation: super::evaluation::Evaluation,
     pub(crate) calibration: super::fair::Calibration,
     pub model_sha256: String,
@@ -48,6 +49,7 @@ impl MarketState {
     pub fn new(model: &Model, model_sha256: String, now_ns: u64) -> Result<Self> {
         let time = model.model_time(now_ns)?;
         Ok(Self {
+            inside: Default::default(),
             evaluation: Default::default(),
             calibration: Default::default(),
             model_sha256,
@@ -100,6 +102,7 @@ impl MarketState {
             return Err("aggregate trade receipt precedes the memory clock".into());
         }
         self.advance(law, trade.receive_ns)?;
+        self.inside.trade(trade,lot,distance);
         if distance.is_none() {
             self.calibration.interrupt();
             self.evaluation.interrupt();
@@ -127,6 +130,7 @@ impl MarketState {
         own_displayed: &BTreeMap<(i64, i64), i128>,
         certain: &BTreeMap<(i64, i64), i128>,
     ) -> Result<()> {
+        self.inside.book(book,own_displayed);
         let observed = law.features.iter().filter_map(|feature| match feature {
             MarketFeature::DepthImbalance { levels } => Some(*levels),
             MarketFeature::Intercept => None,
@@ -158,6 +162,7 @@ impl MarketState {
         Ok(())
     }
     pub fn degrade(&mut self, reason: impl Into<String>) {
+        self.inside.interrupt();
         self.features = None;
         self.calibration = Default::default();
         self.evaluation = Default::default();
@@ -443,5 +448,256 @@ impl Touch {
             mark_floor_ticks: mark.floor_ticks(tick)?,
             margin_mark_atoms: mark.margin_atoms()?,
         })
+    }
+}
+
+// Natural inside improvements are separate from touch service. Observe
+// completed best-price spells, including spells without ordinary trades.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Inside {
+    last: Option<(u64, u64, u64, [i64; 2])>,
+    live: [Option<Spell>; 2],
+    rows: std::sync::Arc<Vec<InsideRow>>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Spell {
+    key: [i64; 3],
+    start: u64,
+    price: i64,
+    depth: i64,
+    prints: Vec<(u64, i64)>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct InsideRow {
+    key: [i64; 3],
+    count: u64,
+    depth: f64,
+    prints: imbl::OrdMap<u64, f64>,
+}
+impl Inside {
+    fn interrupt(&mut self) {
+        self.live = [None, None];
+        self.last = None;
+    }
+    fn trade(&mut self, t: &PublicTrade, lot: i64, d: Option<u64>) {
+        if d.is_none() {
+            self.interrupt();
+            return;
+        }
+        let s = usize::from(t.side > 0);
+        if let Some(e) = &mut self.live[s]
+            && t.price == e.price
+        {
+            let Some(q) = t.normal_quantity.filter(|q| {
+                d == Some(0)
+                    && t.receive_ns > e.start
+                    && *q >= 0
+                    && *q <= t.quantity
+                    && *q % lot == 0
+            }) else {
+                self.live[s] = None;
+                return;
+            };
+            if q > 0 {
+                e.prints.push((t.receive_ns - e.start, q / lot));
+            }
+        }
+    }
+    fn book(&mut self, b: &Book, own: &BTreeMap<(i64, i64), i128>) {
+        let (Some((&bid, &bq)), Some((&ask, &aq)), Some(c)) = (
+            b.bids.iter().rev().next(),
+            b.asks.iter().next(),
+            b.coverage.as_ref(),
+        ) else {
+            self.interrupt();
+            return;
+        };
+        let tick = b.units.tick;
+        let lot = b.units.lot;
+        if b.invalid.is_some()
+            || tick <= 0
+            || lot <= 0
+            || bid <= 0
+            || ask <= bid
+            || bid < c.bid_floor
+            || ask > c.ask_ceiling
+            || own
+                .keys()
+                .any(|&(s, p)| (s == 1 && p >= bid) || (s == -1 && p <= ask))
+        {
+            self.interrupt();
+            return;
+        }
+        let top = [bid, ask];
+        let Some((epoch, seq, time, prev)) =
+            self.last.replace((b.epoch, b.sequence, b.receive_ns, top))
+        else {
+            return;
+        };
+        if epoch != b.epoch || seq > b.sequence || time > b.receive_ns {
+            self.live = [None, None];
+            return;
+        }
+        if seq == b.sequence {
+            return;
+        }
+        for s in 0..2 {
+            if prev[s] == top[s] {
+                continue;
+            }
+            if let Some(e) = self.live[s].take()
+                && b.receive_ns > e.start
+                && e.prints
+                    .last()
+                    .is_none_or(|(dt, _)| *dt < b.receive_ns - e.start)
+            {
+                let rows = std::sync::Arc::make_mut(&mut self.rows);
+                let idx = rows
+                    .binary_search_by_key(&e.key, |r| r.key)
+                    .unwrap_or_else(|j| {
+                        rows.insert(
+                            j,
+                            InsideRow {
+                                key: e.key,
+                                count: 0,
+                                depth: 0.,
+                                prints: Default::default(),
+                            },
+                        );
+                        j
+                    });
+                let r = &mut rows[idx];
+                r.count += 1;
+                r.depth += e.depth as f64;
+                for (dt, q) in e.prints {
+                    let total = r.prints.get(&dt).copied().unwrap_or(0.) + q as f64;
+                    r.prints.insert(dt, total);
+                }
+            }
+            let improve = (top[s] - prev[s]) * [1, -1][s];
+            let q = [bq, aq][s];
+            let spread = prev[1] - prev[0];
+            if prev[1 - s] == top[1 - s]
+                && improve > 0
+                && improve < spread
+                && improve % tick == 0
+                && spread % tick == 0
+                && q > 0
+                && q % lot == 0
+            {
+                self.live[s] = Some(Spell {
+                    key: [s as i64, spread / tick, improve / tick],
+                    start: b.receive_ns,
+                    price: top[s],
+                    depth: q / lot,
+                    prints: Vec::new(),
+                });
+            }
+        }
+    }
+    pub(crate) fn estimate(
+        &self,
+        s: usize,
+        spread: i64,
+        improve: i64,
+        windows: &[(u64, f64)],
+    ) -> Option<(f64, f64)> {
+        let key = [s as i64, spread, improve];
+        let r = &self.rows[self.rows.binary_search_by_key(&key, |r| r.key).ok()?];
+        let flow = windows
+            .iter()
+            .map(|&(ns, p)| p * r.prints.range(..=ns).map(|(_, v)| *v).sum::<f64>())
+            .sum::<f64>()
+            / r.count as f64;
+        (flow > 0.).then_some((flow, r.depth / r.count as f64))
+    }
+}
+
+/// Cartesian outer set of possible displayed lots. Do not attach
+/// probabilities to unacknowledged posts, amendments or cancels.
+#[derive(Clone)]
+pub(crate) struct Displays<'a> {
+    book: &'a Book,
+    base: Display,
+    axes: Vec<((i64, i64), usize)>,
+    pub count: usize,
+    pub affected: [bool; 2],
+}
+impl<'a> Displays<'a> {
+    pub fn new(book: &'a Book, upper: &Display, lower: &Display) -> Result<Self> {
+        let mut base = lower.clone();
+        let mut axes = Vec::new();
+        let mut count = 1usize;
+        let mut affected = [false; 2];
+        let lot = i128::from(book.units.lot);
+        if lot <= 0 {
+            return Err("invalid display lot".into());
+        }
+        for (&key, &hi) in upper {
+            let (side, p) = key;
+            let lo = lower.get(&key).copied().unwrap_or(0);
+            if lo == hi {
+                continue;
+            }
+            let tree = if side == 1 { &book.bids } else { &book.asks };
+            let visible = i128::from(tree.get(&p).copied().unwrap_or(0));
+            let end = hi.min(visible);
+            if lo < 0 || hi < lo || lo % lot != 0 || end % lot != 0 {
+                return Err("invalid uncertain display".into());
+            }
+            if end <= lo {
+                continue;
+            }
+            let n = usize::try_from(1 + (end - lo) / lot).map_err(|_| "display range overflow")?;
+            count = count
+                .checked_mul(n)
+                .ok_or("display combinations overflow")?;
+            axes.push((key, n));
+            affected[usize::from(side < 0)] = true;
+            if lo == 0 {
+                base.remove(&key);
+            }
+        }
+        Ok(Self {
+            book,
+            base,
+            axes,
+            count,
+            affected,
+        })
+    }
+    pub fn at(
+        &self,
+        mut index: usize,
+        law: &MarketLaw,
+        mark: &crate::facts::OfficialMark,
+    ) -> Result<(Touch, Vec<f64>)> {
+        let mut own = self.base.clone();
+        for &(key, n) in &self.axes {
+            let q = (index % n) as i128 * i128::from(self.book.units.lot);
+            if q > 0 {
+                *own.entry(key).or_default() += q;
+            }
+            index /= n;
+        }
+        let t = Touch::of_book(
+            self.book,
+            &own,
+            mark,
+            self.book.units.tick,
+            self.book.units.lot,
+        )?;
+        let view = DepthView::new(self.book, &own, &own).ok_or("uncovered external book")?;
+        let features = law
+            .features
+            .iter()
+            .map(|f| match f {
+                MarketFeature::Intercept => Some(1.),
+                MarketFeature::DepthImbalance { levels } => view.imbalance(*levels).flatten(),
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("uncovered scenario features")?;
+        Ok((t, features))
     }
 }

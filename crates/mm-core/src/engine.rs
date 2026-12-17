@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 264;
+pub const STATE_VERSION: u32 = 265;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -547,6 +547,7 @@ fn required_decision_certificate<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MakerPricing {
+    external_cases:Option<usize>,
     horizon_ns: u64,
     amend: [bool;2],
     endogenous: bool,
@@ -570,6 +571,7 @@ impl MakerPricing {
         let target=decision.target.as_deref()?;
         let fair=&target.fair;
         Some(Self {
+            external_cases:target.external_bounds.map(|(_,n)|n),
             horizon_ns:fair.horizon_ns, amend:fair.amend?, endogenous:fair.excitation_dominant,
             cancel_ns:fair.timing.iter().find(|t|t.operation==1)?.last_ns,
             inventory_width_bits:target.risk.map(|r|r.inventory_width.to_bits()),

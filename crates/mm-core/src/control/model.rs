@@ -10,7 +10,7 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 94;
+pub const MODEL_SCHEMA_VERSION: u32 = 95;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,7 +372,7 @@ impl MarketLaw {
                 let bins: Vec<_> = channel.marks.bins.iter()
                     .map(|bin| (bin.lower, bin.upper, bin.offset))
                     .collect();
-                (channel.kind, channel.mark_scale, bins, channel.marks.tail_start, channel.marks.tail_offset,channel.marks.tail_success==1.)
+                (channel.kind, channel.mark_scale, bins, channel.marks.tail_start, channel.marks.tail_offset)
             })
             .collect();
         crate::joint::controller::fingerprint(&(

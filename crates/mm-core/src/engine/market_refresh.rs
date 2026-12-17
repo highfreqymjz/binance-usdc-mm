@@ -41,7 +41,7 @@ impl State {
         Ok(())
     }
     /// Public price coordinates do not need a margin mark or an account.
-    pub(super) fn public_mid(&self, now: u64) -> Result<(f64,u64)> {
+    pub(super) fn public_cut_until(&self,now:u64)->Result<u64>{
         self.check_model_available()?;
         let depth_until = self.current_depth_until_ns(now).ok_or("external depth expired")?;
         let ticker = self.current_book_ticker(now)?.ok_or("public BBO expired")?;
@@ -51,6 +51,10 @@ impl State {
         if self.has_depth_gap() || !self.depth_evidence(now).book_matches() {
             return Err("public book or trade history incomplete".into());
         }
+        Ok(until)
+    }
+    pub(super) fn public_mid(&self,now:u64)->Result<(f64,u64)>{
+        let until=self.public_cut_until(now)?;
         let own = self.own_displayed_index()?;
         let coverage = self.book.coverage.as_ref().ok_or("no public coverage")?;
         let units = self.config.contract.units();

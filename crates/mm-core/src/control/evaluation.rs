@@ -18,50 +18,10 @@ pub(crate) const CLOCKS: [u64; 7] = [
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-struct Block {
-    n: u64,
-    mean: f64,
-    m2: f64,
-    waiting: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-struct Paired(Vec<Block>);
-impl Paired {
-    fn push(&mut self, mut x: f64) {
-        for i in 0..u64::BITS as usize {
-            if self.0.len() == i {
-                self.0.push(Block::default())
-            }
-            let b = &mut self.0[i];
-            b.n = b.n.saturating_add(1);
-            let d = x - b.mean;
-            b.mean += d / b.n as f64;
-            b.m2 += d * (x - b.mean);
-            if let Some(prev) = b.waiting.take() {
-                x = (prev + x) * 0.5;
-            } else {
-                b.waiting = Some(x);
-                break;
-            }
-        }
-    }
-    fn interval(&self) -> Option<[f64; 2]> {
-        // Non-overlapping blocks of about sqrt(n) observations. Approximate
-        // normal interval for the paired loss difference, not a trade gate.
-        let n = self.0.first()?.n;
-        let b = self.0.get((n.ilog2() / 2) as usize)?;
-        if b.n < 2 {
-            return None;
-        }
-        let half = 1.959963984540054 * (b.m2.max(0.) / (b.n as f64 * (b.n - 1) as f64)).sqrt();
-        Some([b.mean - half, b.mean + half])
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metrics {
     pub windows: u64,
+    pub fair_windows:u64,
+    pub paired_mid_mse:Option<f64>,
     pub interrupted: u64,
     pub mid_mse: f64,
     pub raw_mse: f64,
@@ -77,8 +37,6 @@ pub struct Metrics {
     pub count_mse: [f64; 2],
     pub variance_mse: f64,
     pub frozen_variance_mse: f64,
-    pub fair_gain_ticks2_ci95: Option<[f64; 2]>,
-    pub adaptation_gain_ticks2_ci95: Option<[f64; 2]>,
     pub last_origin_ns: u64,
     pub last_model_epoch: u64,
 }
@@ -89,8 +47,6 @@ struct Series {
     y: f64,
     xx: f64,
     xy: f64,
-    fair: Paired,
-    adapt: Paired,
     open: Option<Window>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -134,6 +90,10 @@ impl Series {
         // Fixed-clock comparisons have no calibrated forecast. They must
         // never report an uncalibrated raw forecast as Fair Value.
         if let Some(price)=o.price {
+            m.fair_windows=m.fair_windows.saturating_add(1);
+            let paired=m.fair_windows as f64;
+            let update=|mean:&mut f64,v:f64|*mean+=(v-*mean)/paired;
+            update(m.paired_mid_mse.get_or_insert(0.),y*y);
             let x=price-o.mid;
             let dx=x-self.x;
             update(&mut self.x,x);
@@ -148,8 +108,6 @@ impl Series {
             let loss=(x-y).powi(2);
             update(m.bias_ticks.get_or_insert(0.),x-y);
             update(m.fair_mse.get_or_insert(0.),loss);
-            self.fair.push(y*y-loss);
-            m.fair_gain_ticks2_ci95=self.fair.interval();
         }
         let raw = (o.raw - o.last).powi(2);
         let frozen = (o.frozen - o.last).powi(2);
@@ -164,11 +122,9 @@ impl Series {
             update(&mut m.count_mse[j], error * error);
         }
         let skill = |a: f64, b: f64| (b > 0.).then(|| 1. - a / b);
-        m.fair_skill = m.fair_mse.and_then(|loss|skill(loss, m.mid_mse));
+        m.fair_skill = m.fair_mse.zip(m.paired_mid_mse).and_then(|(loss,mid)|skill(loss,mid));
         m.raw_skill = skill(m.raw_mse, m.mid_mse);
         m.adaptive_raw_skill = skill(m.raw_mse, m.frozen_mse);
-        self.adapt.push(frozen - raw);
-        m.adaptation_gain_ticks2_ci95 = self.adapt.interval();
     }
 }
 

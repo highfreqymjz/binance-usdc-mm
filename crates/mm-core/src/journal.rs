@@ -4,8 +4,8 @@ use crate::Result;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::Read,
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -65,19 +65,22 @@ const MAGIC: &[u8; 8] = b"MMACCT01";
 pub(crate) struct Journal {
     path: PathBuf,
     owner: Option<File>,
+    stage: Option<(PathBuf, File)>,
     head: (u64, [u8; 32]),
     durable: u64,
     max_record: usize,
     limit: u64,
     bytes: u64,
+    inactive_bytes: u64,
     written: u64,
     syncs: u64,
     latencies: Vec<u64>,
     failed: bool,
 }
 
-fn regular(path: &Path) -> Result<File> {
+fn regular(path: &Path, writable: bool) -> Result<File> {
     let file = OpenOptions::new()
+        .write(writable)
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
@@ -110,17 +113,26 @@ fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>)> {
 
 impl Journal {
     pub(crate) fn read(path: &Path) -> Result<(u64, [u8; 32], Vec<u8>)> {
-        decode(&mut regular(path)?)
+        let mut file = regular(path, false)?;
+        let snapshot = decode(&mut file)?;
+        let m = file.metadata().map_err(err)?;
+        let n = std::fs::symlink_metadata(path).map_err(err)?;
+        if (m.dev(), m.ino()) != (n.dev(), n.ino()) {
+            return Err("account changed during inspection".into());
+        }
+        Ok(snapshot)
     }
     pub(crate) fn new(path: &Path, max_record: usize, head: (u64, [u8; 32])) -> Self {
         Self {
             path: path.into(),
             owner: None,
+            stage: None,
             head,
             durable: 0,
             max_record,
             limit: u64::MAX,
             bytes: 0,
+            inactive_bytes: 0,
             written: 0,
             syncs: 0,
             latencies: vec![],
@@ -128,7 +140,7 @@ impl Journal {
         }
     }
     pub(crate) fn open(path: &Path, max_record: usize) -> Result<(Self, Vec<u8>)> {
-        let mut file = regular(path)?;
+        let mut file = regular(path, true)?;
         file.try_lock().map_err(err)?;
         let (seq, hash, body) = decode(&mut file)?;
         let mut j = Self::new(path, max_record, (seq + 1, hash));
@@ -200,10 +212,10 @@ impl Journal {
             }
             let start = Instant::now();
             self.failed = true;
-            self.publish(seq, hash, body)?;
+            let written = self.publish(seq, hash, body)?;
             self.failed = false;
             self.bytes = size;
-            self.written = self.written.saturating_add(size);
+            self.written = self.written.saturating_add(written);
             self.durable = seq;
             self.syncs += 1;
             self.latencies
@@ -212,24 +224,29 @@ impl Journal {
         self.head = (seq + 1, hash);
         Ok(())
     }
-    fn publish(&mut self, seq: u64, hash: [u8; 32], body: Vec<u8>) -> Result<()> {
-        let mut name = self.path.as_os_str().to_owned();
-        // Never open or truncate a leftover path from a failed publication.
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(err)?
-            .as_nanos();
-        name.push(format!(".{}.{seq}.{stamp}.pending", std::process::id()));
-        let tmp = PathBuf::from(name);
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .mode(0o640)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&tmp)
-            .map_err(err)?;
-        file.try_lock().map_err(err)?;
+    fn publish(&mut self, seq: u64, hash: [u8; 32], body: Vec<u8>) -> Result<u64> {
+        let (tmp, file) = if let Some(pair) = self.stage.take() {
+            pair
+        } else {
+            let mut name = self.path.as_os_str().to_owned();
+            // Never open or truncate a leftover path from a failed publication.
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(err)?
+                .as_nanos();
+            name.push(format!(".{}.{seq}.{stamp}.pending", std::process::id()));
+            let tmp = PathBuf::from(name);
+            let file = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .mode(0o640)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&tmp)
+                .map_err(err)?;
+            file.try_lock().map_err(err)?;
+            (tmp, file)
+        };
         let verify = |f: &File| -> Result<()> {
             let m = f.metadata().map_err(err)?;
             let n = std::fs::symlink_metadata(&tmp).map_err(err)?;
@@ -253,32 +270,55 @@ impl Journal {
             .chain_update(header)
             .chain_update(&body)
             .finalize();
-        let mut parts = [
-            std::io::IoSlice::new(&header),
-            std::io::IoSlice::new(&body),
-            std::io::IoSlice::new(&checksum),
-        ];
-        let mut remaining = &mut parts[..];
-        while !remaining.is_empty() {
-            match file.write_vectored(remaining) {
-                Ok(0) => return Err("short account snapshot write".into()),
-                Ok(n) => std::io::IoSlice::advance_slices(&mut remaining, n),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(err(e)),
+        // Compare against the actual inactive inode, never the active
+        // account or an assumed in-memory copy. Preserve the reader format.
+        let metadata = file.metadata().map_err(err)?;
+        let page = usize::try_from(metadata.blksize()).map_err(err)?;
+        if page == 0 {
+            return Err("invalid account filesystem block size".into());
+        }
+        let mut prior = vec![0u8; page];
+        let mut offset = 0u64;
+        let mut written = 0u64;
+        for bytes in [&header[..], body.as_slice(), &checksum[..]] {
+            for chunk in bytes.chunks(page) {
+                let end = offset
+                    .checked_add(chunk.len() as u64)
+                    .ok_or("ledger offset overflow")?;
+                let old = &mut prior[..chunk.len()];
+                if end <= metadata.len() {
+                    file.read_exact_at(old, offset).map_err(err)?;
+                }
+                if end > metadata.len() || &*old != chunk {
+                    file.write_all_at(chunk, offset).map_err(err)?;
+                    written += chunk.len() as u64;
+                }
+                offset = end;
             }
+        }
+        if offset < metadata.len() {
+            file.set_len(offset).map_err(err)?;
         }
         file.sync_all().map_err(err)?;
         verify(&file)?;
         self.check_owner()?;
-        if self.owner.is_none() {
+        if let Some(owner) = self.owner.as_ref() {
+            // Both inodes remain locked across the atomic directory swap.
+            if owner.metadata().map_err(err)?.nlink() != 1 {
+                return Err("aliased active ledger".into());
+            }
+            exchange(&tmp, &self.path)?;
+        } else {
             std::fs::hard_link(&tmp, &self.path).map_err(err)?;
             std::fs::remove_file(&tmp).map_err(err)?;
-        } else {
-            std::fs::rename(&tmp, &self.path).map_err(err)?;
         }
         sync_directory(directory(&self.path))?;
-        self.owner = Some(file);
-        Ok(())
+        if let Some(old) = self.owner.replace(file) {
+            self.inactive_bytes = self.bytes;
+            self.stage = Some((tmp, old));
+        }
+        self.check_owner()?;
+        Ok(written)
     }
     pub(crate) fn fit_to_disk(&mut self, configured: u64) -> Result<()> {
         let free = available_bytes(directory(&self.path))?;
@@ -298,7 +338,7 @@ impl Journal {
         self.written
     }
     pub(crate) fn retained_wal_bytes(&self) -> u64 {
-        self.bytes
+        self.bytes.saturating_add(self.inactive_bytes)
     }
     pub(crate) fn fsyncs(&self) -> u64 {
         self.syncs
@@ -309,5 +349,42 @@ impl Journal {
     pub(crate) fn sequence_durable(&self, sequence: u64) -> Result<bool> {
         self.ensure_ready()?;
         Ok(sequence <= self.durable)
+    }
+}
+
+// No rename sequence can emulate an atomic exchange across a crash.
+fn exchange(a: &Path, b: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let a = std::ffi::CString::new(a.as_os_str().as_bytes()).map_err(err)?;
+    let b = std::ffi::CString::new(b.as_os_str().as_bytes()).map_err(err)?;
+    // SAFETY: both NUL-terminated path buffers outlive the synchronous call.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
+    if rc != 0 {
+        return Err(err(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+impl Drop for Journal {
+    fn drop(&mut self) {
+        if let Some((path, file)) = &self.stage
+            && let (Ok(m), Ok(n)) = (file.metadata(), std::fs::symlink_metadata(path))
+            && n.is_file()
+            && m.nlink() == 1
+            && (m.dev(), m.ino()) == (n.dev(), n.ino())
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

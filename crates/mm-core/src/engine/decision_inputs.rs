@@ -82,6 +82,9 @@ impl State {
         let mut locked = [false;2];
         let own = self.own_displayed_bounds()?;
         let certain = self.own_displayed_certain()?;
+        let uncertain_touch=lower.as_ref().is_some_and(|other|
+            (other.bid_ticks,other.ask_ticks)!=(touch.bid_ticks,touch.ask_ticks));
+        if uncertain_touch && !scope.book_matches(){return Err("uncertain external prices require a matched book".into())}
         let external_ladder = (0..model.market.parameters.channels.len()/6).map(|d| {
             [0,1].map(|side| {
                 let sign: i8 = if side == 0 { 1 } else { -1 };
@@ -103,8 +106,11 @@ impl State {
             calibration: market.calibration.clone(),
             joint_extra_lots, holding_by_side:[1,-1].map(|q|self.holding.seconds(q,self.ledger.position,now_ns)),
             feedback:self.realized.feedback.for_basis(&model.market_basis_sha256()?),
-            memory, features, ambiguous: lower.as_ref().is_some_and(|other|
-                (other.bid_ticks, other.ask_ticks) != (touch.bid_ticks, touch.ask_ticks)),
+            inside:market.inside.clone(),
+            displays: if scope.book_matches() && own!=certain && (features.is_none() || uncertain_touch){
+                Some(crate::control::market::Displays::new(&self.book,own,certain)?)
+            }else{None},
+            memory,features,
             lattice: [*lattice.start(),*lattice.end()],
             next_order_id: self.next_order_id()?,
             entry: [0,1].map(|s| self.config.mandate.allows_side(if s==0 {1} else {-1})

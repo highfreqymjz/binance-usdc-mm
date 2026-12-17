@@ -361,7 +361,7 @@ impl ResponseScore {
 /// orders takes (final design §2.1, §6). Its categories are 0 for nq = 0 (a
 /// trade matched only against RPI liquidity serves no ordinary queue), then
 /// the offset-0 quantity bins of the channel's mark law in order, then its
-/// geometric tail. The learner keys its sums with `quantity_lots` and
+/// open class. The learner keys its sums with `quantity_lots` and
 /// `category` and publishes classes from `categories`.
 pub struct ClassKey;
 
@@ -1288,8 +1288,8 @@ pub(crate) mod conditional_flow_tests {
     pub(crate) fn parameters() -> Parameters {
         let marks = MarkLaw {
             bins: vec![MarkBin { lower: 1, upper: 3, offset: 0, probability: 0.5 }],
-            tail_start: 4, tail_probability: 0.5, tail_success: 0.5, tail_offset: 0,
-            fit_events: 2., fit_tail_events: 1.,
+            tail_start: 4, tail_probability: 0.5, quantities: [(1,0.5),(4,0.5)].into_iter().collect(), tail_offset: 0,
+            fit_events: 2.,
         };
         Parameters {
             book_exposure_seconds: 1., book_refresh_hz: 1., mean_baseline: vec![2.; 2],

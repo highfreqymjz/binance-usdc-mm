@@ -70,7 +70,7 @@ pub struct HawkesRequest {
     pub kinds: Vec<EventKind>,
     pub windows: Vec<EventWindow>,
     /// Ascending mark-quantity bin edges (lots) of the empirical mark law;
-    /// quantities from the last edge on form its geometric tail.
+    /// quantities from the last edge on form its open class.
     pub mark_edges: Vec<i64>,
     /// Recording time resolution delta in seconds (timestamp granularity).
     pub time_resolution: f64,
@@ -94,15 +94,15 @@ pub struct HawkesFit {
     pub train_packets: usize,
     pub note: String,
 }
-/// Retain only observed interior boundaries. Every finite interval has
-/// training mass and the tail has positive excess unless all lots equal one.
+/// Retain only observed boundaries above the minimum. Every finite interval has
+/// training mass, including the final open class.
 pub fn supported_edges(quantities:&[i64],edges:&[i64])->Result<Vec<i64>>{
     let low=*quantities.iter().min().ok_or("missing mark observations")?;
     if low<1{return Err("nonpositive quantity".into())}
-    let high=*quantities.iter().max().ok_or("missing mark observations")?;
+
     let mut keep=vec![false;edges.len()];
     for &q in quantities{
-        if q>low && q<high && let Ok(i)=edges.binary_search(&q){keep[i]=true;}
+        if q>low && let Ok(i)=edges.binary_search(&q){keep[i]=true;}
     }
     Ok(edges.iter().zip(keep).filter_map(|(&e,k)|k.then_some(e)).collect())
 }
@@ -113,14 +113,12 @@ pub fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
     }
     let edges=supported_edges(quantities,edges)?;
     let mut counts=vec![0.;edges.len()+1];
-    let mut tail_excess = 0.0;
+    let mut empirical=std::collections::BTreeMap::new();
     let tail_start = edges.last().copied().unwrap_or(1);
     for q in quantities {
         let i = edges.partition_point(|e| *e <= *q);
         counts[i] += 1.0;
-        if *q >= tail_start {
-            tail_excess += (q - tail_start) as f64;
-        }
+        *empirical.entry(*q).or_insert(0.)+=1.;
     }
     let total: f64 = counts.iter().sum();
     let mut bins = Vec::with_capacity(edges.len());
@@ -135,15 +133,15 @@ pub fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
         lower = *e;
     }
     let tail_mass=counts[edges.len()];
-    let success = tail_mass / (tail_mass + tail_excess);
+    for v in empirical.values_mut(){*v/=total;}
     let law = MarkLaw {
         bins,
         tail_start,
         tail_probability: tail_mass / total,
-        tail_success: success,
+        quantities:empirical,
         tail_offset: 0,
         fit_events: total,
-        fit_tail_events: tail_mass,
+
     };
     law.validate()?;
     Ok(law)
@@ -174,7 +172,6 @@ impl MarkHierarchy {
 #[derive(Clone, Copy)]
 struct MarkGroup {
     start: i64,
-    end: Option<i64>,
     count: u64,
     excess: u128,
 }
@@ -182,26 +179,18 @@ struct MarkGroup {
 impl MarkGroup {
     fn join(self, right: Self) -> Self {
         Self {
-            start: self.start, end: right.end, count: self.count + right.count,
+            start: self.start, count: self.count + right.count,
             excess: self.excess + right.excess + (right.start - self.start) as u128 * u128::from(right.count),
         }
     }
 
-    // All options remove one edge, so their changes in the normalization
-    // denominator agree. Only the two affected terms enter the priority.
-    fn term(self) -> f64 {
-        let n = self.count as f64;
-        if n == 0. { return 0.; }
-        let mass=n;
-        match self.end {
-            Some(end) => n * (mass.ln() - ((end - self.start) as f64).ln()),
-            None => {
-                let excess = self.excess as f64;
-                if excess==0.{return n*mass.ln()}
-                let success = mass / (mass + excess);
-                n * mass.ln() + n * success.ln() + excess * (-success).ln_1p()
-            }
-        }
+    // Negative increase in within-group squared error. Difference
+    // relative to the left boundary avoids subtracting large squares.
+    fn merge_gain(self,right:Self)->f64{
+        let a=self.count as f64;
+        let b=right.count as f64;
+        let delta=(right.start-self.start) as f64+right.excess as f64/b-self.excess as f64/a;
+        -delta*delta*(a/(a+b))*b
     }
 }
 
@@ -242,13 +231,13 @@ pub fn mark_hierarchy(
         let q = if i == 0 { smallest } else { start };
         let count = counts[&q];
         groups.insert(i, MarkGroup {
-            start, end, count, excess: (q - start) as u128 * u128::from(count),
+            start, count, excess: (q - start) as u128 * u128::from(count),
         });
         if let Some(edge) = end { start = edge; }
     }
     drop(counts);
     let key = |left: MarkGroup, right: MarkGroup, index: usize| {
-        let gain = left.join(right).term() - left.term() - right.term();
+        let gain = left.merge_gain(right);
         // Monotone unsigned key for a finite IEEE 754 value. Normalize
         // signed zero so the index alone breaks ties.
         let bits = if gain == 0. { 0 } else { gain.to_bits() };

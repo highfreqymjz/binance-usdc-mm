@@ -75,6 +75,7 @@ pub struct Fair {
     pub startup: [bool; 2],
     pub service_ns: u64,
     pub entry_ns: [u64; 2],
+    pub entry_windows: [Vec<(u64,f64)>;2],
     pub side_lag_ns: [u64; 2],
     pub ladder: Vec<LevelForecast>,
     pub lag_ns: u64,
@@ -334,9 +335,6 @@ fn level_service(
 }
 
 pub(crate) fn project(i: &ControlInputs<'_>, model: &Model, c: &LocalContinuation) -> Result<Fair> {
-    if i.ambiguous {
-        return Err("ambiguous external depth".into());
-    }
     let mid = (i.touch.bid_ticks as f64 + i.touch.ask_ticks as f64) * 0.5;
     let limit = c.operating_end_ns.saturating_sub(c.table_ns(i.now_ns)).min(
         i.earliest_funding_ns
@@ -462,6 +460,7 @@ pub(crate) fn projection(
         vec![0.; base.len()]
     };
     let mut entry_ns = [0; 2];
+    let mut entry_windows=[Vec::new(),Vec::new()];
     let mut active = vec![0.; base.len()];
     let mut measured_entry = [false; 2];
     if let Some(amend) = amend {
@@ -504,6 +503,9 @@ pub(crate) fn projection(
                 if operation != 1 {
                     let interval = service_ns.min(upper.saturating_sub(ns));
                     duration += probability * interval as f64;
+                    for s in 0..2 {
+                        if operations[s]==operation {entry_windows[s].push((interval,probability));}
+                    }
                     let end = op.conditional_marks(memory, &base, ns + interval)?;
                     for j in 0..counts.len() {
                         let n = end[j] - counts[j];
@@ -720,6 +722,7 @@ pub(crate) fn projection(
         measured_entry,
         service_ns,
         entry_ns,
+        entry_windows,
         side_lag_ns,
         excitation_dominant,
         ladder,

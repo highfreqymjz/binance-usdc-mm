@@ -75,6 +75,7 @@ impl State {
             && !self.has_model_input_gap() && !self.has_depth_gap()
             && let Some(old)=self.model.as_ref()
             && old.market_basis_sha256()? == model.market_basis_sha256()? {
+            market.inside=previous.inside.clone();
             market.calibration=previous.calibration.clone();
             market.evaluation=previous.evaluation.clone();
         }
@@ -152,8 +153,8 @@ impl State {
             }
             let own = self.own_displayed_index()?;
             market.observe_book(&model.market, &self.book, &own.totals, &own.certain)?;
-            if market.degraded.is_some() || market.features.is_none() {
-                return Err("replacement memory lacks identified features at installation".into());
+            if market.degraded.is_some() {
+                return Err("replacement memory lacks initialized market coordinates".into());
             }
             self.market_inputs = None;
         }

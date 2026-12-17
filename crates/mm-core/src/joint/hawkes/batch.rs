@@ -298,7 +298,7 @@ fn empty_batches_preserve_hazard_memory_and_predictable_features() {
     let base = 2. * crate::joint::numeric::sigmoid(1.);
     let decay = (-2_f64).exp();
     let hazard = 0.25 + 0.75 * base + 0.125 * (1. - decay);
-    let expected = hazard - (base + 0.25 * decay).ln() - law.channels[0].marks.log_probability(&mark);
+    let expected = hazard - (base + 0.25 * decay).ln() - law.channels[0].marks.log_category_probability(&mark);
     assert!((got - expected).abs() < 1e-13, "{got} vs {expected}");
 }
 

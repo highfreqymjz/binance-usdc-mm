@@ -95,8 +95,6 @@ pub struct Forgetting {
     pub parameter_sensitivity: Vec<Vec<f64>>,
     /// ∂m/∂κ for the corresponding masses.
     pub mark_category_sensitivity: Vec<Vec<f64>>,
-    pub mark_tail_success_sensitivity: Vec<f64>,
-    pub mark_tail_failure_sensitivity: Vec<f64>,
     /// Frozen packet log density up to κ-independent constants, including
     /// conditional marks and the integrated compensator, and Σ_t s_t.
     pub forward_log_likelihood: f64,
@@ -115,8 +113,6 @@ impl Forgetting {
             parameter_sensitivity: estimator.information_factors.iter()
                 .map(|r| vec![0.0; (r.len() as f64).sqrt() as usize]).collect(),
             mark_category_sensitivity: estimator.mark_category_mass.iter().map(|mass| zeros(mass)).collect(),
-            mark_tail_success_sensitivity: zeros(&estimator.mark_tail_success_mass),
-            mark_tail_failure_sensitivity: zeros(&estimator.mark_tail_failure_mass),
             forward_log_likelihood: 0.0,
             forward_rate_score: 0.0,
         }
@@ -131,8 +127,6 @@ impl Forgetting {
             information_age,
             parameter_sensitivity,
             mark_category_sensitivity,
-            mark_tail_success_sensitivity,
-            mark_tail_failure_sensitivity,
             forward_log_likelihood,
             forward_rate_score,
         } = source;
@@ -142,8 +136,6 @@ impl Forgetting {
         self.information_age.clone_from(information_age);
         self.parameter_sensitivity.clone_from(parameter_sensitivity);
         self.mark_category_sensitivity.clone_from(mark_category_sensitivity);
-        self.mark_tail_success_sensitivity.clone_from(mark_tail_success_sensitivity);
-        self.mark_tail_failure_sensitivity.clone_from(mark_tail_failure_sensitivity);
         self.forward_log_likelihood = *forward_log_likelihood;
         self.forward_rate_score = *forward_rate_score;
     }
@@ -170,14 +162,10 @@ impl Forgetting {
                     && self.information_age[target] >= 0.0
             })
             && self.mark_category_sensitivity.len() == channels
-            && self.mark_tail_success_sensitivity.len() == channels
-            && self.mark_tail_failure_sensitivity.len() == channels
             && (0..channels).all(|channel| {
                 let mass = &estimator.mark_category_mass[channel];
                 self.mark_category_sensitivity[channel].len()==mass.len()
                     && finite(&self.mark_category_sensitivity[channel])
-                    && self.mark_tail_success_sensitivity[channel].is_finite()
-                    && self.mark_tail_failure_sensitivity[channel].is_finite()
             })
     }
 
@@ -209,23 +197,7 @@ impl Forgetting {
         score
     }
 
-    /// The same for the geometric tail: successes (tail events) and
-    /// failures (excess lots) under p = a / (a + b).
-    fn geometric_forward(success: f64, failure: f64, ds: f64, df: f64, events: u64, excess: u64) -> f64 {
-        if events == 0 && excess == 0 {
-            return 0.0;
-        }
-        let total = success + failure;
-        let p = success / total;
-        // Match the represented tail law when the ratio rounds to one.
-        // Differentiate log masses directly to avoid subtracting 1 − p.
-        if p == 1.0 {
-            return 0.0;
-        }
-        let normalizer = (ds + df) / total;
-        events as f64 * (ds / success - normalizer)
-            + excess as f64 * (df / failure - normalizer)
-    }
+
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,12 +218,9 @@ pub struct ProjectedNaturalGradient {
     /// information of `Forgetting`. With κ = 0 this is the initial metric
     /// plus all accumulated batch Fisher information.
     pub information_factors: Vec<Vec<f64>>,
-    /// Dirichlet sufficient masses for the mark categories, including the
-    /// geometric tail as the final category for each channel.
+    /// Discounted observed masses for the mark categories, including the
+    /// open class as the final category for each channel.
     pub mark_category_mass: Vec<Vec<f64>>,
-    /// Beta sufficient masses for the geometric-tail success probability.
-    pub mark_tail_success_mass: Vec<f64>,
-    pub mark_tail_failure_mass: Vec<f64>,
     pub forgetting: Forgetting,
 }
 impl ProjectedNaturalGradient {
@@ -278,15 +247,10 @@ impl ProjectedNaturalGradient {
             .collect();
         let channels = parameters.channels.len();
         let mut mark_category_mass = Vec::with_capacity(channels);
-        let mut mark_tail_success_mass = Vec::with_capacity(channels);
-        let mut mark_tail_failure_mass = Vec::with_capacity(channels);
         for channel in &parameters.channels {
             let marks = &channel.marks;
             mark_category_mass.push(marks.bins.iter().map(|bin| marks.fit_events * bin.probability)
                 .chain(std::iter::once(marks.fit_events * marks.tail_probability)).collect());
-            // The geometric success s = S/(S+F) implies F = S(1-s)/s.
-            mark_tail_success_mass.push(marks.fit_tail_events);
-            mark_tail_failure_mass.push(marks.fit_tail_events * (1.0 - marks.tail_success) / marks.tail_success);
         }
         let mut estimator = Self {
             updates: 0,
@@ -296,8 +260,6 @@ impl ProjectedNaturalGradient {
             stability_weights,
             information_factors,
             mark_category_mass,
-            mark_tail_success_mass,
-            mark_tail_failure_mass,
             forgetting: Forgetting::default(),
         };
         estimator.forgetting = Forgetting::fresh(&estimator);
@@ -315,8 +277,6 @@ impl ProjectedNaturalGradient {
                 && row.iter().all(|basis| basis.len() == parameters.beta.len()))
             && self.information_factors.len() == parameters.channels.len()
             && self.mark_category_mass.len() == parameters.channels.len()
-            && self.mark_tail_success_mass.len() == parameters.channels.len()
-            && self.mark_tail_failure_mass.len() == parameters.channels.len()
             && self.mark_category_mass.iter().zip(&parameters.channels).all(|(mass, channel)| {
                 mass.len() == channel.marks.bins.len() + 1
                     && mass.iter().all(|value| value.is_finite() && *value >= 0.0)
@@ -325,8 +285,6 @@ impl ProjectedNaturalGradient {
                         total.is_finite() && total > 0.0
                     }
             })
-            && self.mark_tail_success_mass.iter().all(|value| value.is_finite() && *value > 0.0)
-            && self.mark_tail_failure_mass.iter().all(|value| value.is_finite() && *value >= 0.0)
             && self
                 .information_factors
                 .iter()
@@ -345,14 +303,13 @@ impl ProjectedNaturalGradient {
     /// estimator holds, in the estimator's own information metric, and its
     /// degrees of freedom. Per target, ‖R (θ − θ₀)‖² with RᵀR the retained
     /// information of the baseline weights and excitation; per channel the
-    /// multinomial Fisher form M Σ (p − p₀)²/p of the mark categories, M
-    /// their total mass, and N (s − s₀)²/(s (1 − s)) of the geometric tail,
-    /// N its success and failure mass. A published value off the estimate's
-    /// support (p = 0 where p₀ ≠ 0) is at infinite distance. Under the
-    /// estimate the statistic is asymptotically χ² with the returned degrees,
-    /// when the law is correctly specified and the information is the
-    /// estimate's own: a reference for republication, not a test level.
-    pub fn information_distance(&self, estimate: &Parameters, published: &Parameters) -> Result<(f64, usize)> {
+    /// multinomial Fisher form M Σ (p − p₀)²/p over empirical lots.
+    /// Coarse classes are functions of those lots and are not charged twice.
+    pub fn information_distance(
+        &self,
+        estimate: &Parameters,
+        published: &Parameters,
+    ) -> Result<(f64, usize)> {
         if !self.valid_for(estimate)
             || published.channels.len() != estimate.channels.len()
             || published.excitation.len() != estimate.excitation.len()
@@ -363,7 +320,12 @@ impl ProjectedNaturalGradient {
         let mut degrees = 0usize;
         let (packets, _) = estimate.packet_totals()?;
         let (prior, _) = published.packet_totals()?;
-        if estimate.packet_sizes.iter().map(|x| x.0).ne(published.packet_sizes.iter().map(|x| x.0)) {
+        if estimate
+            .packet_sizes
+            .iter()
+            .map(|x| x.0)
+            .ne(published.packet_sizes.iter().map(|x| x.0))
+        {
             return Ok((f64::INFINITY, 1));
         }
         for ((_, n), (_, old)) in estimate.packet_sizes.iter().zip(&published.packet_sizes) {
@@ -376,12 +338,22 @@ impl ProjectedNaturalGradient {
             let (channel, base) = (&estimate.channels[target], &published.channels[target]);
             if channel.weights.len() != base.weights.len()
                 || estimate.excitation[target].len() != published.excitation[target].len()
-                || estimate.excitation[target].iter().zip(&published.excitation[target]).any(|(a, b)| a.len() != b.len())
+                || estimate.excitation[target]
+                    .iter()
+                    .zip(&published.excitation[target])
+                    .any(|(a, b)| a.len() != b.len())
             {
                 return Err("information distance between laws of different structure".into());
             }
-            let difference: Vec<f64> = channel.weights.iter().chain(estimate.excitation[target].iter().flatten())
-                .zip(base.weights.iter().chain(published.excitation[target].iter().flatten()))
+            let difference: Vec<f64> = channel
+                .weights
+                .iter()
+                .chain(estimate.excitation[target].iter().flatten())
+                .zip(
+                    base.weights
+                        .iter()
+                        .chain(published.excitation[target].iter().flatten()),
+                )
                 .map(|(value, reference)| value - reference)
                 .collect();
             let n = difference.len();
@@ -394,29 +366,26 @@ impl ProjectedNaturalGradient {
             }
             degrees += n;
         }
-        for (index, (channel, base)) in estimate.channels.iter().zip(&published.channels).enumerate() {
-            let (marks, reference) = (&channel.marks, &base.marks);
-            if marks.bins.len() != reference.bins.len() {
-                return Err("information distance between mark laws of different support".into());
+        for (channel, base) in estimate.channels.iter().zip(&published.channels) {
+            let (m, r) = (&channel.marks, &base.marks);
+            if !m.same_support(r) {
+                return Err("changed mark partition".into());
             }
-            let total = self.mark_category_mass[index].iter().sum::<f64>();
-            let categories = marks.bins.iter().map(|bin| bin.probability).chain(std::iter::once(marks.tail_probability))
-                .zip(reference.bins.iter().map(|bin| bin.probability).chain(std::iter::once(reference.tail_probability)));
-            for (probability, published_probability) in categories {
-                let difference = probability - published_probability;
-                if probability > 0.0 {
-                    statistic += total * difference * difference / probability;
-                } else if difference != 0.0 {
+            if r.quantities
+                .iter()
+                .any(|(q, p)| *p > 0. && !m.quantities.contains_key(q))
+            {
+                return Ok((f64::INFINITY, degrees));
+            }
+            for (q, &p) in &m.quantities {
+                let previous = r.quantities.get(q).copied().unwrap_or(0.);
+                if p > 0. {
+                    statistic += m.fit_events * (p - previous).powi(2) / p;
+                } else if previous > 0. {
                     return Ok((f64::INFINITY, degrees));
                 }
             }
-            degrees += marks.bins.len();
-            let tail_mass = self.mark_tail_success_mass[index] + self.mark_tail_failure_mass[index];
-            let success = marks.tail_success;
-            let difference = success - reference.tail_success;
-            if success==1. {if difference!=0.{return Ok((f64::INFINITY,degrees))} continue;}
-            statistic += tail_mass * difference * difference / (success * (1.0 - success));
-            degrees += 1;
+            degrees += m.quantities.len().saturating_sub(1);
         }
         if statistic.is_nan() {
             return Err("information distance is undefined".into());
@@ -433,8 +402,6 @@ impl ProjectedNaturalGradient {
             stability_weights,
             information_factors,
             mark_category_mass,
-            mark_tail_success_mass,
-            mark_tail_failure_mass,
             forgetting,
         } = source;
         self.updates = *updates;
@@ -444,8 +411,6 @@ impl ProjectedNaturalGradient {
         self.stability_weights.clone_from(stability_weights);
         self.information_factors.clone_from(information_factors);
         self.mark_category_mass.clone_from(mark_category_mass);
-        self.mark_tail_success_mass.clone_from(mark_tail_success_mass);
-        self.mark_tail_failure_mass.clone_from(mark_tail_failure_mass);
         self.forgetting.assign(forgetting);
     }
     /// RᵀR − I₀, dense row major.
@@ -665,7 +630,7 @@ impl ProjectedNaturalGradient {
         dt: f64,
         counts: &[u64],
         mark_counts: &[Vec<u64>],
-        tail_excess: &[u64],
+        quantities: &[Vec<i64>],
         workspace: &mut StepWorkspace,
     ) -> Result<bool> {
         if !dt.is_finite() || dt <= 0.0 || !self.valid_for(parameters) {
@@ -721,7 +686,7 @@ impl ProjectedNaturalGradient {
         let channels = candidate.channels.len();
         if counts.len() != channels
             || mark_counts.len() != channels
-            || tail_excess.len() != channels
+            || quantities.len() != channels
         {
             return Err("online estimator: invalid channel counts".into());
         }
@@ -738,36 +703,13 @@ impl ProjectedNaturalGradient {
                 &forgetting.mark_category_sensitivity[channel_index],
                 observed,
             );
-            let tail_events = observed.last().copied().unwrap_or(0);
-            let ts = Forgetting::geometric_forward(
-                self.mark_tail_success_mass[channel_index],
-                self.mark_tail_failure_mass[channel_index],
-                forgetting.mark_tail_success_sensitivity[channel_index],
-                forgetting.mark_tail_failure_sensitivity[channel_index],
-                tail_events,
-                tail_excess[channel_index],
-            );
-            score += s + ts;
+            score+=s;
             for (mass, (sensitivity, count)) in self.mark_category_mass[channel_index]
                 .iter_mut()
                 .zip(forgetting.mark_category_sensitivity[channel_index].iter_mut().zip(observed))
             {
                 Forgetting::discount(mass, sensitivity, *count as f64, rho, elapsed);
             }
-            Forgetting::discount(
-                &mut self.mark_tail_success_mass[channel_index],
-                &mut forgetting.mark_tail_success_sensitivity[channel_index],
-                tail_events as f64,
-                rho,
-                elapsed,
-            );
-            Forgetting::discount(
-                &mut self.mark_tail_failure_mass[channel_index],
-                &mut forgetting.mark_tail_failure_sensitivity[channel_index],
-                tail_excess[channel_index] as f64,
-                rho,
-                elapsed,
-            );
             let total = self.mark_category_mass[channel_index].iter().sum::<f64>();
             if !total.is_finite() || total <= 0.0 {
                 return Err("online estimator: invalid mark category mass".into());
@@ -778,21 +720,13 @@ impl ProjectedNaturalGradient {
             channel.marks.tail_probability = *self.mark_category_mass[channel_index]
                 .last()
                 .ok_or("online estimator: missing mark tail category")? / total;
-            let success = self.mark_tail_success_mass[channel_index];
-            let tail_total = success + self.mark_tail_failure_mass[channel_index];
-            channel.marks.tail_success = success / tail_total;
-            // The law states the evidence it now rests on: the discounted
-            // masses of observed events.
-            channel.marks.fit_events = total;
-            channel.marks.fit_tail_events = success;
-            if !channel.marks.tail_probability.is_finite()
-                || !(0.0..=1.0).contains(&channel.marks.tail_probability)
-                || !channel.marks.tail_success.is_finite()
-                || channel.marks.tail_success <= 0.0
-                || channel.marks.tail_success > 1.0
-            {
-                return Err("online estimator: invalid learned mark law".into());
-            }
+            let m=&mut channel.marks;
+            let prior=m.fit_events*rho;
+            for v in m.quantities.values_mut(){*v*=prior;}
+            for &q in &quantities[channel_index]{*m.quantities.entry(q).or_insert(0.)+=1.;}
+            m.quantities.retain(|_,v|{*v/=total;*v>0.});
+            m.fit_events=total;
+            m.validate()?;
         }
         integrals.clear();
         decay.clear();
@@ -972,7 +906,7 @@ impl ProjectedNaturalGradient {
             return Err("online estimator: nonfinite parameter update".into());
         }
         // Compare on the identical frozen exposure, including the probability
-        // of observed marks. Bin widths and packet multiplicities cancel.
+        // of observed marks. Packet multiplicities cancel.
         let likelihood = |law: &Parameters, frozen: Option<&[FrozenEndpoint]>| -> Result<f64> {
             let (mut log, mut sum) = (0., 0.);
             let mut mono_rate = None;
@@ -998,8 +932,7 @@ impl ProjectedNaturalGradient {
                 }
                 let tails = mark_counts[i][m.bins.len()];
                 if tails > 0 {
-                    log += tails as f64 * (m.tail_probability.ln() + m.tail_success.ln());
-                    if tail_excess[i]>0 {log+=tail_excess[i] as f64 * (-m.tail_success).ln_1p();}
+                    log += tails as f64 * m.tail_probability.ln();
                 }
             }
             if let Some(rate) = mono_rate {
@@ -1091,13 +1024,6 @@ impl ProjectedNaturalGradient {
                 &self.mark_category_mass[channel],
                 &forgetting.mark_category_sensitivity[channel],
             );
-            mark_age(
-                &[self.mark_tail_success_mass[channel], self.mark_tail_failure_mass[channel]],
-                &[
-                    forgetting.mark_tail_success_sensitivity[channel],
-                    forgetting.mark_tail_failure_sensitivity[channel],
-                ],
-            );
         }
         if age > 0.0 && age.is_finite() && forgetting.rate_information > 0.0 {
             let bound = age.recip();
@@ -1144,14 +1070,7 @@ impl ProjectedNaturalGradient {
 
 /// Copy the mark law `source` into the storage of `target`.
 fn copy_marks(target: &mut MarkLaw, source: &MarkLaw) {
-    let MarkLaw { bins, tail_start, tail_probability, tail_success, tail_offset, fit_events, fit_tail_events } = source;
-    target.fit_events = *fit_events;
-    target.fit_tail_events = *fit_tail_events;
-    target.bins.clone_from(bins);
-    target.tail_start = *tail_start;
-    target.tail_probability = *tail_probability;
-    target.tail_success = *tail_success;
-    target.tail_offset = *tail_offset;
+    target.clone_from(source);
 }
 
 /// Copy the law `source` into the storage of `target`.
@@ -1542,7 +1461,7 @@ struct LearningInterval {
     features: Vec<f64>,
     counts: Vec<u64>,
     mark_counts: Vec<Vec<u64>>,
-    tail_excess: Vec<u64>,
+    quantities: Vec<Vec<i64>>,
 }
 impl OnlineFilter {
     /// Start a new prospective interval from sufficient state computed at
@@ -1643,7 +1562,7 @@ impl OnlineFilter {
                 dt,
                 &group.counts,
                 &group.mark_counts,
-                &group.tail_excess,
+                &group.quantities,
                 &mut self.workspace.step,
             );
             match stepped {
@@ -1682,7 +1601,7 @@ impl OnlineFilter {
             || events
                 .iter()
                 .any(|&(i, lots)| lots <= 0 || parameters.channels.get(i).is_none_or(|channel|
-                    !channel.marks.log_probability(&Mark { quantity: lots, offset: 0 }).is_finite()))
+                    !channel.marks.log_category_probability(&Mark { quantity: lots, offset: 0 }).is_finite()))
         {
             return Err("invalid online learning observation".into());
         }
@@ -1717,8 +1636,8 @@ impl OnlineFilter {
                         counts.clear();
                         counts.resize(channel.marks.bins.len() + 1, 0);
                     }
-                    group.tail_excess.clear();
-                    group.tail_excess.resize(channels, 0);
+                    group.quantities.clear();
+                    group.quantities.resize_with(channels, Vec::new);
                     group
                 }
                 None => LearningInterval {
@@ -1729,7 +1648,7 @@ impl OnlineFilter {
                     mark_counts: parameters.channels.iter()
                         .map(|channel| vec![0; channel.marks.bins.len() + 1])
                         .collect(),
-                    tail_excess: vec![0; channels],
+                    quantities: vec![Vec::new(); channels],
                 },
             });
         }
@@ -1741,6 +1660,7 @@ impl OnlineFilter {
                     .ok_or("learning channel mismatch")?;
                 *count = count.checked_add(1).ok_or("learning count overflow")?;
                 let marks = &parameters.channels[channel].marks;
+                group.quantities[channel].push(lots);
                 let category = marks.bin_index(0, lots);
                 if let Some(category) = category {
                     let count = group.mark_counts[channel]
@@ -1752,9 +1672,6 @@ impl OnlineFilter {
                         .last_mut()
                         .ok_or("learning mark tail category missing")?;
                     *count = count.checked_add(1).ok_or("learning mark count overflow")?;
-                    group.tail_excess[channel] = group.tail_excess[channel]
-                        .checked_add((lots - marks.tail_start) as u64)
-                        .ok_or("learning mark tail excess overflow")?;
                 }
             }
         }
@@ -1874,7 +1791,7 @@ impl OnlineFilter {
                     Some(rate) if rate.is_finite() && *rate > 0.0 => {
                         let mark_log_probability = parameters.channels[*channel]
                             .marks
-                            .log_probability(&Mark { quantity: *quantity, offset: 0 });
+                            .log_category_probability(&Mark { quantity: *quantity, offset: 0 });
                         if mark_log_probability.is_finite() {
                             self.stats.current_packet_size = self.stats.current_packet_size.checked_add(1)
                                 .ok_or("packet size overflow")?;
@@ -1943,7 +1860,7 @@ fn covered_silence_supplies_information_and_raw_forward_score() {
     let memory = Memory::empty(&p, 0.).unwrap();
     let dt = 1_000.;
     assert!(fit.step(&mut p, &memory, &[1.,0.], dt, &[0,0],
-        &[vec![0,0],vec![0,0]], &[0,0], &mut StepWorkspace::default()).unwrap());
+        &[vec![0,0],vec![0,0]], &[vec![],vec![]], &mut StepWorkspace::default()).unwrap());
     assert_eq!(fit.forgetting.forward_log_likelihood, -4. * dt);
     for ch in &p.channels {
         // Sherman–Morrison with unit initial precision and score −dt.
@@ -1975,7 +1892,7 @@ fn saturated_endpoint_retains_slope_and_incumbent_score() {
     let memory = Memory::empty(&p, 0.).unwrap();
     let mut workspace = StepWorkspace::default();
     fit.step(&mut p, &memory, &[1., 0.], 1., &[0, 0],
-        &[vec![0, 0], vec![0, 0]], &[0, 0], &mut workspace).unwrap();
+        &[vec![0, 0], vec![0, 0]], &[vec![],vec![]], &mut workspace).unwrap();
     let point = workspace.endpoint[0];
     assert_eq!(point.baseline, 4.);
     assert_eq!(point.slope, 4. * (-40_f64).exp());
