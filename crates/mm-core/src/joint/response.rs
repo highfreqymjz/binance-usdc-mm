@@ -503,9 +503,9 @@ fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(Conditio
 
 pub(crate) struct ImpactCut {
     pub moments:Vec<ConditionalImpact>,
-    terms:Vec<(usize,usize,f64)>,
+    terms:Vec<(usize,usize,f64,f64)>,
     probabilities:Vec<Vec<f64>>,
-    contrast: Vec<f64>,
+    pub(crate) imbalance_slopes: Vec<f64>,
     pub(crate) ordinary_probabilities: Vec<Vec<f64>>,
 }
 impl ImpactCut {
@@ -526,9 +526,9 @@ impl ImpactCut {
         if counts.len()!=self.moments.len(){return Err("impact exposure mismatch".into());}
         let mut side=[0_f64;2];
         let (mut diagonal,mut cross,mut scale)=(0.,0.,0.);
-        for &(i,j,v) in &self.terms {
+        for &(i,j,v,magnitude) in &self.terms {
             let term=counts[i]*counts[j]*v;
-            scale+=term.abs();
+            scale+=(counts[i]*counts[j]).abs()*magnitude;
             if i==j {diagonal+=term;} else {cross+=term;}
             if i%2==j%2 {side[1-i%2]+=term;}
         }
@@ -536,13 +536,7 @@ impl ImpactCut {
         if !scale.is_finite() || diagonal+cross < -tol || side.iter().any(|v|*v< -tol){
             return Err("invalid joint impact covariance".into());
         }
-        let mut error = [0.;2];
-        for (i, (&n, &contrast)) in counts.iter().zip(&self.contrast).enumerate() {
-            error[1-i%2] += n.abs()*contrast;
-        }
-        let residual = error[0]+error[1];
-        diagonal += residual*(2.*(diagonal+cross).max(0.).sqrt()+residual);
-        Ok((diagonal,cross,[0,1].map(|s| side[s].max(0.).sqrt()+error[s])))
+        Ok((diagonal,cross,[0,1].map(|s| side[s].max(0.).sqrt())))
     }
 }
 impl PriceResponse {
@@ -551,9 +545,17 @@ impl PriceResponse {
         let mut moments=Vec::new();
         let mut probabilities=Vec::new();
         let mut ordinary_probabilities=Vec::new();
+        let mut imbalance_slopes=Vec::with_capacity(self.classes.len());
         let mut influence=std::collections::BTreeMap::new();
         for (i,row) in self.classes.iter().enumerate(){
             let (moment,probs,ordinary)=aligned_row(row,features)?;
+            // Differentiate the normalized class weights as well as the
+            // event intensities. Intercept-only diagnostic laws have no z1.
+            let slope=row.iter().zip(&probs).map(|(c,p)|
+                p*(c.jump_ticks-moment.jump_ticks)*if features.len()>1 {c.tilt[1]} else {0.}
+            ).sum::<f64>();
+            if !slope.is_finite(){return Err("invalid conditional impact sensitivity".into());}
+            imbalance_slopes.push(slope);
             ordinary_probabilities.push(ordinary);
             for (c,&p) in row.iter().zip(&probs) {
                 if p == 0. {continue;}
@@ -575,56 +577,31 @@ impl PriceResponse {
             if a.0==b.0 {concentration[a.0]+=factor*ww;}
             pairs.push((a.0,b.0,factor,[*ww,*xw,*wy,*xy]));
         }
-        // A depth with only one cluster cannot identify a separate variance.
-        // Fit the shared directional risk on actual aligned observations
-        // (including that depth), keeping the original price means for drift.
+        // Normalize each row by its own effective independent timestamp mass.
         let eps=f64::EPSILON*(self.cluster_products.len()+8) as f64;
-        let mut source:Vec<_>=(0..n).collect();
-        let mut mass=vec![0.;n];
-        let mut mean=vec![0.;n];
-        let mut weights=vec![0.;n];
-        for (i,&h) in concentration.iter().enumerate() {
-            if !(h>0. && h<=1.+eps) {return Err("invalid price cluster weights".into());}
-            if 1.-h<=eps {source[i]=i%2;}
-            let g=source[i];
-            weights[i]=self.classes[i].iter().map(|c|c.jump_weight).sum();
-            mass[g]+=weights[i];
-            mean[g]+=weights[i]*moments[i].jump_ticks;
+        for (i,h) in concentration.iter_mut().enumerate(){
+            if !(*h>0. && 1.-*h>eps) {return Err(format!("insufficient independent price clusters at row {i}"));}
+            *h=(1.-*h).sqrt();
         }
-        let mut contrast=vec![0.;n];
-        for (i,&g) in source.iter().enumerate() {
-            if i==g {mean[g]/=mass[g];}
-            weights[i]/=mass[g];
-            contrast[i]=(moments[i].jump_ticks-mean[g]).abs();
-        }
-        concentration.fill(0.);
-        for &(i,j,k,[ww,_,_,_]) in &pairs {
-            if source[i]==source[j] {
-                concentration[source[i]]+=weights[i]*weights[j]*k*ww;
-            }
-        }
-        for (i,&g) in source.iter().enumerate() {
-            let h=concentration[g];
-            if !(h>0. && 1.-h>eps) {return Err(format!("insufficient independent clusters in price group {g}"));}
-            weights[i]/=(1.-h).sqrt();
-        }
-        let mut cov=std::collections::BTreeMap::new();
+        let mut terms=Vec::with_capacity(pairs.len());
+        let mut scales=vec![0.;n];
         for (i,j,k,[ww,xw,wy,xy]) in pairs {
-            let (a,b)=(source[i],source[j]);
-            let (x,y)=(mean[a],mean[b]);
-            let value=weights[i]*weights[j]*k*(xy-x*wy-y*xw+x*y*ww);
-            *cov.entry((a.min(b),a.max(b))).or_insert(0.)+=value;
-        }
-        let mut terms=Vec::new();
-        for (i,&a) in source.iter().enumerate() {
-            for (j,&b) in source.iter().enumerate().skip(i) {
-                if let Some(&v)=cov.get(&(a.min(b),a.max(b))) {
-                    if i==j {moments[i].standard_error=v.max(0.).sqrt()+contrast[i];}
-                    terms.push((i,j,if i!=j && a==b {2.*v} else {v}));
-                }
+            let (x,y)=(moments[i].jump_ticks,moments[j].jump_ticks);
+            let weight=k/(concentration[i]*concentration[j]);
+            let value=weight*(xy-x*wy-y*xw+x*y*ww);
+            let magnitude=weight.abs()*(xy.abs()+(x*wy).abs()+(y*xw).abs()+(x*y*ww).abs());
+            if !value.is_finite() || !magnitude.is_finite(){return Err("nonfinite price cluster contribution".into());}
+            if i==j {
+                moments[i].standard_error+=value;
+                scales[i]+=magnitude;
             }
+            terms.push((i,j,value,magnitude));
         }
-        Ok(ImpactCut{moments,terms,probabilities,ordinary_probabilities,contrast})
+        for (i,m) in moments.iter_mut().enumerate(){
+            if m.standard_error < -eps*scales[i] {return Err("negative row impact variance".into());}
+            m.standard_error=m.standard_error.max(0.).sqrt();
+        }
+        Ok(ImpactCut{moments,terms,probabilities,ordinary_probabilities,imbalance_slopes})
     }
     pub fn conditioned(&self, features: &[f64]) -> Result<Vec<ConditionalImpact>> {
         Ok(self.impact_cut(features)?.moments)
@@ -1456,9 +1433,14 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
             ([(2,0),(2,0)], [1.,6.,6.,36.]),
         ],
     };
-    let cut = r.impact_cut(&[1.]).unwrap();
+    assert!(r.impact_cut(&[1.]).is_err());
+    // A second independent deep observation makes its own error estimable.
+    r.classes[2][0].jump_weight=2.;
+    r.classes[2][0].weight=2.;
+    r.cluster_products.last_mut().unwrap().1=[2.,12.,12.,72.];
+    let cut=r.impact_cut(&[1.]).unwrap();
     assert_eq!(cut.moments[2].jump_ticks,6.);
-    assert!(cut.moments[2].standard_error >= 2.);
+    assert_eq!(cut.moments[2].standard_error,0.);
     let (diag,cross,side)=cut.variance(&[0.,1.,0.]).unwrap();
     assert!((diag+cross-1.).abs()<1e-12 && (side[0]-1.).abs()<1e-12);
     r.cluster_products.retain(|(key,_)| key[0] != (2,0));

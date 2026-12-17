@@ -66,6 +66,7 @@ impl super::State {
                 .filter_map(|(op,name)| model.execution.confirmation_latency.as_ref()
                     .is_none_or(|law|law.clock(op).is_empty()).then_some(name)).collect::<Vec<_>>()),
             "missing_residence_clock":model.service_seconds().is_none(),
+            "operation_sample_counts":model.execution.confirmation_latency.as_ref().map(|law|law.basis.map(|b|b.own_samples)),
             "operation_sources":model.execution.confirmation_latency.as_ref().map(|law|law.basis.map(|b|b.source)),
             "restricted_residence_seconds":model.execution.evidence.restricted_residence_seconds,
             "service_seconds":model.service_seconds(),

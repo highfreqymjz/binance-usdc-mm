@@ -268,7 +268,7 @@ pub(crate) fn target(
             eligibility[s] = Eligibility::RetainPriority;
             continue;
         }
-        if !fair.measured_entry[s] {
+        if !fair.entry_clock_supported[s] {
             eligibility[s] = Eligibility::TimingUnavailable;
             continue;
         }

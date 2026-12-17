@@ -184,6 +184,7 @@ fn read_wave(
     queries: &[(Query, Option<String>)],
     answers: &mut Answers,
     light: bool,
+    mut closing: Option<(&Session, &mut Option<u64>)>,
 ) -> Result<bool> {
     if answers.len() != queries.len() {
         if !answers.is_empty() {
@@ -193,7 +194,13 @@ fn read_wave(
     }
     let mut waiting = false;
     let mut refused = None;
-    for (answer, (query, client_id)) in answers.iter_mut().zip(queries) {
+    // Start exchangeInfo early. It is independent and typically has the
+    // largest response. Keep the canonical evidence indices and validation.
+    let first = queries.iter().position(|(q, _)| matches!(q, Query::Instruments));
+    let mut paired = answers.iter().take(2).filter(|a| matches!(a, Some(Ok(_)))).count();
+    for index in first.into_iter().chain((0..queries.len()).filter(|&n| Some(n) != first)) {
+        let (query, client_id) = &queries[index];
+        let answer = &mut answers[index];
         if answer.is_some() || refused.is_some() {
             continue;
         }
@@ -229,6 +236,15 @@ fn read_wave(
                     return Ok(false);
                 }
                 *answer = Some(Ok(response));
+                // Overlap private transport proof with Mark settlement and
+                // account decoding. Commit still checks both decoded facts,
+                // private cursors, TTL and the post-read transport watermark.
+                if index < 2 && let Some((session, cursor)) = closing.as_mut() {
+                    paired += 1;
+                    if paired == 2 && cursor.is_none() {
+                        **cursor = Some(request_private_cut(engine, session));
+                    }
+                }
             }
             Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
             Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
@@ -547,7 +563,7 @@ impl Recovery {
             io.collect_only(false);
             read?;
             if !matches!(self.stage, Stage::Commit) {
-                return self.wait(expired, now);
+                return self.wait(expired, now, "reads");
             }
         }
         match self.stage {
@@ -555,7 +571,7 @@ impl Recovery {
                 let now = io.now_ns()?;
                 let expired = self.policy.cycle_expired(self.started_ns, now)?;
                 if !session.private_ready() {
-                    return self.wait(expired, now);
+                    return self.wait(expired, now, "private_not_ready");
                 }
                 let ttl = self
                     .policy
@@ -563,10 +579,10 @@ impl Recovery {
                     .checked_mul(1_000_000)
                     .ok_or("transport TTL overflow")?;
                 let Some((public_until, private_until)) = session.transport_deadlines(ttl) else {
-                    return self.wait(expired, now);
+                    return self.wait(expired, now, "missing_transport_deadlines");
                 };
                 if now >= public_until || now >= private_until {
-                    return self.wait(expired, now);
+                    return self.wait(expired, now, "expired_transport");
                 }
                 // Wait (within the cycle bound, `wait`) for the private
                 // stream to show it was alive after the account reads,
@@ -592,7 +608,7 @@ impl Recovery {
                     .get("private/transport")
                     .is_none_or(|(n, _)| *n < watermarks["private/transport"])
                 {
-                    return self.wait(expired, now);
+                    return self.wait(expired, now, "post_read_private_frame");
                 }
 
                 // A heartbeat proves transport overlap, not that the reads
@@ -907,7 +923,7 @@ impl Recovery {
 impl Recovery {
     /// The cycle has to wait for evidence that is not in yet: `Pending`
     /// within the declared bound, given up past it.
-    fn wait(&self, expired: bool, now: u64) -> Result<Progress> {
+    fn wait(&self, expired: bool, now: u64, reason: &str) -> Result<Progress> {
         if expired {
             let missing=|qs:&[(Query,Option<String>)],answers:&Answers|qs.iter().enumerate().filter_map(|(i,(q,_))|
                 answers.get(i).is_none_or(Option::is_none).then_some(*q)).collect::<Vec<_>>();
@@ -917,7 +933,7 @@ impl Recovery {
                 Stage::Lookups=>missing(&self.lookups,&self.lookup_answers),
                 _=>Vec::new(),
             };
-            eprintln!("recovery cycle expired in {:?} after {} ms; pending={pending:?}", self.stage,
+            eprintln!("recovery cycle expired in {:?} after {} ms; reason={reason} pending={pending:?}", self.stage,
                 now.saturating_sub(self.started_ns) / 1_000_000);
             return Err(CYCLE_EXPIRED.into());
         }
@@ -971,7 +987,7 @@ impl Recovery {
                     self.watermarks_before = Some(account_cursors(engine.state()));
                 }
                 let queries = &self.opening_queries;
-                let done = read_wave(engine, binding, io, queries, &mut self.opening, false)?;
+                let done = read_wave(engine, binding, io, queries, &mut self.opening, false, None)?;
                 self.account_before.observe(binding, &self.opening)?;
                 if !done {
                     return Ok(());
@@ -1232,7 +1248,7 @@ impl Recovery {
                     io,
                     &self.lookups,
                     &mut self.lookup_answers,
-                    false,
+                    false, None,
                 )? {
                     return Ok(());
                 }
@@ -1259,15 +1275,9 @@ impl Recovery {
                 self.stage = Stage::AccountAfter;
             }
             Stage::AccountAfter => {
-                let done=read_wave(engine,binding,io,&CLOSING_READS,&mut self.after,false)?;
+                let done = read_wave(engine, binding, io, &CLOSING_READS,
+                    &mut self.after, false, Some((session, &mut self.transport_after_reads)))?;
                 self.account_after.observe(binding, &self.after)?;
-                // The private transport cursor once both account reads are
-                // in: the commit waits for a frame after it.
-                if self.transport_after_reads.is_none()
-                    && self.account_after.observed.is_some()
-                {
-                    self.transport_after_reads = Some(request_private_cut(engine, session));
-                }
                 if !done {
                     return Ok(());
                 }
@@ -1701,7 +1711,7 @@ impl Refresh {
                     (Query::ApiTradingStatus, None),
                 ];
                 io.collect_only(expired);
-                let wave = read_wave(engine, binding, io, &queries, &mut self.answers, true);
+                let wave = read_wave(engine, binding, io, &queries, &mut self.answers, true, None);
                 io.collect_only(false);
                 // A transient account/position mismatch or another failed
                 // query must not mask a mode change or trading lock.

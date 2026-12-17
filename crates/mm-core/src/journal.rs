@@ -234,6 +234,7 @@ impl Journal {
         Ok(())
     }
     fn publish(&mut self, seq: u64, hash: [u8; 32], body: Vec<u8>) -> Result<u64> {
+        let started = Instant::now();
         let (tmp, file) = if let Some(pair) = self.stage.take() {
             pair
         } else {
@@ -286,27 +287,37 @@ impl Journal {
         if page == 0 {
             return Err("invalid account filesystem block size".into());
         }
-        let existing=usize::try_from(metadata.len().min(body.len() as u64+80)).map_err(err)?;
-        let mut prior=vec![0u8;existing];
-        if existing>0{file.read_exact_at(&mut prior,0).map_err(err)?;}
-        let mut offset = 0u64;
-        let mut written = 0u64;
-        for bytes in [&header[..], body.as_slice(), &checksum[..]] {
-            for chunk in bytes.chunks(page) {
-                let end = offset
-                    .checked_add(chunk.len() as u64)
-                    .ok_or("ledger offset overflow")?;
-                if prior.get(offset as usize..end as usize)!=Some(chunk) {
-                    file.write_all_at(chunk, offset).map_err(err)?;
-                    written += chunk.len() as u64;
-                }
-                offset = end;
+        let inspected = Instant::now();
+        // Compare only the inactive body. Sequence and digest change on
+        // every publication. Write each contiguous dirty extent once.
+        let existing = usize::try_from(metadata.len().saturating_sub(80).min(body.len() as u64)).map_err(err)?;
+        let mut prior = vec![0u8; existing];
+        if existing != 0 {
+            file.read_exact_at(&mut prior, 48).map_err(err)?;
+        }
+        let compared = Instant::now();
+        file.write_all_at(&header, 0).map_err(err)?;
+        let mut written = 80u64;
+        let mut extents = 0;
+        let mut start = None;
+        for pos in (0..body.len()).step_by(page).chain(std::iter::once(body.len())) {
+            let end = pos.saturating_add(page).min(body.len());
+            if pos < end && prior.get(pos..end) != Some(&body[pos..end]) {
+                start.get_or_insert(pos);
+            } else if let Some(from) = start.take() {
+                file.write_all_at(&body[from..pos], 48 + from as u64).map_err(err)?;
+                written += (pos - from) as u64;
+                extents += 1;
             }
         }
+        file.write_all_at(&checksum, 48 + body.len() as u64).map_err(err)?;
+        let offset = body.len() as u64 + 80;
         if offset < metadata.len() {
             file.set_len(offset).map_err(err)?;
         }
+        let updated = Instant::now();
         file.sync_all().map_err(err)?;
+        let synced = Instant::now();
         verify(&file)?;
         self.check_owner()?;
         if let Some(owner) = self.owner.as_ref() {
@@ -319,12 +330,20 @@ impl Journal {
             std::fs::hard_link(&tmp, &self.path).map_err(err)?;
             std::fs::remove_file(&tmp).map_err(err)?;
         }
+        let swapped = Instant::now();
         sync_directory(directory(&self.path))?;
+        let durable = Instant::now();
         if let Some(old) = self.owner.replace(file) {
             self.inactive_bytes = self.bytes;
             self.stage = Some((tmp, old));
         }
         self.check_owner()?;
+        if started.elapsed().as_millis() >= 100 {
+            eprintln!("ledger publish seq={seq} bytes={written}/{offset} extents={extents} us prepare={} read={} write={} file_sync={} swap={} dir_sync={}",
+                (inspected-started).as_micros(), (compared-inspected).as_micros(),
+                (updated-compared).as_micros(), (synced-updated).as_micros(),
+                (swapped-synced).as_micros(), (durable-swapped).as_micros());
+        }
         Ok(written)
     }
     pub(crate) fn fit_to_disk(&mut self, configured: u64) -> Result<()> {
@@ -408,6 +427,13 @@ fn inactive_blocks_are_reused_and_stable_corruption_is_fatal() {
         journal.accept(seq, hash, Class::Safety, Some(body.clone())).unwrap();
         assert_eq!(Journal::read(&path).unwrap(), (seq, hash, body));
         if seq == 3 { assert_eq!(journal.appended_bytes() - before, 80); }
+    }
+    for (seq, len) in [(4, 8193), (5, 32761), (6, 73), (7, 16384)] {
+        let mut body = vec![3; len];
+        body[len / 2] = seq as u8;
+        let hash = [seq as u8; 32];
+        journal.accept(seq, hash, Class::Safety, Some(body.clone())).unwrap();
+        assert_eq!(Journal::read(&path).unwrap(), (seq, hash, body));
     }
     regular(&path, true).unwrap().write_all_at(&[42], 48).unwrap();
     assert!(Journal::inspect(&path, || panic!("stable integrity error retried")).is_err());

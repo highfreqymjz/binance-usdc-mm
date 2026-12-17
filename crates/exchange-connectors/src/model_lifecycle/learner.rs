@@ -1942,6 +1942,9 @@ impl ExecutionStatistics {
     /// The outcome counts are not compared:
     /// they come from the Core's retained commands.
     fn missing_from(&self, law: &ExecutionLaw) -> Option<String> {
+        if self.tracked_orders < law.evidence.tracked_orders {
+            return Some("fewer measured residence intervals than the law in force".into());
+        }
         if let Some(installed) = &law.queue_removal {
             let current = self.queue_removal.reached_generations
                 .saturating_add(self.queue_removal.unreached_generations);
@@ -2775,7 +2778,7 @@ impl LearnerState {
                 execution.queue_removal.informative_generations,
                 execution.queue_removal.odds_score.to_bits(), execution.queue_removal.odds_information.to_bits(),
             ),
-            commands: execution.commands.inputs(),
+            commands: self.measurement_counts(),
             disposal_depth_revision: self.exit_depth.revision(),
             depth_levels_revision: self.statistics.depth_levels.revision,
             best_level_evidence: [removal.removed_lots, removal.lot_seconds,

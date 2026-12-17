@@ -227,12 +227,11 @@ impl Information {
 
 // ---------------------------------------------------------------- clocks
 
-/// Local empirical law: sqrt(n) recent observations. Support grows while
-/// the fraction of stale observations goes to zero. Never synthesize atoms.
+/// Persistent complete empirical distribution. Snapshot clones share the tree.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClockSketch {
-    recent:std::collections::VecDeque<f64>,
+    recent:imbl::Vector<f64>,
     count:u64,
 }
 impl ClockSketch {
@@ -240,7 +239,6 @@ impl ClockSketch {
         if !seconds.is_finite() || seconds<=0. {return;}
         self.count=self.count.saturating_add(1);
         self.recent.push_back(seconds);
-        while self.recent.len() as u64>self.count.isqrt()+u64::from(self.count.isqrt().pow(2)<self.count){self.recent.pop_front();}
     }
     fn atoms(&self)->Vec<(f64,f64)>{
         let mut values:Vec<_>=self.recent.iter().map(|&v|(v,1.)).collect();
@@ -263,11 +261,10 @@ impl OwnClock {
 }
 // ---------------------------------------------------------------- commands
 
-/// Measured order socket round trips and operation-specific responses.
+/// Measured operations. Account reads provide timeout diagnostics only.
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CommandCalibration {
-    channel: ClockSketch,
     /// Shared by the calibration, solve inputs and reconciliation. Only a
     /// shorter retained prefix needs a separate view in ExecutionStatistics.
     pub(super) consumed: CommandOutcomes,
@@ -299,8 +296,7 @@ impl CommandCalibration {
     }
     pub(super) fn restore_measured(&mut self, clocks:[ClockSketch;3])->Result<()> {
         for (own,clock) in self.own.iter_mut().zip(clocks) {
-            let root=clock.count.isqrt();
-            let expected=root+u64::from(root*root<clock.count);
+            let expected=clock.count;
             if clock.recent.len() as u64 != expected || clock.recent.iter().any(|x|!x.is_finite() || *x<=0.) {
                 return Err("invalid operation measurement history".into());
             }
@@ -309,8 +305,7 @@ impl CommandCalibration {
         Ok(())
     }
 
-    /// One committed record: a real request on the order-entry channel
-    /// whose producer measured when it was sent gives one round trip.
+    /// A reconciliation read cannot identify a placement or cancel distribution.
     pub(super) fn observe_channel(&mut self, event: &Event) {
         let Event::WsAccountAnswered {
             sent_ns,
@@ -324,7 +319,6 @@ impl CommandCalibration {
         self.request_timeout_ns = Some(*timeout_ns);
         let elapsed = receive_ns.saturating_sub(*sent_ns);
         if elapsed > 0 && elapsed <= *timeout_ns {
-            self.channel.insert(elapsed as f64*1e-9);
             self.channel_samples = self.channel_samples.saturating_add(1);
         }
     }
@@ -350,7 +344,7 @@ impl CommandCalibration {
         event: &mm_core::engine::Event,
         id: u64,
     ) {
-        if decided > answer.attempted {
+        if decided > answer.attempted || answer.attempted > answer.sent {
             return;
         }
         let operation = answer.operation.index();
@@ -375,9 +369,7 @@ impl CommandCalibration {
         else {
             return;
         };
-        let Some(local_seconds) = sent.checked_sub(decided).map(seconds) else {
-            return;
-        };
+
 
         // Only matching, timestamped reports identify a resolution.
         let timeout = self.request_timeout_ns.map(seconds);
@@ -385,7 +377,7 @@ impl CommandCalibration {
         // already supplied exactly its receive time.
         let direct = matches!(event, Event::ReceiptObserved { receipt, .. } if receipt.command_id == id)
             && timeout.is_none_or(|limit| follow_up <= limit);
-        let resolution = local_seconds + follow_up;
+        let resolution = seconds(follow_up_ns - decided);
         let own = &mut self.own[operation];
         own.resolved.insert(resolution);
         if direct {
@@ -393,19 +385,8 @@ impl CommandCalibration {
         }
     }
 
-    /// Only new resolutions and a changed active channel envelope affect timing.
-    pub(super) fn inputs(&self) -> [u64; 4] {
-        let [post, cancel, amend] = self.own.each_ref().map(OwnClock::count);
-        [
-            post,
-            cancel,
-            amend,
-            if post == 0 || cancel == 0 || amend == 0 {
-                self.channel.count
-            } else {
-                0
-            },
-        ]
+    pub(super) fn inputs(&self) -> [u64; 3] {
+        self.own.each_ref().map(OwnClock::count)
     }
 
     pub(super) fn own_samples(&self, operation: usize) -> u64 {
@@ -418,11 +399,9 @@ impl CommandCalibration {
 
     fn law_reserved(&self) -> Result<ConfirmationLatencyLaw> {
         let mut law = ConfirmationLatencyLaw::default();
-        law.channel_seconds=self.channel.atoms();
         for operation in 0..3 {
             law.basis[operation] = CommandLawBasis {
                 source: self.source(operation),
-                channel_samples: self.channel_samples,
                 own_samples: self.own_samples(operation),
             };
             law.observed_seconds[operation] = self.own[operation].resolved.atoms();
@@ -2045,7 +2024,6 @@ pub(super) struct DecisionLabelStatus<'a> {
 fn channel_is_distinct_from_operation_measurements() {
     let mut c = CommandCalibration::default();
     c.channel_samples=1;
-    c.channel.insert(1e-8);
     c.request_timeout_ns=Some(20);
     assert_eq!(c.source(2),CommandLawSource::Missing);
     assert_eq!(c.source(0),CommandLawSource::Missing);

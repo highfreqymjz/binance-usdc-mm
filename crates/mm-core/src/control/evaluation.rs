@@ -20,23 +20,26 @@ pub(crate) const CLOCKS: [u64; 7] = [
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metrics {
     pub windows: u64,
-    pub fair_windows:u64,
-    pub paired_mid_mse:Option<f64>,
+    pub fair_windows: u64,
+    pub paired_mid_mse: Option<f64>,
     pub interrupted: u64,
     pub mid_mse: f64,
     pub raw_mse: f64,
-    pub frozen_mse: f64,
+    pub frozen_windows: u64,
+    pub paired_raw_mse: Option<f64>,
+    pub frozen_mse: Option<f64>,
     pub fair_mse: Option<f64>,
     pub fair_skill: Option<f64>,
     pub raw_skill: Option<f64>,
     pub adaptive_raw_skill: Option<f64>,
+    /// Mean realized change minus the prediction, as in calibration.
     pub bias_ticks: Option<f64>,
     pub alpha: Option<f64>,
     pub beta: Option<f64>,
     pub count_actual_minus_forecast: [f64; 2],
     pub count_mse: [f64; 2],
     pub variance_mse: f64,
-    pub frozen_variance_mse: f64,
+    pub frozen_variance_mse: Option<f64>,
     pub last_origin_ns: u64,
     pub last_model_epoch: u64,
 }
@@ -59,15 +62,16 @@ struct Window {
     until: u64,
     counts: [u64; 2],
     raw: f64,
-    price: Option<f64>,
-    frozen: f64,
+    predicted_change: Option<f64>,
+    frozen: Option<(f64, f64)>,
     expected: [f64; 2],
     qv: f64,
-    reference_qv: f64,
 }
 impl Series {
     fn advance(&mut self, now: u64, mid: f64, until: u64, counts: [u64; 2]) {
-        let Some(mut o) = self.open.take() else { return };
+        let Some(mut o) = self.open.take() else {
+            return;
+        };
         if o.until <= now.min(o.end) || now < o.start {
             self.m.interrupted = self.m.interrupted.saturating_add(1);
             return;
@@ -89,42 +93,55 @@ impl Series {
         let update = |mean: &mut f64, v: f64| *mean += (v - *mean) / n;
         // Fixed-clock comparisons have no calibrated forecast. They must
         // never report an uncalibrated raw forecast as Fair Value.
-        if let Some(price)=o.price {
-            m.fair_windows=m.fair_windows.saturating_add(1);
-            let paired=m.fair_windows as f64;
-            let update=|mean:&mut f64,v:f64|*mean+=(v-*mean)/paired;
-            update(m.paired_mid_mse.get_or_insert(0.),y*y);
-            let x=price-o.mid;
-            let dx=x-self.x;
-            update(&mut self.x,x);
-            update(&mut self.y,y);
-            self.xx+=dx*(x-self.x);
-            self.xy+=dx*(y-self.y);
-            if self.xx>0. {
-                let b=self.xy/self.xx;
-                m.beta=Some(b);
-                m.alpha=Some(self.y-b*self.x);
+        if let Some(x) = o.predicted_change {
+            m.fair_windows = m.fair_windows.saturating_add(1);
+            let paired = m.fair_windows as f64;
+            let update = |mean: &mut f64, v: f64| *mean += (v - *mean) / paired;
+            update(m.paired_mid_mse.get_or_insert(0.), y * y);
+            let dx = x - self.x;
+            update(&mut self.x, x);
+            update(&mut self.y, y);
+            self.xx += dx * (x - self.x);
+            self.xy += dx * (y - self.y);
+            if self.xx > 0. {
+                let b = self.xy / self.xx;
+                m.beta = Some(b);
+                m.alpha = Some(self.y - b * self.x);
             }
-            let loss=(x-y).powi(2);
-            update(m.bias_ticks.get_or_insert(0.),x-y);
-            update(m.fair_mse.get_or_insert(0.),loss);
+            let loss = (x - y).powi(2);
+            update(m.bias_ticks.get_or_insert(0.), y - x);
+            update(m.fair_mse.get_or_insert(0.), loss);
         }
-        let raw = (o.raw - o.last).powi(2);
-        let frozen = (o.frozen - o.last).powi(2);
+        let raw = (o.raw - y).powi(2);
         update(&mut m.mid_mse, y * y);
         update(&mut m.raw_mse, raw);
-        update(&mut m.frozen_mse, frozen);
+        if let Some((delta, qv)) = o.frozen {
+            m.frozen_windows = m.frozen_windows.saturating_add(1);
+            let paired = m.frozen_windows as f64;
+            let score = |slot: &mut Option<f64>, loss: f64| {
+                let mean = slot.get_or_insert(0.);
+                *mean += (loss - *mean) / paired;
+            };
+            score(&mut m.paired_raw_mse, raw);
+            score(&mut m.frozen_mse, (delta - y).powi(2));
+            score(&mut m.frozen_variance_mse, (qv - y * y).powi(2));
+        }
         update(&mut m.variance_mse, (o.qv - y * y).powi(2));
-        update(&mut m.frozen_variance_mse, (o.reference_qv - y * y).powi(2));
         for j in 0..2 {
             let error = counts[j].saturating_sub(o.counts[j]) as f64 - o.expected[j];
             update(&mut m.count_actual_minus_forecast[j], error);
             update(&mut m.count_mse[j], error * error);
         }
         let skill = |a: f64, b: f64| (b > 0.).then(|| 1. - a / b);
-        m.fair_skill = m.fair_mse.zip(m.paired_mid_mse).and_then(|(loss,mid)|skill(loss,mid));
+        m.fair_skill = m
+            .fair_mse
+            .zip(m.paired_mid_mse)
+            .and_then(|(loss, mid)| skill(loss, mid));
         m.raw_skill = skill(m.raw_mse, m.mid_mse);
-        m.adaptive_raw_skill = skill(m.raw_mse, m.frozen_mse);
+        m.adaptive_raw_skill = m
+            .paired_raw_mse
+            .zip(m.frozen_mse)
+            .and_then(|(a, b)| skill(a, b));
     }
 }
 
@@ -157,7 +174,11 @@ impl Evaluation {
         Report {
             reference_epoch: self.reference.as_ref().map(|r| r.epoch),
             fixed_ns: map(&self.clocks),
-            production_by_lag_and_horizon_ns: self.production.iter().map(|(&lag, b)| (lag, map(b))).collect(),
+            production_by_lag_and_horizon_ns: self
+                .production
+                .iter()
+                .map(|(&lag, b)| (lag, map(b)))
+                .collect(),
             unavailable: self.failure.clone(),
         }
     }
@@ -213,11 +234,15 @@ impl Evaluation {
             self.failure = model.public_response.as_ref().err().cloned();
             return;
         };
-        if !p.joint_support() || model.market.qualification.is_none() || model.market.adaptive_updates == 0 {
+        if !p.joint_support()
+            || model.market.qualification.is_none()
+            || model.market.adaptive_updates == 0
+        {
             return;
         }
         let due = |t: u64| {
-            t as f64 * 1e-9 <= r.maximum_seconds && self.clocks.get(&t).is_none_or(|s| s.open.is_none())
+            t as f64 * 1e-9 <= r.maximum_seconds
+                && self.clocks.get(&t).is_none_or(|s| s.open.is_none())
         };
         let mut tasks = Vec::new();
         for t in CLOCKS {
@@ -225,8 +250,8 @@ impl Evaluation {
                 tasks.push((t, None))
             }
         }
-        if let Some((lag, t, price)) = production {
-            tasks.push((t, Some((lag, price))))
+        if let Some((lag, t, change)) = production {
+            tasks.push((t, Some((lag, change))))
         }
         if tasks.is_empty() {
             return;
@@ -242,26 +267,43 @@ impl Evaluation {
         let run = || -> Result<()> {
             let (memory, z) = inputs()?;
             let live = p.baseline(&z)?;
-            let old = reference.law.baseline(&z)?;
             let op = r.operator(p)?;
-            let fixed = reference.response.operator(&reference.law)?;
             let d = r.conditioned(&z)?;
-            let frozen = reference.response.conditioned(&z)?;
             op.numerical_check(&memory, &live, &d)?;
-            fixed.numerical_check(&memory, &old, &frozen)?;
-            for (t, price) in tasks {
-                if t as f64 * 1e-9 > reference.response.maximum_seconds {
+            let baseline = (|| -> Result<_> {
+                let old = reference.law.baseline(&z)?;
+                let fixed = reference.response.operator(&reference.law)?;
+                let frozen = reference.response.conditioned(&z)?;
+                fixed.numerical_check(&memory, &old, &frozen)?;
+                Ok((old, fixed, frozen))
+            })();
+            let mut issue = baseline.as_ref().err().cloned();
+            for (t, change) in tasks {
+                let Some(end) = now.checked_add(t) else {
                     continue;
+                };
+                let (current, delta, qv) = match op.forecast_moments(&memory, &live, t, &d) {
+                    Ok(v) if v.1.is_finite() && v.2.is_finite() => v,
+                    Ok(_) => {
+                        issue = Some("invalid forecast moments".into());
+                        continue;
+                    }
+                    Err(e) => {
+                        issue = Some(e);
+                        continue;
+                    }
+                };
+                let mut shadow = None;
+                if t as f64 * 1e-9 <= reference.response.maximum_seconds
+                    && let Ok((old, fixed, frozen)) = &baseline
+                {
+                    match fixed.forecast_moments(&memory, old, t, frozen) {
+                        Ok((_, x, v)) if x.is_finite() && v.is_finite() => shadow = Some((x, v)),
+                        Ok(_) => issue = Some("invalid frozen forecast".into()),
+                        Err(e) => issue = Some(e),
+                    }
                 }
-                let Some(end) = now.checked_add(t) else { continue };
-                let (current, delta, qv) = op.forecast_moments(&memory, &live, t, &d)?;
-                let (_, reference_delta, reference_qv) = fixed.forecast_moments(&memory, &old, t, &frozen)?;
-                let raw = mid + delta;
-                let shadow = mid + reference_delta;
-                if ![raw, shadow, qv, reference_qv].iter().all(|v| v.is_finite()) {
-                    return Err("invalid forecast moments".into());
-                }
-                let series = if let Some((lag, _)) = price {
+                let series = if let Some((lag, _)) = change {
                     self.production.entry(lag).or_default()
                 } else {
                     &mut self.clocks
@@ -276,19 +318,18 @@ impl Evaluation {
                         last: mid,
                         until,
                         counts: self.counts,
-                        raw,
-                        price: price.map(|(_, p)| p),
+                        raw: delta,
+                        predicted_change: change.map(|(_, p)| p),
                         frozen: shadow,
                         expected: [current[1], current[0]],
                         qv,
-                        reference_qv,
                     });
                 }
             }
-            Ok(())
+            issue.map_or(Ok(()), Err)
         };
         self.failure = run().err();
-        if first && self.failure.is_some() {
+        if first && self.failure.is_some() && self.clocks.is_empty() && self.production.is_empty() {
             self.reference = None;
         }
     }

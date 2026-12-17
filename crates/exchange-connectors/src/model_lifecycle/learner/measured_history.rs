@@ -64,9 +64,8 @@ impl Checkpoint {
 }
 impl LearnerState {
     pub(in crate::model_lifecycle) fn measurement_counts(&self) -> [u64; 4] {
-        let mut counts = self.execution.commands.inputs();
-        counts[3] = self.execution.tracked_orders;
-        counts
+        let [post,cancel,amend] = self.execution.commands.inputs();
+        [post,cancel,amend,self.execution.tracked_orders]
     }
     pub(in crate::model_lifecycle) fn checkpoint(&self, state: &State) -> Checkpoint {
         Checkpoint {
@@ -232,9 +231,7 @@ impl LearnerState {
                 }
                 _ => return Err("unverified archived residence interval".into()),
             }
-            let local = (a.sent_ns - a.decided_ns) as f64 / 1e9;
-            let response = (a.received_ns - a.sent_ns) as f64 / 1e9;
-            clocks[op].insert(local + response);
+            clocks[op].insert((a.received_ns-a.decided_ns) as f64 / 1e9);
             if a.accepted {
                 resolved[op] += 1;
             }

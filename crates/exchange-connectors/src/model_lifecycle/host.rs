@@ -843,6 +843,7 @@ struct Driver {
     jobs: mpsc::Sender<Job>,
     status_slot: StatusSlot,
     measurements:MeasurementSlot,
+    preserve_rejected_history:bool,
     solving: bool,
     /// The running or last pass. The next one starts when an input changed
     /// since its start, or when the reference in force needs a successor
@@ -977,7 +978,7 @@ impl Driver {
         if let Some(before) = self.follower.adopt(sequence, hash, Arc::clone(&after)) {
             let counts=self.learning.control.measurement_counts();
             self.learning.observe(sequence, hash, &before, &event, &after, &self.contract);
-            if self.learning.failure.is_none() && counts!=self.learning.control.measurement_counts() {
+            if !self.preserve_rejected_history && self.learning.failure.is_none() && counts!=self.learning.control.measurement_counts() {
                 let next=self.learning.control.checkpoint(&after);
                 let old=self.measurements.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(next);
                 if old.is_none() && self.jobs.send(Job::Measurements(Arc::clone(&self.measurements))).is_err(){
@@ -1463,7 +1464,9 @@ impl Host {
         let forming = Instant::now();
         let mut learning = Learning::new(Arc::clone(&config))?;
         learning.observe_record(sequence, hash, &before, &Event::BeginWarmup, &engine.shared_state())?;
-        let restored=match learning.control.restore_measurements(&config,&engine.shared_state()){
+        let restore=learning.control.restore_measurements(&config,&engine.shared_state());
+        let preserve_rejected_history=restore.is_err();
+        let restored=match restore{
             Ok(source)=>source.to_owned(),
             Err(reason)=>format!("rejected ({reason})"),
         };
@@ -1505,6 +1508,7 @@ impl Host {
             jobs,
             status_slot,
             measurements:MeasurementSlot::default(),
+            preserve_rejected_history,
             solving: false,
             solved: None,
             awaiting: None,

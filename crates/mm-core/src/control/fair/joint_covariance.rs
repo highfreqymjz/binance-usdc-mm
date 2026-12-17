@@ -6,6 +6,25 @@ use std::sync::Arc;
 
 pub(super) type Blocks = [Vec<f64>; 7];
 
+/// Forecast coordinates are fixed before the return is observed. Only a
+/// completed, unbroken forecast may enter the common covariance sample.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Frozen {
+    layout: Vec<Vec<(usize, i64)>>,
+    lengths: [usize; 7],
+    values: Arc<Vec<f64>>,
+}
+impl Frozen {
+    pub(super) fn capture(model: &Model, (w, b): (f64, f64)) -> Result<Self> {
+        let blocks = coordinates(model, w, b)?;
+        Ok(Self {
+            layout: Joint::layout(model)?,
+            lengths: blocks.each_ref().map(Vec::len),
+            values: Arc::new(blocks.into_iter().flatten().collect()),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Joint {
     layout: Vec<Vec<(usize, i64)>>,
@@ -60,27 +79,32 @@ impl Joint {
             .map_err(Clone::clone)?
             .classes
             .iter()
-            .map(|row| row.iter().filter(|c| c.jump_weight > 0.).map(|c| (c.category, c.lower_lots)).collect())
+            .map(|row| {
+                row.iter()
+                    .filter(|c| c.jump_weight > 0.)
+                    .map(|c| (c.category, c.lower_lots))
+                    .collect()
+            })
             .collect())
     }
     pub(super) fn observe(
         &mut self,
-        model: &Model,
+        origin: Frozen,
+        errors: [f64; 4],
         now: u64,
-        coefficients: (f64, f64),
+        rate: f64,
     ) -> Result<()> {
-        let layout = Self::layout(model)?;
-        let blocks = coordinates(model, coefficients.0, coefficients.1)?;
-        let lengths = blocks.each_ref().map(Vec::len);
-        let mut delta: Vec<_> = blocks.into_iter().flatten().collect();
-        if delta.iter().any(|v| !v.is_finite()) || now < self.time {
-            return Err("invalid joint parameter cut".into());
+        let Frozen {
+            layout,
+            lengths,
+            values,
+        } = origin;
+        let mut delta = Arc::unwrap_or_clone(values);
+        delta.extend(errors);
+        if delta.iter().any(|v| !v.is_finite()) || now < self.time || !rate.is_finite() || rate < 0.
+        {
+            return Err("invalid joint forecast observation".into());
         }
-        let rate = model
-            .public_response
-            .as_deref()
-            .map_err(Clone::clone)?
-            .forgetting_per_second;
         let decay = (-rate * (now - self.time) as f64 * 1e-9).exp();
         let old = self.mass * decay;
         if self.layout != layout || self.lengths != lengths || old == 0. {
@@ -135,27 +159,43 @@ impl Joint {
         }
         Ok(())
     }
-    // Moving only calibration coefficients cannot qualify the Hawkes block.
+    // Dispersion across fits may be singular. Unchanged parameters have
+    // zero between-fit variation; their within-fit uncertainty is separate.
     pub(super) fn ready(&self) -> bool {
-        self.samples >= 2
-            && self.mass * self.mass > self.squares
-            && self
-                .factor
-                .first_key_value()
-                .is_some_and(|(&pivot, _)| pivot < self.lengths[0])
+        self.samples >= 2 && self.mass > 0. && self.mass - self.squares / self.mass > 0.
     }
-    pub(super) fn project(&self, model: &Model, g: &Blocks) -> Result<[[f64; 7]; 7]> {
-        if !self.ready()
-            || self.layout != Self::layout(model)?
+    pub(super) fn compatible(&self, model: &Model) -> bool {
+        let Ok(response) = model.public_response.as_deref() else {
+            return false;
+        };
+        self.ready()
+            && self.layout.len() == response.classes.len()
+            && self
+                .layout
+                .iter()
+                .zip(&response.classes)
+                .all(|(keys, row)| {
+                    keys.iter().copied().eq(row
+                        .iter()
+                        .filter(|c| c.jump_weight > 0.)
+                        .map(|c| (c.category, c.lower_lots)))
+                })
+    }
+    pub(super) fn project(&self, model: &Model, g: &Blocks) -> Result<[[f64; 11]; 11]> {
+        if !self.compatible(model)
             || self.lengths != g.each_ref().map(Vec::len)
+            || self.mean.len() != self.lengths.iter().sum::<usize>() + 4
         {
             return Err("joint parameter covariance warming or coordinates changed".into());
         }
         let df = self.mass - self.squares / self.mass;
-        let mut cov = [[0.; 7]; 7];
+        let mut cov = [[0.; 11]; 11];
         for (&pivot, row) in self.factor.iter() {
+            if pivot >= self.mean.len() || row.len() != self.mean.len() - pivot {
+                return Err("invalid joint covariance factor dimension".into());
+            }
             let mut offset = 0;
-            let mut u = [0.; 7];
+            let mut u = [0.; 11];
             for (j, block) in g.iter().enumerate() {
                 let start = pivot.max(offset);
                 let end = offset + block.len();
@@ -168,8 +208,14 @@ impl Joint {
                 }
                 offset = end;
             }
-            for i in 0..7 {
-                for j in 0..7 {
+            // Four scalar return innovations follow the parameter coordinates.
+            for k in 0..4 {
+                if offset + k >= pivot {
+                    u[7 + k] = row[offset + k - pivot];
+                }
+            }
+            for i in 0..11 {
+                for j in 0..11 {
                     cov[i][j] += u[i] * u[j] / df;
                 }
             }
@@ -179,4 +225,17 @@ impl Joint {
         }
         Ok(cov)
     }
+}
+
+#[test]
+fn singular_dispersion_does_not_require_parameter_motion() {
+    let mut j = Joint {
+        samples: 2,
+        mass: 2.,
+        squares: 2.,
+        ..Joint::default()
+    };
+    assert!(j.ready());
+    j.squares = 4.;
+    assert!(!j.ready());
 }

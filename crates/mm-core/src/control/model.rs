@@ -10,7 +10,7 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 97;
+pub const MODEL_SCHEMA_VERSION: u32 = 99;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -756,31 +756,16 @@ pub struct ExecutionLaw {
     pub evidence: ExecutionEvidence,
 }
 
-/// Delay from the public print to observing the own fill (§3). Before
-/// pairing any own fills, model the two ingress times as independent
-/// exponential clocks with symmetric transport (mean = measured RTT / 2)
-/// and a common emission time. This identifies a transport prediction,
-/// not private processing time or an observed fill. A paired law uses
-/// only the actual mass at zero and mean positive delay.
+/// Delays measured from matched public prints and private fill reports.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ReportDelayLaw {
-    StreamRace {
-        aggregate_probes: u64,
-        private_probes: u64,
-        aggregate_rtt_ns: f64,
-        private_rtt_ns: f64,
-    },
     Paired { reports: u64, immediate: u64, delayed_seconds: f64 },
 }
 
 impl ReportDelayLaw {
     pub fn validate(&self) -> Result<()> {
         let valid = match *self {
-            Self::StreamRace { aggregate_probes, private_probes, aggregate_rtt_ns, private_rtt_ns } =>
-                aggregate_probes > 0 && private_probes > 0
-                    && [aggregate_rtt_ns, private_rtt_ns].into_iter()
-                        .all(|ns| (1.0..=u64::MAX as f64).contains(&ns)),
             Self::Paired { reports, immediate, delayed_seconds } =>
                 reports > 0 && immediate <= reports
                     && delayed_seconds.is_finite() && delayed_seconds >= 0.0
@@ -792,11 +777,9 @@ impl ReportDelayLaw {
         Ok(())
     }
 
-    /// Conditional on the public print arriving first, memorylessness
-    /// leaves the private clock unchanged. Rates are in inverse seconds.
+    /// Inverse mean positive measured delay, per second.
     pub fn rate(&self) -> Option<f64> {
         match *self {
-            Self::StreamRace { private_rtt_ns, .. } => Some(2e9 / private_rtt_ns),
             Self::Paired { reports, immediate, delayed_seconds } =>
                 (immediate < reports).then(|| (reports - immediate) as f64 / delayed_seconds),
         }
@@ -992,7 +975,6 @@ pub enum CommandLawSource {
 #[serde(deny_unknown_fields)]
 pub struct CommandLawBasis {
     pub source: CommandLawSource,
-    pub channel_samples: u64,
     pub own_samples: u64,
 }
 
@@ -1000,8 +982,6 @@ pub struct CommandLawBasis {
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
     pub observed_seconds: [Vec<(f64, f64)>; 3],
-    /// Recent measured authenticated round trips, distinct from a command response.
-    pub channel_seconds: Vec<(f64, f64)>,
     pub basis: [CommandLawBasis; 3],
 }
 
@@ -1091,20 +1071,21 @@ impl ConfirmationLatencyLaw {
         })
     }
     pub fn validate(&self) -> Result<()> {
-        for rows in self.observed_seconds.iter().chain([&self.channel_seconds]) {
-            if rows.windows(2).any(|w| w[0].0 > w[1].0)
+        for rows in &self.observed_seconds {
+            if rows.windows(2).any(|w| w[0].0 >= w[1].0)
                 || rows
                     .iter()
-                    .any(|&(t, w)| !t.is_finite() || t <= 0. || !w.is_finite() || w <= 0.)
+                    .any(|&(t, w)| !t.is_finite() || t <= 0. || !w.is_finite() || w <= 0. || w.fract()!=0.)
             {
                 return Err("invalid measured clock".into());
             }
         }
         for (op, b) in self.basis.iter().enumerate() {
             let valid = match b.source {
-                CommandLawSource::Missing => self.observed_seconds[op].is_empty(),
+                CommandLawSource::Missing => self.observed_seconds[op].is_empty() && b.own_samples == 0,
                 CommandLawSource::OperationMeasurement => {
                     b.own_samples > 0 && !self.observed_seconds[op].is_empty()
+                        && self.observed_seconds[op].iter().map(|(_,w)|*w).sum::<f64>() == b.own_samples as f64
                 }
             };
             if !valid {
@@ -1551,11 +1532,10 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
 
 impl Model {
     pub fn placement_evidence(&self) -> bool {
-        self.execution
+        self.service_seconds().is_some() && self.execution
             .confirmation_latency
             .as_ref()
             .is_some_and(|law| [0, 1].into_iter().all(|op| !law.clock(op).is_empty()))
-            && self.service_seconds().is_some()
     }
     pub(crate) fn service_seconds(&self) -> Option<f64> {
         let e = &self.execution.evidence;
@@ -1563,4 +1543,17 @@ impl Model {
         let seconds=e.restricted_residence_seconds?;
         (seconds.is_finite() && seconds > 0.).then_some(seconds)
     }
+}
+
+#[test]
+fn operation_samples_only_identify_the_measured_operation() {
+    let mut law = ConfirmationLatencyLaw::default();
+    assert!(law.clock(0).is_empty());
+    law.basis[0].source = CommandLawSource::OperationMeasurement;
+    law.basis[0].own_samples = 1;
+    law.observed_seconds[0].push((0.021, 1.));
+    law.validate().unwrap();
+    assert_eq!(law.clock(0)[0].0, 0.021);
+    assert!(law.clock(1).is_empty());
+    assert!(law.observed_seconds[1].is_empty());
 }

@@ -620,7 +620,7 @@ pub(crate) fn planned_limit(
     {
         return capacity(i, c, s, held, None);
     }
-    if !f.measured_entry[reverse] {
+    if !f.entry_clock_supported[reverse] {
         return capacity(i, c, s, held, None);
     }
     let service =
@@ -665,7 +665,7 @@ fn market_risk(
         (cancel.expected_qv + cancel.shift_variance).max(rate * cancel.mean_ns as f64 * 1e-9);
     let mut timing_risk = [0.; 2];
     for s in 0..2 {
-        if !entering || !f.measured_entry[s] {
+        if !entering || !f.entry_clock_supported[s] {
             continue;
         }
         let operation = if f.amend.ok_or("missing execution side")?[s] {
@@ -802,7 +802,7 @@ pub(crate) fn assess(
             Some(o) if !i.locked[r] && o.resting && !o.command_pending && !o.awaiting_rank() => {
                 distance(i, r, o.price_ticks).and_then(|d| exit(f, r, d, Some(o), false))
             }
-            None if !i.locked[r] && i.entry[r] && f.measured_entry[r] => exit(f, r, 0, None, true),
+            None if !i.locked[r] && i.entry[r] && f.entry_clock_supported[r] => exit(f, r, 0, None, true),
             _ => None,
         };
         let MarketRisk {
@@ -880,7 +880,7 @@ pub(crate) fn assess(
             half_width,
             forecast_variance,
             calibrated_variance,
-            entry_supported: f.measured_entry[s],
+            entry_supported: f.entry_clock_supported[s],
             size_factor,
         }
     });

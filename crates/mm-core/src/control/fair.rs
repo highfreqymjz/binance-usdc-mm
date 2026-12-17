@@ -3,6 +3,21 @@ use super::{model::Model, select::ControlInputs, snapshot::LocalContinuation};
 use crate::Result;
 mod calibration;
 mod joint_covariance;
+
+fn measured_service_ns(horizon: u64, measured: Option<f64>) -> Result<u64> {
+    let t=measured.filter(|t|t.is_finite() && *t>0.).ok_or("missing measured order residence")?;
+    if horizon==0 {return Err("empty service interval".into());}
+    Ok(horizon.min((t*1e9).ceil() as u64))
+}
+
+fn support_ns(seconds:f64)->Result<u64>{
+    if !(seconds.is_finite() && seconds>0.) {return Err("invalid response support".into());}
+    let mut ns=(seconds*1e9).floor() as u64;
+    if ns as f64*1e-9>seconds {ns=ns.saturating_sub(1);}
+    if ns==0{return Err("no supported price prediction interval".into());}
+    Ok(ns)
+}
+
 pub(crate) use calibration::Calibration;
 
 /// All variances and covariances are in tick². Signed innovation components
@@ -11,6 +26,9 @@ pub(crate) use calibration::Calibration;
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceRisk {
+    /// Projected fit blocks, then count, liquidity, residual and calibration
+    /// innovations, on the very same completed windows (tick squared).
+    pub joint_forecast_covariance:[[f64;11];11],
     pub joint_parameter_covariance:[[f64;7];7],
     pub joint_parameter_variance:f64,
     pub joint_parameter_samples:u64,
@@ -75,9 +93,9 @@ pub struct Fair {
     pub amend: Option<[bool; 2]>,
     pub risk: PriceRisk,
     pub excitation_dominant: bool,
-    /// Empty for public as-of pricing. Execution requires measured command clocks.
+    /// Empty for public as-of pricing. Timing.source identifies operation-specific or authenticated RTT samples.
     pub timing: Vec<Timing>,
-    pub measured_entry: [bool; 2],
+    pub entry_clock_supported: [bool; 2],
     pub service_ns: u64,
     pub entry_ns: [u64; 2],
     pub side_lag_ns: [u64; 2],
@@ -249,9 +267,13 @@ impl<'a> ServiceClock<'a> {
             // No current queue credit. Budget the in-flight operation,
             // a confirmed withdrawal and a new Post in sequence.
             restart_ns: (|| {
-                let latest = |op| latency.clock(op).last().map(|v| (v.0*1e9).ceil() as u64);
-                let pending = (0..3).filter_map(latest).max()?;
-                pending.checked_add(latest(1)?)?.checked_add(latest(0)?)
+                let latest = |op:usize| {
+                    latency.clock(op).last().map(|v| (v.0*1e9).ceil() as u64)
+                };
+                // The pending operation is not identified here. Omitting an
+                // unobserved operation would fabricate an upper delay bound.
+                let (post,cancel,amend)=(latest(0)?,latest(1)?,latest(2)?);
+                post.max(cancel).max(amend).checked_add(cancel)?.checked_add(post)
             })(),
             counts: std::cell::RefCell::new(integrals),
         })
@@ -444,10 +466,10 @@ pub(crate) fn projection(
     let mut early = vec![0.; base.len()];
     let mut lag_qv = 0_f64;
 
-    let upper = limit.min((response.maximum_seconds * 1e9) as u64);
+    let upper = limit.min(support_ns(response.maximum_seconds)?);
     // Economic clocks use the empirical law. Bounds on actual writes stay separate.
     // Cancel exposure has its own measured distribution and hard lifetime.
-    let (horizon_ns, scores) = calibration.select(model, &base, &rates, amend, upper)?;
+    let (horizon_ns, scores) = calibration.select(model, &base, &rates, upper,amend)?;
     let mut integrals = std::collections::BTreeMap::new();
     let mut integrate = |ns| -> Result<std::sync::Arc<[f64]>> {
         if let std::collections::btree_map::Entry::Vacant(slot) = integrals.entry(ns) {
@@ -456,7 +478,7 @@ pub(crate) fn projection(
         Ok(std::sync::Arc::clone(&integrals[&ns]))
     };
     let service_ns = if amend.is_some() {
-        ((model.service_seconds().ok_or("missing service clock")? * 1e9).ceil() as u64).min(upper)
+        measured_service_ns(horizon_ns, model.service_seconds())?
     } else {
         0
     };
@@ -467,13 +489,13 @@ pub(crate) fn projection(
     };
     let mut entry_ns = [0; 2];
     let mut active = vec![0.; base.len()];
-    let mut measured_entry = [false; 2];
+    let mut entry_clock_supported = [false; 2];
     if let Some(amend) = amend {
         let latency = model
             .execution
             .confirmation_latency
             .as_ref()
-            .ok_or("missing measured command clocks")?;
+            .ok_or("missing execution timing evidence")?;
         let operations = amend.map(|v| if v { 2 } else { 0 });
         for operation in 0..3 {
             if operation != 1 && !operations.contains(&operation) {
@@ -492,13 +514,14 @@ pub(crate) fn projection(
             let mut flow = vec![0.; base.len()];
             let mass = atoms.iter().map(|a| a.1).sum::<f64>();
             if !mass.is_finite() || mass <= 0. {
-                return Err(format!("missing observed operation {operation} timing"));
+                return Err(format!("missing timing distribution for operation {operation}"));
             }
             let mut mean_ns = 0.;
             let mut last_ns = 0;
             let mut qv = 0.;
             let mut shift = 0.;
-            let mut square = 0.;
+            let mut shift_variance = 0.;
+            let mut atom_mass = 0.;
             let mut integrated = vec![0.; base.len()];
             for &(seconds, w) in atoms {
                 let ns = (seconds * 1e9).ceil() as u64;
@@ -508,7 +531,7 @@ pub(crate) fn projection(
                 let probability = w / mass;
                 let counts = integrate(ns)?;
                 if operation != 1 {
-                    let interval = service_ns.min(upper.saturating_sub(ns));
+                    let interval = service_ns.min(horizon_ns.saturating_sub(ns));
                     duration += probability * interval as f64;
                     let end = integrate(ns + interval)?;
                     for j in 0..counts.len() {
@@ -529,10 +552,15 @@ pub(crate) fn projection(
                         qv += probability * n * conditional[row].second;
                     }
                 }
-                shift += probability * change;
-                square += probability * change * change;
+                if !probability.is_finite() || probability <= 0. {
+                    return Err("invalid latency probability".into());
+                }
+                let next = atom_mass + probability;
+                let delta = change - shift;
+                shift_variance += probability * atom_mass / next * delta * delta;
+                shift += probability / next * delta;
+                atom_mass = next;
             }
-            let shift_variance = (square - shift * shift).max(0.);
             if !shift_variance.is_finite() || !qv.is_finite() || !mean_ns.is_finite() {
                 return Err("nonfinite latency moments".into());
             }
@@ -551,7 +579,7 @@ pub(crate) fn projection(
                 if operations[side] != operation {
                     continue;
                 }
-                measured_entry[side] = true;
+                entry_clock_supported[side] = true;
                 entry_ns[side] = duration.ceil() as u64;
 
                 side_lag_ns[side] = mean_ns;
@@ -641,7 +669,7 @@ pub(crate) fn projection(
                         through_ns: upper,
                         lots: volume,
                     });
-                    if measured_entry[s] {
+                    if entry_clock_supported[s] {
                         row.entry_cost[s] = Some(early[j] * per_event);
                         row.service[s] = Some(active[j] * per_event);
                     }
@@ -715,7 +743,7 @@ pub(crate) fn projection(
         amend,
         risk: PriceRisk::default(),
         timing,
-        measured_entry,
+        entry_clock_supported,
         service_ns,
         entry_ns,
         side_lag_ns,
@@ -762,4 +790,13 @@ pub(crate) fn projection(
     f.risk.impact_diagonal = impact_diagonal;
     f.risk.impact_cross = impact_cross;
     Ok((f,integrals))
+}
+
+#[test]
+fn service_requires_observed_residence() {
+    assert!(measured_service_ns(200_000_000, None).is_err());
+    assert_eq!(measured_service_ns(100, Some(0.000000050)), Ok(50));
+    assert_eq!(measured_service_ns(100, Some(1.)), Ok(100));
+    assert!(measured_service_ns(0, Some(1.)).is_err());
+    assert!(measured_service_ns(100, Some(f64::NAN)).is_err());
 }
