@@ -61,7 +61,7 @@ impl super::State {
             "fair_calibration": self.market.as_deref().map(|m|m.calibration.diagnostics()),
             "placement_evidence": model.placement_evidence(),
             "operation_sources":model.execution.confirmation_latency.as_ref().map(|law|law.basis.map(|b|b.source)),
-            "closed_residence_seconds":model.execution.evidence.closed_residence(),
+            "restricted_residence_seconds":model.execution.evidence.restricted_residence_seconds,
             "service_seconds":model.service_seconds(),
             "adaptive_joint": law.adaptive_joint(), "adaptive_updates": law.adaptive_updates,
             "ladder_levels": p.channels.len() / 6,

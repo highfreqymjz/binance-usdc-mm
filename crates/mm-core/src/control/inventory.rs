@@ -1,83 +1,10 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-/// Why a solver budget refused: its work (or its deadline) ran out, or a
-/// buffer was not admitted (the host's memory admission, or the allocator
-/// itself after admission).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum ResourceRefusal {
-    Work,
-    Memory,
-}
-
-/// The refusals a budget has given: how many, how many of them a caller
-/// has recovered from (`SolverWork::recovered`), and the last one's cause.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Refusals {
-    pub count: u64,
-    pub handled: u64,
-    pub last: Option<ResourceRefusal>,
-}
-
-impl Refusals {
-    /// The cause of a refusal given after `before` was read and after the
-    /// last recovery, if any. A recovery marks every refusal so far
-    /// (`recover`), so the refusals still to classify are those numbered
-    /// above both `before.count` and `handled` — whatever was pending when
-    /// `before` was read.
-    pub fn since(self, before: Refusals) -> Option<ResourceRefusal> {
-        if self.count > self.handled.max(before.count) { self.last } else { None }
-    }
-
-    fn record(&mut self, refusal: ResourceRefusal) {
-        self.count = self.count.saturating_add(1);
-        self.last = Some(refusal);
-    }
-
-    fn recover(&mut self) {
-        self.handled = self.count;
-    }
-}
-
-/// Operation limits and host-aware admission for rebuildable solver buffers.
-/// Plain work counters remain usable by independent numerical callers.
-///
-/// A budget counts the refusals it gives (`refusals`). A caller reads the
-/// count before a call and, when the call fails, tells a solve that ran out
-/// of resources from one that failed on its law by whether a refusal was
-/// given since and not recovered from (`refused_since`) — never by the
-/// error's text. A caller that catches a refusal and carries on (a
-/// partial result, a fallback, a search that ends) marks it recovered
-/// (`recovered`), so a later error of the same compound call is classified
-/// by its own cause and not by the refusal already dealt with.
-pub trait SolverWork {
-    fn remaining(&self) -> usize;
+/// Both live admission and send-time revalidation account for work.
+pub(crate) trait SolverWork {
     fn charge(&mut self, amount: usize) -> Result<()>;
-    fn reserve(&mut self, additional_bytes: usize) -> Result<()>;
-    /// Admit memory only, whatever the time: for work that publishes what
-    /// it has when its time ends.
-    fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> { self.reserve(additional_bytes) }
-    /// Wall time left before the deadline, when the budget has one.
-    fn time_left(&self) -> Option<std::time::Duration> { None }
-    /// Measured memory the host can still admit to solvers now
-    /// (headroom less admissions not yet observed), when the budget reads
-    /// one; None: no reading, no memory projection.
-    fn memory_left(&self) -> Option<u64> { None }
-    fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
-    /// The refusals this budget has given.
-    fn refusals(&self) -> Refusals;
-    /// Record a refusal given outside the budget's own admissions (an
-    /// admitted buffer the allocator could not provide).
-    fn refuse(&mut self, refusal: ResourceRefusal);
-    /// The refusals given so far have been dealt with by the caller.
-    fn recovered(&mut self);
-    /// Whether a refusal was given since `before` (`refusals`) was read and
-    /// not recovered from.
-    fn refused_since(&self, before: Refusals) -> bool {
-        self.refusals().since(before).is_some()
-    }
 }
-
 
 /// CPU time the calling thread has consumed (`CLOCK_THREAD_CPUTIME_ID`):
 /// what a stage of a solve needed, apart from the time it waited for the
@@ -94,176 +21,52 @@ pub fn thread_cpu_ns() -> Option<u64> {
         .checked_add(u64::try_from(time.tv_nsec).ok()?)
 }
 
-/// A plain work counter, for unbounded budgets and numerical callers that
-/// never classify a failure: it has no room to count refusals and reports
-/// none. A finite budget whose exhaustion a caller classifies is
-/// `ResourceLimitedWork`.
 impl SolverWork for usize {
-    fn remaining(&self) -> usize { *self }
     fn charge(&mut self, amount: usize) -> Result<()> {
         *self = self.checked_sub(amount).ok_or("inventory solver budget exhausted")?;
         Ok(())
     }
-    fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
-    fn refusals(&self) -> Refusals { Refusals::default() }
-    fn refuse(&mut self, _refusal: ResourceRefusal) {}
-    fn recovered(&mut self) {}
 }
 
-/// The caller supplies resource observations from the running deployment.
-/// Each buffer admission uses current headroom, including live readers holding prior publications.
-///
-/// The deadline is read on a schedule amortized over the work, not on every
-/// charge (reading the clock per unit of work cost more than the work in
-/// the live search) and not every fixed number of charges: after each read
-/// the next one is due once the work done reaches, at the rate measured so
-/// far (work charged per nanosecond since the budget began), the work of
-/// half the time then left, at the slower of the rate since the budget
-/// began and the rate over the last interval. Reads therefore come closer together as the
-/// deadline nears, their number grows only with the logarithm of the
-/// budget over the time of one charge, and a rate that drops (CPU stolen,
-/// preempted) is seen at the next read.
+/// Shared work, deadline and memory limits for a single cut.
 pub struct ResourceLimitedWork {
     remaining: usize,
     deadline: std::time::Instant,
     check: fn(usize) -> Result<()>,
-    started: std::time::Instant,
-    /// Work charged (and buffers admitted, one unit each) since `started`,
-    /// and the total at which the deadline is read next.
-    charged: u64,
-    next_read: u64,
-    /// The last read: when, and the work charged by then.
-    last_read: Option<(std::time::Instant, u64)>,
     /// Admissions stay reserved for the entire solve.
     peak_bytes: u64,
-    /// The refusals given (`SolverWork::refusals`).
-    refused: Refusals,
-    /// The host's current unreserved solver headroom (`memory_left`).
-    headroom: Option<fn() -> Option<u64>>,
 }
 
 impl ResourceLimitedWork {
-    /// Absolute applicability deadline. Candidate search accounts for its
-    /// measured cost and installation rechecks the actual cut.
-    pub fn budget(from_ns: u64, until_ns: u64) -> std::time::Duration {
-        std::time::Duration::from_nanos(until_ns.saturating_sub(from_ns))
-    }
-
     pub fn new(maximum: usize, check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self {
-            remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None,
-            peak_bytes: 0, refused: Refusals::default(), headroom: None,
+            remaining: maximum, deadline, check, peak_bytes: 0,
         })
     }
 
-    /// Read the host's unreserved solver headroom (`SolverWork::memory_left`).
-    pub fn with_headroom(mut self, headroom: fn() -> Option<u64>) -> Self {
-        self.headroom = Some(headroom);
-        self
+    pub(crate) fn expired(&self) -> bool {
+        std::time::Instant::now() >= self.deadline
     }
 
-    /// Count `units` of work and read the deadline when it is due.
-    fn clock(&mut self, units: usize) -> Result<()> {
-        self.charged = self.charged.saturating_add(u64::try_from(units).unwrap_or(u64::MAX));
-        if self.charged < self.next_read {
-            return Ok(());
-        }
-        let now = std::time::Instant::now();
-        if now >= self.deadline {
-            self.refuse(ResourceRefusal::Work);
-            return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
-        }
-        let left = self.deadline.saturating_duration_since(now).as_nanos();
-        // The work of half the time left at the slower of two measured
-        // rates: since the budget began, and over the last interval between
-        // reads (a rate that fell recently, CPU stolen or preempted, is not
-        // averaged away by a faster start). Without a measurable rate yet,
-        // the next charge reads the clock again.
-        let rate = |from: std::time::Instant, work: u64| -> Option<(u128, u128)> {
-            let nanos = now.saturating_duration_since(from).as_nanos();
-            (nanos != 0).then(|| (u128::from(self.charged.saturating_sub(work)), nanos))
-        };
-        let cumulative = rate(self.started, 0);
-        let recent = self.last_read.and_then(|(at, work)| rate(at, work));
-        let slower = match (cumulative, recent) {
-            // work₁/ns₁ ≤ work₂/ns₂ ⇔ work₁·ns₂ ≤ work₂·ns₁.
-            (Some(a), Some(b)) => Some(if a.0 * b.1 <= b.0 * a.1 { a } else { b }),
-            (a, b) => a.or(b),
-        };
-        let ahead = slower.map_or(0, |(work, nanos)| work * left / (2 * nanos));
-        self.next_read = self.charged.saturating_add(u64::try_from(ahead).unwrap_or(u64::MAX).max(1));
-        self.last_read = Some((now, self.charged));
-        Ok(())
-    }
-
-    pub(super) fn limit_duration(&mut self, started: std::time::Instant, duration: std::time::Duration) -> Result<()> {
-        let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
-        self.deadline = self.deadline.min(deadline);
-        // The read schedule was set for the old deadline.
-        self.next_read = self.charged;
-        let checked = self.check_time();
-        if checked.is_err() {
-            self.refuse(ResourceRefusal::Work);
-        }
-        checked
-    }
-
-    /// High water of simultaneously reserved buffers, distinct from RSS.
     pub fn peak_bytes(&self) -> u64 { self.peak_bytes }
 
-    fn check_time(&self) -> Result<()> {
-        if std::time::Instant::now() >= self.deadline {
-            return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
-        }
-        Ok(())
-    }
-}
-
-impl SolverWork for ResourceLimitedWork {
-    fn elapsed(&self) -> std::time::Duration { self.started.elapsed() }
-    fn memory_left(&self) -> Option<u64> { self.headroom.and_then(|headroom| headroom()) }
-    fn time_left(&self) -> Option<std::time::Duration> {
-        Some(self.deadline.saturating_duration_since(std::time::Instant::now()))
-    }
-    fn remaining(&self) -> usize { self.remaining }
-    fn charge(&mut self, amount: usize) -> Result<()> {
-        self.clock(amount)?;
-        let charged = self.remaining.charge(amount);
-        if charged.is_err() {
-            self.refuse(ResourceRefusal::Work);
-        }
-        charged
-    }
-    fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
-        // A large batched work charge can move the next sampled
-        // check far past an expensive allocation. Recheck the actual
-        // deadline before growing the workspace. Final bookkeeping
-        // retains its explicit memory-only path.
-        self.check_time().inspect_err(|_| self.refuse(ResourceRefusal::Work))?;
-        self.reserve_memory(additional_bytes)
-    }
-    fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
-        // Finishing a partially built sparse generator and propagating its
-        // Unknown frontier is safety bookkeeping after the solve deadline.
-        // Memory admission remains mandatory; only the expired time check is
-        // intentionally absent from this method.
+    pub(crate) fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
         if let Err(reason) = (self.check)(additional_bytes) {
-            self.refuse(ResourceRefusal::Memory);
             return Err(format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"));
         }
         let bytes = u64::try_from(additional_bytes).unwrap_or(u64::MAX);
         self.peak_bytes = self.peak_bytes.saturating_add(bytes);
         Ok(())
     }
-    fn refusals(&self) -> Refusals {
-        self.refused
-    }
-    fn refuse(&mut self, refusal: ResourceRefusal) {
-        self.refused.record(refusal);
-    }
-    fn recovered(&mut self) {
-        self.refused.recover();
+}
+
+impl SolverWork for ResourceLimitedWork {
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        if self.expired() {
+            return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
+        }
+        self.remaining.charge(amount)
     }
 }
 
@@ -283,21 +86,6 @@ pub fn tree_bytes<K, V>(len: usize) -> u64 {
     u64::try_from(nodes.saturating_mul(node)).unwrap_or(u64::MAX)
 }
 
-
-
-
-
-pub(crate) fn reserve_solver_items<T>(work: &mut dyn SolverWork, count: usize) -> Result<()> {
-    reserve_solver_buffers(work, &[(count, std::mem::size_of::<T>())])
-}
-
-pub(crate) fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usize, usize)]) -> Result<()> {
-    let bytes = buffers.iter().try_fold(0usize, |total, &(count, item_bytes)| {
-        count.checked_mul(item_bytes).and_then(|bytes| total.checked_add(bytes))
-            .ok_or("inventory allocation size overflow")
-    })?;
-    work.reserve(bytes)
-}
 
 /// Validate the solver budget settings.
 pub fn validate_solver_budget(maximum_work: usize) -> Result<()> {
@@ -336,10 +124,6 @@ pub struct InventoryBoundary {
 impl InventoryBoundary {
     pub(crate) fn same_cash_boundary(&self, other: &Self) -> bool {
         self.inventory_lattice == other.inventory_lattice && self.funding == other.funding
-    }
-
-    pub fn lots(&self) -> impl DoubleEndedIterator<Item = i64> + '_ {
-        self.inventory_lattice.clone()
     }
 
     pub fn covers_inventory(&self, lots: i64) -> bool {

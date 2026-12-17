@@ -106,8 +106,8 @@ impl State {
                         }
                         if matches!(record.decision.choice,Choice::Quote{..}) {
                             let current=crate::control::fair::project(&inputs,&model,&control.continuation)?;
-                            let next=crate::control::quote::target(&inputs,&control.continuation,current)?;
-                            if record.decision.target.as_ref().is_none_or(|t|t.sides!=next.sides) {
+                            let next=crate::control::quote::target(&inputs,&control.continuation,&model,current)?;
+                            if record.decision.target.as_ref().is_none_or(|t|(0..2).any(|s|t.deferred[s].is_none() && t.sides[s]!=next.sides)) {
                                 return Err("deferred quote target changed".into());
                             }
                         }

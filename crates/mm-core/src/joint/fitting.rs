@@ -94,24 +94,32 @@ pub struct HawkesFit {
     pub train_packets: usize,
     pub note: String,
 }
-/// The mark law of `quantities` on the bins `edges` define: Jeffreys
-/// smoothed bin frequencies and a geometric tail from the last edge.
+/// Retain only observed interior boundaries. Every finite interval has
+/// training mass and the tail has positive excess unless all lots equal one.
+pub fn supported_edges(quantities:&[i64],edges:&[i64])->Result<Vec<i64>>{
+    let low=*quantities.iter().min().ok_or("missing mark observations")?;
+    if low<1{return Err("nonpositive quantity".into())}
+    let high=*quantities.iter().max().ok_or("missing mark observations")?;
+    let mut keep=vec![false;edges.len()];
+    for &q in quantities{
+        if q>low && q<high && let Ok(i)=edges.binary_search(&q){keep[i]=true;}
+    }
+    Ok(edges.iter().zip(keep).filter_map(|(&e,k)|k.then_some(e)).collect())
+}
+
 pub fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
     if edges.is_empty() || edges[0] < 2 || edges.windows(2).any(|w| w[0] >= w[1]) {
         return Err("mark edges must be ascending and start at 2 or more".into());
     }
-    // Jeffreys (add one half) smoothing: a bin unseen in training keeps a
-    // finite likelihood on later observations.
-    let mut counts = vec![0.5; edges.len() + 1];
+    let edges=supported_edges(quantities,edges)?;
+    let mut counts=vec![0.;edges.len()+1];
     let mut tail_excess = 0.0;
-    let mut tail_n = 0.0;
-    let tail_start = *edges.last().ok_or("no mark edges")?;
+    let tail_start = edges.last().copied().unwrap_or(1);
     for q in quantities {
         let i = edges.partition_point(|e| *e <= *q);
         counts[i] += 1.0;
         if *q >= tail_start {
             tail_excess += (q - tail_start) as f64;
-            tail_n += 1.0;
         }
     }
     let total: f64 = counts.iter().sum();
@@ -126,19 +134,16 @@ pub fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
         });
         lower = *e;
     }
-    // Geometric tail on q - tail_start: the Jeffreys posterior mean of the
-    // success, (n + 1/2)/(n + excess + 1), strictly inside (0, 1): without
-    // any excess seen, 1 - s = 1/2/(n + 1), the order of the observed
-    // frequency, so a quantity beyond the largest seen keeps its mass.
-    let success = (tail_n + 0.5) / (tail_n + tail_excess + 1.0);
+    let tail_mass=counts[edges.len()];
+    let success = tail_mass / (tail_mass + tail_excess);
     let law = MarkLaw {
         bins,
         tail_start,
-        tail_probability: counts[edges.len()] / total,
+        tail_probability: tail_mass / total,
         tail_success: success,
         tail_offset: 0,
         fit_events: total,
-        fit_tail_events: tail_n + 0.5,
+        fit_tail_events: tail_mass,
     };
     law.validate()?;
     Ok(law)
@@ -187,12 +192,14 @@ impl MarkGroup {
     fn term(self) -> f64 {
         let n = self.count as f64;
         if n == 0. { return 0.; }
+        let mass=n;
         match self.end {
-            Some(end) => n * ((n + 0.5).ln() - ((end - self.start) as f64).ln()),
+            Some(end) => n * (mass.ln() - ((end - self.start) as f64).ln()),
             None => {
                 let excess = self.excess as f64;
-                let success = (n + 0.5) / (n + excess + 1.);
-                n * (n + 0.5).ln() + n * success.ln() + excess * (-success).ln_1p()
+                if excess==0.{return n*mass.ln()}
+                let success = mass / (mass + excess);
+                n * mass.ln() + n * success.ln() + excess * (-success).ln_1p()
             }
         }
     }
@@ -291,7 +298,7 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
 /// changes inside a covered window must lie on batch endpoints.
 /// Iterated projected empirical Fisher, with one score per covered interval.
 /// A full trial rebuilds all memory coordinates and tangents at its own
-/// decay and scales. Only a stable, strictly improved regularized likelihood
+/// decay and scales. Only a stable, strictly improved likelihood
 /// replaces the incumbent. A stalled line search is not convergence.
 /// `between_evaluations` is called before each evaluation of the training
 /// objective: a caller that fits in the background may stand still there.
@@ -406,8 +413,8 @@ pub fn fit_hawkes_batches(
             }
         }
     }
-    if counts.iter().any(|c| *c < 2) || exposure <= 0.0 {
-        return Ok(empty("a channel has fewer than two events"));
+    if counts.contains(&0) || exposure <= 0.0 {
+        return Ok(empty("a channel has no observed mark"));
     }
     // One clock arrival per visible packet. Conditional on packet sizes
     // the constant-law channel shares are the observed mark proportions.
@@ -441,8 +448,7 @@ pub fn fit_hawkes_batches(
     };
     // x = [w_ck (n·k), ln β, sqrt a_ej (n²), y_c (n), ln cap_c (n)]. Each
     // channel's baseline cap·sigmoid(w·x) has its cap fitted with the rest:
-    // regularize the cap/intercept ridge and complete separation on small
-    // samples. Measure both clock scales relative to the observed packet
+    // Measure both clock scales relative to the observed packet
     // clock so a change of time units leaves the objective unchanged.
     let packet_sizes = Parameters::packet_histogram(request.windows.iter().flat_map(|w| {
         let start = w.events.partition_point(|x| x.0 == w.start);
@@ -543,15 +549,8 @@ pub fn fit_hawkes_batches(
     let evaluate = |x: &[f64], score: &mut BatchScore| -> Result<(f64, Parameters)> {
         between_evaluations();
         let law = decode(x)?;
-        // Unit precision on dimensionless physical coordinates (a, not
-        // sqrt(a)). Spectral stability alone cannot bound a one-way edge.
-        let penalty = law.channels.iter().zip(&rates).map(|(channel, rate)| {
-            (channel.cap.ln() - (2. * rate).ln()).powi(2)
-                + channel.weights.iter().map(|w| w * w).sum::<f64>()
-        }).sum::<f64>() + x[wn..edges].iter().zip(log_decay).map(|(v, prior)| (v - prior).powi(2)).sum::<f64>()
-            + law.excitation.iter().flatten().flatten().map(|a| a * a).sum::<f64>();
         score.reset(x, &scale_support);
-        Ok((nll(&law, score)? + 0.5 * penalty, law))
+        Ok((nll(&law, score)?, law))
     };
     // Each candidate is scored at its own memory basis. An accepted trial
     // already has the next Fisher factor; rejected trials cannot change the

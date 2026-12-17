@@ -32,8 +32,8 @@ pub const ONLINE_STATS_VERSION: u32 = 16;
 ///   ρ  = exp(−κ Δt)
 ///   I' = ρ I + (1 − ρ) I₀ + J,         J = f fᵀ, f = ∇(L − μ), I₀ = identity
 ///   D' = ρ D − Δt ρ (I − I₀) + dJ[v],  D = ∂I/∂κ, dJ[v] = (∂f v) fᵀ + f (∂f v)ᵀ
-///   A  = I'⁻¹ g,                        g = f − (1 − ρ) θ
-///   dA = I'⁻¹ (dg − D' A),              dg = ∇f v − (1 − ρ)v − Δt ρ θ
+///   A  = I'⁻¹ g,                        g = f
+///   dA = I'⁻¹ (dg − D' A),              dg = ∇f v
 ///   y  = θ + A
 ///   Π(y) = argmin (x − y)ᵀ I' (x − y) over excitation coordinates ≥ 0
 ///   θ' = (1 − α) θ + α Π(y)
@@ -58,9 +58,7 @@ pub const ONLINE_STATS_VERSION: u32 = 16;
 /// only that its accepted point is certified, not that it is the model's
 /// minimizer over that domain.
 ///
-/// Mark Dirichlet and geometric-tail Beta masses are m = π + e with the
-/// prior π stored explicitly and only the excess discounted:
-/// e' = ρ e + n, ∂e'/∂κ = ρ ∂e/∂κ − Δt ρ e. No mass falls below its prior.
+/// Category and tail counts use m′=ρm+n, ∂m′/∂κ=ρ(∂m/∂κ−Δt m).
 ///
 /// The forward score s_t = ∂ℓ_t(θ_t, m_t)/∂κ of the next interval's arrival
 /// and mark log-likelihood under the parameters frozen before it is the
@@ -68,20 +66,15 @@ pub const ONLINE_STATS_VERSION: u32 = 16;
 /// discount, H' = ρ H + s_t². Its reciprocal scales the bounded step.
 ///
 /// ```text
-///   κ' = max(0, κ + clamp(s_t / H', −1/τ, u)),  u = 1/τ or 0
+///   κ' = max(0, κ + clamp(s_t / H', −1/τ, u)),  u = 1/τ
 /// ```
 ///
 /// τ is the largest information-weighted mean age of any discounted state
-/// (retained information and excess mark masses). The weights exp(−κ·age)
+/// (retained information and mark masses). The weights exp(−κ·age)
 /// are linear in κ only for |Δκ|·τ ≲ 1, so one e-fold of the oldest
 /// retained information per step is the region in which the propagated
 /// sensitivities hold.
-/// κ is raised (u = 1/τ) only while every discounted state retains more
-/// data than prior (tr(I − I₀) > tr I₀, excess mass > prior mass). Beyond
-/// that edge the estimator is prior dominated, θ stops depending on κ and
-/// the forward likelihood is flat in κ, so κ would be unidentified and
-/// could not be brought back by its own gradient. κ can leave 0 whenever
-/// s_t > 0 inside that region.
+/// Blocks without measured information age do not veto the update.
 ///
 /// The sensitivities differentiate with κ held constant along the stream
 /// (real-time recurrent learning): the history of κ itself is not
@@ -100,9 +93,6 @@ pub struct Forgetting {
     pub information_age: Vec<f64>,
     /// Per target v = ∂θ/∂κ in the information's parameter order.
     pub parameter_sensitivity: Vec<Vec<f64>>,
-    pub mark_prior_category_mass: Vec<Vec<f64>>,
-    pub mark_prior_tail_success_mass: Vec<f64>,
-    pub mark_prior_tail_failure_mass: Vec<f64>,
     /// ∂m/∂κ for the corresponding masses.
     pub mark_category_sensitivity: Vec<Vec<f64>>,
     pub mark_tail_success_sensitivity: Vec<f64>,
@@ -114,8 +104,7 @@ pub struct Forgetting {
 }
 
 impl Forgetting {
-    /// State of a fresh estimator: κ = 0, nothing retained beyond the prior,
-    /// so every sensitivity and age is 0 and the prior masses are the masses.
+    /// κ and all sensitivities start at zero at the training cut.
     fn fresh(estimator: &ProjectedNaturalGradient) -> Self {
         let zeros = |values: &[f64]| vec![0.0; values.len()];
         Self {
@@ -125,9 +114,6 @@ impl Forgetting {
             information_age: vec![0.0; estimator.information_factors.len()],
             parameter_sensitivity: estimator.information_factors.iter()
                 .map(|r| vec![0.0; (r.len() as f64).sqrt() as usize]).collect(),
-            mark_prior_category_mass: estimator.mark_category_mass.clone(),
-            mark_prior_tail_success_mass: estimator.mark_tail_success_mass.clone(),
-            mark_prior_tail_failure_mass: estimator.mark_tail_failure_mass.clone(),
             mark_category_sensitivity: estimator.mark_category_mass.iter().map(|mass| zeros(mass)).collect(),
             mark_tail_success_sensitivity: zeros(&estimator.mark_tail_success_mass),
             mark_tail_failure_sensitivity: zeros(&estimator.mark_tail_failure_mass),
@@ -144,9 +130,6 @@ impl Forgetting {
             information_sensitivity,
             information_age,
             parameter_sensitivity,
-            mark_prior_category_mass,
-            mark_prior_tail_success_mass,
-            mark_prior_tail_failure_mass,
             mark_category_sensitivity,
             mark_tail_success_sensitivity,
             mark_tail_failure_sensitivity,
@@ -158,9 +141,6 @@ impl Forgetting {
         self.information_sensitivity.clone_from(information_sensitivity);
         self.information_age.clone_from(information_age);
         self.parameter_sensitivity.clone_from(parameter_sensitivity);
-        self.mark_prior_category_mass.clone_from(mark_prior_category_mass);
-        self.mark_prior_tail_success_mass.clone_from(mark_prior_tail_success_mass);
-        self.mark_prior_tail_failure_mass.clone_from(mark_prior_tail_failure_mass);
         self.mark_category_sensitivity.clone_from(mark_category_sensitivity);
         self.mark_tail_success_sensitivity.clone_from(mark_tail_success_sensitivity);
         self.mark_tail_failure_sensitivity.clone_from(mark_tail_failure_sensitivity);
@@ -189,38 +169,24 @@ impl Forgetting {
                     && self.information_age[target].is_finite()
                     && self.information_age[target] >= 0.0
             })
-            && self.mark_prior_category_mass.len() == channels
             && self.mark_category_sensitivity.len() == channels
-            && self.mark_prior_tail_success_mass.len() == channels
-            && self.mark_prior_tail_failure_mass.len() == channels
             && self.mark_tail_success_sensitivity.len() == channels
             && self.mark_tail_failure_sensitivity.len() == channels
             && (0..channels).all(|channel| {
                 let mass = &estimator.mark_category_mass[channel];
-                let prior = &self.mark_prior_category_mass[channel];
-                prior.len() == mass.len()
-                    && self.mark_category_sensitivity[channel].len() == mass.len()
+                self.mark_category_sensitivity[channel].len()==mass.len()
                     && finite(&self.mark_category_sensitivity[channel])
-                    && prior.iter().zip(mass).all(|(p, m)| p.is_finite() && *p >= 0.0 && *p <= *m)
-                    && prior.iter().sum::<f64>() > 0.0
-                    && self.mark_prior_tail_success_mass[channel] > 0.0
-                    && self.mark_prior_tail_failure_mass[channel] > 0.0
-                    && self.mark_prior_tail_success_mass[channel] <= estimator.mark_tail_success_mass[channel]
-                    && self.mark_prior_tail_failure_mass[channel] <= estimator.mark_tail_failure_mass[channel]
                     && self.mark_tail_success_sensitivity[channel].is_finite()
                     && self.mark_tail_failure_sensitivity[channel].is_finite()
             })
     }
 
-    /// Discount the excess of one mass over its prior and propagate ∂m/∂κ.
-    fn discount(mass: &mut f64, prior: f64, sensitivity: &mut f64, observed: f64, rho: f64, dt: f64) {
-        let excess = (*mass - prior).max(0.0);
-        *sensitivity = rho * *sensitivity - dt * rho * excess;
-        *mass = if rho == 1.0 { *mass + observed } else { prior + (rho * excess + observed) };
+    /// The initial training observations age exactly like subsequent ones.
+    fn discount(mass:&mut f64,sensitivity:&mut f64,observed:f64,rho:f64,dt:f64){
+        *sensitivity=rho*(*sensitivity-dt* *mass);
+        *mass=rho* *mass+observed;
     }
 
-    /// Frozen forward score along κ of
-    /// categorical counts under Dirichlet-mean probabilities m / Σm.
     fn categorical_forward(mass: &[f64], sensitivity: &[f64], counts: &[u64]) -> f64 {
         let total = mass.iter().sum::<f64>();
         let total_sensitivity = sensitivity.iter().sum::<f64>();
@@ -296,11 +262,7 @@ impl ProjectedNaturalGradient {
             .zip(&parameters.excitation)
             .map(|(channel, row)| channel.weights.len() + row.iter().map(Vec::len).sum::<usize>())
     }
-    /// The prior of the mark masses is the fitted law with the evidence it
-    /// was estimated from (`MarkLaw::fit_events`, `fit_tail_events`): the
-    /// fit's own smoothed category counts and tail successes and failures,
-    /// so online counts add to the fit's sample instead of outweighing a
-    /// single pseudo-observation of it. No event is counted twice (§3): the
+    /// Initial mark counts are the training observations. The
     /// fit reads the window up to its cut, and its estimator starts on a
     /// filter built at that cut (`OnlineFilter::from_observed_state` with
     /// the cut memory). Adoption interrupts the filter before live scoring.
@@ -364,7 +326,7 @@ impl ProjectedNaturalGradient {
                     }
             })
             && self.mark_tail_success_mass.iter().all(|value| value.is_finite() && *value > 0.0)
-            && self.mark_tail_failure_mass.iter().all(|value| value.is_finite() && *value > 0.0)
+            && self.mark_tail_failure_mass.iter().all(|value| value.is_finite() && *value >= 0.0)
             && self
                 .information_factors
                 .iter()
@@ -452,6 +414,7 @@ impl ProjectedNaturalGradient {
             let tail_mass = self.mark_tail_success_mass[index] + self.mark_tail_failure_mass[index];
             let success = marks.tail_success;
             let difference = success - reference.tail_success;
+            if success==1. {if difference!=0.{return Ok((f64::INFINITY,degrees))} continue;}
             statistic += tail_mass * difference * difference / (success * (1.0 - success));
             degrees += 1;
         }
@@ -719,7 +682,7 @@ impl ProjectedNaturalGradient {
         let exponent = -kappa * elapsed;
         let rho = exponent.exp();
         let elapsed_rho = elapsed * rho;
-        let prior_mass = -exponent.exp_m1();
+
         if !(0.0..=1.0).contains(&rho) {
             return Err("online estimator: invalid forgetting factor".into());
         }
@@ -785,16 +748,14 @@ impl ProjectedNaturalGradient {
                 tail_excess[channel_index],
             );
             score += s + ts;
-            for ((mass, prior), (sensitivity, count)) in self.mark_category_mass[channel_index]
+            for (mass, (sensitivity, count)) in self.mark_category_mass[channel_index]
                 .iter_mut()
-                .zip(&forgetting.mark_prior_category_mass[channel_index])
                 .zip(forgetting.mark_category_sensitivity[channel_index].iter_mut().zip(observed))
             {
-                Forgetting::discount(mass, *prior, sensitivity, *count as f64, rho, elapsed);
+                Forgetting::discount(mass, sensitivity, *count as f64, rho, elapsed);
             }
             Forgetting::discount(
                 &mut self.mark_tail_success_mass[channel_index],
-                forgetting.mark_prior_tail_success_mass[channel_index],
                 &mut forgetting.mark_tail_success_sensitivity[channel_index],
                 tail_events as f64,
                 rho,
@@ -802,7 +763,6 @@ impl ProjectedNaturalGradient {
             );
             Forgetting::discount(
                 &mut self.mark_tail_failure_mass[channel_index],
-                forgetting.mark_prior_tail_failure_mass[channel_index],
                 &mut forgetting.mark_tail_failure_sensitivity[channel_index],
                 tail_excess[channel_index] as f64,
                 rho,
@@ -820,18 +780,16 @@ impl ProjectedNaturalGradient {
                 .ok_or("online estimator: missing mark tail category")? / total;
             let success = self.mark_tail_success_mass[channel_index];
             let tail_total = success + self.mark_tail_failure_mass[channel_index];
-            // Large sufficient masses can round an interior estimate to 1.
-            // Keep the represented geometric law on its open parameter domain.
-            channel.marks.tail_success = (success / tail_total).min(1.0_f64.next_down());
+            channel.marks.tail_success = success / tail_total;
             // The law states the evidence it now rests on: the discounted
-            // masses, as the fit's smoothed counts did at its formation.
+            // masses of observed events.
             channel.marks.fit_events = total;
             channel.marks.fit_tail_events = success;
             if !channel.marks.tail_probability.is_finite()
                 || !(0.0..=1.0).contains(&channel.marks.tail_probability)
                 || !channel.marks.tail_success.is_finite()
                 || channel.marks.tail_success <= 0.0
-                || channel.marks.tail_success >= 1.0
+                || channel.marks.tail_success > 1.0
             {
                 return Err("online estimator: invalid learned mark law".into());
             }
@@ -944,15 +902,9 @@ impl ProjectedNaturalGradient {
             }
             forgetting.information_age[target] = rho * forgetting.information_age[target]
                 + elapsed_rho * (0..n).map(|i| excess[i * n + i]).sum::<f64>().max(0.0);
-            // Only the solve includes the restored prior. The information
-            // update has consumed the raw tangent, so reuse it in place.
+            // Discount information, never the fitted parameter toward zero.
             gradient.clear();
-            for (i, theta) in channel.weights.iter()
-                .chain(candidate.excitation[target].iter().flatten()).enumerate()
-            {
-                gradient.push(fisher_row[i] - prior_mass * theta);
-                fisher_tangent[i] -= prior_mass * v[i] + elapsed_rho * theta;
-            }
+            gradient.extend_from_slice(&fisher_row[..n]);
             // I' = ρ I + (1 − ρ) I₀ + J by rotations of the triangular factor.
             Self::discount_information(r, n, rho, row);
             if informative {
@@ -1046,8 +998,8 @@ impl ProjectedNaturalGradient {
                 }
                 let tails = mark_counts[i][m.bins.len()];
                 if tails > 0 {
-                    log += tails as f64 * (m.tail_probability.ln() + m.tail_success.ln())
-                        + tail_excess[i] as f64 * (-m.tail_success).ln_1p();
+                    log += tails as f64 * (m.tail_probability.ln() + m.tail_success.ln());
+                    if tail_excess[i]>0 {log+=tail_excess[i] as f64 * (-m.tail_success).ln_1p();}
                 }
             }
             if let Some(rate) = mono_rate {
@@ -1075,9 +1027,7 @@ impl ProjectedNaturalGradient {
         fn coefficients(law: &Parameters) -> impl Iterator<Item = &f64> {
             law.channels.iter().flat_map(|c| &c.weights).chain(law.excitation.iter().flatten().flatten())
         }
-        let penalty = |law: &Parameters| 0.5 * prior_mass * coefficients(law).map(|x| x * x).sum::<f64>();
-        let objective = initial - penalty(parameters);
-        let mut admissible = |law: &Parameters| likelihood(law, None).is_ok_and(|l| l - penalty(law) >= objective)
+        let mut admissible = |law: &Parameters| likelihood(law, None).is_ok_and(|l| l >= initial)
             && law.validate_online(&self.stability_weights, stability).is_ok();
         let mut accepted = 1.0;
         if !admissible(candidate) {
@@ -1115,24 +1065,22 @@ impl ProjectedNaturalGradient {
                 *value = if *clamp { (1.0 - accepted) * *value } else { *value + accepted * delta };
             }
         }
-        // κ step scaled by discounted squared scores, bounded by
-        // the age of the retained information, and raised only while every
-        // discounted state still holds more data than prior.
+        // Only blocks with measured information age constrain the step.
         let mut age = 0.0_f64;
-        let mut data_dominates = true;
+
         for (target, r) in self.information_factors.iter().enumerate() {
             let n = forgetting.parameter_sensitivity[target].len();
             let retained = (0..n)
                 .map(|i| (0..=i).map(|k| r[k * n + i] * r[k * n + i]).sum::<f64>() - 1.0)
                 .sum::<f64>();
-            data_dominates &= retained > n as f64;
+
             if retained > 0.0 {
                 age = age.max(forgetting.information_age[target] / retained);
             }
         }
-        let mut mark_age = |masses: &[f64], priors: &[f64], sensitivities: &[f64]| {
-            let excess = masses.iter().zip(priors).map(|(m, p)| (m - p).max(0.0)).sum::<f64>();
-            data_dominates &= excess > priors.iter().sum::<f64>();
+        let mut mark_age = |masses: &[f64], sensitivities: &[f64]| {
+            let excess = masses.iter().sum::<f64>();
+
             let aged = -sensitivities.iter().sum::<f64>();
             if excess > 0.0 && aged > 0.0 {
                 age = age.max(aged / excess);
@@ -1141,15 +1089,10 @@ impl ProjectedNaturalGradient {
         for channel in 0..channels {
             mark_age(
                 &self.mark_category_mass[channel],
-                &forgetting.mark_prior_category_mass[channel],
                 &forgetting.mark_category_sensitivity[channel],
             );
             mark_age(
                 &[self.mark_tail_success_mass[channel], self.mark_tail_failure_mass[channel]],
-                &[
-                    forgetting.mark_prior_tail_success_mass[channel],
-                    forgetting.mark_prior_tail_failure_mass[channel],
-                ],
                 &[
                     forgetting.mark_tail_success_sensitivity[channel],
                     forgetting.mark_tail_failure_sensitivity[channel],
@@ -1158,8 +1101,8 @@ impl ProjectedNaturalGradient {
         }
         if age > 0.0 && age.is_finite() && forgetting.rate_information > 0.0 {
             let bound = age.recip();
-            let upper = if data_dominates { bound } else { 0.0 };
-            let change = (score / forgetting.rate_information).clamp(-bound, upper);
+
+            let change = (score / forgetting.rate_information).clamp(-bound, bound);
             if change.is_finite() {
                 forgetting.rate = (kappa + change).max(0.0);
             }
@@ -1176,6 +1119,23 @@ impl ProjectedNaturalGradient {
         }
         self.forgetting = forgetting;
         self.updates = self.updates.saturating_add(1);
+        // Update only after scoring this packet under the frozen law.
+        // A singleton-only initial fit can learn dependence on the first batch.
+        if size > 1 {
+            let independent = endpoint.iter().map(|e| {
+                let p = e.rate / total;
+                p * (1. - p)
+            }).sum::<f64>();
+            if independent > 0. {
+                let discordant = counts.iter().map(|&n| n as f64 * (size - n) as f64)
+                    .sum::<f64>() / (size as f64 * extra);
+                let packets = candidate.packet_sizes.iter().filter(|&&(k, _)| k > 1)
+                    .map(|&(_, n)| n as f64).sum::<f64>();
+                let innovation = 1. - discordant / independent - candidate.shared_direction;
+                candidate.shared_direction = (candidate.shared_direction + innovation / packets)
+                    .clamp(0., 1_f64.next_down());
+            }
+        }
         // The accepted candidate becomes the law; its storage is reused.
         std::mem::swap(parameters, candidate);
         Ok(true)

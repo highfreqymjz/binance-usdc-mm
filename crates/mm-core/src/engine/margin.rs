@@ -196,8 +196,8 @@ impl State {
         let level = fair.ladder.get(d).ok_or("missing joint Hawkes level")?;
         if lots <= 0 { return Err("empty maker size".into()); }
         let service=|row:&crate::control::fair::LevelForecast,side:usize| -> Result<f64> {
-            row.service[side].filter(|v|v.is_finite() && *v>0. && row.service_coverage[side]==Some(1.))
-                .ok_or_else(||"missing complete target-level Hawkes service".into())
+            row.service[side].filter(|v|v.is_finite() && *v>0.)
+                .ok_or_else(||"missing identified target-level Hawkes service".into())
         };
         let depth=|row:&crate::control::fair::LevelForecast,side:usize| -> Result<f64> {
             let start=pricing.external_depth_lots[side].ok_or("missing certified external depth")?;
@@ -205,11 +205,12 @@ impl State {
             if !(ahead.is_finite() && ahead>=0.) {return Err("invalid projected maker depth".into());}
             Ok(ahead)
         };
-        let flow=service(level,s)?.min(depth(level,s)?);
+        let flow=service(level,s)?;
+        let minimum=self.config.contract.minimum_post_lots(ticks.checked_mul(self.config.contract.units().tick).ok_or("maker price overflow")?)?;
         let volume_factor=f64::from_bits(pricing.volume_factor_bits[s])
             .min(factor*f64::from_bits(pricing.inventory_factor_bits[s]));
         if ticks!=pricing.planned_prices[s] || !volume_factor.is_finite()
-            || (flow*volume_factor).floor()<lots as f64 {
+            || (fair.startup[s] && lots>minimum) || crate::control::quote::display_lots(flow,depth(level,s)?,volume_factor,minimum)<lots {
             return Err("maker size exceeds current risk-adjusted service".into());
         }
         let other=pricing.other_exposure_lots[s];
@@ -231,16 +232,11 @@ impl State {
                     distance.and_then(|v|usize::try_from(v).ok()).ok_or("reverse price outside ladder")?
                 };
                 let row=fair.ladder.get(index).ok_or("missing reverse ladder")?;
-                let entering=planned;
-                let (reverse,elapsed,lag)=if entering {
-                    (service(row,r)?,fair.entry_ns[r],fair.side_lag_ns[r])
-                } else {
-                    (row.public_service[r].filter(|v|v.is_finite() && *v>0.).ok_or("missing public release")?,fair.service_ns,0)
-                };
+                let reverse=row.exit_volume(r,planned).ok_or("missing reverse integral")?;
                 let ahead=if planned {
                     depth(row,r)?
                 } else {observed};
-                let clear=reverse*(limit.saturating_sub(lag) as f64/elapsed as f64)-ahead;
+                let clear=reverse-ahead;
                 if !clear.is_finite() || reverse.floor()<added as f64
                     || clear.floor()<other.saturating_add(lots) as f64 {
                     return Err("reverse release no longer covers maker exposure".into());

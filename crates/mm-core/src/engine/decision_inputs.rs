@@ -101,7 +101,7 @@ impl State {
                 &self.book,if s==0 {1}else{-1},[touch.bid_ticks,touch.ask_ticks][s].checked_mul(units.tick)?,units.lot)),
             external_ladder,
             calibration: market.calibration.clone(),
-            joint_extra_lots, holding_by_side:[self.holding.seconds(1),self.holding.seconds(-1)],
+            joint_extra_lots, holding_by_side:[1,-1].map(|q|self.holding.seconds(q,self.ledger.position,now_ns)),
             feedback:self.realized.feedback.for_basis(&model.market_basis_sha256()?),
             memory, features, ambiguous: lower.as_ref().is_some_and(|other|
                 (other.bid_ticks, other.ask_ticks) != (touch.bid_ticks, touch.ask_ticks)),
@@ -276,16 +276,13 @@ impl State {
                     .ok_or_else(|| "Unknown: missing current Maker BBO".into()),
                 band: inputs.contract.price_band.as_ref().map(|b| b.quote_bounds(inputs.official_mark)),
             };
-            let overlay = std::cell::RefCell::new((
-                Vec::new(), Vec::new(),
-            ));
+            let mut overlay = Vec::new();
+            let mut certain = Vec::new();
             crate::control::select::continuous_decision(model,
                 &inputs, control, &epochs, review_ns, started, check_solver_resources,
                 |plan, review_ns, work| {
-                    let mut buffers = overlay.borrow_mut();
-                    let (overlay, certain) = &mut *buffers;
                     self.check_live_plan(
-                        plan, now_ns, review_ns, model, &account.obligations, &risk, &maker, (overlay, certain), work,
+                        plan, now_ns, review_ns, model, &account.obligations, &risk, &maker, (&mut overlay, &mut certain), work,
                     )
                 },
             )?

@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 262;
+pub const STATE_VERSION: u32 = 264;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -353,7 +353,7 @@ impl AccountMargin {
         margin_price: i64,
         reserved_atoms: i64,
         exit: [i128; 2],
-    ) -> Result<[i128; 2]> {
+    ) -> Result<()> {
         let [reachable_exit, held_exit] = exit;
         let added_exit = reachable_exit.checked_sub(held_exit).ok_or("exit liability overflow")?.max(0);
         let required = |gross, exit: i128| -> Result<i128> {
@@ -382,7 +382,7 @@ impl AccountMargin {
             };
             return Err(format!("incremental obligation exceeds available margin ({cause}, {credit})"));
         }
-        Ok([margin, added_margin])
+        Ok(())
     }
 }
 
@@ -3592,12 +3592,10 @@ impl FundedExposureBase {
         }
         let reserved = margin_reserve_atoms(gross, self.position, low, high)
             .ok_or("counterquote reserve overflow")?;
-        let [margin, added] = funding.check_obligations(contract, margin_price, reserved, [exit, held_exit])?;
+        funding.check_obligations(contract, margin_price, reserved, [exit, held_exit])?;
         state.safety.check_margin()?;
         Ok(crate::control::select::FundingAudit {
             reachable_atoms: [low, high], gross_atoms: gross, reserved_atoms: reserved,
-            margin_price_atoms: margin_price, margin_atoms: margin,
-            added_margin_atoms: added, prepaid_order_margin_atoms: funding.prepaid, additional_funding_atoms: self.fill_loss,
         })
     }
 }

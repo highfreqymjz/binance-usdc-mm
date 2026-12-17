@@ -23,12 +23,6 @@ impl DepthEvidence {
     pub fn book_matches(self) -> bool { self.book_matches }
     pub fn touch(self) -> [bool; 2] { self.touch }
     pub fn ladder(self, s: usize) -> bool { self.book_matches && self.pending.get(s) == Some(&false) }
-    // An improved ticker can leave our confirmed generation behind.
-    // Continuous depth and no outstanding same-side service allow a
-    // prior rank upper bound, never a new depth or placement anchor.
-    pub(crate) fn may_freeze_behind(self, s: usize) -> bool {
-        self.usable && !self.book_matches && !self.pending[s] && self.sweep_touch[s]
-    }
     pub(crate) fn sweep_touch(self, s: usize) -> bool { self.sweep_touch[s] }
     pub(crate) fn post_anchor(self, s: usize) -> Option<PostAnchor> { self.post_anchor[s] }
     pub fn full(self) -> bool { self.book_matches && self.pending == [false; 2] }

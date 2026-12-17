@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(crate) struct Feedback {
     basis: String,
     samples: Arc<BTreeMap<(bool, u64), [Estimate; 2]>>,
-    pending: [Option<Pending>; 2],
+    pending: [BTreeMap<OrderKey, Pending>; 2],
     races: [Option<Race>; 2],
 }
 #[derive(Debug, Clone)]
@@ -73,13 +73,16 @@ struct FillBatch {
 }
 #[derive(Debug, Clone)]
 struct Pending {
-    admitted: BTreeMap<OrderKey, (u64, u64)>,
     key: OrderKey,
     start: u64,
     after_ms: u64,
     bias: f64,
     sequence: u64,
     hit: Option<FillBatch>,
+    proposed_premium: f64,
+    proposed_excess: f64,
+    applied_premium: f64,
+    applied_excess: f64,
     retained: bool,
     predicted_variance: f64,
     end: u64,
@@ -90,6 +93,32 @@ struct Pending {
     last: f64,
     until: u64,
 }
+// Weighted least squares of realized incremental loss on the proposal
+// frozen before the fill. Score the proposal even when its deployed weight
+// is zero. The public estimate is the origin of both regressions.
+#[derive(Debug, Clone, Default)]
+struct Calibration {
+    cross: f64,
+    square: f64,
+    deployed_gain: f64,
+}
+impl Calibration {
+    fn update(&mut self, proposed: f64, applied: f64, realized: f64, share: f64) {
+        self.deployed_gain += (applied * (2. * realized - applied) - self.deployed_gain) * share;
+        self.cross += (proposed * realized - self.cross) * share;
+        self.square += (proposed * proposed - self.square) * share;
+    }
+    fn coefficient(&self) -> f64 {
+        if self.square > 0. {
+            (self.cross / self.square).clamp(0., 1.)
+        } else {
+            0.
+        }
+    }
+    fn gain(&self) -> Option<f64> {
+        (self.square > 0.).then_some(2. * self.cross - self.square)
+    }
+}
 #[derive(Debug, Clone, Default)]
 struct Estimate {
     waits: [Wait; 2],
@@ -98,6 +127,9 @@ struct Estimate {
     end: u64,
     mass: f64,
     mass2: f64,
+    overlap: std::collections::VecDeque<(u64, f64)>,
+    premium_fit: Calibration,
+    variance_fit: Calibration,
     mean: f64,
     variance: f64,
     discount: f64,
@@ -108,8 +140,25 @@ pub struct Selection {
     pub variance_ratio: Option<f64>,
     pub variance_information: f64,
     pub effective_windows: f64,
+    pub premium_gain_ticks2: Option<f64>,
+    pub variance_gain_ticks4: Option<f64>,
+    pub applied_premium_gain_ticks2: Option<f64>,
+    pub applied_variance_gain_ticks4: Option<f64>,
     pub mean_adverse_ticks: Option<f64>,
+    pub proposed_premium_ticks: f64,
+    pub premium_weight: f64,
+    pub variance_weight: f64,
     pub premium_ticks: f64,
+}
+impl Selection {
+    fn excess(&self, base: f64) -> f64 {
+        match self.variance_ratio {
+            Some(k) if self.effective_windows > 1. => {
+                base * (k - 1.).max(0.) * self.variance_information / self.effective_windows
+            }
+            _ => 0.,
+        }
+    }
 }
 impl Feedback {
     pub(crate) fn for_basis(&self, basis: &str) -> Self {
@@ -137,7 +186,7 @@ impl Feedback {
             };
         }
         let Some((mid, until)) = cut else {
-            self.pending = [None, None];
+            self.pending = Default::default();
             self.races = [None, None];
             return;
         };
@@ -166,61 +215,86 @@ impl Feedback {
             wait.end = r.end;
             wait.count = wait.count.saturating_add(1);
         }
-        for (s, slot) in self.pending.iter_mut().enumerate() {
-            let Some(mut o) = slot.take() else { continue };
-            if o.until <= now.min(o.end) {
-                continue;
+        for (s, windows) in self.pending.iter_mut().enumerate() {
+            windows.retain(|_, o| o.until > now.min(o.end));
+            let mut mature = Vec::new();
+            for o in windows.values_mut() {
+                if now <= o.end {
+                    o.last = mid;
+                    o.until = until;
+                }
+                if now >= o.end {
+                    mature.push((o.end, o.key));
+                }
             }
-            if now <= o.end {
-                o.last = mid;
-                o.until = until;
+            mature.sort_unstable();
+            for (_, key) in mature {
+                let Some(o) = windows.remove(&key) else {
+                    continue;
+                };
+                let Some(b) = o.hit else { continue };
+                let quantity_atoms = b.qty;
+                let price_ticks = b.price;
+                let loss = [1., -1.][s] * (o.expected - o.last);
+                let v = &mut Arc::make_mut(&mut self.samples)
+                    .entry((o.regime, o.horizon))
+                    .or_default()[s];
+                let decay = (-o.discount * o.end.saturating_sub(v.end) as f64 * 1e-9).exp();
+                let old = v.mass * decay;
+                let weight = quantity_atoms as f64;
+                v.mass = old + weight;
+                let share = weight / v.mass;
+                // Exact overlap fraction of equal-horizon intervals within
+                // the same regime, under a common continuous innovation.
+                while v.overlap.front().is_some_and(|(end, _)| *end <= o.start) {
+                    v.overlap.pop_front();
+                }
+                let mut shared = 0.;
+                for (end, w) in &mut v.overlap {
+                    *w *= decay;
+                    shared += *w * end.saturating_sub(o.start) as f64 / o.horizon as f64;
+                }
+                v.mass2 = v.mass2 * decay * decay + weight * (weight + 2. * shared);
+                v.overlap.push_back((o.end, weight));
+                v.premium_fit
+                    .update(o.proposed_premium, o.applied_premium, loss, share);
+                let squared = (loss - o.applied_premium).powi(2);
+                v.variance_fit.update(
+                    o.proposed_excess,
+                    o.applied_excess,
+                    squared - o.predicted_variance,
+                    share,
+                );
+                v.last = Some(Attribution {
+                    key: o.key,
+                    origin_ns: o.start,
+                    receipt_ns: b.receipt,
+                    execution_ms: b.ms,
+                    reports: b.count,
+                    last_receipt_ns: b.last_receipt,
+                    last_execution_ms: b.last_execution,
+                    last_key: b.last_key,
+                    position_before: b.before,
+                    position_after: b.after,
+                    price_ticks,
+                    fair_ticks: o.expected - o.bias,
+                    bias_ticks: o.bias,
+                    terminal_ticks: o.last,
+                    pre_report_mid_ticks: b.mid,
+                    edge_at_origin_ticks: [1., -1.][s] * (o.expected - o.bias - price_ticks),
+                    markout_ticks: [1., -1.][s] * (o.last - price_ticks),
+                    adverse_ticks: loss,
+                    decision_sequence: o.sequence,
+                    quantity_atoms,
+                    retained: o.retained,
+                });
+                v.predicted_variance += (o.predicted_variance - v.predicted_variance) * share;
+                let diff = loss - v.mean;
+                v.variance = old / v.mass * (v.variance + diff * diff * share);
+                v.mean += diff * share;
+                v.end = o.end;
+                v.discount = o.discount;
             }
-            if now < o.end {
-                *slot = Some(o);
-                continue;
-            }
-            let Some(b) = o.hit else { continue };
-            let quantity_atoms = b.qty;
-            let price_ticks = b.price;
-            let loss = [1., -1.][s] * (o.expected - o.last);
-            let v = &mut Arc::make_mut(&mut self.samples)
-                .entry((o.regime, o.horizon))
-                .or_default()[s];
-            let decay = (-o.discount * o.end.saturating_sub(v.end) as f64 * 1e-9).exp();
-            let old = v.mass * decay;
-            let weight = quantity_atoms as f64;
-            v.mass = old + weight;
-            let share = weight / v.mass;
-            v.mass2 = v.mass2 * decay * decay + weight * weight;
-            v.last = Some(Attribution {
-                key: o.key,
-                origin_ns: o.start,
-                receipt_ns: b.receipt,
-                execution_ms: b.ms,
-                reports: b.count,
-                last_receipt_ns: b.last_receipt,
-                last_execution_ms: b.last_execution,
-                last_key: b.last_key,
-                position_before: b.before,
-                position_after: b.after,
-                price_ticks,
-                fair_ticks: o.expected - o.bias,
-                bias_ticks: o.bias,
-                terminal_ticks: o.last,
-                pre_report_mid_ticks: b.mid,
-                edge_at_origin_ticks: [1., -1.][s] * (o.expected - o.bias - price_ticks),
-                markout_ticks: [1., -1.][s] * (o.last - price_ticks),
-                adverse_ticks: loss,
-                decision_sequence: o.sequence,
-                quantity_atoms,
-                retained: o.retained,
-            });
-            v.predicted_variance += (o.predicted_variance - v.predicted_variance) * share;
-            let diff = loss - v.mean;
-            v.variance = old / v.mass * (v.variance + diff * diff * share);
-            v.mean += diff * share;
-            v.end = o.end;
-            v.discount = o.discount;
         }
     }
     // Only a committed, admitted decision opens a label. Preview copies
@@ -277,20 +351,9 @@ impl Feedback {
                     after_ms,
                 });
             }
-            if let Some(window) = self.pending[s].as_mut() {
-                if window.hit.is_some() {
-                    // A market window has a single frozen forecast even if a
-                    // second generation trades before that forecast matures.
-                    window.admitted.entry(key).or_insert((d.now_ns, after_ms));
-                    continue;
-                }
-                if window.key == key {
-                    continue;
-                }
-            }
+            // A replacement must freeze its own fair and exposure clock.
             let bias = f.risk.validation_bias;
-            self.pending[s] = Some(Pending {
-                admitted: BTreeMap::from([(key, (d.now_ns, after_ms))]),
+            self.pending[s].entry(key).or_insert_with(|| Pending {
                 key,
                 start: d.now_ns,
                 after_ms,
@@ -298,6 +361,10 @@ impl Feedback {
                 sequence,
                 hit: None,
                 retained,
+                proposed_premium: t.risk[s].selection.proposed_premium_ticks,
+                applied_premium: t.risk[s].selection.premium_ticks,
+                applied_excess: t.risk[s].calibrated_variance - t.risk[s].forecast_variance,
+                proposed_excess: t.risk[s].selection.excess(t.risk[s].forecast_variance),
                 predicted_variance: t.risk[s].forecast_variance,
                 end,
                 regime: f.excitation_dominant,
@@ -330,10 +397,8 @@ impl Feedback {
         {
             r.hit = Some(receipt);
         }
-        let Some(o) = self.pending[s].as_mut() else {
-            return None;
-        };
-        let &(start, cut) = o.admitted.get(&key)?;
+        let o = self.pending[s].get_mut(&key)?;
+        let (start, cut) = (o.start, o.after_ms);
         if qty <= 0 || !price.is_finite() || ms <= cut || receipt <= start || receipt > o.end {
             return None;
         }
@@ -405,8 +470,15 @@ impl Feedback {
                 None
             },
             effective_windows: n,
+            premium_gain_ticks2: v.premium_fit.gain(),
+            variance_gain_ticks4: v.variance_fit.gain(),
+            applied_premium_gain_ticks2: Some(v.premium_fit.deployed_gain),
+            applied_variance_gain_ticks4: Some(v.variance_fit.deployed_gain),
             mean_adverse_ticks: Some(v.mean),
-            premium_ticks: premium,
+            proposed_premium_ticks: premium,
+            premium_weight: v.premium_fit.coefficient(),
+            variance_weight: v.variance_fit.coefficient(),
+            premium_ticks: premium * v.premium_fit.coefficient(),
         }
     }
 }
@@ -440,10 +512,10 @@ pub struct SideRisk {
 
 #[derive(Clone, Copy)]
 struct Exit {
-    flow: f64,
     rate: f64,
     ahead: f64,
-    lag: u64,
+    available: f64,
+    distance: usize,
 }
 fn exit(f: &Fair, s: usize, d: usize, order: Option<&OrderBelief>, planned: bool) -> Option<Exit> {
     let row = f.ladder.get(d)?;
@@ -453,17 +525,17 @@ fn exit(f: &Fair, s: usize, d: usize, order: Option<&OrderBelief>, planned: bool
         None => row.public_depth[s]?,
     };
     let entering = planned && order.is_none();
-    let (flow, ns, lag) = if entering {
-        (row.service[s]?, f.entry_ns[s], f.side_lag_ns[s])
+    let (flow, ns) = if entering {
+        (row.service[s]?, f.entry_ns[s])
     } else {
-        (row.public_service[s]?, f.service_ns, 0)
+        (row.public_service[s]?, f.service_ns)
     };
     let rate = flow * 1e9 / ns as f64;
     (rate.is_finite() && rate > 0. && ahead.is_finite() && ahead >= 0.).then_some(Exit {
-        flow,
         rate,
         ahead,
-        lag,
+        available: row.exit_volume(s, entering)?,
+        distance: d,
     })
 }
 pub(crate) fn distance(i: &ControlInputs<'_>, s: usize, price: i64) -> Option<usize> {
@@ -479,28 +551,21 @@ pub(crate) fn distance(i: &ControlInputs<'_>, s: usize, price: i64) -> Option<us
 /// exposure, but do not count the order being replaced twice.
 fn capacity(
     i: &ControlInputs<'_>,
-    c: &LocalContinuation,
+    _c: &LocalContinuation,
     s: usize,
     held: i64,
     exit: Option<Exit>,
 ) -> i64 {
     let [low, high] = i.reachable_inventory_lots;
     let other = if s == 0 { high } else { low.saturating_neg() }.saturating_sub(held);
-    let available = c.operating_end_ns.saturating_sub(c.table_ns(i.now_ns)).min(
-        i.earliest_funding_ns
-            .saturating_sub(i.now_ns)
-            .saturating_sub(1),
-    );
     let budget = exit.map_or(0, |e| {
-        // One flow interval per replenishment, also bounded by what can
-        // actually clear the queue before the operating boundary.
-        let clear = (e.rate * (available.saturating_sub(e.lag) as f64 * 1e-9) - e.ahead).max(0.);
+        let clear = (e.available - e.ahead).max(0.);
         let room = if other > 0 {
             (clear - other as f64).max(0.)
         } else {
             clear
         };
-        e.flow.min(room).floor() as i64
+        room.floor() as i64
     });
     budget.saturating_add(other.saturating_neg().max(0))
 }
@@ -609,7 +674,6 @@ fn market_risk(
         };
         let latency_ticks = entry_var.max(cancel_var).sqrt();
         let market_width = 0.5_f64
-            .max(spread)
             .max(uncertainty)
             .max(latency_ticks)
             .max((2. * f.downside_mse[s]).sqrt());
@@ -618,13 +682,8 @@ fn market_risk(
         // Keep the timing and parameter envelopes even if fills look benign.
         let reference = spread.max(0.5);
         let forecast_variance = (f.horizon_qv * relative_loss).max(2. * f.downside_mse[s]);
-        let mut calibrated_variance = forecast_variance;
-        if let Some(ratio) = selection.variance_ratio {
-            let public = f.risk.validation_windows;
-            let private = selection.variance_information;
-            calibrated_variance =
-                forecast_variance * (public + private * ratio) / (public + private);
-        }
+        let calibrated_variance =
+            forecast_variance + selection.variance_weight * selection.excess(forecast_variance);
         let exposure_variance = calibrated_variance.max(entry_var).max(cancel_var);
 
         let scale = (reference.powi(2) + uncertainty.powi(2) + exposure_variance).sqrt();
@@ -690,6 +749,7 @@ pub(crate) fn dispatch_risk(
 }
 
 pub(crate) fn assess(
+    clock: &super::fair::ServiceClock<'_>,
     i: &ControlInputs<'_>,
     c: &LocalContinuation,
     f: &Fair,
@@ -739,20 +799,16 @@ pub(crate) fn assess(
         } as f64;
         let bound = limits[s].max(1) as f64;
         let utilization = (exposed / bound).clamp(0., 1.);
-        // One exchange lot regularizes the barrier at exact capacity.
-        let barrier = utilization.powi(2) / (1. - utilization + 1. / bound);
-        let paired = (high as f64 - q as f64).min(q as f64 - low as f64);
-        let pressure = barrier + margin_pressure + paired / bound + (1. - f.weight).max(0.);
-        let curvature = cash / wealth * (1. + pressure);
+        // Inverse remaining wealth fraction. Margin and reachable position
+        // describe overlapping obligations, charge the tighter one only.
+        let remaining = (1. - utilization.max(margin_pressure)).max(1. / bound);
+        let curvature = cash / (wealth * remaining);
         let reducing = if s == 0 { q < 0 } else { q > 0 };
-        let release = reverse.map(|e| {
-            // The current FIFO rank is a property of a generation. It
-            // constrains the exit budget, not the account holding clock.
-            let clearing = exposed.max(1.) / e.rate;
-            match i.holding_by_side[s] {
-                Some(observed) => clearing.max(observed),
-                None => clearing,
-            }
+        let queue_time =
+            reverse.and_then(|e| f.ladder[e.distance].passage(clock, r, false, e.ahead));
+        let release = reverse.and_then(|e| {
+            let time = f.ladder[e.distance].passage(clock, r, false, e.ahead + exposed.max(1.))?;
+            Some(i.holding_by_side[s].map_or(time, |observed| time.max(observed)))
         });
         if q != 0
             && !reducing
@@ -774,10 +830,10 @@ pub(crate) fn assess(
             selection,
             curvature,
             reverse_lots_per_second: reverse.map(|e| e.rate),
-            queue_seconds: reverse.map(|e| e.ahead / e.rate),
+            queue_seconds: queue_time,
             queue_ahead: reverse.map(|e| e.ahead),
             release_seconds: release,
-            exit_limit_lots: capacity(i, c, s, held, reverse),
+            exit_limit_lots: capacity(i, c, s, held, reverse.filter(|_| release.is_some())),
             market_width,
             uncertainty_ticks: uncertainty,
             latency_ticks,

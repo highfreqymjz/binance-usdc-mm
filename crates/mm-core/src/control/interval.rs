@@ -206,9 +206,6 @@ impl Interval {
     pub fn width(self) -> f64 {
         self.upper - self.lower
     }
-    pub fn midpoint(self) -> f64 {
-        0.5 * self.lower + 0.5 * self.upper
-    }
     pub fn contains(self, value: f64) -> bool {
         self.lower <= value && value <= self.upper
     }

@@ -1669,8 +1669,8 @@ struct ExecutionStatistics {
     /// Recent committed cuts needed to match decisions to their facts.
     #[serde(skip)]
     decision_cuts: VecDeque<((u64, [u8; 32]), Arc<State>)>,
-    exposure_seconds: f64,
     tracked_orders: u64,
+    closed_durations: BTreeMap<u64,u64>,
     /// Private calibration of the removal allocation ahead of own orders.
     queue_removal: QueueRemovalCalibration,
     /// Commands sent and unanswered when the process that timed them
@@ -1926,8 +1926,8 @@ impl ExecutionStatistics {
             if !terminal {
                 self.tracks.entry(id).or_default();
             } else if let Some(Some(resting)) = self.tracks.remove(&id) && clock_ns > resting {
-                self.exposure_seconds += (clock_ns - resting) as f64 / 1e9;
                 self.tracked_orders = self.tracked_orders.saturating_add(1);
+                *self.closed_durations.entry(clock_ns-resting).or_default()+=1;
             }
         }
     }
@@ -1960,8 +1960,31 @@ impl ExecutionStatistics {
         })
     }
 
+    // Restricted Kaplan-Meier mean through the last observed follow-up.
+    // Open orders contribute only exposure, with events before ties.
+    fn residence(&self, now:u64)->Option<f64>{
+        if self.tracked_orders==0{return None}
+        let mut censored:Vec<_>=self.tracks.values().flatten().filter_map(|&start|now.checked_sub(start)).collect();
+        censored.sort_unstable();
+        let mut at_risk=self.tracked_orders+censored.len() as u64;
+        let mut open=censored.into_iter().peekable();
+        let mut last=0;
+        let mut survival=1.;
+        let mut area=0.;
+        for (&t,&count) in &self.closed_durations{
+            while open.peek().is_some_and(|&v|v<t){open.next();at_risk-=1;}
+            area+=survival*(t-last) as f64;
+            survival*=(at_risk-count) as f64/at_risk as f64;
+            at_risk-=count;
+            last=t;
+        }
+        if let Some(end)=open.last(){area+=survival*(end-last) as f64;}
+        Some(area*1e-9)
+    }
+
     fn law(
         &self,
+        now:u64,
         market: &MarketStatistics,
         spread: Option<i64>,
         through: Watermark,
@@ -2005,13 +2028,13 @@ impl ExecutionStatistics {
             touch_depth: None,
             report_delay: None,
             evidence: ExecutionEvidence {
-                exposure_seconds: self.exposure_seconds,
                 touch_shifts: market.touch_shifts,
                 touch_shift_up: market.touch_shift_up,
                 touch_shift_marks: market.touch_shift_marks.clone(),
                 touch_shift_unresolved: 0,
                 touch_exposure_seconds: exposure,
                 tracked_orders: self.tracked_orders,
+                restricted_residence_seconds:self.residence(now),
                 through,
             },
         })
@@ -3631,7 +3654,7 @@ impl QuotePublisher {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
             let refreshed = match &withheld {
                 Some(reason) => Err(format!("incomplete execution evidence: {reason}")),
-                None => current.execution.law(&current.statistics, spread, through.clone()),
+                None => current.execution.law(state.clock_ns,&current.statistics, spread, through.clone()),
             }
                 .and_then(|mut law| {
                     law.disposal_depth = current.exit_depth.published();
@@ -3809,7 +3832,6 @@ impl QuotePublisher {
                     funding,
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                     publication_reserve_ns,
-                    memory_headroom: Some(super::resource_pressure::unreserved_memory_headroom),
                 };
                 let result = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,

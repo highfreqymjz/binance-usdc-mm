@@ -10,7 +10,7 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 92;
+pub const MODEL_SCHEMA_VERSION: u32 = 94;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,11 +336,7 @@ impl MarketLaw {
             && matches!(self.features.last(), Some(MarketFeature::DepthImbalance { levels })
                 if levels.checked_add(1) == Some(self.parameters.channels.len() / 6))
             && self.qualification.as_ref().is_some_and(|q| q.events > 0
-                && q.channel_events.len() == self.parameters.channels.len()
-                // Absence is an exposure observation for net depth. A trade
-                // response, however, requires marks in the scored direction.
-                && self.parameters.channels.iter().zip(&q.channel_events)
-                    .all(|(c,n)|c.kind.trade_direction().is_none() || *n>0)
+                && self.parameters.scored_trade_directions(q.channel_events.iter().copied())
                 && q.channel_events.iter().try_fold(0u64, |n, v| n.checked_add(*v)) == Some(q.events)
                 && q.exposure_seconds.is_finite() && q.exposure_seconds > 0.
                 && q.log_likelihood.is_finite())
@@ -376,7 +372,7 @@ impl MarketLaw {
                 let bins: Vec<_> = channel.marks.bins.iter()
                     .map(|bin| (bin.lower, bin.upper, bin.offset))
                     .collect();
-                (channel.kind, channel.mark_scale, bins, channel.marks.tail_start, channel.marks.tail_offset)
+                (channel.kind, channel.mark_scale, bins, channel.marks.tail_start, channel.marks.tail_offset,channel.marks.tail_success==1.)
             })
             .collect();
         crate::joint::controller::fingerprint(&(
@@ -486,14 +482,6 @@ impl MarketLaw {
             .position(|channel| channel.kind == kind)
             .ok_or_else(|| "market law lacks the aggressor channel".into())
     }
-    /// The aggressor side of channel `channel`.
-    pub fn aggressor_of_channel(&self, channel: usize) -> Result<i8> {
-        match self.parameters.channels.get(channel).map(|c| c.kind) {
-            Some(EventKind::ConsumeAsk) => Ok(1),
-            Some(EventKind::ConsumeBid) => Ok(-1),
-            _ => Err("market law channel is not an aggressor channel".into()),
-        }
-    }
     pub fn model_time(&self, at_ns: u64) -> Result<f64> {
         model_time(self.time_origin_ns, at_ns)
     }
@@ -531,8 +519,6 @@ pub fn model_time(time_origin_ns: u64, at_ns: u64) -> Result<f64> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionEvidence {
-    /// Resting exposure of own Maker orders, seconds.
-    pub exposure_seconds: f64,
     /// Best-quote changes of the canonical book not explained by an
     /// aggregate trade, per side, and the covered seconds they were counted on.
     pub touch_shifts: [u64; 2],
@@ -545,15 +531,8 @@ pub struct ExecutionEvidence {
     pub touch_shift_unresolved: u64,
     pub touch_exposure_seconds: f64,
     pub tracked_orders: u64,
+    pub restricted_residence_seconds: Option<f64>,
     pub through: Watermark,
-}
-
-impl ExecutionEvidence {
-    /// Mean lifetime of closed resting tracks only. Unmatched fill packets
-    /// and the current open cohort have no matching duration here.
-    pub(crate) fn closed_residence(&self) -> Option<f64> {
-        (self.tracked_orders > 0).then(|| self.exposure_seconds / self.tracked_orders as f64)
-    }
 }
 
 /// The law of the external queue ahead of an own resting order leaving
@@ -1028,8 +1007,8 @@ pub struct CommandLawBasis {
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
     pub observed_seconds: [Vec<(f64, f64)>; 3],
-    /// Largest observed authenticated round trip, distinct from a command response.
-    pub channel_envelope: Vec<(f64, f64)>,
+    /// Recent measured authenticated round trips, distinct from a command response.
+    pub channel_seconds: Vec<(f64, f64)>,
     pub basis: [CommandLawBasis; 3],
 }
 
@@ -1110,7 +1089,7 @@ impl ConfirmationLatencyLaw {
     pub(crate) fn clock(&self, op: usize) -> &[(f64, f64)] {
         match self.basis[op].source {
             CommandLawSource::OperationMeasurement => &self.observed_seconds[op],
-            CommandLawSource::ChannelMeasurement => &self.channel_envelope,
+            CommandLawSource::ChannelMeasurement => &self.channel_seconds,
             CommandLawSource::Missing => &[],
         }
     }
@@ -1120,10 +1099,7 @@ impl ConfirmationLatencyLaw {
         })
     }
     pub fn validate(&self) -> Result<()> {
-        if self.channel_envelope.len() > 1 {
-            return Err("invalid channel envelope".into());
-        }
-        for rows in self.observed_seconds.iter().chain([&self.channel_envelope]) {
+        for rows in self.observed_seconds.iter().chain([&self.channel_seconds]) {
             if rows.windows(2).any(|w| w[0].0 > w[1].0)
                 || rows
                     .iter()
@@ -1136,11 +1112,10 @@ impl ConfirmationLatencyLaw {
             let valid = match b.source {
                 CommandLawSource::Missing => self.observed_seconds[op].is_empty(),
                 CommandLawSource::ChannelMeasurement => {
-                    op < 2
-                        && b.own_samples == 0
+                    b.own_samples == 0
                         && self.observed_seconds[op].is_empty()
                         && b.channel_samples > 0
-                        && !self.channel_envelope.is_empty()
+                        && !self.channel_seconds.is_empty()
                 }
                 CommandLawSource::OperationMeasurement => {
                     b.own_samples > 0 && !self.observed_seconds[op].is_empty()
@@ -1218,7 +1193,8 @@ impl ExecutionLaw {
         let identified = |law: &Self| law.queue_removal.as_ref()
             .is_some_and(|q| q.evidence.information.information > 0.);
         identified(self) == identified(other)
-            && self.evidence.closed_residence() == other.evidence.closed_residence()
+            && self.evidence.restricted_residence_seconds == other.evidence.restricted_residence_seconds
+            && self.evidence.tracked_orders == other.evidence.tracked_orders
             && self.service == other.service
             && self.disposal_depth == other.disposal_depth
             && match (&self.confirmation_latency, &other.confirmation_latency) {
@@ -1241,8 +1217,8 @@ impl ExecutionLaw {
         }
         if let Some(depth) = &self.disposal_depth { depth.validate()?; }
         if let Some(touch) = &self.touch_depth { touch.validate()?; }
-        if !self.evidence.exposure_seconds.is_finite()
-            || self.evidence.exposure_seconds < 0.0
+        if (self.evidence.tracked_orders>0)!=self.evidence.restricted_residence_seconds.is_some()
+            || self.evidence.restricted_residence_seconds.is_some_and(|v|!v.is_finite() || v<=0.)
             || !self.evidence.touch_exposure_seconds.is_finite()
             || self.evidence.touch_exposure_seconds < 0.0
         {
@@ -1597,7 +1573,7 @@ impl Model {
     pub(crate) fn service_seconds(&self) -> Option<f64> {
         let e = &self.execution.evidence;
         let seconds = if e.tracked_orders > 0 {
-            e.closed_residence()?
+            e.restricted_residence_seconds?
         } else {
             1. / self.market.parameters.book_refresh_hz
         };

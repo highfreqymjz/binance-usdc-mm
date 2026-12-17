@@ -54,7 +54,7 @@ impl BatchScore {
         })
     }
 
-    /// Reset once per law, not per window. Unit prior precision except for
+    /// Reset once per law, not per window. Unit solver metric except for
     /// unpenalized scales, where unit damping in log scale is pulled back to y.
     pub(in crate::joint) fn reset(&mut self, x: &[f64], support: &[(f64, f64)]) {
         self.gradient.fill(0.);
@@ -206,18 +206,7 @@ impl BatchScore {
         let constrained = self.bases * (1 + n * n);
         let b = caps - n - constrained;
         if log_decay.len() != self.bases { return None; }
-        let g = &mut self.gradient;
-        for j in 0..b {
-            g[j] -= x[j];
-        }
-        for (r, &prior) in log_decay.iter().enumerate() { g[b + r] -= x[b + r] - prior; }
-        for j in b + self.bases..caps - n {
-            g[j] -= x[j].powi(2);
-        }
-        for i in 0..n {
-            g[caps + i] -= x[caps + i] - (2. * rates[i]).ln();
-        }
-        let mut delta = g.clone();
+        let mut delta=self.gradient.clone();
         for v in &mut delta[b..b + self.bases] { *v = -*v; }
         delta[b..].rotate_left(constrained);
         Qr::solve(&self.factor, &mut delta).ok()?;
@@ -385,7 +374,7 @@ fn coupled_projection_solves_free_curvature_and_bound_kkt() {
 }
 
 #[test]
-fn direct_history_sum_checks_packet_law_penalty_gradient_and_information() {
+fn direct_history_sum_checks_packet_law_gradient_and_information() {
     use super::{Mark, nll, prepare};
     // Independent reference: sum individual impulses, integrate their
     // exponentials analytically and enumerate both two-label packet laws.
@@ -515,13 +504,8 @@ fn direct_history_sum_checks_packet_law_penalty_gradient_and_information() {
             }
             let delta = score.direction(&internal, &rates, &[0.], 5.).unwrap();
             assert!(score.ascent(&delta) >= 0.);
-            let mut reg = x;
-            reg[9] = 0.;
-            reg[10] = 0.;
-            reg[11] -= 2_f64.ln();
-            reg[12] -= 3_f64.ln();
             for j in 0..13 {
-                let expected = rows.iter().map(|r| r[j]).sum::<f64>() - reg[j];
+                let expected = rows.iter().map(|r| r[j]).sum::<f64>();
                 assert!(score.gradient[j].is_finite() && expected.is_finite());
                 worst_grad = worst_grad.max((score.gradient[j] - expected).abs());
             }
@@ -529,7 +513,7 @@ fn direct_history_sum_checks_packet_law_penalty_gradient_and_information() {
             let order = [0, 1, 2, 3, 9, 10, 11, 12, 4, 5, 6, 7, 8];
             for (i, &a) in order.iter().enumerate() {
                 // KKT residual in physical coordinates, using only the reference rows.
-                let mut residual = reg[a] - rows.iter().map(|r| r[a]).sum::<f64>();
+                let mut residual = -rows.iter().map(|r| r[a]).sum::<f64>();
                 for (j, &b) in order.iter().enumerate() {
                     let prior = if i != j {
                         0.

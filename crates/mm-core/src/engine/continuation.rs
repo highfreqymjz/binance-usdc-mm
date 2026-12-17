@@ -13,7 +13,7 @@ impl State {
 
     ) -> Result<(crate::control::snapshot::LocalContinuation, Option<ReleaseMetrics>)> {
         use crate::control::{
-            inventory::{InventoryBoundary, InventoryFunding, SolverWork, reserve_solver_items},
+            inventory::{InventoryBoundary, InventoryFunding, SolverWork, ResourceLimitedWork},
             snapshot::{ContinuationApproximation, LocalContinuation},
         };
         self.check_model_contract(model)?;
@@ -104,10 +104,10 @@ impl State {
             // the look-ahead. Memory admission and the work budget bound
             // the solve's resources independently.
             let solve_until_ns = valid_until_ns.saturating_sub(inputs.publication_reserve_ns);
-            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, solve_until_ns))?;
-            if let Some(headroom) = inputs.memory_headroom {
-                work = work.with_headroom(headroom);
-            }
+            let mut work = ResourceLimitedWork::new(
+                solver.maximum_solver_work, check_solver_resources, started,
+                std::time::Duration::from_nanos(solve_until_ns.saturating_sub(now_ns)),
+            )?;
             let funding = if end < earliest_ns {
                 let expected = Self::no_settlement_schedule_sha(through, forecast, clock, (earliest_ns, latest_ns), end)?;
                 if !funding_scope.settlements.is_empty() || funding_scope.first_excluded_earliest_ns != earliest_ns
@@ -130,7 +130,8 @@ impl State {
                 // entries for validation, never the Cartesian inventory grid.
                 let count = funding_scope.settlements.len();
                 work.charge(count)?;
-                reserve_solver_items::<InventoryFunding>(&mut work, count)?;
+                work.reserve_memory(count.checked_mul(std::mem::size_of::<InventoryFunding>())
+                    .ok_or("inventory allocation size overflow")?)?;
                 let mut previous = None;
                 let mut funding = Vec::with_capacity(count);
                 for settlement in &funding_scope.settlements {
@@ -236,9 +237,10 @@ impl State {
         &self,model:&Model,now_ns:u64,operating_end_ns:u64,
         funded: (&ControlAccountCut, &std::ops::RangeInclusive<i64>),
         valid_until_ns:u64,rolling:bool,
-        work:&mut dyn crate::control::inventory::SolverWork,
+        work: &mut crate::control::inventory::ResourceLimitedWork,
     )->Result<(crate::control::publication::MarketBinding, ReleaseMetrics)>{
         use crate::control::publication;
+        use crate::control::inventory::SolverWork;
         work.charge(1)?;
         let market=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("Unknown: market unavailable")?;
         let installed=self.model.as_deref().ok_or("Unknown: missing market basis")?;

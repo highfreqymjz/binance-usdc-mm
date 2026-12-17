@@ -25,6 +25,7 @@ struct Origin {
     start: f64,
     last: f64,
     x: f64,
+    proposal: Option<f64>,
     prediction: Option<f64>,
     qv: f64,
     discount: f64,
@@ -61,6 +62,8 @@ pub(super) struct Scores {
     fair_bias: f64,
     downside: [f64; 2],
     gain_square: f64,
+    proposal_xy: f64,
+    proposal_xx: f64,
 }
 
 fn regime(base: &[f64], rates: &[f64]) -> usize {
@@ -73,17 +76,36 @@ impl Scores {
         self.mass * self.mass / self.square
     }
 
-    fn coefficients(&self) -> Option<(f64, f64)> {
+    fn proposal(&self) -> Option<(f64, f64)> {
         let variance = self.xx - self.x * self.x;
-        if !(self.effective() > 2. && variance > 0. && self.yy > 0.) {
+        if !(self.effective() > 2. && variance.is_finite() && self.yy > 0.) {
             return None;
         }
+        // A constant regressor identifies only the conditional mean.
+        if variance <= 0. {
+            return Some((0., self.y));
+        }
         let weight = ((self.xy - self.x * self.y) / variance).clamp(0., 1.);
-        // Remove only the identified fraction of the historical intercept.
-        let offset = (1. - 2. / self.effective()) * (self.y - weight * self.x);
-        (weight.is_finite() && weight > 0. && offset.is_finite()).then_some((weight, offset))
+        let offset = self.y - weight * self.x;
+        (weight.is_finite() && offset.is_finite()).then_some((weight, offset))
     }
 
+    // Prequential least-squares projection of the *frozen* proposal onto
+    // the realized return. The identified boundary w=0 is admissible.
+    fn coefficients(&self) -> Option<(f64, f64)> {
+        let (w, b) = self.proposal()?;
+        if self.validation_mass <= 0. || self.proposal_xx <= 0. {
+            return Some((0., 0.));
+        }
+        // A proposal that loses to zero return stays in shadow until
+        // the same frozen observations demonstrate positive paired skill.
+        let gain = if 2. * self.proposal_xy <= self.proposal_xx {
+            0.
+        } else {
+            (self.proposal_xy / self.proposal_xx).clamp(0., 1.)
+        };
+        Some((w * gain, b * gain))
+    }
     fn rank(&self, horizon: u64) -> Option<f64> {
         self.coefficients()?;
         let n = self.validation_mass.powi(2) / self.validation_square;
@@ -127,6 +149,10 @@ impl Scores {
             self.validated = self.validated.saturating_add(1);
             self.validation_mass += 1.;
             self.validation_square += 1.;
+            if let Some(p) = o.proposal {
+                self.proposal_xy += (p * y - self.proposal_xy) / self.validation_mass;
+                self.proposal_xx += (p * p - self.proposal_xx) / self.validation_mass;
+            }
             let e = o.last - price;
             let v = [
                 flow,
@@ -168,7 +194,11 @@ impl Scores {
         let x = f.raw - f.mid;
         let variance = self.xx - self.x * self.x;
         let scatter = (self.fair_loss - self.fair_bias.powi(2)).max(0.);
-        let calibration = scatter * (x - self.x).powi(2) / variance / (self.effective() - 2.);
+        let calibration = if variance > 0. {
+            scatter * (x - self.x).powi(2) / variance / (self.effective() - 2.)
+        } else {
+            0.
+        };
         let bias_variance = scatter / (n - 1.);
         let impact = f.impact_se_ticks.powi(2);
         let covariance = std::array::from_fn(|i| {
@@ -254,6 +284,7 @@ impl Calibration {
         base: &[f64],
         rates: &[f64],
         lower: u64,
+        entry: [Option<u64>; 2],
         upper: u64,
     ) -> Result<(u64, &Scores)> {
         if self.basis != model.market_basis_sha256()? {
@@ -268,7 +299,12 @@ impl Calibration {
                 let score = s.rank(h)?;
                 score.is_finite().then_some((h, s, score))
             })
-            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .max_by(|a, b| {
+                let supported = |h: u64| entry.iter().flatten().filter(|&&v| v < h).count();
+                supported(a.0)
+                    .cmp(&supported(b.0))
+                    .then_with(|| a.2.total_cmp(&b.2))
+            })
             .map(|(h, s, _)| (h, s))
             .ok_or_else(|| "no identified forward Fair Value horizon in this regime".into())
     }
@@ -324,8 +360,12 @@ impl Calibration {
                 if !ns.is_finite() || ns >= u64::MAX as f64 {
                     return Err("invalid residence clock".into());
                 }
-                if slot.is_none_or(|h| h as f64 <= last * 1e9) {
-                    *slot = Some(ns as u64);
+                let support = (response.maximum_seconds * 1e9).floor() as u64;
+                let delay = (last * 1e9).ceil() as u64;
+                if delay >= support {
+                    *slot = None;
+                } else if slot.is_none_or(|h| h <= delay || h > support) {
+                    *slot = Some((ns as u64).min(support));
                 }
             }
         } else {
@@ -379,6 +419,7 @@ impl Calibration {
                 &base,
                 &rates,
                 0,
+                [None; 2],
                 (response.maximum_seconds * 1e9) as u64,
             )
             .ok()
@@ -413,6 +454,10 @@ impl Calibration {
                     start: mid,
                     last: mid,
                     x,
+                    proposal: self.scores[regime]
+                        .get(&h)
+                        .and_then(Scores::proposal)
+                        .map(|(w, b)| w * x + b),
                     prediction,
                     qv,
                     discount: response.forgetting_per_second,

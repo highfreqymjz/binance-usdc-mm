@@ -74,7 +74,7 @@ impl State {
         let mut overlay = Vec::new();
         let mut certain = Vec::new();
         let mut work = usize::MAX;
-        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, &self.maker_market(now), (&mut overlay, &mut certain), &mut work).map(|_| ())
+        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, &self.maker_market(now), (&mut overlay, &mut certain), &mut work)
     }
     pub(super) fn venue_order_limit(&self, now: u64) -> usize {
         self.authority_sources.get("/fapi/v1/exchangeInfo")

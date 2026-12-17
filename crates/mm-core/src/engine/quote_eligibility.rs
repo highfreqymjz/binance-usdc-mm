@@ -361,7 +361,7 @@ impl State {
         base: &BTreeMap<u64, OwnDisplay>, risk: &Result<RiskCut>, market: &MakerMarket,
         (overlay, certain): (&mut Vec<(u64, OwnDisplay)>, &mut Vec<(u64, Option<OwnDisplay>)>),
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<Option<crate::control::select::FundingAudit>> {
+    ) -> Result<()> {
         if plan.commands.is_empty() {
             return Err("live plan has no executable command".into());
         }
@@ -405,13 +405,13 @@ impl State {
             overlay.push((id, display));
             certain.push((id, Self::certain_display(&order, amend)?));
         }
-        let Some(risk) = risk else { return Ok(None) };
+        let Some(risk) = risk else { return Ok(()) };
         let obligations = Obligations { base, overlay, certain };
         work.charge(obligations.len().max(1).saturating_mul(makers))?;
         self.support_gate(model, market, Some(obligations))?;
         for quote in quotes.into_iter().flatten() {
             self.check_quote_leg(quote, market, model, Some(obligations))?;
         }
-        self.check_risk_at(risk, now, obligations, active).map(Some)
+        self.check_risk_at(risk, now, obligations, active).map(|_| ())
     }
 }

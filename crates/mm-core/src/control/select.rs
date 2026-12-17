@@ -89,8 +89,6 @@ pub struct OrderExposure {
     pub generation: u64,
     pub price_ticks: i64,
     pub lots: i64,
-    /// The mid (ticks) at the cut the label's price change is measured from.
-    pub reference_ticks: f64,
     /// The label's endpoint (the decision's review time).
     pub endpoint_ns: u64,
 }
@@ -376,15 +374,12 @@ pub(crate) fn fill_exposures_of_decision(
     decision: &Decision,
 ) -> Result<Vec<OrderExposure>> {
     let plan = decision.intent_plan()?;
-    let touch = inputs.economic_bbo.ok_or("missing exposure reference touch")?;
-    let reference_ticks = (touch.bid as f64 + touch.ask as f64) / (2. * inputs.tick_atoms as f64);
     let order = |side, order_id, generation, price_ticks, lots| OrderExposure {
         side,
         order_id,
         generation,
         price_ticks,
         lots,
-        reference_ticks,
         endpoint_ns: decision.review_ns,
     };
     let mut targets = [None, None];
@@ -457,7 +452,7 @@ pub(crate) fn continuous_decision(
     check_solver_resources: fn(usize) -> Result<()>,
     // The engine's send-boundary checks of a plan at the review deadline,
     // charged to the decision's work.
-    quote_legal: impl Fn(&Plan, u64, &mut dyn super::inventory::SolverWork) -> Result<Option<FundingAudit>>,
+    mut quote_legal: impl FnMut(&Plan, u64, &mut dyn super::inventory::SolverWork) -> Result<()>,
 ) -> Result<Decision> {
     let room_ns = latest_review_ns
         .checked_sub(inputs.now_ns)
@@ -541,9 +536,8 @@ pub(crate) fn continuous_decision(
         use super::inventory::SolverWork;
         work.charge(1)?;
         let fair = super::fair::project(inputs, model, continuation)?;
-        let target = super::quote::target(inputs, continuation, fair)?;
-        decision.target = Some(Box::new(target));
-        let target = decision.target.as_deref_mut().ok_or("missing continuous target")?;
+        let target = super::quote::target(inputs, continuation,model, fair)?;
+        let target = decision.target.insert(Box::new(target)).as_mut();
         let mut admit = |t: &super::quote::Target| -> Result<(DesiredState, Plan)> {
             let (desired, plan) = reconcile(inputs, t)?;
             check_reachable(&desired)?;
@@ -556,31 +550,31 @@ pub(crate) fn continuous_decision(
             Ok(result) => result,
             Err(reason) => {
                 use super::quote::Side;
-                // Restrict the original diff only. Never reprice, increase
-                // quantity or count a deferred cancellation as released.
-                let actionable = [0usize,1].map(|s| match target.sides[s] {
-                    Side::Hold => false,
-                    Side::Withdraw => inputs.orders.iter().any(|o| o.remaining_lots > 0 && usize::from(o.side < 0) == s),
-                    Side::Quote {..} => true,
+                // Each restricted diff starts from the same committed cut.
+                // Never rely on a deferred cancellation, new queue or margin credit.
+                let active=[0,1].map(|s|match target.sides[s]{
+                    Side::Hold=>false,
+                    Side::Quote{..}=>true,
+                    Side::Withdraw=>inputs.orders.iter().any(|o|o.remaining_lots>0 && usize::from(o.side<0)==s),
                 });
-                if actionable != [true,true] { return Err(reason); }
-                let order = if inputs.inventory_lots > 0 { [1,0] } else { [0,1] };
-                let mut accepted = None;
-                for keep in order {
-                    let skip = 1 - keep;
-                    if matches!(target.sides[skip], Side::Withdraw)
-                        && !matches!(target.sides[keep], Side::Withdraw) { continue; }
-                    target.deferred[skip] = Some(reason.clone());
-                    if let Ok(result) = admit(target) {
-                        accepted = Some(result);
-                        break;
+                if active!=[true,true]{return Err(reason)}
+                let first=usize::from(inputs.inventory_lots>0);
+                let mut accepted=None;
+                for keep in [first,1-first]{
+                    let skip=1-keep;
+                    if matches!(target.sides[skip],Side::Withdraw) && !matches!(target.sides[keep],Side::Withdraw){continue}
+                    target.deferred[skip]=Some(reason.clone());
+                    let planned=target.check_planned[skip];
+                    target.check_planned[skip]=false;
+                    match admit(target){
+                        Ok(result)=>{accepted=Some(result);break}
+                        Err(_)=>{target.deferred[skip]=None;target.check_planned[skip]=planned;}
                     }
-                    target.deferred[skip] = None;
                 }
                 accepted.ok_or(reason)?
             }
         };
-        if work.time_left().is_some_and(|t| t.is_zero()) {
+        if work.expired() {
             return Err("Unknown: quote review budget elapsed".into());
         }
         decision.choice = Choice::Quote { plan };
@@ -594,16 +588,10 @@ pub(crate) fn continuous_decision(
     Ok(decision)
 }
 
-/// Exact operands from the admitted plan. Money is in contract money atoms.
-/// The three monetary values are different checks, not additive costs.
+/// Funded exposure bounds used to verify the remainder after a real fill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FundingAudit {
     pub reachable_atoms: [i64; 2],
     pub gross_atoms: i64,
     pub reserved_atoms: i64,
-    pub margin_price_atoms: i64,
-    pub margin_atoms: i128,
-    pub added_margin_atoms: i128,
-    pub prepaid_order_margin_atoms: i128,
-    pub additional_funding_atoms: i128,
 }

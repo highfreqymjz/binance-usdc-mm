@@ -3,8 +3,13 @@ use super::*;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Account<C = imbl::OrdMap<u64, Intent>> {
-    config: Arc<Config>,
+struct Account<
+    C = imbl::OrdMap<u64, Intent>,
+    L = Ledger,
+    O = imbl::OrdMap<u64, ManagedOrder>,
+    F = Arc<Config>,
+> {
+    config: F,
     config_ready: bool,
     handback: Option<crate::control::model::Watermark>,
     service_stop: Option<ServiceStop>,
@@ -16,8 +21,8 @@ struct Account<C = imbl::OrdMap<u64, Intent>> {
     last_service_id: u64,
     services: imbl::OrdMap<u64, crate::service::Record>,
     adapter_binding: Option<String>,
-    ledger: Ledger,
-    orders: imbl::OrdMap<u64, ManagedOrder>,
+    ledger: L,
+    orders: O,
     terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
     commands: C,
@@ -60,13 +65,19 @@ impl State {
     /// at its own origin, unsent commands do not survive a restart, and
     /// `identity_watermarks` refuses a reused id.
     fn durable_command(&self, intent: &Intent) -> bool {
-        if matches!(intent.status,
-            CommandStatus::Waiting | CommandStatus::Prepared | CommandStatus::Attempted | CommandStatus::Unknown)
-        {
+        if matches!(
+            intent.status,
+            CommandStatus::Waiting
+                | CommandStatus::Prepared
+                | CommandStatus::Attempted
+                | CommandStatus::Unknown
+        ) {
             return true;
         }
         let order_id = Self::command_order_id(&intent.command);
-        let Some(managed) = self.orders.get(&order_id) else { return false };
+        let Some(managed) = self.orders.get(&order_id) else {
+            return false;
+        };
         matches!(intent.command.action, Action::Reduce { .. })
             || !managed.order.terminal
             || managed.order.pending != Pending::None
@@ -82,6 +93,12 @@ impl State {
 #[derive(Default)]
 pub(super) struct CommandEncoding {
     last: Option<Encoded>,
+    ledger: Option<(Ledger, Box<serde_json::value::RawValue>)>,
+    orders: Option<(
+        imbl::OrdMap<u64, ManagedOrder>,
+        Box<serde_json::value::RawValue>,
+    )>,
+    config: Option<(Arc<Config>, Box<serde_json::value::RawValue>)>,
 }
 
 struct Encoded {
@@ -92,13 +109,36 @@ struct Encoded {
     bytes: Box<serde_json::value::RawValue>,
 }
 
+// Reuse only an exact typed match. Keep one immutable generation per
+// component, so memory usage does not grow with the number of snapshots.
+fn component<'a, T: Serialize + Clone>(
+    slot: &'a mut Option<(T, Box<serde_json::value::RawValue>)>,
+    value: &T,
+    equal: impl FnOnce(&T, &T) -> bool,
+) -> Result<&'a serde_json::value::RawValue> {
+    if !slot.as_ref().is_some_and(|(v, _)| equal(v, value)) {
+        crate::finite::check(value)?;
+        *slot = Some((
+            value.clone(),
+            serde_json::value::to_raw_value(value).map_err(crate::journal::err)?,
+        ));
+    }
+    slot.as_ref()
+        .map(|(_, json)| json.as_ref())
+        .ok_or_else(|| "missing account component".into())
+}
+
 impl CommandEncoding {
     /// The durable commands of `s` as JSON, and their ids.
-    fn get(&mut self, s: &State) -> Result<(&serde_json::value::RawValue, &BTreeSet<u64>)> {
-        if !self.last.as_ref().is_some_and(|old| old.commands.ptr_eq(&s.commands)
-            && old.orders.ptr_eq(&s.orders) && old.terminal_reports.ptr_eq(&s.terminal_reports))
-        {
-            let kept: BTreeMap<u64, &Intent> = s.commands.iter()
+    fn refresh(&mut self, s: &State) -> Result<()> {
+        if !self.last.as_ref().is_some_and(|old| {
+            old.commands.ptr_eq(&s.commands)
+                && old.orders.ptr_eq(&s.orders)
+                && old.terminal_reports.ptr_eq(&s.terminal_reports)
+        }) {
+            let kept: BTreeMap<u64, &Intent> = s
+                .commands
+                .iter()
                 .filter(|(_, intent)| s.durable_command(intent))
                 .map(|(&id, intent)| (id, intent))
                 .collect();
@@ -112,8 +152,7 @@ impl CommandEncoding {
                 bytes,
             });
         }
-        self.last.as_ref().map(|old| (old.bytes.as_ref(), &old.durable))
-            .ok_or_else(|| "missing command encoding".into())
+        Ok(())
     }
 }
 
@@ -122,9 +161,15 @@ pub(super) fn encode(
     cache: &mut CommandEncoding,
     handback: Option<&crate::control::model::Watermark>,
 ) -> Result<Vec<u8>> {
-    let (commands, durable) = cache.get(s)?;
+    cache.refresh(s)?;
+    let ledger = component(&mut cache.ledger, &s.ledger, |a, b| a == b)?;
+    let orders = component(&mut cache.orders, &s.orders, |a, b| a.ptr_eq(b))?;
+    let config = component(&mut cache.config, &s.config, Arc::ptr_eq)?;
+    let encoded = cache.last.as_ref().ok_or("missing command encoding")?;
+    let commands = encoded.bytes.as_ref();
+    let durable = &encoded.durable;
     let account = Account {
-        config: s.config.clone(),
+        config,
         config_ready: s.config.requests.budget.ready,
         handback: handback.cloned(),
         service_stop: s.service_stop.clone(),
@@ -146,8 +191,8 @@ pub(super) fn encode(
         last_service_id: s.last_service_id,
         services: s.services.clone(),
         adapter_binding: s.adapter_binding.clone(),
-        ledger: s.ledger.clone(),
-        orders: s.orders.clone(),
+        ledger,
+        orders,
         terminal_reports: s.terminal_reports.clone(),
         settled_reports: s.settled_reports.clone(),
         commands,
@@ -169,7 +214,9 @@ pub(super) fn encode(
         operating_opening: s.operating_opening.clone(),
         operating_ledger: s.operating_ledger.clone(),
         // Read only for the command it belongs to (`TransportResponse`).
-        transport_evidence: s.transport_evidence.iter()
+        transport_evidence: s
+            .transport_evidence
+            .iter()
             .filter(|(id, _)| durable.contains(id))
             .map(|(&id, evidence)| (id, evidence.clone()))
             .collect(),

@@ -202,17 +202,14 @@ pub struct MarkBin {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MarkLaw {
     pub bins: Vec<MarkBin>,
-    /// An unbounded geometric tail, not a maximum observed quantity cutoff.
+    /// Geometric tail, a point mass when all observed sizes equal one.
     pub tail_start: i64,
     pub tail_probability: f64,
     pub tail_success: f64,
     pub tail_offset: i64,
     /// The effective events the law rests on: the categories' counts sum
     /// to it (each category's probability times it is its count), and the
-    /// tail's successes — the fit's smoothed counts at its formation, the
-    /// online estimator's discounted masses once it learned the law. A new
-    /// estimator's prior holds exactly this evidence
-    /// (`online::ProjectedNaturalGradient::new`).
+    /// tail successes use the same empirical, time-discounted evidence.
     pub fit_events: f64,
     pub fit_tail_events: f64,
 }
@@ -220,6 +217,7 @@ impl MarkLaw {
     /// Compare the declared mark categories independently of fitted probabilities.
     pub fn same_support(&self, other: &Self) -> bool {
         self.tail_start == other.tail_start
+            && (self.tail_success==1.)==(other.tail_success==1.)
             && self.tail_offset == other.tail_offset
             && self.bins.len() == other.bins.len()
             && self.bins.iter().zip(&other.bins).all(|(a, b)| {
@@ -232,7 +230,7 @@ impl MarkLaw {
             || !(self.fit_tail_events.is_finite() && self.fit_tail_events > 0.0)
             || !self.tail_success.is_finite()
             || self.tail_success <= 0.0
-            || self.tail_success >= 1.0
+            || self.tail_success > 1.0
         {
             return Err("invalid unbounded mark tail".into());
         }
@@ -259,6 +257,9 @@ impl MarkLaw {
 
     pub fn log_probability(&self, mark: &Mark) -> f64 {
         if mark.quantity >= self.tail_start && mark.offset == self.tail_offset {
+            if self.tail_success==1. {
+                return if mark.quantity==self.tail_start {self.tail_probability.ln()}else{f64::NEG_INFINITY};
+            }
             return self.tail_probability.ln()
                 + self.tail_success.ln()
                 + (mark.quantity - self.tail_start) as f64 * (-self.tail_success).ln_1p();
@@ -326,6 +327,7 @@ impl MarkLaw {
     ) -> Option<(i64, f64)> {
         let lo = lower.max(self.tail_start);
         if self.tail_offset == offset
+            && (self.tail_success<1. || lo==self.tail_start)
             && self.tail_probability > 0.0
             && upper.is_none_or(|hi| lo <= hi)
         {
@@ -339,6 +341,7 @@ impl MarkLaw {
     /// probability is rounded. A zero for a nonempty interval means the
     /// caller must keep a coarser partition, never delete the interval.
     fn geometric_weight(&self, origin: i64, lo: i64, hi: Option<i64>) -> f64 {
+        if self.tail_success==1. {return if lo==origin {1.}else{0.}}
         let log_survival = (-self.tail_success).ln_1p();
         let survival = ((lo - origin) as f64 * log_survival).exp();
         let fraction = hi.map_or(1.0, |end| {
@@ -381,10 +384,10 @@ impl MarkLaw {
                 let lo=p*(1.-eps);
                 let hi=(p*(1.+eps)).min(1.);
                 let derivative=(f(hi)-f(lo))/(hi-lo);
-                tail=(self.tail_probability*derivative).powi(2)*p*(1.-p)/(self.fit_tail_events/p+1.);
+                tail=(self.tail_probability*derivative).powi(2)*p*(1.-p)/(self.fit_tail_events/p);
             }
         }
-        Ok((dispersion/(self.fit_events+1.)+tail,slope))
+        Ok((dispersion/self.fit_events+tail,slope))
     }
 
     pub fn mean_strength(&self, scale: f64) -> Result<f64> {
@@ -539,6 +542,17 @@ pub struct Parameters {
     pub channels: Vec<Channel>,
 }
 impl Parameters {
+    /// A quiet level contributes its compensator. Directional trade evidence
+    /// is required across the observed ladder. Pricing checks impact per row.
+    pub fn scored_trade_directions(&self,events:impl ExactSizeIterator<Item=u64>)->bool{
+        if events.len()!=self.channels.len(){return false}
+        let mut seen=[false;2];
+        for (c,n) in self.channels.iter().zip(events){
+            if n>0 && let Some(side)=c.kind.trade_direction(){seen[side]=true;}
+        }
+        seen==[true,true]
+    }
+
     pub fn joint_support(&self) -> bool {
         let n = self.channels.len();
         n >= 6 && n.is_multiple_of(6)

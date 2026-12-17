@@ -490,14 +490,11 @@ struct DepthLevelsReport {
     scoring: &'static str,
 }
 
-fn adaptive_evidence(seed: &Parameters, learned: &Parameters, stats: &mm_core::joint::online::OnlineStats) -> bool {
+fn adaptive_evidence(learned: &Parameters, stats: &mm_core::joint::online::OnlineStats) -> bool {
     learned.connected_ladder() && learned.book_refresh_hz > 0.
         && stats.estimator.updates > 0 && stats.unsupported_events == 0
-        && stats.channels.len() == learned.channels.len()
-        && learned.channels.iter().zip(&stats.channels)
-            .all(|(channel,c)|channel.kind.trade_direction().is_none() || c.events>0)
+        && learned.scored_trade_directions(stats.channels.iter().map(|c|c.events))
         && stats.exposure_seconds > 0. && stats.log_likelihood().is_finite()
-        && learned.excitation != seed.excitation
 }
 
 impl PublicState {
@@ -940,16 +937,15 @@ impl PublicState {
     pub(super) fn start_fit(
         &mut self, policy: &PublicLearning, contract: &str, instrument: &str, next_ns: u64,
     ) -> Option<FitJob> {
-        // The fit's own necessary condition: it identifies no law with fewer
-        // than two events of each aggressor channel.
+        // Both aggressors must have observed marks. The fit checks each fitted channel.
         let [buys, sells] = self.aggressors;
         if self.qualified
             || self.trainer.is_some()
             || self.adopting.is_some()
             || self.collected == self.fitted_at
             || self.collected < self.refit_at
-            || buys < 2
-            || sells < 2
+            || buys == 0
+            || sells == 0
         {
             return None;
         }
@@ -1082,7 +1078,7 @@ impl PublicState {
         let stats = &seed.score.filter.stats;
         let Some(exposure_seconds) = seed.score.filter.completed_learning_exposure() else { return Ok(false) };
         let estimator = &stats.estimator;
-        if !adaptive_evidence(&seed.candidate.parameters, learned, stats) { return Ok(false); }
+        if !adaptive_evidence(learned, stats) { return Ok(false); }
         let prior = self.incumbent.as_ref().filter(|_| self.qualified)
             .map_or(&seed.candidate.parameters, |c| &c.parameters);
         let (distance, degrees) = estimator.information_distance(learned, prior)?;
@@ -1215,7 +1211,7 @@ impl PublicState {
                 trainer_connected: self.trainer.as_ref().map(|(_, p)| p.connected_ladder()),
                 trainer_adapting: self.trainer.as_ref().is_some_and(|(seed, learned)|
                     seed.score.filter.completed_learning_exposure().is_some()
-                    && adaptive_evidence(&seed.candidate.parameters, learned, &seed.score.filter.stats)),
+                    && adaptive_evidence(learned, &seed.score.filter.stats)),
                 estimated_wald_distance: distance.map(|(d, _)| d).filter(|d| d.is_finite()),
                 estimated_wald_degrees: distance.map(|(_, k)| k),
                 estimated_departure: distance.map(|(d, k)| departure_identified(d, k)),

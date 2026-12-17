@@ -67,9 +67,6 @@ pub struct HorizonFundingEvidence {
 /// rechecks the Funding schedule and solves the release on them.
 pub struct ContinuationInputs {
     pub publication_reserve_ns: u64,
-    /// The host's unreserved solver memory headroom, read during the solve
-    /// (`SolverWork::memory_left`); None where the host has no reading.
-    pub memory_headroom: Option<fn() -> Option<u64>>,
     pub official_mark: Result<OfficialMarkRiskEvidence>,
     pub funding: Result<HorizonFundingEvidence>,
     pub solver: ContinuationSolverSettings,

@@ -87,12 +87,18 @@ impl Group {
     }
 
     fn score(&self) -> Score {
-        let mass = self.train as f64 + 0.5;
+        if self.reference.weight == 0. {
+            return Score::default();
+        }
+        let (mass, excess) = (self.train as f64, self.excess as f64);
         let (intercept, slope) = if let Some(end) = self.end {
             (mass.ln() - ((end - self.start) as f64).ln(), 0.)
         } else {
-            let success = mass / (self.train as f64 + self.excess as f64 + 1.);
-            (mass.ln() + success.ln(), (-success).ln_1p())
+            let success = mass / (mass + excess);
+            (
+                mass.ln() + success.ln(),
+                if excess == 0. { 0. } else { (-success).ln_1p() },
+            )
         };
         Score {
             weight: self.reference.weight,
@@ -142,6 +148,10 @@ fn compare(
                 .filter(|t| t.0 <= through && t.1 == side)
                 .map(|t| t.2),
         );
+        if training.is_empty() {
+            continue;
+        }
+        let supported = fitting::supported_edges(&training, &earlier.finest)?;
         let reference = fitting::mark_law(&training, &reference_edges)?;
         let mut groups: Vec<_> = (0..=n)
             .map(|i| Group {
@@ -169,12 +179,32 @@ fn compare(
                     offset: 0,
                 });
                 if !log.is_finite() {
-                    return Err("unsupported incumbent mark".into());
+                    // A point law has no partition contrast outside its support.
+                    continue;
                 }
                 group.observe(lots, log, weight);
                 squared_weight += weight * weight;
                 samples += 1;
             }
+        }
+        // Same channel-local coarsening as mark_law at every nested cut.
+        let mut parent: Vec<_> = (0..groups.len()).collect();
+        let mut root = 0;
+        for j in 1..groups.len() {
+            if supported.binary_search(&groups[j].start).is_ok() {
+                root = j;
+                continue;
+            }
+            let right = std::mem::take(&mut groups[j]);
+            groups[root].absorb(right);
+            parent[j] = root;
+        }
+        fn find(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
         }
         let leaves = groups.len();
         let mut tree = vec![Score::default(); 2 * leaves];
@@ -189,17 +219,26 @@ fn compare(
                 return Err("mark comparison superseded".into());
             }
             let mut score = tree[1];
-            score.mean -= (training.len() as f64 + 0.5 * (count + 1) as f64).ln();
+            score.mean -= (training.len() as f64).ln();
             scores[count] = scores[count].join(score);
             if count == 1 {
                 break;
             }
             let (left, right) = earlier.merges[n - count];
+            let left = find(&mut parent, left);
+            let right = find(&mut parent, right);
+            if left == right {
+                continue;
+            }
+            parent[right] = left;
             let removed = groups[right];
             groups[left].absorb(removed);
             replace(&mut tree, right, Score::default());
             replace(&mut tree, left, groups[left].score());
         }
+    }
+    if samples == 0 {
+        return Ok(incumbent);
     }
     if incumbent != next.edges.len() {
         next.gains.clear();
@@ -280,6 +319,9 @@ impl MarkBins {
         let comparison = d
             .saturating_mul(
                 size_of::<Group>()
+                    + size_of::<usize>()
+                    + size_of::<i64>()
+                    + size_of::<bool>()
                     + 3 * size_of::<Score>()
                     + size_of::<mm_core::joint::hawkes::MarkBin>()
                     + size_of::<i64>()

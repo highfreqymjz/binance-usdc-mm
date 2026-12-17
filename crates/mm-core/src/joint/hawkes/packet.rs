@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 impl Parameters {
     /// One unit of evidence per multi-label packet. Compare the observed
     /// fraction of discordant pairs with the independent-label value.
-    /// Jeffreys half-counts keep mixed packets in support.
+    /// A singleton has no pair. Its coefficient cancels from the likelihood.
+    /// Keep the numerical representation inside the open mixture domain.
     pub fn fit_shared_direction(
         packets: impl IntoIterator<Item = Vec<usize>>,
         rates: &[f64],
@@ -34,10 +35,10 @@ impl Parameters {
             mixed += bins.iter().map(|&n| n as f64 * (k - n) as f64).sum::<f64>()
                 / (k as f64 * (k - 1) as f64);
         }
-        if count == 0 || independent <= 0. {
-            return Ok(0.);
-        }
-        Ok((1. - ((mixed + 0.5) / (count as f64 + 1.)) / independent).max(0.))
+        if count == 0 { return Ok(0.); }
+        if independent <= 0. { return Err("unidentified multi-label direction".into()); }
+        Ok(((count as f64 - mixed / independent) / count as f64)
+            .clamp(0., 1_f64.next_down()))
     }
 }
 
