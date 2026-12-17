@@ -76,13 +76,25 @@ impl Record {
             self.frontier = outcome.at.saturating_add(outcome.span_ns);
         }
     }
-    // Mean less z standard errors of the mean over disjoint windows.
+    // Mean less the Student deviate of the same tail as z, in standard
+    // errors of the mean over disjoint windows. The variance is itself
+    // estimated from those windows, so a few of them prove very little.
     fn lower(&self, z: f64) -> Option<f64> {
         if self.disjoint < 2 || self.scored < 2 { return None; }
         let variance = self.scatter / (self.scored - 1) as f64;
-        let bound = self.mean - z * (variance / self.disjoint as f64).sqrt();
+        let deviate = student(z, (self.disjoint - 1) as f64);
+        let bound = self.mean - deviate * (variance / self.disjoint as f64).sqrt();
         bound.is_finite().then_some(bound)
     }
+}
+
+// Cornish-Fisher expansion of the Student quantile at the normal deviate
+// z with v degrees of freedom, through order v^-3. It tends to z.
+fn student(z: f64, v: f64) -> f64 {
+    let (z2, z3) = (z * z, z * z * z);
+    z + (z3 + z) / (4. * v)
+        + (5. * z3 * z2 + 16. * z3 + 3. * z) / (96. * v * v)
+        + (3. * z3 * z2 * z2 + 19. * z3 * z2 + 17. * z3 - 15. * z) / (384. * v * v * v)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -212,6 +224,24 @@ mod tests {
             losing.score(&outcome(at, x));
         }
         assert!(!losing.qualified(0));
+    }
+
+    #[test]
+    fn few_windows_need_a_wider_margin_than_many() {
+        // 97.5% points: 2.776 at four degrees of freedom, 2.228 at ten.
+        assert!((student(1.959964, 4.) - 2.776).abs() < 0.03);
+        assert!((student(1.959964, 10.) - 2.228).abs() < 0.002);
+        assert!((student(1.959964, 1e9) - 1.959964).abs() < 1e-6);
+        assert!(student(1.2, 1.) > 2.);
+        let mut p = Prospects::default();
+        for (i, x) in [1_000, 9_000].into_iter().enumerate() {
+            let at = 100 * (i as u64 + 1);
+            p.freeze(Intent { at, side: 0, slot: 0, lots: 1, gain_pico: 1 }, 8);
+            p.score(&outcome(at, x));
+        }
+        // Mean 5000 with standard error 4000 passes a normal margin of
+        // 1.18 and fails the margin two windows can support.
+        assert!(!p.qualified(0));
     }
 
     #[test]
