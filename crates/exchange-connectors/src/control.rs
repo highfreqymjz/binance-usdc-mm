@@ -28,8 +28,24 @@ impl Server {
         if maximum_bytes == 0 {
             return Err("zero control byte bound".into());
         }
-        // Existing sockets are never unlinked: they may belong to an active owner.
-        let listener = UnixListener::bind(path).map_err(|e| e.to_string())?;
+        // A socket with a listener belongs to an active owner and is never
+        // unlinked. A process killed by a signal leaves its socket file
+        // behind with nobody listening: a connection to it is refused, and
+        // only then is the file removed (Tokyo 2026-12-17 02:32 UTC: the
+        // Trader could not start after the 01:47 SIGSEGV).
+        let listener = match UnixListener::bind(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                match std::os::unix::net::UnixStream::connect(path) {
+                    Err(probe) if probe.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        std::fs::remove_file(path).map_err(|e| format!("stale control socket: {e}"))?;
+                        UnixListener::bind(path).map_err(|e| format!("control socket bind: {e}"))?
+                    }
+                    Ok(_) => return Err("control socket has an active owner".into()),
+                    Err(probe) => return Err(format!("control socket bind: {e}; probe: {probe}")),
+                }
+            }
+            other => other.map_err(|e| format!("control socket bind: {e}"))?,
+        };
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
