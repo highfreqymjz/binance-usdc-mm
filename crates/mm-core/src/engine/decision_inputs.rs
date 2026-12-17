@@ -80,6 +80,27 @@ impl State {
             self.execution.can_start_entry(model.queue_filter_budget, through));
         let bid_lots = legal(1, lattice.end().saturating_sub(high / units.lot))?;
         let ask_lots = legal(-1, (low / units.lot).saturating_sub(*lattice.start()))?;
+        // Both sides share one account. The directional lattices each
+        // used the same free balance. Even ignoring exits, adverse fills
+        // and any loss of prepaid credit, total gross must fit once.
+        let joint_extra_lots = if let (Some(bid), Some(ask), Some((health, margin, price))) =
+            (bid_lots, ask_lots, account.funded_account.as_ref())
+        {
+            let gross = i64::try_from(i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs())
+                .map_err(|_| "joint gross overflow")?;
+            let price = (*price).max(self.risk_marks(health)?[1]);
+            let mut left = 0;
+            let mut right = bid.saturating_add(ask).min((i64::MAX - gross) / units.lot);
+            while left < right {
+                let mid = right - (right - left) / 2;
+                if margin.check_obligations(contract, price, gross + mid * units.lot, [0, 0]).is_ok() {
+                    left = mid;
+                } else {
+                    right = mid - 1;
+                }
+            }
+            Some(left)
+        } else { None };
         let (_, funding_clock, (earliest_funding_ns, _)) =
             self.current_inventory_funding(now_ns)?;
         let funding_review_limit_ns = earliest_funding_ns.min(funding_clock.valid_until_ns.unwrap_or(now_ns));
@@ -194,6 +215,7 @@ impl State {
             },
             reachable_inventory_lots: [low / units.lot, high / units.lot],
             unallocated: self.unallocated_inventory_lots().map_err(|reason| reason.to_string()),
+            joint_extra_lots,
             fifo_ready,
             preserve_reserve,
             bid_lots,

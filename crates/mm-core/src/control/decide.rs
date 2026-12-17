@@ -2094,6 +2094,13 @@ pub(crate) fn select(
         }
         pairs.sort_unstable_by_key(|p| p.0);
     }
+    // Existing size remains reserved through an amend. Only a growth
+    // consumes additional lots. A simultaneous bid and ask cannot be
+    // a pure unwind, so gross is a lower bound on reserved principal.
+    let fits_joint = |lots: [i64; 2]| {
+        let extra = [0, 1].map(|s| lots[s].saturating_sub(resting[s].map_or(0, |l| l.n)).max(0));
+        c.joint_extra_lots.is_none_or(|cap| i128::from(extra[0]) + i128::from(extra[1]) <= i128::from(cap))
+    };
     let mut seeds = Vec::new();
     let mut prefix = 0;
     {
@@ -2107,7 +2114,19 @@ pub(crate) fn select(
             if let Some((x,y)) = pairs.iter().find_map(|&(_, [bid,ask])| {
                 Some((leg(0,bid)?, leg(1,ask)?))
             }) {
-                let pair = [Some(Move::post(x)), Some(Move::post(y))];
+                let mut legs = [x, y];
+                if !fits_joint([x.n, y.n]) {
+                    evidence.joint_principal_excluded += 1;
+                    let lo = [0, 1].map(|s| limits[s][legs[s].k].unwrap().0.n);
+                    let Some(point) = funded_size(lo, [x.n, y.n], |lots| {
+                        work.charge(1)?;
+                        Ok(Some(fits_joint(lots)))
+                    })? else { continue };
+                    for s in 0..2 { legs[s].n = point[s]; }
+                    if (0..2).any(|s| unchanged(s, legs[s])) { continue; }
+                    evidence.margin_proposals += 1;
+                }
+                let pair = legs.map(|l| Some(Move::post(l)));
                 if !seeds.contains(&pair) {
                     // Evaluate a seed's standalone plans once, before the
                     // joint proposal, promoting each from refinement if needed.
@@ -2456,6 +2475,15 @@ pub(crate) fn select(
             }
             result.coverage.pairs += (candidates.len() - previous) as u64;
         }
+        // Apply the same necessary bound to warm starts, refinements
+        // and neighbors. Neither single-side moves nor cancels are gated.
+        candidates.retain(|a| {
+            let [Some(x), Some(y)] = a.map(|m| m.and_then(|v| v.new)) else { return true };
+            if fits_joint([x.n, y.n]) { return true; }
+            evidence.joint_principal_excluded += 1;
+            result.coverage.pairs = result.coverage.pairs.saturating_sub(1);
+            false
+        });
         // The writer always prioritizes a cancel over a risk-increasing
         // command. Only same-priority peers have two executable orders.
         let dispatch = |a: &Proposal| match *a {

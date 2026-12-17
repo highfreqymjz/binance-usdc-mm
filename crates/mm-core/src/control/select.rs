@@ -61,6 +61,7 @@ pub struct ControlInputs<'a> {
     /// None excludes the direction by mandate. Some(0) still permits Amend.
     pub bid_lots: Option<i64>,
     pub ask_lots: Option<i64>,
+    pub(crate) joint_extra_lots: Option<i64>,
     pub(crate) fifo_ready: [bool; 2],
     pub(crate) preserve_reserve: [bool; 2],
     pub amend_allowed: bool,
@@ -1343,6 +1344,8 @@ pub struct ScanEvidence {
     pub warm_start: bool,
     pub price_pairs_refined: u64,
     pub margin_proposals: u64,
+    #[serde(default)]
+    pub joint_principal_excluded: u64,
     /// Negative, zero and positive raw interaction, before pico rounding.
     pub interaction_counts: [u64; 3],
     pub trace_omitted: usize,
