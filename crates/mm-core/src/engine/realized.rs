@@ -14,7 +14,15 @@ pub struct SideQuality {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Quality {
-    pub matched_generation_windows: u64,
+    pub matched_windows: u64,
+    pub matched_reports: u64,
+    pub mean_first_receipt_wait_ns: Option<f64>,
+    pub bbo_seconds: f64,
+    pub both_best_fraction: Option<f64>,
+    pub resting_seconds: [f64; 2],
+    pub mean_distance_ticks: [Option<f64>; 2],
+    pub maker_lots_per_resting_second: [Option<f64>; 2],
+    pub hold_p95_ns_upper: Option<u64>,
     pub unmatched_maker_reports: u64,
     pub maker_by_horizon_ns: BTreeMap<u64, [SideQuality; 2]>,
     pub censored_endpoints: u64,
@@ -47,6 +55,10 @@ pub(crate) struct Realized {
     started: Option<u64>,
     durations: BTreeMap<u64, u64>,
     both: f64,
+    best: f64,
+    dist: [f64; 2],
+    dist_seconds: [f64; 2],
+    lots: [f64; 2],
     reverse: f64,
     inventory: f64,
 }
@@ -121,10 +133,28 @@ impl Realized {
         after: i64,
         lot: i64,
         resting: [bool; 2],
+        bbo: Option<[Option<f64>; 2]>,
     ) {
         if let Some((_, until, _)) = self.last {
             let seconds = until.min(to).saturating_sub(from) as f64 * 1e-9;
             self.report.covered_seconds += seconds;
+            for s in 0..2 {
+                if resting[s] {
+                    self.report.resting_seconds[s] += seconds;
+                }
+            }
+            if let Some(dist) = bbo {
+                self.report.bbo_seconds += seconds;
+                if dist == [Some(0.), Some(0.)] {
+                    self.best += seconds;
+                }
+                for s in 0..2 {
+                    if let Some(d) = dist[s] {
+                        self.dist[s] += seconds * d;
+                        self.dist_seconds[s] += seconds;
+                    }
+                }
+            }
             if resting == [true, true] {
                 self.both += seconds;
             }
@@ -159,10 +189,7 @@ impl State {
         }
         keys
     }
-    pub(super) fn observe_quality(
-        &mut self,
-        before: Option<(Ledger, u64, Option<crate::control::fair::Fair>)>,
-    ) {
+    pub(super) fn observe_quality(&mut self, before: Option<(Ledger, u64, Option<f64>)>) {
         let now = self.clock_ns;
         let cut = self.public_mid(now).ok();
         self.realized.mark(now, cut);
@@ -173,16 +200,17 @@ impl State {
         let tick = self.config.contract.units().tick;
         // Only the first transition to a fully attributed real maker fill
         // qualifies. Role enrichment cannot duplicate a previously scored fill.
-        if let Some((ledger, origin, _)) = before.as_ref()
+        let mut matched_fair = BTreeMap::new();
+        if let Some((ledger, origin, pre_mid)) = before.as_ref()
             && tick > 0
             && *origin <= now
         {
             let identified = |t: &crate::ledger::Trade| {
-                (t.maker == Some(true)
+                t.maker == Some(true)
                     && t.forced_close_reason.is_none()
                     && t.managed_order_id.is_some()
                     && t.managed_order_generation.is_some()
-                    && t.execution_ms.is_some())
+                    && t.execution_ms.is_some()
             };
             for (prev, t) in ledger.trade_changes(&self.ledger) {
                 if !identified(t) || prev.is_some_and(identified) {
@@ -196,6 +224,11 @@ impl State {
                     continue;
                 };
                 let key = crate::joint::control::OrderKey { id, generation };
+                let side = usize::from(t.side < 0);
+                let lot = self.config.contract.units().lot;
+                if cut.is_some() && lot > 0 && t.quantity > 0 {
+                    self.realized.lots[side] += t.quantity as f64 / lot as f64;
+                }
                 let matched = self.realized.feedback.fill(
                     usize::from(t.side < 0),
                     key,
@@ -203,11 +236,26 @@ impl State {
                     ms,
                     t.price as f64 / tick as f64,
                     t.quantity,
+                    *pre_mid,
+                    ledger.position,
+                    self.ledger.position,
                 );
-                let n = if matched {
-                    &mut self.realized.report.matched_generation_windows
+                let report = &mut self.realized.report;
+                let n = if let Some((price, wait)) = matched {
+                    matched_fair.insert(t.id, price);
+                    if let Some(ns) = wait {
+                        report.matched_windows = report.matched_windows.saturating_add(1);
+                        report.mean_first_receipt_wait_ns =
+                            Some(match report.mean_first_receipt_wait_ns {
+                                Some(old) => {
+                                    old + (ns as f64 - old) / report.matched_windows as f64
+                                }
+                                None => ns as f64,
+                            });
+                    }
+                    &mut report.matched_reports
                 } else {
-                    &mut self.realized.report.unmatched_maker_reports
+                    &mut report.unmatched_maker_reports
                 };
                 *n = n.saturating_add(1);
             }
@@ -216,10 +264,10 @@ impl State {
         self.realized
             .feedback
             .advance(basis.as_deref(), now, cut, live);
-        let Some((ledger, _, forecast)) = before else {
+        let Some((ledger, _, _)) = before else {
             return;
         };
-        let fair = forecast.as_ref().map(|f| f.price);
+
         // Bounded by the existing Core index memory budget. Refused samples
         // count as censored and never affect the ledger.
         let cap =
@@ -227,6 +275,7 @@ impl State {
         for (_, trade) in ledger.trade_changes(&self.ledger).filter(|(prev, t)| {
             prev.is_none() && t.maker == Some(true) && t.forced_close_reason.is_none()
         }) {
+            let fair = matched_fair.get(&trade.id).copied();
             for horizon in [100_000_000, 1_000_000_000] {
                 let Some(((mid, _), end)) = cut
                     .zip(now.checked_add(horizon))
@@ -262,6 +311,18 @@ impl State {
                 (sum * 100 >= pct * q.report.completed_holds as u128).then_some(t)
             })
         };
+        r.hold_p95_ns_upper = percentile(95);
+        if r.bbo_seconds > 0. {
+            r.both_best_fraction = Some(q.best / r.bbo_seconds);
+        }
+        for s in 0..2 {
+            if q.dist_seconds[s] > 0. {
+                r.mean_distance_ticks[s] = Some(q.dist[s] / q.dist_seconds[s]);
+            }
+            if r.resting_seconds[s] > 0. {
+                r.maker_lots_per_resting_second[s] = Some(q.lots[s] / r.resting_seconds[s]);
+            }
+        }
         r.hold_p50_ns_upper = percentile(50);
         r.hold_p99_ns_upper = percentile(99);
         if r.covered_seconds > 0. {

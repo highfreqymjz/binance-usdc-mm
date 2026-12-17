@@ -18,6 +18,7 @@ pub struct Target {
     /// Exposure before replacing this side, excluding its own prior generation.
     pub other_exposure_lots: [i64; 2],
     pub external_depth_lots: [Option<i64>; 2],
+    pub check_planned: [bool; 2],
     pub previous_ticks: [Option<i64>; 2],
     pub joint_extra_lots: i64,
     pub inventory_lots: i64,
@@ -39,6 +40,7 @@ pub enum Eligibility {
     Ready,
     Pending,
     EntryUnavailable,
+    TimingUnavailable,
     DepthUnavailable,
     ServiceUnavailable,
     ReverseLimited,
@@ -80,17 +82,18 @@ fn priority(
     let level = |p| f.ladder.get(super::risk::distance(i, s, p)?);
     let old = level(o.price_ticks)?;
     let new = level(price)?;
-    let flow = old.service[s]?;
+    let flow = old.public_service[s]?;
     let replacement = new.service[s]?;
     if flow <= 0.
         || replacement <= 0.
-        || o.remaining_lots as f64 > (flow.min(old.projected_depth[s]?) * factor).floor()
+        || o.remaining_lots as f64 > (flow.min(old.public_depth[s]?) * factor).floor()
     {
         return None;
     }
     let lag = f.side_lag_ns[s] as f64 * 1e-9;
-    let cycle = f.horizon_ns.checked_sub(f.side_lag_ns[s])? as f64 * 1e-9;
-    let keep_seconds = (o.queue_ahead_lots.as_ref()?.upper + 1.) * cycle / flow;
+    let cycle = f.entry_ns[s] as f64 * 1e-9;
+    let keep_seconds =
+        (o.queue_ahead_lots.as_ref()?.upper + 1.) * (f.service_ns as f64 * 1e-9) / flow;
     let replace_seconds = lag + (new.projected_depth[s]? + 1.) * cycle / replacement;
     (keep_seconds.is_finite() && replace_seconds.is_finite()).then_some(Priority {
         measured_wait_ratios: i.feedback.wait_ratios(s, f),
@@ -162,6 +165,22 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
     if let Some(o) = old[0] {
         prices[1] = prices[1].max(o.price_ticks.checked_add(1).ok_or("price overflow")?);
     }
+    let keep = super::risk::keep_risk(i, &fair, &risk)?;
+    let can_keep = |s: usize, limit: i64| {
+        let Some(o) = old[s] else { return false };
+        let boundary = (center - [1., -1.][s] * keep[s].0).round();
+        let safe = (o.price_ticks as f64 - boundary) * [1., -1.][s] <= 0.;
+        let covered = o
+            .price_ticks
+            .checked_mul(tick)
+            .is_some_and(|p| i.depth.permits(s, p, top));
+        let supported = super::risk::distance(i, s, o.price_ticks)
+            .and_then(|d| fair.ladder.get(d)?.public_service[s].zip(i.external_ladder.get(d)?[s]))
+            .is_some_and(|(flow, depth)| {
+                held[s] as f64 <= (flow.min(depth as f64) * keep[s].1 * [1. - x, 1. + x][s]).floor()
+            });
+        safe && covered && supported && held[s] <= limit
+    };
     let mut priority_checks = [None; 2];
     let mut size = held;
     let mut sides = [Side::Hold; 2];
@@ -187,6 +206,16 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
             size[s] = 0;
             sides[s] = Side::Withdraw;
             eligibility[s] = Eligibility::ReverseLimited;
+            continue;
+        }
+        if old[s].is_some_and(|o| o.price_ticks == prices[s])
+            && can_keep(s, risk[s].exit_limit_lots)
+        {
+            eligibility[s] = Eligibility::RetainPriority;
+            continue;
+        }
+        if !fair.measured_entry[s] {
+            eligibility[s] = Eligibility::TimingUnavailable;
             continue;
         }
         if !i.entry[s] {
@@ -226,32 +255,21 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
     // A known excessive resting obligation must not survive a failed
     // repricing or missing new entry evidence. Pending commands stay locked.
     for s in 0..2 {
-        if !matches!(eligibility[s], Eligibility::Ready | Eligibility::Pending)
-            && held[s] > 0
-            && (held[s] > risk[s].exit_limit_lots
-                || old[s].is_some_and(|o| {
-                    let safe_price = if s == 0 {
-                        o.price_ticks <= prices[s]
-                    } else {
-                        o.price_ticks >= prices[s]
-                    };
-                    let covered = o
-                        .price_ticks
-                        .checked_mul(tick)
-                        .is_some_and(|p| i.depth.permits(s, p, top));
-                    let supported = super::risk::distance(i, s, o.price_ticks)
-                        .and_then(|d| fair.ladder.get(d))
-                        .and_then(|row| row.service[s].zip(row.projected_depth[s]))
-                        .is_some_and(|(flow, depth)| {
-                            held[s] as f64
-                                <= (flow.min(depth) * risk[s].size_factor * [1. - x, 1. + x][s])
-                                    .floor()
-                        });
-                    !safe_price || !covered || !supported
-                }))
+        if matches!(sides[s], Side::Withdraw) {
+            continue;
+        }
+        if !matches!(
+            eligibility[s],
+            Eligibility::Ready | Eligibility::Pending | Eligibility::RetainPriority
+        ) && held[s] > 0
+            && !can_keep(s, risk[s].exit_limit_lots)
         {
             size[s] = 0;
             sides[s] = Side::Withdraw;
+        } else if held[s] > 0
+            && !matches!(eligibility[s], Eligibility::Ready | Eligibility::Pending)
+        {
+            eligibility[s] = Eligibility::RetainPriority;
         }
     }
     // No offsetting cancellations, even if both sides change together.
@@ -270,7 +288,10 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
         }
         let price = prices[s];
         let min = i.contract.minimum_post_lots(price * tick)?;
-        if held[s] <= size[s] && size[s] >= min {
+        if fair.startup && old[s].is_none() {
+            size[s] = size[s].min(min);
+        }
+        if held[s] <= size[s] && size[s] >= min && can_keep(s, risk[s].exit_limit_lots) {
             priority_checks[s] = old[s].and_then(|o| {
                 priority(
                     i,
@@ -283,14 +304,13 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
                 )
             });
         }
-        sides[s] = if old[s].is_some_and(|o| o.price_ticks == price && o.remaining_lots <= size[s])
-            || priority_checks[s].is_some_and(|p| match p.measured_wait_ratios {
-                Some([a, b]) => {
-                    p.keep_seconds.min(fair.horizon_ns as f64 * 1e-9) * a
-                        <= p.replace_seconds.min(fair.horizon_ns as f64 * 1e-9) * b
-                }
-                None => p.keep_seconds <= p.replace_seconds,
-            }) {
+        sides[s] = if priority_checks[s].is_some_and(|p| match p.measured_wait_ratios {
+            Some([a, b]) => {
+                p.keep_seconds.min(fair.horizon_ns as f64 * 1e-9) * a
+                    <= p.replace_seconds.min(fair.horizon_ns as f64 * 1e-9) * b
+            }
+            None => p.keep_seconds <= p.replace_seconds,
+        }) {
             eligibility[s] = Eligibility::RetainPriority;
             size[s] = held[s];
             Side::Hold
@@ -320,7 +340,12 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
                 .and_then(|d| i.external_ladder.get(d))
                 .and_then(|row| row[s])
         }),
-        previous_ticks: old.map(|order| order.map(|o| o.price_ticks)),
+        previous_ticks: [0, 1].map(|s| {
+            old[s]
+                .filter(|o| !i.locked[s] && o.resting && !o.command_pending && !o.awaiting_rank())
+                .map(|o| o.price_ticks)
+        }),
+        check_planned: [0, 1].map(|s| matches!(sides[s], Side::Quote { .. })),
         other_exposure_lots: [
             high.saturating_sub(held[0]),
             low.saturating_neg().saturating_sub(held[1]),

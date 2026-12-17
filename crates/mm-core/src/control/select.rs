@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 /// committed facts. Prices in ticks, quantities in lots.
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
+    pub(crate) displayed_touch:[Option<i64>;2],
     pub(crate) external_ladder: Vec<[Option<i64>; 2]>,
     pub(crate) calibration: super::fair::Calibration,
     pub(crate) memory: Vec<Vec<f64>>,

@@ -59,7 +59,10 @@ impl super::State {
         }));
         json!({
             "fair_calibration": self.market.as_deref().map(|m|m.calibration.diagnostics()),
-            "measured_placement": model.measured_placement(),
+            "placement_evidence": model.placement_evidence(),
+            "operation_sources":model.execution.confirmation_latency.as_ref().map(|law|law.basis.map(|b|b.source)),
+            "closed_residence_seconds":model.execution.evidence.closed_residence(),
+            "service_seconds":model.service_seconds(),
             "adaptive_joint": law.adaptive_joint(), "adaptive_updates": law.adaptive_updates,
             "ladder_levels": p.channels.len() / 6,
             "installed": true, "as_of_ns": now_ns, "installed_ns": self.model_since_ns,

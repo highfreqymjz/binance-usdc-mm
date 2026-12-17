@@ -97,6 +97,8 @@ impl State {
             })
         }).collect();
         Ok((ControlInputs {
+            displayed_touch:[0,1].map(|s|crate::control::execution::covered_depth_lots(
+                &self.book,if s==0 {1}else{-1},[touch.bid_ticks,touch.ask_ticks][s].checked_mul(units.tick)?,units.lot)),
             external_ladder,
             calibration: market.calibration.clone(),
             joint_extra_lots, holding_by_side:[self.holding.seconds(1),self.holding.seconds(-1)],

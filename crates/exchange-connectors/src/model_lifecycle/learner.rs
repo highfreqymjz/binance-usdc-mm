@@ -1337,11 +1337,9 @@ impl QueueRemovalCalibration {
             <= budget_bytes
     }
 
-    // No pseudo-generation at uniform cancellation odds.
-    const NO_ODDS_PRIOR: (f64,f64) = (0.,0.);
 
     fn log_odds(&self) -> Option<f64> {
-        self.information.estimate(Self::NO_ODDS_PRIOR, &self.forgetting, QUEUE_ODDS_MEMBER)
+        self.information.estimate(&self.forgetting, QUEUE_ODDS_MEMBER)
             .filter(|v| v.is_finite() && (self.informative_generations>0 || self.pure.pairs>0))
     }
 
@@ -1363,8 +1361,7 @@ impl QueueRemovalCalibration {
         if !(served_ahead > 0 && served_ahead <= prior_upper && mean > 0.0 && slope > 0.0) {
             return;
         }
-        let prior = Self::NO_ODDS_PRIOR;
-        let log_odds = self.log_odds();
+        let Some(theta)=self.log_odds() else {return};
         let scale = prior_upper as f64;
         let upper = (prior_upper - served_ahead) as f64 / scale;
         let residual = move |theta: f64| {
@@ -1372,16 +1369,11 @@ impl QueueRemovalCalibration {
             value - value.clamp(0., upper)
         };
         let loss = move |theta: f64| 0.5 * residual(theta).powi(2);
-        // Score the first observation at its own recorded linearization point.
-        let observed = offset/slope;
-        let theta = log_odds.unwrap_or(observed);
         let error = residual(theta);
         if !error.is_finite() || !loss(0.).is_finite() { return; }
-        if let Some(predicted)=log_odds {
-            self.forward_labels = self.forward_labels.saturating_add(1);
-            self.forward_interval_loss_base += loss(0.);
-            self.forward_interval_loss_corrected += loss(predicted);
-        }
+        self.forward_labels = self.forward_labels.saturating_add(1);
+        self.forward_interval_loss_base += loss(0.);
+        self.forward_interval_loss_corrected += loss(theta);
         let derivative = slope / scale;
         let fisher = derivative * derivative;
         if !fisher.is_finite() || fisher <= 0. { return; }
@@ -1390,8 +1382,8 @@ impl QueueRemovalCalibration {
             self.odds_score += theta * fisher - derivative * error;
             self.odds_information += fisher;
         }
-        self.information.consume(now_ns, &mut self.forgetting, QUEUE_ODDS_MEMBER, prior, |estimate| {
-            let held = estimate.unwrap_or(observed);
+        self.information.consume(now_ns, &mut self.forgetting, QUEUE_ODDS_MEMBER, |estimate| {
+            let held = estimate?;
             let innovation = residual(held);
             let score = -derivative * innovation;
             let information = if innovation == 0. { 0. } else { fisher };
@@ -1414,7 +1406,7 @@ impl QueueRemovalCalibration {
             unreached_generations: self.unreached_generations,
             informative_generations: self.informative_generations,
             interrupted_generations: self.interrupted_generations,
-            information: self.information.published(Self::NO_ODDS_PRIOR, &self.forgetting, QUEUE_ODDS_MEMBER),
+            information: self.information.published(&self.forgetting, QUEUE_ODDS_MEMBER),
             forward_labels: self.forward_labels,
             forward_interval_loss_base: self.forward_interval_loss_base,
             forward_interval_loss_corrected: self.forward_interval_loss_corrected,
@@ -1649,21 +1641,17 @@ impl QueueRemovalCalibration {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ExecutionInputs {
     entry_revision: u64,
-    outcomes: CommandOutcomes,
+    closed_tracks:u64,
     /// The matured labels of the queue removal odds: reached and unreached
     /// generations, the informative ones, and the bits of Σ h_obs and Σ J
     /// (`QueueRemovalCalibration`).
     queue_removal: (u64, u64, u64, u64, u64),
     /// The command law's samples (`CommandCalibration::inputs`).
-    commands: [u64; 5],
+    commands: [u64; 4],
     disposal_depth_revision: u64,
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
 
-}
-
-impl ExecutionInputs {
-    pub(super) fn channel_samples(&self) -> u64 { self.commands[3] }
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -1673,7 +1661,7 @@ struct ExecutionStatistics {
     tracks: BTreeMap<u64, Option<u64>>,
     /// Command id → order id for attempted posts awaiting their acknowledgement.
     attempts: BTreeMap<u64, (u64, u64)>,
-    /// Matured decision commands as competing risks, and the outcome shares.
+    /// Timestamped resolutions and venue answer counts.
     commands: private_calibration::CommandCalibration,
     /// Frozen decision forecasts, their immature labels and the forward
     /// comparison of matured ones.
@@ -1885,10 +1873,7 @@ impl ExecutionStatistics {
             amend_terminations: moved(now.amend_terminations, held.amend_terminations, retained.amend_terminations),
             amend_rejections: moved(now.amend_rejections, held.amend_rejections, retained.amend_rejections),
         };
-        // The outcomes the retained commands hold beyond those the outcome
-        // shares have consumed are matured labels without a record of
-        // their own: they enter once, here, undated.
-        self.commands.reconcile(&aligned);
+        // Retained counts reconcile account reporting only. No undated training labels.
         self.retained_override = (aligned != self.commands.consumed).then(|| Box::new(aligned));
     }
 
@@ -1902,14 +1887,10 @@ impl ExecutionStatistics {
                 if let Some(retained) = &mut self.retained_override {
                     retained.record(&answer);
                 }
-                match answer.operation {
-                    CommandOperation::Post => self.commands.post_answered(clock_ns, answer.post_refusal),
-                    CommandOperation::Amend => self.commands.amend_answered(clock_ns, answer.terminated, answer.rejected),
-                    CommandOperation::Cancel => {}
-                }
+                self.commands.consumed.record(&answer);
                 // Interruptions preserve outcome evidence but invalidate the local clock.
                 if !interrupted && let Some(cert) = &intent.decision_certificate {
-                    self.commands.consume(&answer, cert.checked_ns, clock_ns, event, id);
+                    self.commands.consume(&answer, cert.checked_ns, event, id);
                 }
             }
             if interrupted {
@@ -1944,7 +1925,7 @@ impl ExecutionStatistics {
         for (id, terminal) in mm_core::learning::maker_order_changes(before, after) {
             if !terminal {
                 self.tracks.entry(id).or_default();
-            } else if let Some(Some(resting)) = self.tracks.remove(&id) && clock_ns >= resting {
+            } else if let Some(Some(resting)) = self.tracks.remove(&id) && clock_ns > resting {
                 self.exposure_seconds += (clock_ns - resting) as f64 / 1e9;
                 self.tracked_orders = self.tracked_orders.saturating_add(1);
             }
@@ -2006,7 +1987,7 @@ impl ExecutionStatistics {
                     odds_score: self.queue_removal.odds_score,
                     odds_information: self.queue_removal.odds_information,
                     information: self.queue_removal.information.published(
-                        QueueRemovalCalibration::NO_ODDS_PRIOR, &self.queue_removal.forgetting, QUEUE_ODDS_MEMBER,
+                        &self.queue_removal.forgetting, QUEUE_ODDS_MEMBER,
                     ),
                 },
             }
@@ -2757,14 +2738,13 @@ impl LearnerState {
         self.statistics.candidate_stays(candidate, state.model.as_deref().map(|m| &m.market)).is_some()
     }
 
-    /// Prediction inputs of the next execution law. Report-only counts
-    /// (exposure and tracked orders) never trigger a solve.
+    /// Every positive-duration closed track changes the residence sample.
     pub(super) fn execution_inputs(&self) -> ExecutionInputs {
         let execution = &self.execution;
         let removal = &self.statistics.level_removal;
         ExecutionInputs {
             entry_revision: execution.entry.revision,
-            outcomes: execution.outcomes(),
+            closed_tracks:execution.tracked_orders,
             queue_removal: (
                 execution.queue_removal.reached_generations, execution.queue_removal.unreached_generations,
                 execution.queue_removal.informative_generations,

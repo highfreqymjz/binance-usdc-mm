@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 260;
+pub const STATE_VERSION: u32 = 262;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -554,8 +554,12 @@ pub struct MakerPricing {
     uncertainty_bits: u64,
     boundary_bits: [u64;2],
     volume_factor_bits:[u64;2],
+    inventory_width_bits:[u64;2],
+    inventory_factor_bits:[u64;2],
+    half_width_bits:[u64;2],
     other_exposure_lots:[i64;2],
     planned_prices:[i64;2],
+    check_planned:[bool;2],
     previous_ticks:[Option<i64>;2],
     external_depth_lots:[Option<i64>;2],
     observed_ahead_bits:[Option<u64>;2],
@@ -568,10 +572,14 @@ impl MakerPricing {
         Some(Self {
             horizon_ns:fair.horizon_ns, amend:fair.amend?, endogenous:fair.excitation_dominant,
             cancel_ns:fair.timing.iter().find(|t|t.operation==1)?.last_ns,
+            inventory_width_bits:target.risk.map(|r|r.inventory_width.to_bits()),
+            inventory_factor_bits:[1.-target.inventory_fraction,1.+target.inventory_fraction].map(f64::to_bits),
+            half_width_bits:target.risk.map(|r|r.half_width.to_bits()),
             volume_factor_bits:[0,1].map(|s| (target.risk[s].size_factor*
                 [1.-target.inventory_fraction,1.+target.inventory_fraction][s]).to_bits()),
             other_exposure_lots:target.other_exposure_lots,
             planned_prices:target.price_ticks,
+            check_planned:target.check_planned,
             previous_ticks:target.previous_ticks,
             external_depth_lots:target.external_depth_lots,
             observed_ahead_bits:target.risk.map(|r|r.queue_ahead.map(f64::to_bits)),
@@ -3592,24 +3600,4 @@ impl FundedExposureBase {
             added_margin_atoms: added, prepaid_order_margin_atoms: funding.prepaid, additional_funding_atoms: self.fill_loss,
         })
     }
-}
-
-
-
-
-/// Closed-track mean restricted by the first independently marked
-/// non-trade touch move. No own observations: retain the command cycle.
-fn resting_window(evidence: &crate::control::model::ExecutionEvidence) -> f64 {
-    let Some(mean) = evidence.closed_residence() else { return 0.0 };
-    if evidence.touch_shift_unresolved != 0 || evidence.touch_exposure_seconds <= 0.0 { return mean; }
-    let moves = evidence.touch_shift_marks.iter().map(|(_, n)| *n as f64).sum::<f64>();
-    censored_event_seconds(mean, moves / evidence.touch_exposure_seconds).unwrap_or(mean)
-}
-
-/// Expected min(first arrival, cap) under a frozen intensity, in seconds.
-/// This schedules the first solve only. The generator still evolves the law.
-fn censored_event_seconds(cap: f64, rate: f64) -> Option<f64> {
-    if !(cap.is_finite() && cap > 0.0 && rate.is_finite() && rate >= 0.0) { return None; }
-    let mass = rate * cap;
-    Some(if mass == 0.0 { cap } else { (-(-mass).exp_m1() / rate).min(cap) })
 }

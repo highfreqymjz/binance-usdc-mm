@@ -182,7 +182,12 @@ impl State {
         if fair.horizon_ns!=pricing.horizon_ns || fair.excitation_dominant!=pricing.endogenous {
             return Err("maker pricing horizon or regime changed".into());
         }
-        let widening=(fair.uncertainty_ticks-f64::from_bits(pricing.uncertainty_bits)).max(0.);
+        let feedback=self.realized.feedback.for_basis(&model.market_basis_sha256()?);
+        let (width,factor)=crate::control::risk::dispatch_risk(&fair,
+            (touch.ask_ticks-touch.bid_ticks) as f64*0.5,&feedback,now_ns,s,
+            f64::from_bits(pricing.inventory_width_bits[s]))?;
+        let widening=(width-f64::from_bits(pricing.half_width_bits[s]))
+            .max(fair.uncertainty_ticks-f64::from_bits(pricing.uncertainty_bits)).max(0.);
         let boundary=f64::from_bits(pricing.boundary_bits[s])
             + (fair.price-f64::from_bits(pricing.fair_bits))-side as f64*widening;
         if !boundary.is_finite() || (ticks as f64-boundary.round())*side as f64>0. {
@@ -201,7 +206,8 @@ impl State {
             Ok(ahead)
         };
         let flow=service(level,s)?.min(depth(level,s)?);
-        let volume_factor=f64::from_bits(pricing.volume_factor_bits[s]);
+        let volume_factor=f64::from_bits(pricing.volume_factor_bits[s])
+            .min(factor*f64::from_bits(pricing.inventory_factor_bits[s]));
         if ticks!=pricing.planned_prices[s] || !volume_factor.is_finite()
             || (flow*volume_factor).floor()<lots as f64 {
             return Err("maker size exceeds current risk-adjusted service".into());
@@ -210,11 +216,11 @@ impl State {
         let added=lots.saturating_sub(other.saturating_neg().max(0));
         if added>0 {
             let r=1-s;
-            let elapsed=fair.horizon_ns.checked_sub(fair.side_lag_ns[r]).filter(|v|*v>0)
-                .ok_or("missing reverse service interval")?;
             let previous=pricing.previous_ticks[r];
             let observed=f64::from_bits(pricing.observed_ahead_bits[s].ok_or("missing reverse rank")?);
             for planned in [false,true] {
+                if planned && !pricing.check_planned[r]{continue;}
+
                 let index=if !planned && previous.is_none() {
                     0 // The current external touch, with no own resting order.
                 } else {
@@ -225,11 +231,16 @@ impl State {
                     distance.and_then(|v|usize::try_from(v).ok()).ok_or("reverse price outside ladder")?
                 };
                 let row=fair.ladder.get(index).ok_or("missing reverse ladder")?;
-                let reverse=service(row,r)?;
-                let ahead=if planned && previous!=Some(pricing.planned_prices[r]) {
+                let entering=planned;
+                let (reverse,elapsed,lag)=if entering {
+                    (service(row,r)?,fair.entry_ns[r],fair.side_lag_ns[r])
+                } else {
+                    (row.public_service[r].filter(|v|v.is_finite() && *v>0.).ok_or("missing public release")?,fair.service_ns,0)
+                };
+                let ahead=if planned {
                     depth(row,r)?
                 } else {observed};
-                let clear=reverse*(limit.saturating_sub(fair.side_lag_ns[r]) as f64/elapsed as f64)-ahead;
+                let clear=reverse*(limit.saturating_sub(lag) as f64/elapsed as f64)-ahead;
                 if !clear.is_finite() || reverse.floor()<added as f64
                     || clear.floor()<other.saturating_add(lots) as f64 {
                     return Err("reverse release no longer covers maker exposure".into());

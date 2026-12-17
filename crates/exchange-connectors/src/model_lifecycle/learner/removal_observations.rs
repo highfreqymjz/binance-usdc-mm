@@ -110,12 +110,17 @@ impl QueueRemovalCalibration {
                 if l <= 0 || r < 0 {
                     continue;
                 }
-                let Some(rank) = old.queue_ahead_lots.as_ref() else {
+                // The hard interval always starts at zero. Only a
+                // settled point mass identifies a pure cohort.
+                let [(rank, mass)] = a.settled.atoms() else {
                     continue;
                 };
-                let cohort = if rank.lower == l as f64 && rank.upper == l as f64 {
+                if *mass != 1. {
+                    continue;
+                }
+                let cohort = if *rank == l {
                     0
-                } else if rank.lower == 0. && rank.upper == 0. {
+                } else if *rank == 0 {
                     1
                 } else {
                     continue;
@@ -156,7 +161,7 @@ impl QueueRemovalCalibration {
             let loss = move |v: f64| 0.5 * j * (v - theta).powi(2);
             if let Some(v) =
                 self.information
-                    .estimate(Self::NO_ODDS_PRIOR, &self.forgetting, QUEUE_ODDS_MEMBER)
+                    .estimate(&self.forgetting, QUEUE_ODDS_MEMBER)
             {
                 self.forward_labels = self.forward_labels.saturating_add(1);
                 self.forward_interval_loss_base += loss(0.);
@@ -166,7 +171,6 @@ impl QueueRemovalCalibration {
                 after.clock_ns,
                 &mut self.forgetting,
                 QUEUE_ODDS_MEMBER,
-                Self::NO_ODDS_PRIOR,
                 |v| {
                     Some(private_calibration::ScalarLabel {
                         score: v.map_or(0., |value| j * (theta - value)),

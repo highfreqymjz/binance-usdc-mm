@@ -69,7 +69,7 @@ impl State {
     ) -> Result<crate::control::snapshot::HorizonFundingEvidence> {
         let now_ns = self.clock_ns;
         self.reconciled(now_ns)?;
-        // A measured operating cycle and the first uncovered settlement
+        // Public response support and the first uncovered settlement
         // narrow this ceiling. A model review does not end operation.
         let mut operating_end_ns = u64::MAX;
         if now_ns == u64::MAX || !model.evidence_covered_by(through) {
@@ -94,26 +94,10 @@ impl State {
             .map(|amount| (lots as f64 / amount).ceil())
             .fold(1.0_f64, f64::max);
         let policy = clock.accounting_time_policy.ok_or("Unknown: disposal lacks a request clock")?;
-        let command_seconds = |op: usize| model.execution.confirmation_latency.as_ref()
-            .and_then(|law| law.answered[op].last().map(|last|
-                last.seconds + (1.0 - last.point).max(0.0) * law.answered_tail_seconds[op].unwrap_or(0.0)))
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .unwrap_or(policy.timeout_ms as f64 / 1000.0);
-        let disposal_ns = ((command_seconds(1) + rounds * command_seconds(0)) * 1e9).ceil() as u64;
-        // One ordinary post/cancel cycle, common to every action at this cut.
-        // Without measured response support retain the evidence ceiling.
-        // Solve latency affects renewal scheduling only.
-        if let Some(law) = model.execution.confirmation_latency.as_ref()
-            && let (Some(post), Some(cancel)) = (law.answered[0].last(), law.answered[1].last())
-        {
-            // Only completed resting tracks contribute to both numerator
-            // and denominator. Never divide all fill packets by closed exposure.
-            let residence = resting_window(&model.execution.evidence);
-            let cycle_ns = ((post.seconds + residence + cancel.seconds) * 1e9).ceil();
-            if cycle_ns.is_finite() && cycle_ns > 0.0 {
-                operating_end_ns = operating_end_ns.min(now_ns.saturating_add(cycle_ns as u64));
-            }
-        }
+        // Account recovery uses the venue request deadline, independently of maker samples.
+        let disposal_ns = ((1. + rounds) * policy.timeout_ms as f64 * 1e6).ceil() as u64;
+        let support = model.public_response.as_deref().map_err(Clone::clone)?.maximum_seconds;
+        operating_end_ns = operating_end_ns.min(now_ns.saturating_add((support*1e9).ceil() as u64));
         let target = operating_end_ns.saturating_add(disposal_ns);
         let cadence = history.following_regular_settlement_ms(forecast.next_funding_ms)
             .map(|following| following - forecast.next_funding_ms);

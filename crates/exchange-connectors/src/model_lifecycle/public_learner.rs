@@ -494,7 +494,8 @@ fn adaptive_evidence(seed: &Parameters, learned: &Parameters, stats: &mm_core::j
     learned.connected_ladder() && learned.book_refresh_hz > 0.
         && stats.estimator.updates > 0 && stats.unsupported_events == 0
         && stats.channels.len() == learned.channels.len()
-        && stats.channels.iter().all(|c| c.events > 0)
+        && learned.channels.iter().zip(&stats.channels)
+            .all(|(channel,c)|channel.kind.trade_direction().is_none() || c.events>0)
         && stats.exposure_seconds > 0. && stats.log_likelihood().is_finite()
         && learned.excitation != seed.excitation
 }
@@ -1207,7 +1208,7 @@ impl PublicState {
                 trainer_accepted_updates: self.trainer.as_ref().map(|(seed, _)| seed.score.filter.stats.estimator.updates),
                 missing_prospective_channels: self.trainer.as_ref().map(|(seed, learned)| {
                     learned.channels.iter().enumerate().filter_map(|(i, c)| {
-                        (!seed.score.filter.stats.channels.get(i).is_some_and(|v| v.events > 0)).then_some(c.kind)
+                        (c.kind.trade_direction().is_some() && !seed.score.filter.stats.channels.get(i).is_some_and(|v| v.events > 0)).then_some(c.kind)
                     }).collect()
                 }),
                 trainer_accepted_seconds: self.trainer.as_ref().and_then(|(seed, _)| seed.score.filter.completed_learning_exposure()),

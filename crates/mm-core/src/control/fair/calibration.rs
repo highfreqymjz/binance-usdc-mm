@@ -255,56 +255,17 @@ impl Calibration {
         rates: &[f64],
         lower: u64,
         upper: u64,
-        amend: Option<[bool; 2]>,
     ) -> Result<(u64, &Scores)> {
         if self.basis != model.market_basis_sha256()? {
             return Err("Fair Value basis warming".into());
         }
-        // Execution earns predictive improvement only while exposure can
-        // be live. Charge the full forecast error through confirmation.
-        let active = if let Some(ops) = amend {
-            let residence = model
-                .execution
-                .evidence
-                .closed_residence()
-                .filter(|r| r.is_finite() && *r > 0.)
-                .ok_or("unidentified resting lifetime")?;
-            let clocks = model
-                .execution
-                .confirmation_latency
-                .as_ref()
-                .ok_or("missing execution clocks")?;
-            Some((
-                residence,
-                ops.map(|a| &clocks.observed_seconds[if a { 2 } else { 0 }]),
-            ))
-        } else {
-            None
-        };
         self.scores[regime(base, rates)]
             .iter()
             .filter(|(h, _)| {
                 **h > lower && **h <= upper && (lower > 0 || self.public_ns.contains(h))
             })
             .filter_map(|(&h, s)| {
-                let mut score = s.rank(h)?;
-                if let Some((residence, clocks)) = active {
-                    let seconds = h as f64 * 1e-9;
-                    let mut exposure = 1_f64;
-                    for atoms in clocks {
-                        let mass = atoms.iter().map(|a| a.1).sum::<f64>();
-                        let covered = atoms
-                            .iter()
-                            .map(|&(lag, w)| w * (seconds - lag).max(0.).min(residence))
-                            .sum::<f64>();
-                        let share = covered / (mass * seconds);
-                        if !share.is_finite() || share <= 0. {
-                            return None;
-                        }
-                        exposure = exposure.min(share);
-                    }
-                    score -= (1. - exposure) * s.mid_loss / seconds;
-                }
+                let score = s.rank(h)?;
                 score.is_finite().then_some((h, s, score))
             })
             .max_by(|a, b| a.2.total_cmp(&b.2))
@@ -348,15 +309,15 @@ impl Calibration {
             self.public_ns.dedup();
         }
         if let Some(clocks) = model.execution.confirmation_latency.as_ref()
-            && let Some(residence) = model
-                .execution
-                .evidence
-                .closed_residence()
-                .filter(|v| v.is_finite() && *v > 0.)
+            && let Some(residence) = model.service_seconds()
         {
-            for (slot, atoms) in self.execution_ns.iter_mut().zip(&clocks.observed_seconds) {
+            for (slot, atoms) in self
+                .execution_ns
+                .iter_mut()
+                .zip((0..3).map(|op| clocks.clock(op)))
+            {
                 let Some(&(last, _)) = atoms.last() else {
-                    *slot=None;
+                    *slot = None;
                     continue;
                 };
                 let ns = ((last + residence) * 1e9).ceil();
@@ -368,7 +329,7 @@ impl Calibration {
                 }
             }
         } else {
-            self.execution_ns=[None;3];
+            self.execution_ns = [None; 3];
         }
         let mut horizons = self.public_ns.clone();
         horizons.extend(self.execution_ns.iter().flatten().copied());
@@ -419,7 +380,6 @@ impl Calibration {
                 &rates,
                 0,
                 (response.maximum_seconds * 1e9) as u64,
-                None,
             )
             .ok()
             .map(|v| v.0);

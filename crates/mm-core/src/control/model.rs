@@ -10,7 +10,7 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 91;
+pub const MODEL_SCHEMA_VERSION: u32 = 92;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,7 +337,10 @@ impl MarketLaw {
                 if levels.checked_add(1) == Some(self.parameters.channels.len() / 6))
             && self.qualification.as_ref().is_some_and(|q| q.events > 0
                 && q.channel_events.len() == self.parameters.channels.len()
-                && !q.channel_events.contains(&0)
+                // Absence is an exposure observation for net depth. A trade
+                // response, however, requires marks in the scored direction.
+                && self.parameters.channels.iter().zip(&q.channel_events)
+                    .all(|(c,n)|c.kind.trade_direction().is_none() || *n>0)
                 && q.channel_events.iter().try_fold(0u64, |n, v| n.checked_add(*v)) == Some(q.events)
                 && q.exposure_seconds.is_finite() && q.exposure_seconds > 0.
                 && q.log_likelihood.is_finite())
@@ -659,14 +662,10 @@ pub struct EntryCohort {
     pub censored: u64,
 }
 
-/// One private calibration's information state as published with the law
-/// (final design §12): θ̂ = (h₀ + h)/(I₀ + I), the data part discounted by
-/// ρ = exp(−η Δt) between labels.
+/// Discounted removal log odds are vector / information.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CalibrationInformation {
-    pub prior_information: f64,
-    pub prior_vector: f64,
     pub information: f64,
     pub vector: f64,
     /// η, 1/s: zero keeps every matured label.
@@ -677,9 +676,9 @@ pub struct CalibrationInformation {
 
 impl CalibrationInformation {
     pub fn validate(&self) -> Result<()> {
-        if [self.prior_information, self.information, self.forgetting_per_second].iter()
+        if [self.information, self.forgetting_per_second].iter()
             .any(|value| !(value.is_finite() && *value >= 0.0))
-            || !(self.prior_vector.is_finite() && self.vector.is_finite())
+            || !self.vector.is_finite()
         {
             return Err("invalid calibration information".into());
         }
@@ -705,7 +704,6 @@ impl QueueRemovalLaw {
         }
         if self.per_lot_second.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
             || (evidence.informative_generations == 0 && evidence.pure_pairs == 0) || !(evidence.information.information > 0.)
-            || evidence.information.prior_information != 0. || evidence.information.prior_vector != 0.
             || !(self.ahead_odds.is_finite() && self.ahead_odds > 0.0)
             || evidence.removed_lots.iter().chain(&evidence.lot_seconds)
                 .chain(&evidence.added_lots).chain(&evidence.level_seconds)
@@ -1010,189 +1008,30 @@ impl DisposalDepthLaw {
 
 }
 
-/// One retained point of the cumulative command resolution clock.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConfirmationLatencyPoint {
-    /// Seconds from the decision cut.
-    pub seconds: f64,
-    /// The cumulative incidence at `seconds`: the probability that a
-    /// command of the operation has been answered with this outcome within
-    /// it (#407 K2 point command law).
-    pub point: f64,
-}
-
-impl ConfirmationLatencyPoint {
-    pub fn at(seconds: f64, point: f64) -> Self {
-        Self { seconds, point }
-    }
-}
-
-/// Where the answer law of one command operation comes from (final design
-/// §6, cold start).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandLawSource {
-    /// No observed response clock of the order-entry channel: the base law
-    /// is missing and the operation has no points.
     #[default]
     Missing,
-    /// No matured command of the operation yet. The law is the observed
-    /// response clock of other real requests on the same order-entry
-    /// channel: a labelled structural hypothesis, not an observation of
-    /// this operation. It gives the answer clock only; the outcome shares
-    /// keep the support the venue's rules give them.
-    ChannelResponseClock,
-    /// That base law calibrated by proportional hazards on the operation's
-    /// own matured commands.
-    CalibratedChannelResponseClock,
+    ChannelMeasurement,
+    OperationMeasurement,
 }
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandLawBasis {
     pub source: CommandLawSource,
-    /// Observed round trips of other real requests behind the base law.
     pub channel_samples: u64,
-    /// Matured decision commands of the operation behind the law.
     pub own_samples: u64,
-    /// The hazard ratio of the operation's answer clock, from durable
-    /// socket Send, against the base law; 1 without own commands.
-    pub hazard_ratio: f64,
-    /// Sent decision commands whose local delay from the cut to the durable
-    /// Send was measured and shifts the law from the decision cut. Zero:
-    /// no send delay has been measured, and the law starts at Send.
-    pub local_samples: u64,
-    /// The share of answers that were rejections (discounted rejections
-    /// over discounted answers, final design §12), and for an amendment the
-    /// share that terminated the order. See rejection_source for cold support.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub rejection_share: Option<f64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub termination_share: Option<f64>,
-    /// Where `rejection_share` comes from.
-    pub rejection_source: ShareSource,
 }
 
-/// The source of a command's rejection share (final design §6, §12).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShareSource {
-    /// No answer yet and no structural statement: Unknown.
-    #[default]
-    Unknown,
-    /// Estimated from the operation's own answers.
-    OwnAnswers,
-    /// A Cancel of a healthy channel with its request admitted, before its
-    /// first answer: the structural hypothesis that the venue refuses it
-    /// with share zero, from the construction of this system (a refusal
-    /// that leaves the order in the book is only a rate limit, excluded by
-    /// the request budget's admission, or a defect of the request itself,
-    /// which stops the service; every other error leaves the command
-    /// unknown and blocks every decision until a query settles it) and the
-    /// venue's published error codes. It ends with the first answered Cancel.
-    StructuralNoCancelRefusal,
-    /// A post-only Post of a healthy channel with its request admitted,
-    /// before its first answer: the structural hypothesis that the
-    /// venue refuses it only by crossing (-5022), with residual share zero.
-    /// Crossing is not part of this share: the surface resolves it at the
-    /// order's arrival against each conditional book, so a
-    /// crossing refusal is the applied branch meeting a moved book. Every
-    /// other refusal code is excluded before Send by this system's own
-    /// checks (contract filters and price band, the request budget's
-    /// admission, the funded margin lattice, at most one own order a side)
-    /// or is a defect of the request. The first answered Post
-    /// ends the hypothesis and the share is then estimated from the answers.
-    StructuralNoPostRefusal,
-    /// Equal mass on the three possible replies before any Amend answer.
-    /// A model hypothesis, never recorded as observed exchange traffic.
-    AmendMaximumEntropy,
-}
-
-/// The time from a decision cut to a command's settlement, for Post,
-/// Cancel and Amend. Incidence F_c(t) = p_c·R(t) uses one resolution clock.
-///
-/// A command is settled by the venue's answer within the request timeout
-/// or, past it, by a query of the order by its identity (final design §3
-/// 命令, final design "Binance 连接"), so R
-/// tends to one. Its base law is the observed response clock of real
-/// requests on the same order-entry channel on [0, timeout], calibrated by
-/// proportional hazards on the operation's own matured commands, with the
-/// query rounds after it. The operation's own settled commands replace it
-/// step by step. The answer clock is anchored at the decision cut by the
-/// measured delay to durable socket Send. Exchange-clock evidence can
-/// separately bound a venue effect interval for exposure competition.
-/// The answer clock measures when that effect has been proven.
-///
-/// The Learner publishes each law thinned to the resolution of its m + n
-/// samples (about √(m + n) points). The conditional receipt kernel
-/// reads the step law at its time bounds. Error relative to the full
-/// samples' law is published in two parts:
-/// - `thinning`: what the thinning skipped, a numerical error of the
-///   published step law: the largest rise skipped between two retained
-///   points. Every law here is thinned once (the resolution clock R and
-///   the laws scaled from it), so it is zero at the law's own retained
-///   points: there the published value is the thinned law's.
-/// - `resolution`: the sample sketches' gaps (the local delays, the
-///   channel's round trips and the own answers, each at its weight) and
-///   the query rounds not unrolled. It is the resolution of the
-///   evidence behind the law, a statistical prediction error of the
-///   identified model: it belongs to calibration and to how far a ranking
-///   can be trusted, not to the numerical error, and it stays at a retained
-///   point.
-/// The two contributions remain distinct in the model evidence and
-/// prediction identity.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
-    /// Empirical decision-to-resolution distributions, without channel pseudo-observations.
     pub observed_seconds: [Vec<(f64, f64)>; 3],
-    /// The bare resolution clock R of Post, Cancel and Amend, whatever the
-    /// outcome: the probability that the command is settled within s of the
-    /// cut, by a direct answer within the request timeout or, past it, by a
-    /// query of the order by its identity (final design §6, §11). It tends
-    /// to one: no command stays unanswered for ever. Empty without a base
-    /// law. Each outcome's incidence is its share times R.
-    pub answered: [Vec<ConfirmationLatencyPoint>; 3],
+    /// Largest observed authenticated round trip, distinct from a command response.
+    pub channel_envelope: Vec<(f64, f64)>,
     pub basis: [CommandLawBasis; 3],
-    /// The two parts of sup |published − full-sample law| of Post, Cancel,
-    /// Amend and the terminated amendments (see the type's description).
-    pub thinning: [f64; 4],
-    pub resolution: [f64; 4],
-    /// Post, Cancel and Amend: an upper bound, seconds from the cut, on
-    /// E[settlement time | settled after the last published point of
-    /// `answered`]. The mass past that point is the query rounds not
-    /// unrolled (within `resolution`); each further round adds one
-    /// request timeout with the channel's probability of no answer, so the
-    /// bound is the local delay's largest atom plus the expected round of
-    /// the remainder plus one timeout. None without a base law, or when no
-    /// round trip of the channel came within the timeout (no bound).
-    pub answered_tail_seconds: [Option<f64>; 3],
 }
-
-impl ConfirmationLatencyLaw {
-    /// Competing risks conditional on *no* answer yet. Evaluate both
-    /// cumulative incidences at the same decision/send clock. Past the
-    /// last identified answer atom no tail law is inferred.
-    pub(super) fn unanswered_rejection(&self, op: usize, age: f64) -> Option<f64> {
-        if !age.is_finite() || age < 0. { return None; }
-        let answered = self.answered.get(op)?;
-        let total = self.basis.get(op)?.rejection_share?;
-        if !(0.0..=1.0).contains(&total) || age >= answered.last()?.seconds { return None; }
-        let incidence = |points: &[ConfirmationLatencyPoint]| {
-            let i = points.partition_point(|p| p.seconds <= age);
-            if i == 0 { 0. } else { points[i-1].point }
-        };
-        let settled = incidence(answered);
-        if !(0.0..1.0).contains(&settled) { return None; }
-        if total == 0. { return Some(0.); }
-        let rejected = total * settled;
-        if !(0.0..=settled.min(total)).contains(&rejected) { return None; }
-        let p = (total-rejected)/(1.-settled);
-        (0.0..=1.0).contains(&p).then_some(p)
-    }
-}
-
 
 /// The accumulated log score gain of one candidate count (depths, mark
 /// bins) over the count in force, across formations, until the count in
@@ -1268,65 +1107,48 @@ impl ScoreGain {
 }
 
 impl ConfirmationLatencyLaw {
-    fn same_prediction(&self, other: &Self) -> bool {
-        self.observed_seconds == other.observed_seconds && self.answered == other.answered
-            && self.thinning == other.thinning && self.resolution == other.resolution
-            && self.answered_tail_seconds == other.answered_tail_seconds
-            && self.basis.iter().zip(&other.basis).all(|(a, b)|
-                a.source == b.source && a.hazard_ratio == b.hazard_ratio
-                && (a.local_samples == 0) == (b.local_samples == 0)
-                && a.rejection_share == b.rejection_share && a.termination_share == b.termination_share
-                && a.rejection_source == b.rejection_source)
+    pub(crate) fn clock(&self, op: usize) -> &[(f64, f64)] {
+        match self.basis[op].source {
+            CommandLawSource::OperationMeasurement => &self.observed_seconds[op],
+            CommandLawSource::ChannelMeasurement => &self.channel_envelope,
+            CommandLawSource::Missing => &[],
+        }
     }
-
+    fn same_prediction(&self, other: &Self) -> bool {
+        (0..3).all(|i| {
+            self.clock(i) == other.clock(i) && self.basis[i].source == other.basis[i].source
+        })
+    }
     pub fn validate(&self) -> Result<()> {
-        let share = |share: Option<f64>| share.is_none_or(|share| (0.0..=1.0).contains(&share));
-        if self.basis.iter().any(|basis| !(basis.hazard_ratio.is_finite() && basis.hazard_ratio > 0.0)
-            || !share(basis.rejection_share) || !share(basis.termination_share)
-            || basis.rejection_share.unwrap_or(0.0) + basis.termination_share.unwrap_or(0.0) > 1.0)
-        {
-            return Err("invalid command law basis".into());
+        if self.channel_envelope.len() > 1 {
+            return Err("invalid channel envelope".into());
         }
-        for (i, basis) in self.basis.iter().enumerate() {
-            let identified = match basis.rejection_source {
-                ShareSource::AmendMaximumEntropy => i == 2 && basis.rejection_share == Some(1./3.)
-                    && basis.termination_share == Some(1./3.),
-                ShareSource::Unknown => basis.rejection_share.is_none() && basis.termination_share.is_none(),
-                ShareSource::OwnAnswers => basis.rejection_share.is_some() && (i == 2) == basis.termination_share.is_some(),
-                ShareSource::StructuralNoPostRefusal => i == 0 && basis.rejection_share == Some(0.) && basis.termination_share.is_none(),
-                ShareSource::StructuralNoCancelRefusal => i == 1 && basis.rejection_share == Some(0.) && basis.termination_share.is_none(),
-            };
-            if !identified
+        for rows in self.observed_seconds.iter().chain([&self.channel_envelope]) {
+            if rows.windows(2).any(|w| w[0].0 > w[1].0)
+                || rows
+                    .iter()
+                    .any(|&(t, w)| !t.is_finite() || t <= 0. || !w.is_finite() || w <= 0.)
             {
-                return Err("command outcome shares disagree with their operation or evidence".into());
+                return Err("invalid measured clock".into());
             }
-            let valid_clock = match basis.source {
-                CommandLawSource::Missing => self.answered[i].is_empty(),
-                CommandLawSource::ChannelResponseClock => basis.channel_samples > 0 && basis.own_samples == 0,
-                CommandLawSource::CalibratedChannelResponseClock => basis.channel_samples > 0 && basis.own_samples > 0,
-            };
-            if !valid_clock { return Err("command clock disagrees with its evidence".into()); }
         }
-        for points in &self.answered {
-            for point in points {
-                if !point.seconds.is_finite() || point.seconds < 0.0 || !(0.0..=1.0).contains(&point.point) {
-                    return Err("confirmation latency point outside its support".into());
+        for (op, b) in self.basis.iter().enumerate() {
+            let valid = match b.source {
+                CommandLawSource::Missing => self.observed_seconds[op].is_empty(),
+                CommandLawSource::ChannelMeasurement => {
+                    op < 2
+                        && b.own_samples == 0
+                        && self.observed_seconds[op].is_empty()
+                        && b.channel_samples > 0
+                        && !self.channel_envelope.is_empty()
                 }
+                CommandLawSource::OperationMeasurement => {
+                    b.own_samples > 0 && !self.observed_seconds[op].is_empty()
+                }
+            };
+            if !valid {
+                return Err("inconsistent command observations".into());
             }
-            if points.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds || pair[0].point > pair[1].point) {
-                return Err("confirmation latency law is unsorted or not monotone".into());
-            }
-        }
-        if self.thinning.iter().chain(&self.resolution)
-            .any(|error| !(0.0..=1.0).contains(error))
-        {
-            return Err("confirmation latency discretization outside the unit interval".into());
-        }
-        if self.observed_seconds.iter().flatten().any(|&(t,w)| !t.is_finite() || t <= 0. || !w.is_finite() || w <= 0.) {
-            return Err("invalid observed execution timing".into());
-        }
-        if self.answered_tail_seconds.iter().flatten().any(|seconds| !(seconds.is_finite() && *seconds >= 0.0)) {
-            return Err("command settlement tail is not a time".into());
         }
         Ok(())
     }
@@ -1765,10 +1587,20 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
 }
 
 impl Model {
-    /// The initial quote and its protective cancellation must both have own timings.
-    pub fn measured_placement(&self) -> bool {
-        self.execution.evidence.closed_residence().is_some_and(|v|v.is_finite() && v>0.)
-            && self.execution.confirmation_latency.as_ref().is_some_and(|law|
-                [0,1].into_iter().all(|i| !law.observed_seconds[i].is_empty()))
+    pub fn placement_evidence(&self) -> bool {
+        self.execution
+            .confirmation_latency
+            .as_ref()
+            .is_some_and(|law| [0, 1].into_iter().all(|op| !law.clock(op).is_empty()))
+            && self.service_seconds().is_some()
+    }
+    pub(crate) fn service_seconds(&self) -> Option<f64> {
+        let e = &self.execution.evidence;
+        let seconds = if e.tracked_orders > 0 {
+            e.closed_residence()?
+        } else {
+            1. / self.market.parameters.book_refresh_hz
+        };
+        (seconds.is_finite() && seconds > 0.).then_some(seconds)
     }
 }

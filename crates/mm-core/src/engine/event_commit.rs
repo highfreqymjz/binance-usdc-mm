@@ -28,20 +28,25 @@ impl State {
         };
         let from=self.clock_ns;
         let mut resting=[false;2];
+        let tick=self.config.contract.units().tick;
+        let top=self.current_book_ticker(from).ok().flatten().filter(|_|tick>0).map(|b|[b.bid,b.ask]);
+        let mut distance=[None;2];
         for o in self.execution.orders.values().filter(|o|o.resting && !o.reduce_only && o.remaining_lots>0) {
-            resting[usize::from(o.side<0)]=true;
+            let s=usize::from(o.side<0);
+            resting[s]=true;
+            if let Some(b)=top {
+                distance[s]=Some([1.,-1.][s]*(b[s] as f64/tick as f64-o.price_ticks as f64));
+            }
         }
-        // Price at receipt with only the pre-frame book and memory. A
-        // delayed commit cannot move this origin or its forecast deadline.
+        // Capture only a diagnostic pre-report mid. Production forecasts
+        // were already frozen by the admitted generation's decision.
         let receipt=match event {
             Event::EvidenceApplied{frame,..}|Event::EvidenceFrame(frame)
                 if matches!(frame.source.as_str(),"private/ORDER_TRADE_UPDATE"|"private/TRADE_LITE")
                 && frame.facts.iter().any(|f|matches!(f,crate::input::Fact::Fill{..})) => {
                     let origin=frame.receive_ns;
-                    let amend=[0,1].map(|s|self.execution.orders.values().any(|o|
-                        o.remaining_lots>0 && usize::from(o.side<0)==s));
-                    let fair=(origin>=from).then(|| self.project_fair_at(origin,Some(amend)).ok()).flatten();
-                    Some((self.ledger.clone(),origin,fair))
+                    let mid=(origin>=from).then(||self.public_mid(origin).ok().map(|v|v.0)).flatten();
+                    Some((self.ledger.clone(),origin,mid))
                 }
             _=>None,
         };
@@ -54,7 +59,7 @@ impl State {
         } else {
             self.holding.record(before,self.ledger.position,self.clock_ns);
             self.realized.interval(from,self.clock_ns,before,self.ledger.position,
-                self.config.contract.units().lot,resting);
+                self.config.contract.units().lot,resting,top.map(|_|distance));
         }
         let advanced = public_frame.filter(|(frame, _, before)|
             self.source_sequences.get(&frame.source).map(|(sequence, _)| *sequence) != *before);

@@ -244,12 +244,29 @@ impl Journal {
         };
         verify(&file)?;
         self.check_owner()?;
-        let mut digest = Sha256::new();
-        for part in [&MAGIC[..], &seq.to_le_bytes()[..], &hash[..], &body[..]] {
-            digest.update(part);
-            file.write_all(part).map_err(err)?;
+        // Preserve the exact account bytes and atomic replacement protocol.
+        let mut header = [0u8; 48];
+        header[..8].copy_from_slice(MAGIC);
+        header[8..16].copy_from_slice(&seq.to_le_bytes());
+        header[16..].copy_from_slice(&hash);
+        let checksum = Sha256::new()
+            .chain_update(header)
+            .chain_update(&body)
+            .finalize();
+        let mut parts = [
+            std::io::IoSlice::new(&header),
+            std::io::IoSlice::new(&body),
+            std::io::IoSlice::new(&checksum),
+        ];
+        let mut remaining = &mut parts[..];
+        while !remaining.is_empty() {
+            match file.write_vectored(remaining) {
+                Ok(0) => return Err("short account snapshot write".into()),
+                Ok(n) => std::io::IoSlice::advance_slices(&mut remaining, n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(err(e)),
+            }
         }
-        file.write_all(&digest.finalize()).map_err(err)?;
         file.sync_all().map_err(err)?;
         verify(&file)?;
         self.check_owner()?;
