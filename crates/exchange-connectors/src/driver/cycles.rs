@@ -99,7 +99,13 @@ impl Driver {
                 && state.ledger.missing_fees() == 0 && state.position_confirmed
                 && !session.account_update_pending() && state.halted.is_empty()
                 && state.unsettled_terminal_reports().next().is_none()
-                && state.pending_commands().next().is_none();
+                // An attempt awaiting its answer changes the open orders
+                // under the reads, and the health they would grant is
+                // refused while one is outstanding. A command not yet
+                // attempted changes nothing at the venue: an admitted Maker
+                // write goes before the refresh (`maker_write_ready`), any
+                // other waits for its own conditions, not these reads.
+                && state.outstanding_attempts().next().is_none();
             let periodic = now.saturating_sub(last.actual_ns) >= refresh;
             if settled && booking != last.booking {
                 start.reason = LightReason::Booked;

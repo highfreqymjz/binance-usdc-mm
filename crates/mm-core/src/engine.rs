@@ -176,6 +176,29 @@ impl AccountHealth {
             || now_ns >= self.transport_valid_until_ns
     }
 }
+/// Lower bounds of the account after Maker fills booked on a verified
+/// account health, until the next verified one (FINAL_SYSTEM_DESIGN
+/// 成交后连续控制合同 1-2). `health` keeps the verified health's own
+/// observation time, validities and mark; only the amounts the ledger and
+/// the admission rule of the filled order determine are rebased
+/// (`State::booked_after`). It is never `State::health`: the refresh, the
+/// private balance pairing and the deadman renewal still see an account
+/// that awaits verification, and only commands whose every reachable
+/// prefix lies between the booked position and flat are admitted on it
+/// (`State::check_booked_scope`).
+#[derive(Debug, Clone)]
+struct BookedAccount {
+    health: AccountHealth,
+    /// Ledger lineage the bounds were derived at. Any later trade or cash
+    /// event ends them (`State::account_basis`).
+    trades: usize,
+    cash_events: usize,
+    /// The booked trade whose fee the venue has not reported yet
+    /// (TRADE_LITE before its ORDER_TRADE_UPDATE). The bounds apply once
+    /// that fee is reported as zero.
+    unpriced: Option<u64>,
+}
+
 /// The Core margin predicate against one marked account snapshot. The
 /// venue funds an increase of the position from the account's free margin
 /// (Binance `availableBalance`, already net of the open orders' margin);
@@ -1545,6 +1568,8 @@ pub struct State {
     learning_origin: Option<IdentityWatermarks>,
     pending_command_index: OnceLock<PendingCommandIndex>,
     pub health: Option<AccountHealth>,
+    /// See `BookedAccount`. None whenever `health` is verified.
+    booked: Option<BookedAccount>,
     pub system_health: Option<crate::health::SystemHealth>,
     /// WAL-ordered budget for new K8 samples. None: no budget granted yet,
     /// sampling paused.
@@ -2792,9 +2817,20 @@ impl Engine {
         // travel with the next durable account snapshot: on crash the
         // saved attempt remains charged and restart marks it Unknown.
         // Never defer a write response, throttle, or reconciliation.
-        let read_completion = matches!(&event, Event::ServiceResponse { .. }
+        // The usage counters on an account query's own answer are part of
+        // that completion: its attempt, already saved, keeps the request
+        // charged in every window it could fall in, and the counters only
+        // raise `observed` to the venue's count of requests this ledger has
+        // charged. Published on their own they doubled the account-file
+        // rewrites of every recovery read (Tokyo 2026-12-17: 19 reads, a
+        // full cycle at 0.96–1.0 s of its 0.95 s bound).
+        let read_completion = (matches!(&event, Event::ServiceResponse { .. }
             | Event::ServiceResult { .. } | Event::WsAccountAnswered { .. })
-            && self.observation_only(&event);
+            && self.observation_only(&event))
+            || matches!(&event, Event::RequestObserved { request: Some(request), .. }
+                if request.strip_prefix("service/").and_then(|id| id.parse::<u64>().ok())
+                    .and_then(|id| self.state.services.get(&id))
+                    .is_some_and(|record| record.attempt.kind.is_query()));
         // A pure pong advances only this connection's overlap cursor.
         // Persist the first frame of each epoch, all private facts and the
         // reconciliation that consumes the cursor. A restart requires a
@@ -3277,10 +3313,16 @@ impl Engine {
         if !self.state.halted.is_empty() {
             return Ok(idle(exit));
         }
-        if self.state.health.as_ref().is_none_or(|health| health.expired(now_ns)) {
+        // A booked Maker fill retires the verified health, not the review:
+        // the booked basis (`State::account_basis`) keeps the decision and
+        // every command confined to unwinding the booked position going
+        // while the refresh runs. Its validities are the verified health's
+        // own, so it expires no later. Without either, nothing below can be
+        // judged and the refresh comes first.
+        let Some(health) = self.state.account_basis().filter(|health| !health.expired(now_ns)) else {
             return Ok(Work::RefreshHealth);
-        }
-        let health = self.state.health.as_ref().ok_or("account health unavailable")?;
+        };
+        let booked = self.state.health.is_none();
         // No send is automatically retried. Attempted commands need a response
         // or an explicit timeout event, even when a scheduler is called twice.
         for (id, command) in self.state.pending_commands() {
@@ -3324,7 +3366,10 @@ impl Engine {
         // is in flight.
         let mut safety = self.state.safety.clone();
         safety.tick(now_ns / 1_000_000)?;
-        if safety.renewal_needed() {
+        // A renewal needs a verified account (`renewal_health_deadline`).
+        // On the booked basis it waits for the refresh and the review goes
+        // on; the venue countdown keeps running meanwhile.
+        if safety.renewal_needed() && !booked {
             return renewal_work(&safety);
         }
         if self.state.model.is_some() && self.state.control.is_some() {

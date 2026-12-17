@@ -285,8 +285,11 @@ fn condition_cut(
           return Err("Unknown: valuation law differs from projected market".into());
       }
       if !surface.has_origins() { return Err("Unknown: path sample immature".into()); }
+      // Classify the stored origins once. Every clock candidate below
+      // shares this cut's touch, spread and working prices.
+      let census = surface.census(b,lag);
       let domain = if c.reductions.is_empty() {
-          surface.supported_clocks(b,packet,queue.unwrap_or(packet),|h,r| valid(h,r).is_ok())
+          census.supported_clocks(packet,queue.unwrap_or(packet),|h,r| valid(h,r).is_ok())
       } else {
           // Protective reduction exposure has only the packet clock.
           vec![packet]
@@ -312,15 +315,14 @@ fn condition_cut(
         probe.amend = clocks[2].filter(|&t| t < h);
         let x = Surface::coordinates(&probe);
         let mut excluded = [0;5];
-        let mut audit = opening.as_deref().copied();
-        match surface.window_at(probe,h,lag,r,&mut excluded,x,audit.as_mut(),deadline,work) {
+        match census.window(probe,h,r,&mut excluded,x,deadline,work) {
           Err(reason @ ("Unknown: historical work budget" | "Unknown: conditional execution deadline" | "Unknown: conditional service reconstruction")) =>
               return Err(reason.into()),
           Err(reason) => { missing.get_or_insert(reason); continue; }
           Ok(q) => {
-            if let (Some(output), Some(input)) = (opening.as_deref_mut(), audit) {
-                output.windows = input.windows;
-            }
+            // Label service reads the stored labels only, not the clock
+            // that was selected: count it once, for the window that is used.
+            if let Some(output) = opening.as_deref_mut() { census.observe_labels(output); }
             b.structure = q.b.structure;
             b.qr = qr;
             selected = Some((q, excluded));
@@ -332,7 +334,7 @@ fn condition_cut(
         }
       }
       if selected.is_none() {
-          return Err(missing.unwrap_or_else(|| surface.unsupported_reason(b, lag)).into());
+          return Err(missing.unwrap_or_else(|| census.unsupported_reason()).into());
       }
     }
     if let Some(o) = opening {
@@ -618,7 +620,7 @@ fn prepare(
                 || (behind && c.depth.may_freeze_behind(s)
                     && order.conditioned_effect_ms.is_some() && order.same_level_ahead_lots.is_some());
             if order.resting && !order.command_pending && frozen
-                && (order.awaiting_rank() || (order.queue_track.is_some() && order.queue_ahead.is_some()))
+                && (order.awaiting_rank() || order.queue_ahead.is_some())
             {
                 rank_envelope[s] = true;
             } else {

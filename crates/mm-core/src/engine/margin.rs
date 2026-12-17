@@ -97,8 +97,8 @@ impl State {
     pub(super) fn account_obligations(&self, now_ns: u64) -> Result<ControlAccountCut> {
         let obligations = self.execution_obligations()?;
         let reachable = self.reachable_inventory_from(Obligations::of(&obligations))?;
-        let funded_account = if self.health.is_some() {
-            let health = self.marked(self.reconciled(now_ns)?)?;
+        let funded_account = if self.account_basis().is_some() {
+            let health = self.marked(self.basis_at(now_ns)?)?;
             let (margin, price) = self.funded_margin_and_price_from(&health, Obligations::of(&obligations), None)?;
             Some((health, margin, price))
         } else {
@@ -145,6 +145,7 @@ impl State {
     /// stress loss). Reads obligations in place and shares reducing depth across candidates.
     pub(super) fn check_risk_at(&self, cut: &RiskCut, now: u64, obligations: Obligations<'_>, active: usize) -> Result<crate::control::select::FundingAudit> {
         let (reachable, gross) = self.check_prefix_exposure(now, obligations, active, None)?;
+        self.check_booked_scope(reachable)?;
         let mut base = cut.base;
         let (funding, price) = self.funded_margin_and_price_from(&cut.health, obligations, Some(&mut base))?;
         base.check(self, cut, reachable, gross, funding, price)
@@ -162,7 +163,8 @@ impl State {
                 Some(Obligations::of(funded)))
         };
         if let Some(funded) = self.maker_funding.verified() {
-            self.reconciled(now_ns)?;
+            self.basis_at(now_ns)?;
+            self.check_booked_scope(self.reachable_inventory_from(Obligations::of(funded))?)?;
             self.check_order_capacity(now_ns, self.active_orders().len().max(funded.len()))?;
             self.current_rate_authority(now_ns)?;
             return quote(funded);
@@ -184,6 +186,7 @@ impl State {
         let obligations = Obligations::of(&account.obligations);
         let (reachable, gross) = self.check_prefix_exposure(
             now_ns, obligations, self.active_orders().len(), Some(account.reachable))?;
+        self.check_booked_scope(reachable)?;
         let mut base = cut.base;
         let mut sides = [false; 2];
         for (id, display) in obligations.iter() {

@@ -42,7 +42,178 @@ impl State {
 
     pub(super) fn healthy(&self, now: u64) -> Result<&AccountHealth> {
         self.check_risk_feeds(now)?;
-        self.reconciled(now)
+        self.basis_at(now)
+    }
+
+    /// The account facts admission is judged on: the verified health, else
+    /// the booked basis (`BookedAccount`) while nothing but the fills it
+    /// was derived from has changed since that health. A halt, an
+    /// unconfirmed position, an unreported fee, any later trade or cash
+    /// event, or a book resynchronisation ends it; so does every validity
+    /// of the health it came from, which the callers judge at their own
+    /// clock exactly as they do for the verified health.
+    pub fn account_basis(&self) -> Option<&AccountHealth> {
+        if self.health.is_some() {
+            return self.health.as_ref();
+        }
+        let booked = self.booked.as_ref()?;
+        let health = &booked.health;
+        (booked.unpriced.is_none()
+            && self.halted.is_empty()
+            && self.position_confirmed
+            && self.ledger.missing_fees() == 0
+            && self.ledger.trade_count() == booked.trades
+            && self.ledger.cash_event_count() == booked.cash_events
+            && self.ledger.position == health.reconciled_position
+            && self.book.invalid.is_none()
+            && self.book.epoch == health.book_epoch)
+            .then_some(health)
+    }
+
+    /// `reconciled` for the verified health; the booked basis inside the
+    /// account validity of the health it was derived from.
+    pub(super) fn basis_at(&self, now: u64) -> Result<&AccountHealth> {
+        if self.health.is_some() {
+            return self.reconciled(now);
+        }
+        let health = self.account_basis().ok_or("Unknown: missing reconciled account facts")?;
+        if now < health.observed_ns || now >= health.valid_until_ns {
+            return Err("Unknown: stale or unresolved core facts".into());
+        }
+        Ok(health)
+    }
+
+    /// Only a pure unwind is admitted on the booked basis: every reachable
+    /// inventory lies between the booked position and flat, so no prefix
+    /// needs margin or equity beyond what the held position already has.
+    /// Anything that can add inventory or gross obligation waits for the
+    /// verified health. The booked free margin of zero refuses the same
+    /// commands through `AccountMargin::check_obligations`; this states the
+    /// reason and does not depend on a rounding of that requirement.
+    pub(super) fn check_booked_scope(&self, (low, high): (i64, i64)) -> Result<()> {
+        if self.health.is_none() && !only_unwinds(self.ledger.position, low, high) {
+            return Err("Unknown: exposure beyond the booked position awaits the account refresh".into());
+        }
+        Ok(())
+    }
+
+    /// The booked basis after `trade` moved the position by `delta` on the
+    /// account `before` (the basis before the booking, at its latest mark).
+    /// None when the engine holds no rule for the amounts: a fill that
+    /// reduces or reverses the position (the venue's release of isolated
+    /// margin and realised profit is not an engine fact), a taker or forced
+    /// execution, a cross-margined account.
+    ///
+    /// For a Maker fill that opens or extends the position:
+    /// - equity: the fill is marked at `before.mark_price`; only a loss
+    ///   against that mark is taken, a gain is not credited.
+    /// - free margin: zero. The venue reports available balance as a
+    ///   non-negative amount and the engine holds no rule for its change on
+    ///   a fill, so nothing above that floor is claimed, at any mark
+    ///   (`marked`). The frozen-order proof is dropped with it.
+    /// - isolated equity: the venue moves the fill's initial margin into
+    ///   the position's own wallet, the rule `FundedExposureBase::check`
+    ///   admitted the order on, at the lower of the fill price and the
+    ///   mark bounds; the same loss against the mark is taken from it.
+    /// The validities, observation time and facts version are `before`'s.
+    fn booked_after(&self, before: &AccountHealth, trade: &Trade, delta: i64) -> Option<AccountHealth> {
+        let contract = &self.config.contract;
+        let own = before.position_equity?;
+        let held = before.reconciled_position;
+        if trade.maker == Some(false)
+            || trade.forced_close_reason.is_some()
+            || !matches!(trade.side, -1 | 1)
+            || trade.quantity <= 0
+            || delta != trade.side.checked_mul(trade.quantity)?
+            || held.checked_add(delta)? != self.ledger.position
+            || (held != 0 && held.signum() != trade.side)
+            || own < 0
+            || !self.position_confirmed
+            || !self.halted.is_empty()
+        {
+            return None;
+        }
+        let mark = before.mark_price;
+        let gap = mark.checked_sub(trade.price)?;
+        let loss = if gap.signum() * trade.side < 0 {
+            contract.notional(gap.checked_abs()?, trade.quantity).ok()?
+        } else {
+            0
+        };
+        let lower = self.risk_marks(before).ok()?[0];
+        let posted = contract
+            .margin_requirement(contract.notional(trade.price.min(lower).min(mark), trade.quantity).ok()?)
+            .ok()?;
+        let equity = before.equity.checked_sub(loss)?;
+        if equity < 0 {
+            return None;
+        }
+        Some(AccountHealth {
+            equity,
+            free_margin: 0,
+            reserved_orders: None,
+            position_equity: Some(own.checked_add(posted)?.checked_sub(loss)?),
+            isolated_account: None,
+            reconciled_position: self.ledger.position,
+            ..before.clone()
+        })
+    }
+
+    /// Called by the Fill reducer after the ledger and the order booked
+    /// `trade` and the verified health was retired. `before` is
+    /// `account_basis` as it was before the booking, at its latest mark.
+    pub(super) fn carry_booked_fill(&mut self, before: &AccountHealth, trade: &Trade, delta: i64) {
+        let unpriced = match (trade.fee, trade.fee_residual) {
+            (Some(0), 0) if trade.maker == Some(true) => None,
+            (None, _) => Some(trade.id),
+            // A charged or rebated fee moves cash in a wallet the engine
+            // does not attribute before the account is read again.
+            _ => return,
+        };
+        let Some(health) = self.booked_after(before, trade, delta) else { return };
+        self.booked = Some(BookedAccount {
+            health,
+            trades: self.ledger.trade_count(),
+            cash_events: self.ledger.cash_event_count(),
+            unpriced,
+        });
+        self.arm_booked_basis();
+    }
+
+    /// The fee-bearing report of a trade already booked without its fee.
+    /// The booked basis survives only a zero Maker fee on that very trade.
+    pub(super) fn settle_booked_fee(&mut self, trade: &Trade) {
+        let settled = trade.fee == Some(0)
+            && trade.fee_residual == 0
+            && trade.maker == Some(true)
+            && trade.forced_close_reason.is_none();
+        match &mut self.booked {
+            Some(booked) if settled && booked.unpriced == Some(trade.id) => booked.unpriced = None,
+            _ => self.booked = None,
+        }
+        self.arm_booked_basis();
+    }
+
+    /// The safety interlock's view of the booked basis, or none. Lower
+    /// bounds never latch a margin halt: a basis that does not cover the
+    /// held position's maintenance and exit is dropped and the refresh
+    /// decides.
+    fn arm_booked_basis(&mut self) {
+        if self.health.is_some() {
+            return;
+        }
+        self.safety.health = None;
+        let Some(view) = self.account_basis().cloned().and_then(|health| self.safety_health(&health).ok()) else {
+            if self.booked.as_ref().is_some_and(|booked| booked.unpriced.is_none()) {
+                self.booked = None;
+            }
+            return;
+        };
+        self.safety.health = Some(view);
+        if self.safety.check_margin().is_err() {
+            self.safety.health = None;
+            self.booked = None;
+        }
     }
 
     pub(super) fn check_risk_feeds(&self, now: u64) -> Result<()> {
@@ -51,6 +222,17 @@ impl State {
         }
         if let Some(h) = &self.system_health
             && let Some((name, feed)) = h.risk_blocker(now)
+            // The account feed is derived from the verified health alone
+            // and is Missing from a booked fill until the refresh. The
+            // booked basis stands in for it, under its own validity
+            // (`basis_at`), only in that state: an account update the
+            // session could not pair with a booked trade makes the feed
+            // Invalid, and an expired health makes it Stale. The book and
+            // private feeds precede it in `risk_blocker` and are usable.
+            && !(name == "account"
+                && feed.status == crate::health::FeedStatus::Missing
+                && self.health.is_none()
+                && self.account_basis().is_some())
         {
             return Err(format!("Unknown: unusable risk feed {name} {:?}, expired_ns={:?}",
                 feed.status, feed.valid_until_ns.map(|end| now.saturating_sub(end))));
@@ -142,6 +324,12 @@ impl State {
             .checked_add(loss)
             .and_then(|m| m.checked_sub(rise))
             .ok_or("free margin overflow")?;
+        if self.health.is_none() {
+            // `h` is the booked basis. Its free margin is the venue's floor
+            // of zero, which holds at every mark; there is no verified
+            // amount above it for a mark move to consume.
+            updated.free_margin = updated.free_margin.max(0);
+        }
         if h.isolated_account.is_none() {
             updated.position_equity = h
                 .position_equity
@@ -217,6 +405,9 @@ impl State {
     /// Dedicated account equity in the BBO coordinate, from the current
     /// committed private cut. Used to invalidate an incompatible publication.
     pub fn reconciled_economic_wealth(&self) -> Result<crate::control::interval::Interval> {
+        // A publication is judged against verified equity only, never the
+        // booked basis' lower bound.
+        self.reconciled(self.clock_ns)?;
         self.economic_equity_at_account(self.economic_bbo_at(self.clock_ns)?)
     }
 
@@ -227,7 +418,7 @@ impl State {
         // Move directly from the private equity and its own Mark to X.
         // The conservative margin price and adverse equity use different
         // endpoints and cannot serve as one accounting observation.
-        let health = self.reconciled(self.clock_ns)?;
+        let health = self.basis_at(self.clock_ns)?;
         if !self.position_confirmed || self.clock_ns >= health.private_valid_until_ns {
             return Err("Unknown: operating wealth needs current reconciled private evidence".into());
         }

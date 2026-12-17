@@ -1150,12 +1150,14 @@ impl Driver {
 /// Independent recovery reads in flight at once (`AsyncReads`); each is
 /// still admitted by the request budget on its own. A wave's reads are
 /// independent by construction, so the largest wave goes out together: the
-/// light refresh's reads (`Work::Light`); a full cycle's proof
-/// wave (rules, account and symbol configuration, commission, trading
-/// status, order rate limits, Funding info) is smaller. A lower bound split
-/// waves into sequential round trips, and the full cycle ran past
-/// `maximum_cycle_ms` on every attempt (Tokyo, 2026-12-03: eleven steps
-/// about 80 ms apart, 964–1039 ms).
+/// light refresh's reads (`Work::Light`). A full cycle's opening wave
+/// (`auto_recovery::opening_queries`: account, positions, open orders,
+/// account and symbol configuration, Funding info, trading status, order
+/// rate limits) is as large; when the instrument rules are due it has one
+/// more, sent last, which starts as soon as the first answer frees a slot.
+/// A lower bound split waves into sequential round trips, and the full
+/// cycle ran past `maximum_cycle_ms` on every attempt (Tokyo, 2026-12-03:
+/// eleven steps about 80 ms apart, 964–1039 ms).
 pub(crate) const RECOVERY_READS_IN_FLIGHT: usize =
     crate::binance_request_load::reads(crate::binance_request_load::Work::Light).len();
 /// The request budget refused a request before anything was recorded:
@@ -1185,9 +1187,9 @@ pub(crate) fn recovery_cycle_failed(reason: &str) -> bool {
         crate::service::QUERY_REJECTED
             | crate::service::QUERY_LATE
             | crate::auto_recovery::EXCHANGE_FACTS_UNAVAILABLE
+            | crate::auto_recovery::CYCLE_EXPIRED
             | "REST transport failed; mutation outcome unknown"
             | "recovery read worker lost"
-            | "recovery cycle exceeded declared time bound"
     ) || reason.starts_with(crate::service::WS_READ_FAILED)
 }
 
@@ -1303,6 +1305,14 @@ impl RecoveryTransport<'_> {
     pub(crate) fn now_ns(&mut self) -> Result<u64> {
         self.clock.now_ns()
     }
+    /// While set, a read that is not in flight is not started and counts as
+    /// pending; an answer that has arrived is still collected. A cycle past
+    /// its time bound takes what is already in and starts no new wait
+    /// (`auto_recovery::Policy::cycle_expired`); the caller clears it in
+    /// the same step.
+    pub(crate) fn collect_only(&mut self, collect_only: bool) {
+        self.reads.set_collect_only(collect_only);
+    }
     /// Emergency supervision has an independent REST route. Ordinary light
     /// reads stay on ws-fapi, including while a previous answer is pending.
     pub(crate) fn account_read(
@@ -1329,6 +1339,9 @@ impl RecoveryTransport<'_> {
         };
         let io = self.commands.as_ref().ok_or(crate::service::WS_READ_FAILED)?;
         let ws_in_flight = self.reads.ws_in_flight(method, &params)?;
+        if !ws_in_flight && self.reads.collect_only() {
+            return Err(crate::service::READ_PENDING.into());
+        }
         if !ws_in_flight && !self.command_sending {
             return Err(crate::service::WS_READ_FAILED.into());
         }
@@ -1387,6 +1400,9 @@ impl RecoveryTransport<'_> {
     ) -> Result<crate::rest::Response> {
         let options = self.options()?;
         if self.reads.needs_admission(wire)? {
+            if self.reads.collect_only() {
+                return Err(crate::service::READ_PENDING.into());
+            }
             self.proof.ensure_windows(engine, options.accounting_time)?;
         }
         self.reads.poll(engine, binding, wire, private, self.client, self.credentials, options, self.clock, None)
