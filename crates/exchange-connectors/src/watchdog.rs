@@ -209,14 +209,26 @@ fn read_published(path: &Path, mut ready: File) -> Result<Vec<u8>> {
         };
         let named = std::fs::symlink_metadata(path)
             .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
-        if !named.is_file() || named.nlink() != 1 {
-            return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat identity"));
+        // A rename can unlink the resolved inode between path lookup
+        // and getattr. A zero-link regular file is never evidence. Discard
+        // its bytes and allow only a distinct, fully verified publication.
+        if !named.is_file() || named.nlink() > 1 {
+            return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat identity (regular={}, links={})",
+                named.is_file(), named.nlink()));
         }
-        if (named.dev(), named.ino()) != (held.dev(), held.ino()) {
+        if named.nlink() == 0 || (named.dev(), named.ino()) != (held.dev(), held.ino()) {
             if replaced {
                 return Err(format!("{WATCHDOG_UNAVAILABLE}: heartbeat changed during reread"));
             }
-            ready = open_ready(path)?;
+            let next = open_ready(path)?;
+            let new = metadata(&next)?;
+            if !new.is_file() || new.nlink() != 1
+                || (new.dev(), new.ino()) == (held.dev(), held.ino())
+                || (named.nlink() == 0 && (new.dev(), new.ino()) == (named.dev(), named.ino()))
+            {
+                return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat replacement"));
+            }
+            ready = next;
             replaced = true;
             continue;
         }
