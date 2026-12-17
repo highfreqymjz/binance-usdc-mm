@@ -6,6 +6,138 @@ fn is_maker_write(intent: &mm_core::engine::Intent) -> bool {
 }
 
 impl Driver {
+    /// The Maker write `Engine::next_work` hands off at `now`, when it goes
+    /// before the account reads of a light refresh. New risk is open at
+    /// this turn, its route is up, and one of:
+    /// - Verified health with a light wave in flight: the wave is yielded
+    ///   only when the next periodic wave (`refresh_ms` after this one's
+    ///   start) still completes, within `recovery.maximum_cycle_ms`, inside
+    ///   the health now held. The cadence is derived so that two waves fit
+    ///   in one health (`daemon::derive_network_timing`); the first may
+    ///   be yielded to a write, as own activity under its reads would cost
+    ///   it anyway, the last never. With no wave in flight nothing is
+    ///   asked: the ordinary turn below sends the write.
+    /// - Booked basis after a Maker fill (no verified health): the write
+    ///   is a pure unwind and goes first while the basis stays valid
+    ///   through its admission bound (`maximum_admission_ms`) and one
+    ///   recovery cycle, so the refresh it delays still fits.
+    /// Cancels and reductions are not asked here: `safe_exit` sends them
+    /// ahead of every account read.
+    fn maker_write_ready(&self, engine: &Engine, now: u64, risk_open: bool) -> Result<Option<u64>> {
+        if !risk_open || self.config.emergency_only || crate::session::quote_read_only() {
+            return Ok(None);
+        }
+        let state = engine.state();
+        // The scheduler is asked only when there is such a write to hand off.
+        if !state.pending_commands().any(|(_, intent)| {
+            intent.status == mm_core::engine::CommandStatus::Prepared && is_maker_write(intent)
+        }) {
+            return Ok(None);
+        }
+        let mm_core::engine::Work::Submit { command_id } = engine.next_work(now, state.next_command_id()?)? else {
+            return Ok(None);
+        };
+        let Some(intent) = state.commands.get(&command_id) else { return Ok(None) };
+        if !is_maker_write(intent) || !self.route_ready(intent) {
+            return Ok(None);
+        }
+        let recovery = &self.config.recovery;
+        let through = if state.health.is_some() {
+            let Some(wave) = self.last_light.filter(|_| self.refresh.is_some()) else { return Ok(None) };
+            recovery.refresh_ms.checked_add(recovery.maximum_cycle_ms)
+                .and_then(|ms| ms.checked_mul(1_000_000))
+                .and_then(|ns| wave.actual_ns.checked_add(ns))
+        } else {
+            self.config.maximum_admission_ms.checked_add(recovery.maximum_cycle_ms)
+                .and_then(|ms| ms.checked_mul(1_000_000))
+                .and_then(|ns| now.checked_add(ns))
+        }
+        .ok_or("write and refresh margin overflow")?;
+        Ok(state.account_basis().is_some_and(|health| !health.expired(through)).then_some(command_id))
+    }
+
+    /// Hands the scheduler's command to its writer. True when a dispatch
+    /// started; false when the command waits, was withdrawn or was refused
+    /// before any write.
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        &mut self,
+        engine: &mut Engine,
+        session: &Session,
+        command_id: u64,
+        risk_open: bool,
+        accounting_policy: &mm_core::input::AccountingTimePolicy,
+        time: TimeRange,
+        timestamp: u64,
+    ) -> Result<bool> {
+        let intent = engine.state().commands.get(&command_id);
+        if intent.is_some_and(|i| !self.route_ready(i)) {
+            return Ok(false);
+        }
+        let increases_risk = intent.is_some_and(is_maker_write);
+        if increases_risk && crate::session::quote_read_only() {
+            self.withdraw_command(engine, command_id, self.clock.now_ns()?)?;
+            return Ok(false);
+        }
+        let (timestamp, time) = if increases_risk {
+            let send_clock_ns = self.clock.now_ns()?;
+            let timestamp = crate::rest::system_wall_ms()?;
+            let time = accounting_policy.range(timestamp)?;
+            let state = engine.state();
+            let endpoint = "/fapi/v1/time";
+            let clock_covers_send = !state.authority_faults.contains_key(endpoint)
+                && state
+                    .authority_sources
+                    .get(endpoint)
+                    .and_then(|proof| proof.request_accounting_range(send_clock_ns))
+                    .is_some_and(|range| {
+                        range.lower_ms <= time.lower_ms && time.upper_ms <= range.upper_ms
+                    });
+            if !risk_open || !clock_covers_send {
+                return Ok(false);
+            }
+            (timestamp, time)
+        } else {
+            (timestamp, time)
+        };
+        match self.start_dispatch(engine, session, command_id, time, timestamp) {
+            Ok(()) => Ok(true),
+            // Shared usage can change between selection and Attempt.
+            // Only an unadmitted command can wait for a fresh check.
+            Err(reason) if budget_refused(&reason)
+                && engine.state().commands.get(&command_id).is_some_and(|intent|
+                    intent.status == mm_core::engine::CommandStatus::Prepared) => Ok(false),
+            Err(reason) => {
+                if reason != crate::execution::WRITE_NOT_COVERED {
+                    // The scheduler chose this command at the tick's
+                    // clock and Attempt checks it at a later one. A
+                    // ticker received in between can put a prepared
+                    // quote at or through the opposite touch. Attempt
+                    // then refuses it and nothing was written: the
+                    // unsent quote is withdrawn, as the scheduler
+                    // would at its next turn (Tokyo 2026-12-17 02:40
+                    // UTC: this refusal stopped the Trader). Any
+                    // other failure of the dispatch stays fatal.
+                    let checked = self.clock.now_ns()?;
+                    if Self::quote_refused(engine.state(), command_id, checked) {
+                        self.withdraw_command(engine, command_id, checked)?;
+                        return Ok(false);
+                    }
+                    return Err(reason);
+                }
+                // Expired intents follow the normal ExpireUnsent path.
+                let checked = self.clock.now_ns()?;
+                if engine.state().commands.get(&command_id).is_some_and(|intent|
+                    intent.status == mm_core::engine::CommandStatus::Prepared
+                        && checked < intent.expires_ns)
+                {
+                    self.last_recovery_ns = 0;
+                }
+                Ok(false)
+            }
+        }
+    }
+
     pub(crate) fn tick_with_ingress(
         &mut self,
         engine: &mut Engine,
@@ -223,6 +355,34 @@ impl Driver {
             self.refresh = None;
             self.full_required = true;
         }
+        // A Maker write the scheduler hands off at this turn was admitted on
+        // facts the kernel holds now (`Engine::next_work`): the account
+        // reads of a light refresh add nothing to it, and waiting for them
+        // only ages its price (Tokyo 2026-12-17 02:40 UTC: 0.48 s behind a
+        // refresh, the touch moved). Where `maker_write_ready` allows, it
+        // goes first. A light refresh in flight is then given up, never
+        // left to compare reads taken without the order against a kernel
+        // that has it; nothing was renewed, and the next light refresh
+        // reads again at its cadence or within the bounded advances
+        // (`next_cycle`). A full reconciliation is never preempted.
+        let risk_open = allow_new_risk && watchdog_ready && protection_ready;
+        if self.recovery.is_none()
+            && let Some(command_id) = self.maker_write_ready(engine, now, risk_open)?
+            && self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp)?
+        {
+            if self.refresh.take().is_some() {
+                if let Some(start) = self.last_light.as_mut()
+                    && start.booking.is_some()
+                    && matches!(start.reason, LightReason::Booked | LightReason::Periodic)
+                {
+                    start.reason = LightReason::Conflicted;
+                }
+                self.reads.abandon(engine)?;
+                self.note_refresh(engine, crate::runlog::Reason::RecoveryAbandoned,
+                    Some("admitted maker write precedes the light refresh; retry on fresh reads"));
+            }
+            return Ok(None);
+        }
         let private_ready = engine
             .state()
             .source_sequences
@@ -438,74 +598,7 @@ impl Driver {
         )?;
         match work {
             mm_core::engine::Work::Submit { command_id } => {
-                let intent = engine.state().commands.get(&command_id);
-                if intent.is_some_and(|i| !self.route_ready(i)) {
-                    return Ok(None);
-                }
-                let increases_risk = intent.is_some_and(is_maker_write);
-                if increases_risk && crate::session::quote_read_only() {
-                    self.withdraw_command(engine, command_id, self.clock.now_ns()?)?;
-                    return Ok(None);
-                }
-                let (timestamp, time) = if increases_risk {
-                    let send_clock_ns = self.clock.now_ns()?;
-                    let timestamp = crate::rest::system_wall_ms()?;
-                    let time = accounting_policy.range(timestamp)?;
-                    let state = engine.state();
-                    let endpoint = "/fapi/v1/time";
-                    let clock_covers_send = !state.authority_faults.contains_key(endpoint)
-                        && state
-                            .authority_sources
-                            .get(endpoint)
-                            .and_then(|proof| proof.request_accounting_range(send_clock_ns))
-                            .is_some_and(|range| {
-                                range.lower_ms <= time.lower_ms && time.upper_ms <= range.upper_ms
-                            });
-                    if !allow_new_risk || !watchdog_ready || !protection_ready || !clock_covers_send
-                    {
-                        return Ok(None);
-                    }
-                    (timestamp, time)
-                } else {
-                    (timestamp, time)
-                };
-                match self.start_dispatch(engine, session, command_id, time, timestamp) {
-                    Ok(()) => {}
-                    // Shared usage can change between selection and Attempt.
-                    // Only an unadmitted command can wait for a fresh check.
-                    Err(reason) if budget_refused(&reason)
-                        && engine.state().commands.get(&command_id).is_some_and(|intent|
-                            intent.status == mm_core::engine::CommandStatus::Prepared) => {
-                        return Ok(None);
-                    }
-                    Err(reason) => {
-                        if reason != crate::execution::WRITE_NOT_COVERED {
-                            // The scheduler chose this command at the tick's
-                            // clock and Attempt checks it at a later one. A
-                            // ticker received in between can put a prepared
-                            // quote at or through the opposite touch. Attempt
-                            // then refuses it and nothing was written: the
-                            // unsent quote is withdrawn, as the scheduler
-                            // would at its next turn (Tokyo 2026-12-17 02:40
-                            // UTC: this refusal stopped the Trader). Any
-                            // other failure of the dispatch stays fatal.
-                            let checked = self.clock.now_ns()?;
-                            if Self::quote_refused(engine.state(), command_id, checked) {
-                                self.withdraw_command(engine, command_id, checked)?;
-                                return Ok(None);
-                            }
-                            return Err(reason);
-                        }
-                        // Expired intents follow the normal ExpireUnsent path.
-                        let checked = self.clock.now_ns()?;
-                        if engine.state().commands.get(&command_id).is_some_and(|intent|
-                            intent.status == mm_core::engine::CommandStatus::Prepared
-                                && checked < intent.expires_ns)
-                        {
-                            self.last_recovery_ns = 0;
-                        }
-                    }
-                }
+                self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp)?;
                 Ok(None)
             }
             mm_core::engine::Work::ProtectiveCancel { plan, expires_ns } => {

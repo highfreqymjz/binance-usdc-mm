@@ -434,7 +434,7 @@ fn write_deadline(state: &mm_core::engine::State, id: u64, rest_reserve_ns: u64)
         intent.command.action,
         Action::Post { .. } | Action::Amend { .. }
     ) {
-        let h = state.health.as_ref().ok_or("account health missing")?;
+        let h = state.account_basis().ok_or("account health missing")?;
         deadline = [
             deadline,
             state.feedback_review_deadline_ns(id).map_err(|_| WRITE_NOT_COVERED)?,

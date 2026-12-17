@@ -76,6 +76,7 @@ impl State {
             learning_origin: None,
             pending_command_index: OnceLock::from(PendingCommandIndex::default()),
             health: None,
+            booked: None,
             system_health: None,
             calibration_index_budget: None,
             model: None,

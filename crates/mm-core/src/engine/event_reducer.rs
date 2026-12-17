@@ -223,6 +223,7 @@ impl State {
                 Arc::make_mut(&mut self.config).contract = (**contract).clone();
                 self.contract_identity = OnceLock::new();
                 self.health = None;
+                self.booked = None;
                 self.safety.health = None;
                 self.clear_publication();
                 self.model_unavailable = None;
@@ -238,6 +239,7 @@ impl State {
             } => {
                 self.requests.reconfigure(*version, limits, command_costs)?;
                 self.health = None;
+                self.booked = None;
                 self.safety.health = None;
             }
             Event::Reconciliation(snapshot) | Event::ResumeReconciliation(snapshot) => {
@@ -293,6 +295,7 @@ impl State {
                 self.capture_operating_boundary(snapshot, &report, matches!(event, Event::ResumeReconciliation(_)));
                 self.recovery = Some(report);
                 self.health = None;
+                self.booked = None;
                 self.safety.health = None;
                 self.activate_ready(snapshot.completed_ns)?;
             }
@@ -568,10 +571,18 @@ impl State {
                 // would be. Without the account health it rests on, the
                 // interlock's view goes.
                 if self.safety.health.is_some() {
-                    if let Some(h) = self.health.clone() {
+                    if let Some(h) = self.account_basis().cloned() {
                         self.safety.health = Some(self.safety_health(&h)?);
                         if self.safety.check_margin().is_err() {
-                            self.halted.insert(MARGIN_COVERAGE_HALT.into());
+                            if self.health.is_some() {
+                                self.halted.insert(MARGIN_COVERAGE_HALT.into());
+                            } else {
+                                // Lower bounds of a booked basis never
+                                // latch the halt: the basis goes and the
+                                // refresh decides on verified amounts.
+                                self.safety.health = None;
+                                self.booked = None;
+                            }
                         }
                     } else {
                         self.safety.health = None;
@@ -693,6 +704,7 @@ impl State {
                 self.surface.interrupt("book");
                 self.book.snapshot(snapshot)?;
                 self.health = None;
+                self.booked = None;
                 self.safety.health = None;
             }
             Event::BookDelta(delta) => {
@@ -700,6 +712,7 @@ impl State {
                 if self.book.delta(delta).is_err() {
                     self.interrupt_observation("canonical depth discontinuity")?;
                     self.health = None;
+                    self.booked = None;
                     self.safety.health = None;
                     if let Some(h) = &mut self.system_health {
                         h.book = crate::health::FeedHealth::invalid(
@@ -715,6 +728,7 @@ impl State {
                 self.book.invalid = Some(reason.clone());
                 self.interrupt_observation(reason)?;
                 self.health = None;
+                self.booked = None;
                 self.safety.health = None;
                 if let Some(h) = &mut self.system_health {
                     h.book = crate::health::FeedHealth::invalid(reason);
@@ -953,6 +967,7 @@ impl State {
                 // No official mark can be newer than this health (the clock
                 // is monotonic), so this is the health at its own mark.
                 self.health = Some(h.clone());
+                self.booked = None;
                 self.safety.health = Some(self.safety_health(h)?);
                 // Account facts are evidence. A breached margin
                 // requirement latches a reduce-tier halt; rejecting the facts
@@ -1074,6 +1089,7 @@ impl State {
                 // a complete reconciliation must follow before new risk.
                 self.halted.insert("reconciliation_required".into());
                 self.health = None;
+                self.booked = None;
                 self.safety.health = None;
                 self.position_confirmed = false;
             }
@@ -1200,6 +1216,7 @@ impl State {
                     .order
                     .timeout();
                 self.health = None;
+                self.booked = None;
                 self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
             }
@@ -1238,9 +1255,14 @@ impl State {
                 managed.order.reconcile(*total, *filled, true)?;
                 self.refresh_order_indexes(*order_id);
                 self.health = None;
+                self.booked = None;
                 self.activate_ready(self.clock_ns)?;
             }
             Event::Fill { order_id, generation, trade } => {
+                // What the account was judged on before this booking, at
+                // its latest mark: the only base a booked basis may be
+                // derived from (`State::carry_booked_fill`).
+                let before = self.account_basis().and_then(|health| self.marked(health).ok());
                 let order = self.orders.get_mut(order_id).ok_or("orphan execution")?;
                 if trade.side != order.order.side {
                     return Err("execution side mismatch".into());
@@ -1282,17 +1304,32 @@ impl State {
                     if fee_completed {
                         self.health = None;
                         self.safety.health = None;
+                        // A zero Maker fee on the trade the booked basis
+                        // waited for completes it; any other fee ends it.
+                        self.settle_booked_fee(trade);
                     }
                     return Ok(());
                 }
-                if attribution != Some(order.generation) {
+                let attributed = attribution == Some(order.generation);
+                if !attributed {
                     self.position_confirmed = false;
                     self.halted.insert("account_refresh_required".into());
                 }
                 order.order.close_if_filled();
                 self.refresh_order_indexes(*order_id);
+                // The booking changed position and cash exactly. What it
+                // leaves unverified is the venue's free margin, the frozen
+                // order margin and the isolated wallet, so the verified
+                // health ends here. A Maker fill that extends the position
+                // leaves lower bounds of them (the booked basis), on which
+                // the review and pure unwinds continue; everything else
+                // waits for the refresh.
                 self.health = None;
+                self.booked = None;
                 self.safety.health = None;
+                if attributed && let Some(before) = &before {
+                    self.carry_booked_fill(before, trade, booked_delta);
+                }
                 self.settle_terminal_after_fact(*order_id, joint_frame)?;
                 let booked_filled = self.orders[order_id].order.filled;
                 let deferred: Vec<_> = self.pending_commands_for_order(*order_id)
@@ -1314,7 +1351,10 @@ impl State {
             } => {
                 self.ledger
                     .cash_flow(id.clone(), *delta, *residual, *capital)?;
+                // Funding, a transfer or a fee adjustment changes equity in
+                // a wallet only the next account read attributes.
                 self.health = None;
+                self.booked = None;
                 self.safety.health = None;
             }
             Event::Trip { reason } | Event::TripReduce { reason } => {
@@ -1362,6 +1402,7 @@ impl State {
                     self.reduce_halts.insert(reason.clone());
                 }
                 self.health = None;
+                self.booked = None;
                 self.safety.health = None;
                 self.safety.emergency_reason = Some(reason.clone());
                 // An external fault may have hidden fills: cancel at once,
@@ -1374,6 +1415,7 @@ impl State {
                     "physical time discontinuity requires conditional reconstruction",
                 )?;
                 self.health = None;
+                self.booked = None;
                 self.safety.health = None;
                 self.position_confirmed = false;
                 self.safety.confirmed = None;
@@ -1455,6 +1497,7 @@ impl State {
                 self.safety.restart();
                 self.last_decision = None;
                 self.health = None;
+                self.booked = None;
                 self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
             }
