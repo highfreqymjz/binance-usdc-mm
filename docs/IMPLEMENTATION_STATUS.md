@@ -91,10 +91,39 @@ daemon.rs、engine.rs、runlog.rs 中提到 durability worker 的注释改为实
 
 a1b1fcd8 那次运行里账户文件每次发布的耗时在空载 Watchdog 上为 p50 14.7 至 15.7 ms、最大 23.2 ms（core.wal 约 1.08 MB），Trader 负载下出现过 298 ms 的单次提交。
 
+### 2026-12-17 03:57 UTC 之后：核账收口、交还与第三次运行
+
+维护者批准后，把 a54d6a44 的发布包 c57ba41b 复制到 /opt/mm/releases，停 Watchdog，将 /opt/mm/current 改指该包并重启 Watchdog。这一步绕过了 `mm-release-install.sh` 的两项前置检查（全部 mm 单元已停、不存在 emergency/core.wal），清单校验照常执行。新 Watchdog 的首轮恢复后 active_orders、pending_commands、unknown_commands 均为 0，recovery_issues 为空。随后 `mm-deploy.sh stop` 在记录 2386156 交还，`mm-deploy.sh start` 安装并启动 bb792d3b（发布包 4e7d6872），04:00:41 UTC 起运行。
+
+04:20:38 UTC 的快照（授权 1191.4 秒）：25 笔 Maker 成交，决策 26373 次，出命令 84 次，两侧确认 2.4234%，单侧 40.1153%，无单 57.4611%，持仓时反向确认 36.6257%，条件估值截止 2474 次。样本库 2091920 字节，surface_skipped_capacity 4573，内核日志没有段错误。account_gap_ns 260.8 秒，占授权时间 21.9%。日志里 recovery cycle expired 48 次，其中 Commit 24 次、AccountAfter 22 次。运行至 04:30:54 UTC 仍为 active。
+
+### 04:30 UTC 对账不收敛与停机
+
+bb792d3b 在 04:30 UTC 前后锁定 recovery_not_converging，此时持仓 197 手多头、没有挂单。04:36:30 的快照为授权 2142.6 秒、31 笔成交、account_gap_ns 879.7 秒、两侧确认 3.7427%。恢复周期在 Commit 阶段以 960 至 998 ms 超过 950 ms 上限，core.wal 为 1.25 至 1.32 MB。样本库满载运行约 30 分钟，内核日志没有段错误；运行时长仍短于 a1b1fcd8 崩溃前的 38 分钟。
+
+04:38 UTC 执行 `mm-deploy.sh stop`。Trader 因恢复周期继续超时未能完成干净停机（`real did not complete a clean stop`），systemd 在 TimeoutStopUSec 后终止它，Watchdog 接管。04:48:39 UTC 持仓 0、活动订单 0、未决命令 0，marked_wealth 46.0383 USDC。本机停止脚本在 290 秒时被本地超时结束，服务器侧流程继续执行到上述结果。当前 Trader 为 failed，Watchdog 为 active，接管尚未交还，没有再启动。
+
+在账户文件有界之前重启只会重复这一过程。
+
+### 账户文件只增不减
+
+04:25 UTC 前后 core.wal 为 1303167 字节。JSON 各部分占比：commands 62.9%（735 条，每条约 1.1 KB），settled_reports 9.1%（398 条），services 5.8%，orders 5.4%（455 张），requests 4.3%，ledger 4.3%，operating_ledger 4.1%，transport_evidence 3.7%（656 条）。源码里没有任何删除 commands、orders、settled_reports 或 transport_evidence 的路径。每条持久化记录重写整份文件，空载 Watchdog 上每次 14.7 至 15.7 ms。一轮完整对账 19 个请求，各自的 ServiceAttempt 都触发一次重写。实盘记录里一条命令从 Attempt 到可发送的 durable_wait_ns 为 24.6 ms，同一条命令的发送到应答为 1.5 ms。
+
+已读代码核对的保留边界：
+
+- 没有 WAL 重放，账户文件是唯一持久状态。`identity_watermarks` 持久化并拒绝旧标识，删除命令不会造成标识复用。
+- 学习器的起点 `learning_origin` 不持久，每个进程从 BeginWarmup 重新设置，不读上一轮的命令。本轮内它按标识读已结命令（learner.rs `recount`，private_calibration.rs 和 queue_entry.rs 的标签成熟路径）。
+- 离线 `operating-report` 经 `Engine::inspect_account → account::open` 读取，只取 created_ns 落在当前运营期内的命令。在 `account::open` 里删除会丢掉刚收盘那一期的报告行。
+- `venue_order_price` 对仍在 orders 里的 reduce-only 订单读取同标识的 Reduce 命令，缺失时 `recovery::reconcile` 返回错误。
+- 订单比命令更难删。全量对账每轮从持久水位减 5 分钟重读历史，订单不在时 `reconcile::snapshot` 报 external order，成交被当作外部成交，水位不再前进。有成交的订单还受 `validate_execution_ownership` 约束，settled_reports 受 `validate_settled_reports` 约束。
+
+可行的第一步是在 `capture_operating_boundary` 的 reopen 之后删除命令，条件为：状态是 Confirmed、Rejected 或 Abandoned；目标订单已终结且报告已结清，或订单不在 orders；不是仍在 orders 里的订单的 Reduce；created_ns 早于当前运营期开始；标识不大于 `learning_origin.command`。同时重建 `pending_command_index` 并删除对应的 transport_evidence。这只清掉跨重启的累积，非干净停止的轮次没有 reopen。一轮运行内的增长要等学习器和收盘报告不再依赖全量命令后才能处理。本轮没有实现。
+
 ### 下一步
 
-1. 恢复东京主机访问，读取当前部署版本的决策日志，按 `robust_fifo`、`fifo_classes`、`posts[].uncovered`、`pending_deferred`、`surface_reset_*` 和 `Stage::WalCommit` 分布给上表各项定量。
-2. 已挂单场景的缺证区间估值。
-3. 入队排位落定不依赖下一笔成交的证明方式。
-4. 持久化改为追加写。
+1. 账户文件有界化。先做上面 reopen 时删除上一轮已结命令，再让学习器和收盘报告改读自己的摘要。
+2. 完整对账一轮约 0.9 至 1.1 秒，上限 950 ms。先看第 1 项之后的周期时长，再决定是否并行读取。
+3. 已挂单场景的缺证区间估值，需要先有能运行的性质检验。
+4. 入队排位落定不依赖下一笔成交的证明方式。
 5. 成交后已有责任可证明安全时缩小保护范围。
+6. `mm-release-install.sh` 在未交还的接管下无法升级 Watchdog，需要一条受控的升级路径。
