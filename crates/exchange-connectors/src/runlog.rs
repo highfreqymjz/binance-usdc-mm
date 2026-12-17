@@ -1032,7 +1032,7 @@ latency_stages! {
     /// The session's application of a decoded record (no decoding).
     SessionApply => LatencySessionApply, segment!("apply"),
     DriverTick => LatencyDriverTick, segment!("driver_tick"),
-    /// One write and fsync of the Core journal by its durability worker.
+    /// One synchronous publication of the account ledger on the event thread.
     WalCommit => LatencyWalCommit, segment!("wal_commit"),
     /// Receive → each full-chain mark (`stage_marks::Mark`).
     ReceiveToDecode => LatencyReceiveToDecode, None,

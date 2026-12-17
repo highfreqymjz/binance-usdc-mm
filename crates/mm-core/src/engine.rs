@@ -1080,9 +1080,6 @@ pub enum EventOf<C, M, D, R, F> {
     /// lapsed, or a prepared quote that no longer passes exchange eligibility.
     WithdrawUnsent {
         command_id: u64,
-        /// Legacy WAL only. New withdrawals never reserve a reply timeout.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        delivery_timeout_ns: Option<u64>,
         now_ns: u64,
         check_command_evidence: bool,
     },
@@ -2853,7 +2850,6 @@ impl Engine {
         &mut self, command_id: u64, now_ns: u64,
     ) -> Result<u64> {
         self.apply(Event::WithdrawUnsent {
-            delivery_timeout_ns: None,
             command_id,
             now_ns,
             check_command_evidence: true,
@@ -2906,8 +2902,9 @@ impl Engine {
     pub fn set_before_fact(&mut self, hold: BeforeFact) {
         self.before_fact = Some(hold);
     }
-    /// The duration of each write and fsync of the journal's durability
-    /// worker since the last call, in nanoseconds.
+    /// The duration of each synchronous publication of the account ledger
+    /// (write, fsync, rename, directory fsync) since the last call, in
+    /// nanoseconds.
     pub fn take_journal_fsync_ns(&mut self) -> Vec<u64> {
         self.journal.take_fsync_ns()
     }

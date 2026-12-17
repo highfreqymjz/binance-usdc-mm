@@ -1092,7 +1092,7 @@ impl State {
                 }
                 self.activate_ready(*now_ns)?;
             }
-            Event::WithdrawUnsent { command_id, now_ns, check_command_evidence, delivery_timeout_ns } => {
+            Event::WithdrawUnsent { command_id, now_ns, check_command_evidence } => {
                 self.clock(*now_ns)?;
                 let intent = self
                     .commands
@@ -1120,18 +1120,7 @@ impl State {
                 // also withdraws still-admissible Maker children once a
                 // protective cancel is pending (Tokyo 06:13 UTC: stale feed
                 // right after a decision); refusing that stopped the Trader.
-                let reason = if let Some(timeout) = delivery_timeout_ns {
-                    // Replay the former strict slack rule only for old WAL records.
-                    if intent.status != CommandStatus::Prepared || !intent.is_ordinary()
-                        || intent.attempted_ns.is_some() || intent.sent_ns.is_some() || *timeout == 0
-                        || intent.expires_ns.saturating_sub(*now_ns) > timeout.saturating_add(1)
-                    {
-                        return Err("invalid delivery deadline withdrawal".into());
-                    }
-                    format!("delivery window exhausted before Attempt: expires_ns={} now_ns={now_ns} timeout_ns={timeout}", intent.expires_ns)
-                } else {
-                    eligibility.err().unwrap_or_else(|| "withdrawn by protective scheduling".into())
-                };
+                let reason = eligibility.err().unwrap_or_else(|| "withdrawn by protective scheduling".into());
                 self.abandon_unsent(*command_id, Some(reason), "withdrawn order missing")?;
                 self.activate_ready(*now_ns)?;
             }

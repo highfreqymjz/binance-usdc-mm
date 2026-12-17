@@ -485,26 +485,10 @@ pub fn model_time(time_origin_ns: u64, at_ns: u64) -> Result<f64> {
     Ok(offset as f64 / 1e9)
 }
 
-// Historical fields may be absent in later schemas, never explicitly null.
-fn legacy_field<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::result::Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
-}
-
 /// Own-order lifecycle evidence the execution law rests on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionEvidence {
-    // v80 only. Preserve field order for historical model identities.
-    #[serde(rename = "attempts", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    pub legacy_attempts: Option<u64>,
-    #[serde(rename = "fills", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    pub legacy_fills: Option<u64>,
-    #[serde(rename = "partial_fills", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    pub legacy_partial_fills: Option<u64>,
-    #[serde(rename = "cancels", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    pub legacy_cancels: Option<u64>,
-    #[serde(rename = "rejections", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    pub legacy_rejections: Option<u64>,
     /// Resting exposure of own Maker orders, seconds.
     pub exposure_seconds: f64,
     /// Best-quote changes of the canonical book not explained by an
@@ -1176,16 +1160,11 @@ pub struct ConfirmationLatencyPoint {
     /// command of the operation has been answered with this outcome within
     /// it (#407 K2 point command law).
     pub point: f64,
-    // Within-bin moments were used by the retired phase fit.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    mean_seconds: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    variance: Option<f64>,
 }
 
 impl ConfirmationLatencyPoint {
     pub fn at(seconds: f64, point: f64) -> Self {
-        Self { seconds, point, mean_seconds: None, variance: None }
+        Self { seconds, point }
     }
 }
 
@@ -1224,9 +1203,6 @@ pub struct CommandLawBasis {
     /// Send was measured and shifts the law from the decision cut. Zero:
     /// no send delay has been measured, and the law starts at Send.
     pub local_samples: u64,
-    /// Redundant in new models. Historical evidence must agree with rejection_share.
-    #[serde(rename = "outcome_share_known", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    pub legacy_outcome_share_known: Option<bool>,
     /// The share of answers that were rejections (discounted rejections
     /// over discounted answers, final design §12), and for an amendment the
     /// share that terminated the order. See rejection_source for cold support.
@@ -1309,9 +1285,6 @@ pub enum ShareSource {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
-    // v80/v81 serialized the scaled incidences separately.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    operations: Option<[Vec<ConfirmationLatencyPoint>; 3]>,
     /// The bare resolution clock R of Post, Cancel and Amend, whatever the
     /// outcome: the probability that the command is settled within s of the
     /// cut, by a direct answer within the request timeout or, past it, by a
@@ -1320,10 +1293,6 @@ pub struct ConfirmationLatencyLaw {
     /// law. Each outcome's incidence is its share times R.
     pub answered: [Vec<ConfirmationLatencyPoint>; 3],
     pub basis: [CommandLawBasis; 3],
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    amend_terminated: Option<Option<Vec<ConfirmationLatencyPoint>>>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    rejected: Option<[Option<Vec<ConfirmationLatencyPoint>>; 3]>,
     /// The two parts of sup |published − full-sample law| of Post, Cancel,
     /// Amend and the terminated amendments (see the type's description).
     pub thinning: [f64; 4],
@@ -1337,13 +1306,6 @@ pub struct ConfirmationLatencyLaw {
     /// the remainder plus one timeout. None without a base law, or when no
     /// round trip of the channel came within the timeout (no bound).
     pub answered_tail_seconds: [Option<f64>; 3],
-    // Preserve v80/v81 wire order and validate old evidence without producing it.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    phase_breakpoints: Option<[Option<Vec<f64>>; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    phase_selection: Option<[Option<PhaseSelection>; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
-    formed_through_ns: Option<u64>,
 }
 
 impl ConfirmationLatencyLaw {
@@ -1362,10 +1324,7 @@ impl ConfirmationLatencyLaw {
         let settled = incidence(answered);
         if !(0.0..1.0).contains(&settled) { return None; }
         if total == 0. { return Some(0.); }
-        let rejected = match &self.rejected {
-            Some(legacy) => incidence(legacy.get(op)?.as_deref()?),
-            None => total * settled,
-        };
+        let rejected = total * settled;
         if !(0.0..=settled.min(total)).contains(&rejected) { return None; }
         let p = (total-rejected)/(1.-settled);
         (0.0..=1.0).contains(&p).then_some(p)
@@ -1446,26 +1405,9 @@ impl ScoreGain {
     }
 }
 
-/// Historical phase selection evidence, through model schema 81.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PhaseSelection {
-    /// The breakpoint count in force.
-    pub phases: usize,
-    /// The prospective commands scored since it came in force (or, at its
-    /// change, those that established it).
-    pub samples: u64,
-    /// The largest accumulated log score gain of another count over it,
-    /// at least 0, and its standard error (0 below two samples); at a
-    /// change, the gain that established the new count.
-    pub gain: f64,
-    pub standard_error: f64,
-}
-
 impl ConfirmationLatencyLaw {
     fn same_prediction(&self, other: &Self) -> bool {
-        self.operations == other.operations && self.answered == other.answered
-            && self.amend_terminated == other.amend_terminated && self.rejected == other.rejected
+        self.answered == other.answered
             && self.thinning == other.thinning && self.resolution == other.resolution
             && self.answered_tail_seconds == other.answered_tail_seconds
             && self.basis.iter().zip(&other.basis).all(|(a, b)|
@@ -1473,12 +1415,6 @@ impl ConfirmationLatencyLaw {
                 && (a.local_samples == 0) == (b.local_samples == 0)
                 && a.rejection_share == b.rejection_share && a.termination_share == b.termination_share
                 && a.rejection_source == b.rejection_source)
-    }
-
-    fn laws(&self) -> impl Iterator<Item = &Vec<ConfirmationLatencyPoint>> {
-        self.answered.iter().chain(self.operations.iter().flatten())
-            .chain(self.amend_terminated.iter().flatten())
-            .chain(self.rejected.iter().flatten().flatten())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1498,11 +1434,7 @@ impl ConfirmationLatencyLaw {
                 ShareSource::StructuralNoPostRefusal => i == 0 && basis.rejection_share == Some(0.) && basis.termination_share.is_none(),
                 ShareSource::StructuralNoCancelRefusal => i == 1 && basis.rejection_share == Some(0.) && basis.termination_share.is_none(),
             };
-            let known = basis.rejection_share.is_some();
-            if !identified || basis.legacy_outcome_share_known != self.operations.as_ref().map(|_| known)
-                || self.rejected.as_ref().is_some_and(|rows| rows[i].is_some() != known)
-                || (i == 2 && self.amend_terminated.as_ref().is_some_and(|row| row.is_some() != known))
-                || (!known && self.operations.as_ref().is_some_and(|rows| !rows[i].is_empty()))
+            if !identified
             {
                 return Err("command outcome shares disagree with their operation or evidence".into());
             }
@@ -1513,42 +1445,15 @@ impl ConfirmationLatencyLaw {
             };
             if !valid_clock { return Err("command clock disagrees with its evidence".into()); }
         }
-        for points in self.laws() {
+        for points in &self.answered {
             for point in points {
                 if !point.seconds.is_finite() || point.seconds < 0.0 || !(0.0..=1.0).contains(&point.point) {
                     return Err("confirmation latency point outside its support".into());
-                }
-                match (point.mean_seconds, point.variance) {
-                    (None, None) if self.operations.is_none() => {}
-                    (Some(mean), Some(variance)) if self.operations.is_some() => {
-                        let slack = 64.0 * f64::EPSILON * point.seconds.max(f64::MIN_POSITIVE);
-                        if !(mean >= -slack && mean <= point.seconds + slack && variance >= 0.0
-                            && variance <= mean.max(0.0) * (point.seconds - mean).max(0.0) + slack * point.seconds)
-                        {
-                            return Err("historical command moments outside support".into());
-                        }
-                    }
-                    _ => return Err("command moments disagree with clock format".into()),
                 }
             }
             if points.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds || pair[0].point > pair[1].point) {
                 return Err("confirmation latency law is unsorted or not monotone".into());
             }
-        }
-        // Legacy curves can differ from the share product. Check their
-        // total independently. New clocks are bounded by the share checks above.
-        match (&self.operations, &self.amend_terminated, &self.rejected) {
-            (None, None, None) => {}
-            (Some(applied), Some(terminated), Some(rejected)) => {
-                for i in 0..3 {
-                    let end = |row: &Vec<ConfirmationLatencyPoint>| row.last().map_or(0.0, |p| p.point);
-                    let term = if i == 2 { terminated.as_ref().map_or(0.0, end) } else { 0.0 };
-                    if end(&applied[i]) + term + rejected[i].as_ref().map_or(0.0, end) > 1.0 + f64::EPSILON * 4.0 {
-                        return Err("command outcome incidences exceed one".into());
-                    }
-                }
-            }
-            _ => return Err("incomplete historical command incidences".into()),
         }
         if self.thinning.iter().chain(&self.resolution)
             .any(|error| !(0.0..=1.0).contains(error))
@@ -1557,21 +1462,6 @@ impl ConfirmationLatencyLaw {
         }
         if self.answered_tail_seconds.iter().flatten().any(|seconds| !(seconds.is_finite() && *seconds >= 0.0)) {
             return Err("command settlement tail is not a time".into());
-        }
-        if self.phase_selection.iter().flatten().flatten().any(|selection| !(selection.phases > 0
-            && selection.gain.is_finite() && selection.gain >= 0.0
-            && selection.standard_error.is_finite() && selection.standard_error >= 0.0))
-        {
-            return Err("phase selection evidence is not a count and a score gain".into());
-        }
-        for (breakpoints, points) in self.phase_breakpoints.iter().flatten().zip(&self.answered) {
-            if let Some(times) = breakpoints
-                && (times.windows(2).any(|pair| pair[0] >= pair[1])
-                    || times.iter().any(|time| !points.iter().any(|point| point.seconds == *time))
-                    || times.last() != points.last().map(|point| &point.seconds))
-            {
-                return Err("phase breakpoints must be increasing retained times ending at the last".into());
-            }
         }
         Ok(())
     }
@@ -1851,20 +1741,7 @@ impl Model {
         }
     }
     pub fn supported_schema(&self) -> bool {
-        let e = &self.execution.evidence;
-        let legacy = [e.legacy_attempts, e.legacy_fills, e.legacy_partial_fills, e.legacy_cancels, e.legacy_rejections];
-        let counters_ok = match self.schema_version {
-            80 => legacy.iter().all(Option::is_some),
-            81 | MODEL_SCHEMA_VERSION => legacy.iter().all(Option::is_none),
-            _ => false,
-        };
-        counters_ok && self.execution.confirmation_latency.as_ref().is_none_or(|law| {
-            let historical = self.schema_version <= 81;
-            law.operations.is_some() == historical
-                && law.phase_breakpoints.is_some() == historical
-                && law.phase_selection.is_some() == historical
-                && law.formed_through_ns.is_some() == historical
-        })
+        self.schema_version == MODEL_SCHEMA_VERSION
     }
 
     pub fn validate(&self) -> Result<()> {
