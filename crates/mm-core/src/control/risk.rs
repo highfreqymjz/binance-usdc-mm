@@ -351,8 +351,10 @@ pub(crate) fn assess(
         // another copy of the same realized forecast MSE.
         let reference = spread.max(0.5);
         let market_var = (f.horizon_qv * relative_loss).max(2. * f.downside_mse[s]);
-        let size_risk_ticks = (reference.powi(2) + uncertainty.powi(2) + market_var
-            + entry_var + cancel_var).sqrt() + inventory_width + selection.premium_ticks;
+        let size_risk_ticks = (reference.powi(2) + uncertainty.powi(2) + market_var + entry_var + cancel_var)
+            .sqrt()
+            + inventory_width
+            + selection.premium_ticks;
         let size_factor = reference / size_risk_ticks;
         SideRisk {
             selection,
@@ -378,8 +380,10 @@ pub(crate) fn assess(
     });
     if !center.is_finite()
         || sides.iter().any(|s| {
-            !s.half_width.is_finite() || !s.size_risk_ticks.is_finite()
-                || !s.relative_loss.is_finite() || !(0. ..=1.).contains(&s.size_factor)
+            !s.half_width.is_finite()
+                || !s.size_risk_ticks.is_finite()
+                || !s.relative_loss.is_finite()
+                || !(0. ..=1.).contains(&s.size_factor)
                 || !s.curvature.is_finite()
                 || s.release_seconds.is_some_and(|v| !v.is_finite())
         })

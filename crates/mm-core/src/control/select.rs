@@ -214,7 +214,7 @@ fn reconcile(i: &ControlInputs<'_>, target: &super::quote::Target) -> Result<(De
         if orders.next().is_some() {
             return Err("duplicate working side".into());
         }
-        if matches!(target.sides[s], Side::Hold) {
+        if target.deferred[s].is_some() || matches!(target.sides[s], Side::Hold) {
             continue;
         }
         if i.locked[s]
@@ -539,12 +539,43 @@ pub(crate) fn continuous_decision(
         let fair = super::fair::project(inputs, model, continuation)?;
         let target = super::quote::target(inputs, continuation, fair)?;
         decision.target = Some(Box::new(target));
-        let target = decision.target.as_deref().ok_or("missing continuous target")?;
-        let (desired, plan) = reconcile(inputs, target)?;
-        check_reachable(&desired)?;
-        if !plan.commands.is_empty() {
-            quote_legal(&plan, review_ns, &mut work)?;
-        }
+        let target = decision.target.as_deref_mut().ok_or("missing continuous target")?;
+        let mut admit = |t: &super::quote::Target| -> Result<(DesiredState, Plan)> {
+            let (desired, plan) = reconcile(inputs, t)?;
+            check_reachable(&desired)?;
+            if !plan.commands.is_empty() {
+                quote_legal(&plan, review_ns, &mut work)?;
+            }
+            Ok((desired, plan))
+        };
+        let (desired, plan) = match admit(target) {
+            Ok(result) => result,
+            Err(reason) => {
+                use super::quote::Side;
+                // Restrict the original diff only. Never reprice, increase
+                // quantity or count a deferred cancellation as released.
+                let actionable = [0usize,1].map(|s| match target.sides[s] {
+                    Side::Hold => false,
+                    Side::Withdraw => inputs.orders.iter().any(|o| o.remaining_lots > 0 && usize::from(o.side < 0) == s),
+                    Side::Quote {..} => true,
+                });
+                if actionable != [true,true] { return Err(reason); }
+                let order = if inputs.inventory_lots > 0 { [1,0] } else { [0,1] };
+                let mut accepted = None;
+                for keep in order {
+                    let skip = 1 - keep;
+                    if matches!(target.sides[skip], Side::Withdraw)
+                        && !matches!(target.sides[keep], Side::Withdraw) { continue; }
+                    target.deferred[skip] = Some(reason.clone());
+                    if let Ok(result) = admit(target) {
+                        accepted = Some(result);
+                        break;
+                    }
+                    target.deferred[skip] = None;
+                }
+                accepted.ok_or(reason)?
+            }
+        };
         if work.time_left().is_some_and(|t| t.is_zero()) {
             return Err("Unknown: quote review budget elapsed".into());
         }

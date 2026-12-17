@@ -51,23 +51,44 @@ pub struct Priority {
 
 // Compare time to the first lot at the two actual levels. A less passive
 // resting price, missing queue, or oversized obligation cannot qualify.
-fn priority(i: &ControlInputs<'_>, f: &Fair, s: usize, price: i64,
-    o: &super::execution::OrderBelief, top: [i64;2], factor: f64) -> Option<Priority> {
+fn priority(
+    i: &ControlInputs<'_>,
+    f: &Fair,
+    s: usize,
+    price: i64,
+    o: &super::execution::OrderBelief,
+    top: [i64; 2],
+    factor: f64,
+) -> Option<Priority> {
     if !i.contract.capabilities.amend_loses_priority
-        || (if s == 0 { o.price_ticks >= price } else { o.price_ticks <= price })
-        || !i.depth.permits(s, o.price_ticks.checked_mul(i.tick_atoms)?, top) { return None; }
-    let level = |p| f.ladder.get(super::risk::distance(i,s,p)?);
+        || (if s == 0 {
+            o.price_ticks >= price
+        } else {
+            o.price_ticks <= price
+        })
+        || !i.depth.permits(s, o.price_ticks.checked_mul(i.tick_atoms)?, top)
+    {
+        return None;
+    }
+    let level = |p| f.ladder.get(super::risk::distance(i, s, p)?);
     let old = level(o.price_ticks)?;
     let new = level(price)?;
     let flow = old.service[s]?;
     let replacement = new.service[s]?;
-    if flow <= 0. || replacement <= 0. ||
-        o.remaining_lots as f64 > (flow.min(old.projected_depth[s]?) * factor).floor() { return None; }
+    if flow <= 0.
+        || replacement <= 0.
+        || o.remaining_lots as f64 > (flow.min(old.projected_depth[s]?) * factor).floor()
+    {
+        return None;
+    }
     let lag = f.side_lag_ns[s] as f64 * 1e-9;
     let cycle = f.horizon_ns.checked_sub(f.side_lag_ns[s])? as f64 * 1e-9;
     let keep_seconds = (o.queue_ahead_lots.as_ref()?.upper + 1.) * cycle / flow;
     let replace_seconds = lag + (new.projected_depth[s]? + 1.) * cycle / replacement;
-    (keep_seconds.is_finite() && replace_seconds.is_finite()).then_some(Priority{keep_seconds,replace_seconds})
+    (keep_seconds.is_finite() && replace_seconds.is_finite()).then_some(Priority {
+        keep_seconds,
+        replace_seconds,
+    })
 }
 
 pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -> Result<Target> {
@@ -125,7 +146,7 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
     if let Some(o) = old[0] {
         prices[1] = prices[1].max(o.price_ticks.checked_add(1).ok_or("price overflow")?);
     }
-    let mut priority_checks = [None;2];
+    let mut priority_checks = [None; 2];
     let mut size = held;
     let mut sides = [Side::Hold; 2];
     let mut eligibility = [Eligibility::Ready; 2];
@@ -187,11 +208,23 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
             && held[s] > 0
             && (held[s] > risk[s].exit_limit_lots
                 || old[s].is_some_and(|o| {
-                    if s == 0 {
-                        o.price_ticks > prices[s]
+                    let safe_price = if s == 0 {
+                        o.price_ticks <= prices[s]
                     } else {
-                        o.price_ticks < prices[s]
-                    }
+                        o.price_ticks >= prices[s]
+                    };
+                    let covered = o
+                        .price_ticks
+                        .checked_mul(tick)
+                        .is_some_and(|p| i.depth.permits(s, p, top));
+                    let supported = super::risk::distance(i, s, o.price_ticks)
+                        .and_then(|d| fair.ladder.get(d))
+                        .and_then(|row| row.service[s].zip(row.projected_depth[s]))
+                        .is_some_and(|(flow, depth)| {
+                            held[s] as f64
+                                <= (flow.min(depth) * risk[s].size_factor * [1. - x, 1. + x][s]).floor()
+                        });
+                    !safe_price || !covered || !supported
                 }))
         {
             size[s] = 0;
@@ -214,11 +247,21 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
         let price = prices[s];
         let min = i.contract.minimum_post_lots(price * tick)?;
         if held[s] <= size[s] && size[s] >= min {
-            priority_checks[s] = old[s].and_then(|o| priority(i,&fair,s,price,o,top,
-                risk[s].size_factor * [1.-x,1.+x][s]));
+            priority_checks[s] = old[s].and_then(|o| {
+                priority(
+                    i,
+                    &fair,
+                    s,
+                    price,
+                    o,
+                    top,
+                    risk[s].size_factor * [1. - x, 1. + x][s],
+                )
+            });
         }
         sides[s] = if old[s].is_some_and(|o| o.price_ticks == price && o.remaining_lots <= size[s])
-            || priority_checks[s].is_some_and(|p| p.keep_seconds <= p.replace_seconds) {
+            || priority_checks[s].is_some_and(|p| p.keep_seconds <= p.replace_seconds)
+        {
             eligibility[s] = Eligibility::RetainPriority;
             size[s] = held[s];
             Side::Hold
@@ -235,7 +278,7 @@ pub(crate) fn target(i: &ControlInputs<'_>, c: &LocalContinuation, fair: Fair) -
         };
     }
     Ok(Target {
-        deferred: [None,None],
+        deferred: [None, None],
         priority: priority_checks,
         price_ticks: prices,
         size_lots: size,
