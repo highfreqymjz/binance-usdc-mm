@@ -12,7 +12,6 @@ use crate::{
     contracts::Contract,
     facts::{MARK_EXACT_SCALE, OfficialMark},
 };
-use serde::{Deserialize, Serialize};
 
 /// Economic price X in twice native price atoms, so a half tick is exact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

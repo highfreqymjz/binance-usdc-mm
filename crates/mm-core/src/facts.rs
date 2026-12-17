@@ -685,22 +685,6 @@ impl Book {
         }
         Ok(())
     }
-    pub(crate) fn validate_restored(&self, units: &Units) -> Result<()> {
-        units.validate()?;
-        if self.units.tick != units.tick || self.units.lot != units.lot
-            || self.units.price_decimals != units.price_decimals
-            || self.units.quantity_decimals != units.quantity_decimals
-        {
-            return Err("restored book contract grid mismatch".into());
-        }
-        if self.epoch == 0 && self.sequence == 0 && self.invalid.is_some()
-            && self.bids.is_empty() && self.asks.is_empty() && self.coverage.is_none()
-        { return Ok(()); }
-        if self.epoch == 0 || self.sequence == 0
-            || self.bids.iter().chain(self.asks.iter()).any(|(&p, &q)| p % units.tick != 0 || q % units.lot != 0)
-        { return Err("restored book has invalid watermark or grid".into()); }
-        self.validate_state()
-    }
 
     pub fn snapshot(&mut self, snapshot: &Snapshot) -> Result<()> {
         if snapshot.epoch <= self.epoch

@@ -397,7 +397,7 @@ fn proof_queries(read_rules: bool) -> Vec<(Query, Option<String>)> {
 
 impl Recovery {
     pub(crate) fn new(
-        session: &Session, policy: Policy, started_ns: u64, end_ms: u64, read_rules: bool,
+        policy: Policy, started_ns: u64, end_ms: u64, read_rules: bool,
     ) -> Result<Self> {
         if end_ms <= policy.inception_ms {
             return Err("recovery boundary is not after inception".into());

@@ -143,11 +143,6 @@ impl Information {
         self.copies[forgetting.publishing(key)].estimate(prior)
     }
 
-    /// Whether every copy stays finite after adding (information, vector).
-    pub(super) fn holds(&self, information: f64, vector: f64) -> bool {
-        self.copies.iter().all(|copy| (copy.information + information).is_finite() && (copy.vector + vector).is_finite())
-    }
-
     /// Consume one matured label at `now_ns`. `label` forms it at each
     /// copy's estimate (None: the label is outside that copy's domain and
     /// adds nothing to it); each copy scores it for its candidate η

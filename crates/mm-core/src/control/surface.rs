@@ -709,6 +709,22 @@ impl Surface {
     pub(super) fn has_origins(&self) -> bool {
         !self.samples.is_empty() || !self.active.is_empty()
     }
+    /// Why no matured sample offers this cut a clock, in the order
+    /// `supported_clocks` filters them: memory basis, spread, placement lag,
+    /// then hold and release spans.
+    pub(super) fn unsupported_reason(&self, b: &BookCut, lag: u64) -> &'static str {
+        let spread = b.price[1] - b.price[0];
+        let mut projected = self.samples.iter().filter(|row| row.projected).peekable();
+        if projected.peek().is_none() { return "Unknown: path memory basis mismatch"; }
+        let (mut same_spread, mut same_lag) = (false, false);
+        for row in projected.filter(|row| row.start.price[1] - row.start.price[0] == spread) {
+            same_spread = true;
+            same_lag |= row.lag == lag;
+        }
+        if !same_spread { "Unknown: path spread mismatch" }
+        else if !same_lag { "Unknown: path placement lag mismatch" }
+        else { "Unknown: path horizon mismatch" }
+    }
     fn origins(&self) -> impl Iterator<Item=&Sample> {
         self.samples.iter().map(Arc::as_ref).chain(self.active.iter())
     }
