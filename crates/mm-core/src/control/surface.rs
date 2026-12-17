@@ -5,6 +5,7 @@ mod scale;
 mod projection;
 mod timeline;
 mod uncertainty;
+pub mod prospect;
 pub(super) mod refill;
 use serde::{Deserialize, Serialize};
 use std::{array, sync::Arc};
@@ -616,6 +617,9 @@ pub struct Surface {
     /// live Trader crashed releasing a chunk of this container holding a
     /// null element (Tokyo 2026-12-17 01:47 UTC, a1b1fcd8).
     samples: Arc<Vec<Arc<Sample>>>,
+    /// Process-local, as every private calibration of this run.
+    #[serde(skip)]
+    prospects: Arc<prospect::Prospects>,
     pub matured: u64,
     pub dropped: u64,
 }
@@ -705,8 +709,28 @@ impl Surface {
             out.push((reset, i128::from(self.resets[i])));
             out.push((drop, i128::from(self.interrupted[i])));
         }
+        self.prospects.metrics(out);
         // Matching statistics belong to the actual decision cut. Never
         // build a second valuation window just to publish a status record.
+    }
+    /// A path origin opened at exactly this cut.
+    pub(super) fn origin_at(&self, at: u64) -> bool {
+        self.active.iter().any(|a| a.start.at == at)
+    }
+    pub(super) fn qualified(&self, slot: usize) -> bool { self.prospects.qualified(slot) }
+    /// Freeze the decision of an origin cut and score matured origins.
+    /// Both are facts of public paths, whatever became of the decision.
+    pub(crate) fn record_prospects(&mut self, intent: Option<prospect::Intent>,
+        outcomes: &[Option<prospect::Outcome>]) {
+        let frozen = intent.filter(|i| self.origin_at(i.at) && self.prospects.pending(i.at).is_none());
+        if frozen.is_none() && outcomes.iter().flatten().all(|o| if o.frozen {
+            self.prospects.pending(o.at).is_none()
+        } else { !self.prospects.unread(o.at, usize::from(o.side), usize::from(o.slot)) }) {
+            return;
+        }
+        let ledger = Arc::make_mut(&mut self.prospects);
+        for outcome in outcomes.iter().flatten() { ledger.score(outcome); }
+        if let Some(intent) = frozen { ledger.freeze(intent, MAX_ROWS); }
     }
 
     pub(super) fn incompatible(&self) -> usize { self.unprojected }
@@ -1127,6 +1151,8 @@ impl Census<'_> {
         let resting = b.resting;
         b.resting = [false; 2];
         let mut origins = std::collections::BTreeSet::new();
+        // Only a path read exactly as it was frozen scores its own intent.
+        let mut native_rows = std::collections::BTreeSet::new();
         let (mut rebuilt,mut duplicate)=(0,0);
         let key = [lag, h, release_ns];
         let needs_prefix = resting.contains(&true);
@@ -1217,6 +1243,7 @@ impl Census<'_> {
             }
             origins.insert(view.start.at);
             rebuilt += u64::from(!unchanged);
+            if unchanged { native_rows.insert(view.start.at); }
             accumulate(view);
         }
         // An unfinished source is never itself an outcome. Read only
@@ -1277,6 +1304,8 @@ impl Census<'_> {
                 row.start.amend == Some(t)));
         }
         let support = PathSupport::measure(&rows)?;
+        let prospects = rows.iter().map(|(row,_)| native_rows.contains(&row.start.at)
+            .then(|| surface.prospects.pending(row.start.at))).collect();
         let mut data = Vec::new();
         data.try_reserve_exact(rows.len()).map_err(|_| "Unknown: calibration allocation")?;
         data.resize(rows.len(), (0, [(0.,0.);2], 0.));
@@ -1294,6 +1323,9 @@ impl Census<'_> {
             initial: 0.,
             b,
             rows,
+            prospects,
+            ledger: surface.prospects.clone(),
+            scored: Default::default(),
         })
     }
 }
@@ -1636,6 +1668,11 @@ pub struct Query {
     initial: f64,
     pub b: BookCut,
     rows: Vec<(Arc<Sample>, f64)>,
+    // Native matured rows with their frozen intents, the prospective
+    // ledger they are read against, and these paths' own values.
+    prospects: Vec<Option<Option<prospect::Intent>>>,
+    ledger: Arc<prospect::Prospects>,
+    scored: std::cell::RefCell<Vec<prospect::Outcome>>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Leg {
@@ -3277,6 +3314,40 @@ impl Query {
         let mut work=usize::MAX;
         self.tilted_metered(a,e,tilt,shift,baseline,&mut work)
     }
+    // The path at `idx` was not in the measure of the decision frozen at
+    // its origin. Its paired utility is that decision's own outcome, and
+    // one reading of this slot over every origin. Among the sizes valued
+    // at this cut keep the one nearest the frozen size, else the largest.
+    pub(super) fn score_prospect(&self, idx: usize, shadow: Option<(usize, Leg)>, gain: f64) {
+        let (Some((side, leg)), Some(intent)) = (shadow, self.prospects.get(idx).copied().flatten()) else { return };
+        if leg.n <= 0 { return; }
+        let per_lot = (gain / leg.n as f64 * 1e15).round();
+        if !per_lot.is_finite() || per_lot.abs() >= i64::MAX as f64 { return; }
+        let row = &self.rows[idx].0;
+        let mut outcome = prospect::Outcome { at: row.start.at, span_ns: row.h.saturating_add(row.release_ns),
+            frozen: false, side: side as u8, slot: leg.k as u8, lots: leg.n, per_lot_femto: per_lot as i64 };
+        let mut scored = self.scored.borrow_mut();
+        let mut keep = |outcome: prospect::Outcome, target: i64| {
+            match scored.iter_mut().find(|o| (o.at, o.frozen, o.side, o.slot)
+                == (outcome.at, outcome.frozen, outcome.side, outcome.slot))
+            {
+                Some(old) => if (leg.n - target).abs() < (old.lots - target).abs() { *old = outcome; },
+                None => scored.push(outcome),
+            }
+        };
+        if self.ledger.unread(outcome.at, side, leg.k) { keep(outcome, i64::MAX); }
+        if let Some(intent) = intent.filter(|i| usize::from(i.side) == side && usize::from(i.slot) == leg.k) {
+            outcome.frozen = true;
+            keep(outcome, intent.lots);
+        }
+    }
+    /// Matured outcomes read by this cut's valuations. Frozen intents
+    /// first, then every origin in origin order.
+    pub(super) fn scored_prospects(&self) -> [Option<prospect::Outcome>; prospect::REPORT] {
+        let mut scored = self.scored.borrow_mut();
+        scored.sort_unstable_by_key(|o| (!o.frozen, o.at, o.side, o.slot));
+        array::from_fn(|i| scored.get(i).copied())
+    }
     pub(super) fn tilted_metered(
         &self,
         a: [Action; 2],
@@ -3315,6 +3386,12 @@ impl Query {
         });
         let mut result = Score::default();
         let initial = self.initial;
+        // A single opening Post on a passive slot is the frozen class.
+        let shadow = opening.then(|| match [a[0].new, a[1].new] {
+            [Some(leg), None] => Some((0, leg)),
+            [None, Some(leg)] => Some((1, leg)),
+            _ => None,
+        }).flatten().filter(|(_, leg)| leg.k < prospect::CLASSES);
         // Only one fixed new leg with no sibling can replenish. All rows
         // of this proposal therefore update the same two size policies.
         let mut policies = [Some(refill::Policy::default()); 2];
@@ -3339,6 +3416,7 @@ impl Query {
                 result.reserved_lot_seconds += w * (capital_lots(0., reserved.map(|n| n as f64))
                     * row.h.saturating_sub(row.lag) as f64 * 1e-9);
                 result.arithmetic.get_or_insert(Interval::point(0.));
+                self.score_prospect(idx, shadow, 0.);
                 continue;
             }
             let origin = row.start.mid();
@@ -3422,6 +3500,7 @@ impl Query {
                 result.gain += w * diff;
                 result.add_utility(w, utility_span(span)?)?;
                 if diff != 0. { result.signed_mass[usize::from(diff < 0.)] += w; }
+                self.score_prospect(idx, shadow, diff);
                 continue;
             }
             let (k,wk) = (*cache[idx].get().ok_or("Unknown: missing Keep measure")?)?;
@@ -4077,6 +4156,9 @@ mod tests {
                 depth
             }).into_iter().collect(),
             initial: 0.,
+            prospects: Vec::new(),
+            ledger: Default::default(),
+            scored: Default::default(),
         }
     }
 

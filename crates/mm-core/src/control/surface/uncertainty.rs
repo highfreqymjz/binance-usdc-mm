@@ -803,7 +803,14 @@ impl Query {
                     .exp()
             })
         });
-        for ((row, w), depth) in self.rows.iter().zip(&self.depth) {
+        // A single opening Post from a flat book is the frozen class. A
+        // path whose own entry is identified has one exact outcome.
+        let shadow = (!resting && e.inventory == 0 && self.initial == 0.).then(|| match [a[0].new, a[1].new] {
+            [Some(leg), None] => Some((0, leg)),
+            [None, Some(leg)] => Some((1, leg)),
+            _ => None,
+        }).flatten().filter(|(_, leg)| leg.k < prospect::CLASSES);
+        for (idx, ((row, w), depth)) in self.rows.iter().zip(&self.depth).enumerate() {
             let mut caps = [0i64; 2];
             // Lots each side has certainly filled by H on this path.
             let mut floors = [0i64; 2];
@@ -935,6 +942,7 @@ impl Query {
                 }
                 let u = utility_range.ok_or("Unknown: missing utility support")?;
                 let log = log_range.ok_or("Unknown: missing tilt support")?;
+                if exact.is_some() { self.score_prospect(idx, shadow, u.lower); }
                 let class = &mut classes[g];
                 arith(|| {
                     let mass = if missing {
