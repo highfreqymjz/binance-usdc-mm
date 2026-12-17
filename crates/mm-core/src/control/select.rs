@@ -61,6 +61,8 @@ pub struct ControlInputs<'a> {
     /// None excludes the direction by mandate. Some(0) still permits Amend.
     pub bid_lots: Option<i64>,
     pub ask_lots: Option<i64>,
+    pub(crate) fifo_ready: [bool; 2],
+    pub(crate) preserve_reserve: [bool; 2],
     pub amend_allowed: bool,
     pub cancel_allowed: bool,
     pub money_per_lot_tick: f64,
@@ -1351,6 +1353,10 @@ pub struct ScanEvidence {
     pub no_service_by_side: [u64; 2],
     #[serde(default)]
     pub funding_refused: [u64; 2],
+    #[serde(default)]
+    pub fifo_unavailable: [bool; 2],
+    #[serde(default)]
+    pub preserve_reserve: [bool; 2],
     #[serde(default)]
     pub pair_funding_refused: u64,
     #[serde(skip)]

@@ -58,6 +58,26 @@ impl State {
             if !self.config.mandate.allows_side(i64::from(side)) { return Ok(None); }
             self.margin_headroom_lots(account, side, room.min(venue_max).max(0))
         };
+        // An amend holds max(old, new) and both prices until resolved.
+        // Changing a bound price or growing its residual removes the whole
+        // prepaid credit. If even current principal without that credit
+        // exceeds free margin, no such amendment can pass the writer.
+        let mut preserve_reserve = [false; 2];
+        if let Some((health, margin, price)) = &account.funded_account
+            && let Some(proof) = health.reserved_orders
+            && margin.prepaid > 0
+        {
+            let held = self.ledger.position;
+            let gross = i64::try_from(i128::from(high) - i128::from(low) + i128::from(held).abs())
+                .map_err(|_| "amend gross overflow")?;
+            let reserved = margin_reserve_atoms(gross, held, low, high).ok_or("amend reserve overflow")?;
+            let additional = reserved.saturating_sub(margin.held_atoms).max(0);
+            if contract.margin_requirement(contract.notional(*price, additional)?)? > margin.free() {
+                preserve_reserve = proof.sides.map(|member| member.is_some());
+            }
+        }
+        let fifo_ready = self.service_through_ms.map(|through|
+            self.execution.can_start_entry(model.queue_filter_budget, through));
         let bid_lots = legal(1, lattice.end().saturating_sub(high / units.lot))?;
         let ask_lots = legal(-1, (low / units.lot).saturating_sub(*lattice.start()))?;
         let (_, funding_clock, (earliest_funding_ns, _)) =
@@ -174,6 +194,8 @@ impl State {
             },
             reachable_inventory_lots: [low / units.lot, high / units.lot],
             unallocated: self.unallocated_inventory_lots().map_err(|reason| reason.to_string()),
+            fifo_ready,
+            preserve_reserve,
             bid_lots,
             ask_lots,
             amend_allowed: contract.capabilities.amend_loses_priority,

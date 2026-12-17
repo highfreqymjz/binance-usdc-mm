@@ -1893,8 +1893,11 @@ pub(crate) fn select(
     // model and inventory limits use the remaining quantity after fills.
     let filled = working.map(|order| order.map_or(0, |o| o.filled_lots));
     let max_total = c.contract.limits.max_quantity / c.lot_atoms;
+    evidence.fifo_unavailable = c.fifo_ready.map(|ready| !ready);
+    evidence.preserve_reserve = c.preserve_reserve;
     let remaining_cap = [0, 1].map(|s| {
-        let extra = [c.bid_lots, c.ask_lots][s]?;
+        if !c.fifo_ready[s] { return None; }
+        let extra = if c.preserve_reserve[s] { 0 } else { [c.bid_lots, c.ask_lots][s]? };
         let available = extra.saturating_add(cut.old[s].map_or(0, |l| l.n));
         Some(available.min(max_total.saturating_sub(filled[s])))
     });
@@ -1949,6 +1952,7 @@ pub(crate) fn select(
         let mut count = 0;
         for k in 0..GRID {
             let price = b.px(s,k);
+            if c.preserve_reserve[s] && b.working[s] != Some(price) { continue; }
             if price.abs_diff(b.price[s]) > 1 && price != boundary && b.working[s] != Some(price)
                 && !local.contains(&(price as f64)) { continue; }
             let duplicate = if b.working[s] == Some(price) {
