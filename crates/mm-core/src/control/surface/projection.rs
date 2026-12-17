@@ -107,7 +107,7 @@ impl Surface {
         // prices or service are used in the coordinate transform.
         let mut scale = super::scale::Scale::default();
         self.unprojected = 0;
-        for row in self.samples.iter_mut() {
+        for row in Arc::make_mut(&mut self.samples).iter_mut() {
             let row = Arc::make_mut(row);
             project(row);
             if row.projected {

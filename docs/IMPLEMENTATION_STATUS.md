@@ -71,6 +71,14 @@ daemon.rs、engine.rs、runlog.rs 中提到 durability worker 的注释改为实
 
 已挂单场景的缺证区间估值本批没有做。`opening_interval` 的现金包络假定没有旧单，加入旧单后要同时包住旧单在持单期的成交、在释放段的续持和与 Keep 的配对，包络错误会给出不保守的下界。在只做编译检查的约束下不改这一处。
 
+### 2026-12-17 01:47 UTC 实盘崩溃与修复
+
+协作者 01:09 UTC 部署的 a1b1fcd8 运行 37 分 58 秒后以 SIGSEGV 退出（systemd status 139）。内核记录为主线程在地址 0 执行 `lock dec`，符号解析为释放 `imbl_sized_chunks::Chunk<Arc<control::surface::Sample>, 64>` 时逐个释放元素，其中一个元素为空指针。Watchdog 随即接管，接管后状态为持仓 0、活动订单 0、未决命令 0。
+
+`Surface::samples` 是仓库里唯一对 `imbl::Vector` 做中间删除（`remove(index)`，库内实现为 split_off 加 append）、`retain` 和 `iter_mut` 的容器，其余 imbl 向量只有头尾进出。崩溃时 surface_storage_bytes 为 2084520，surface_skipped_capacity 为 5030，样本库已满并在持续淘汰。仓库自身的 unsafe 只有 libc 调用。据此判断空指针来自 imbl 7.0.2 的树操作，未在库内定位到具体缺陷。`samples` 已改为 `Arc<Vec<Arc<Sample>>>`，序列化仍是序列，读取路径不变。修复后尚无实盘运行，不能据此声称崩溃已消除。
+
+同一次运行（服务 2187643，授权 2267.5 秒）的经营计数：两侧确认 6.5285%，单侧 41.4711%，无单 52.0002%。持仓授权 1599.3 秒，其中反向确认 34.2693%。68622 次应用决策中 Baseline 33874、PendingEntry 15381、Unknown 19177、Candidate 190，条件估值截止 14855 次。买卖两侧生成报价价位 62683 和 61762 个，进入估值 1388 和 2144 个。扫描时最优价行情领先深度 48979 次，对齐 18592 次。psi_io_full 237.4 秒。66 笔 Maker 成交，gross_cash +0.0983 USDC。日志中 recovery cycle expired 89 次，account refresh required: held ACCOUNT_UPDATE does not match the booked fill 5 次，account_gap_ns 279.2 秒。
+
 ### 下一步
 
 1. 恢复东京主机访问，读取当前部署版本的决策日志，按 `robust_fifo`、`fifo_classes`、`posts[].uncovered`、`pending_deferred`、`surface_reset_*` 和 `Stage::WalCommit` 分布给上表各项定量。

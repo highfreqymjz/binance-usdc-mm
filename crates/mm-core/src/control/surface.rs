@@ -611,7 +611,11 @@ pub struct Surface {
     resets: [u64; INTERRUPTS.len()],
     retained_bytes: usize,
     unprojected: usize,
-    samples: imbl::Vector<Arc<Sample>>,
+    /// Copy-on-write array. Eviction removes from the middle; a persistent
+    /// vector does that by splitting and concatenating its tree, and the
+    /// live Trader crashed releasing a chunk of this container holding a
+    /// null element (Tokyo 2026-12-17 01:47 UTC, a1b1fcd8).
+    samples: Arc<Vec<Arc<Sample>>>,
     pub matured: u64,
     pub dropped: u64,
 }
@@ -857,7 +861,7 @@ impl Surface {
                 if self.unprojected > 1 && self.retained_bytes + bytes > HISTORY_BYTES {
                     let mut remaining = self.retained_bytes;
                     let mut removed = 0;
-                    self.samples.retain(|old| {
+                    Arc::make_mut(&mut self.samples).retain(|old| {
                         if old.projected || remaining + bytes <= HISTORY_BYTES { return true; }
                         remaining = remaining.saturating_sub(old.bytes());
                         removed += 1;
@@ -868,14 +872,14 @@ impl Surface {
                 }
                 while self.retained_bytes + bytes > HISTORY_BYTES {
                     let Some(index) = self.eviction_index(b.at) else { break };
-                    let old = self.samples.remove(index);
+                    let old = Arc::make_mut(&mut self.samples).remove(index);
                     self.retained_bytes = self.retained_bytes.saturating_sub(old.bytes());
                     self.unprojected -= usize::from(!old.projected);
                 }
                 self.retained_bytes += bytes;
                 self.unprojected += usize::from(!a.projected);
                 if row.projected { Arc::make_mut(&mut self.scale).learn(&row); }
-                self.samples.push_back(row);
+                Arc::make_mut(&mut self.samples).push(row);
                 self.matured = self.matured.saturating_add(1);
                 return false;
             }
@@ -1056,7 +1060,7 @@ impl Surface {
             minimum = minimum.min(distance);
             rows.push((view, distance));
         };
-        for row in &self.samples {
+        for row in self.samples.iter() {
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return Err("Unknown: conditional execution deadline");
             }
@@ -4012,7 +4016,7 @@ mod tests {
             row.last.price = row.last.price.map(|px| px + delta);
             row.last.levels = row.last.price.map(|px| Arc::new(vec![(px, 2)]));
             cuts.push(row.start.clone());
-            surface.samples.push_back(Arc::new(row));
+            Arc::make_mut(&mut surface.samples).push(Arc::new(row));
         }
         for (cut, sign) in cuts.into_iter().zip([1., -1.]) {
             let mut q = surface.window(cut, 8, 2, 8, &mut [0; 5]).unwrap();
@@ -4040,7 +4044,7 @@ mod tests {
         cut.resting = [true,false];
         cut.cancel = Some(a.lag);
         let mut surface = Surface::default();
-        surface.samples.extend([Arc::new(a),Arc::new(b)]);
+        Arc::make_mut(&mut surface.samples).extend([Arc::new(a),Arc::new(b)]);
         let q = surface.window(cut,8,2,8,&mut [0;5]).unwrap();
         assert_eq!(q.paths(),2);
         assert_eq!(q.b.amend,None);
