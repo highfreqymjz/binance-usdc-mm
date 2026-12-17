@@ -1864,13 +1864,20 @@ pub(super) struct Value {
     // The other fields are priced at the last admissible rank.
     open: Option<OpenRank>,
 }
-// `du` over every admissible rank of one fresh reverse order. The fills
-// identify the order: on one path, equal fills leave the same inventory
-// behind the same level, hence the same order at every rank.
-#[derive(Clone, Copy, PartialEq)]
+// `du` over every admissible rank of one reverse order. The fills and
+// the surviving generation identify the order: on one path they leave
+// the same inventory behind the same queue, hence the same order at
+// every rank.
+#[derive(Clone, Copy)]
 struct OpenRank {
     fills: Fills,
+    exit: ExitOrder,
     du: [f64; 2],
+}
+impl PartialEq for OpenRank {
+    fn eq(&self, other: &Self) -> bool {
+        self.fills == other.fills && self.exit.carry == other.exit.carry && self.du == other.du
+    }
 }
 impl Value {
     fn gain_over(self, other: Self, initial: f64, wealth: f64) -> f64 {
@@ -1886,10 +1893,11 @@ impl Value {
     }
     // Every value gain_over can take over the admissible ranks. The same
     // order on both sides has the same rank and cancels exactly. Two
-    // different orders are bounded separately: a common level would
-    // couple their ranks, and any coupling lies inside the product.
-    // Rounded addition and subtraction are monotone, so the two corners
-    // enclose every rank pair in the arithmetic of gain_over itself.
+    // different orders are bounded separately here: a common level would
+    // couple their ranks, and any coupling lies inside the product
+    // (Sample::gain_span narrows that case). Rounded addition and
+    // subtraction are monotone, so the two corners enclose every rank
+    // pair in the arithmetic of gain_over itself.
     fn gain_span(self, other: Self, initial: f64, wealth: f64) -> [f64; 2] {
         if self.open.is_none() && other.open.is_none() || self.open == other.open {
             return [self.gain_over(other, initial, wealth); 2];
@@ -2312,11 +2320,17 @@ impl Sample {
                 exit.prints.rank_cap.unwrap_or(exit.rank)
             } else { exit.prints.consumed() };
             if exit.rank.min(cap) > g {
-                // A carried generation keeps the refusal: its rank also
-                // decides the fills before H. A fresh Post only lacks the
-                // lows after g, so its effective rank lies between g and
-                // the recorded one.
-                if exit.carry.is_some() { return Err("Unknown: reverse queue coverage"); }
+                // Only the depth lows after g are missing, so the
+                // effective rank lies between g and the recorded one. A
+                // surviving generation reaches this point with its fills
+                // before H already identified at its rank (calibrated
+                // refuses unobserved prints at its level): a gap in H
+                // leaves g = 0 and the recorded residual as the last
+                // rank. One larger than the position could fill past
+                // flat and keeps the refusal.
+                if exit.carry.is_some() && exit.posted > q.abs() {
+                    return Err("Unknown: reverse queue coverage");
+                }
                 return Ok(ExitOrder { rank: g, open: Some(exit.rank), ..exit });
             }
         }
@@ -2368,7 +2382,7 @@ impl Sample {
             let behind = ExitOrder { rank: last, open: None, ..exit };
             let mut value = self.integrate_exit(position, behind, e, depth, service, initial, deadline, diagnostic)?;
             value.open = self.open_release(position, exit, e, depth, service, initial, value)?
-                .map(|du| OpenRank { fills, du });
+                .map(|du| OpenRank { fills, exit, du });
             Ok(value)
         };
         let Some(score) = diagnostic else { return integrate(None); };
@@ -2385,7 +2399,7 @@ impl Sample {
             // Capital time is not monotone in the rank. Charge the whole
             // position for the release span and again for the renewal
             // span, which no rank can exceed.
-            let span = exit.posted * self.release_ns as f64 * 1e-9;
+            let span = position.inventory.abs() * self.release_ns as f64 * 1e-9;
             conditional.release_lot_seconds = span;
             conditional.renewal_lot_seconds = span;
         }
@@ -2393,6 +2407,22 @@ impl Sample {
         moments.add(score, mass);
         slot.set(Some(ReleaseValue { key, value, moments }));
         Ok(value)
+    }
+
+    // gain_over across the admissible ranks, with the common rank of two
+    // fresh orders of different size behind one unobserved level. That
+    // enclosure and the separate one both hold, so does their overlap.
+    fn gain_span(&self, a: Value, b: Value, e: Economics, depth: &PathDepth, service: [[f64;2];2],
+        initial: f64) -> Result<[f64; 2], &'static str> {
+        let separate = a.gain_span(b, initial, e.wealth);
+        let (Some(x), Some(y)) = (a.open, b.open) else { return Ok(separate) };
+        if x == y { return Ok(separate); }
+        let order = |open: OpenRank, value| (FilledPosition::new(open.fills, e), open.exit, value);
+        let Some([lower, upper]) = self.open_pair(order(x, a), order(y, b), e, depth, service, initial)?
+            else { return Ok(separate) };
+        let anchor = utility_gain(a.anchor.net, b.anchor.net, initial, e.wealth);
+        let common = [separate[0].max(anchor + lower), separate[1].min(anchor + upper)];
+        Ok(if common[0] <= common[1] { common } else { separate })
     }
 
     fn inventory_value(&self, e: Economics, depth: &PathDepth, service: [[f64;2];2],
@@ -3403,7 +3433,7 @@ impl Query {
                 // w(A-B) - wk(K-B) = w(A-K) + (w-wk)(K-B).
                 if dw != 0. && !no_incumbent {
                     let common = depth.metered(work,|| row.inventory_value(e,depth,self.service,initial,self.deadline))?;
-                    let span = k.gain_span(common,initial,e.wealth);
+                    let span = depth.metered(work,|| row.gain_span(k,common,e,depth,self.service,initial))?;
                     let correction = span[0];
                     result.bounded |= span[0] != span[1];
                     result.gain += dw * correction;
@@ -3418,7 +3448,7 @@ impl Query {
                 }
                 // Each term is enclosed over its own open ranks. The
                 // weights are fixed by the fills, never by the rank.
-                let span = cash.gain_span(k,initial,e.wealth);
+                let span = depth.metered(work,|| row.gain_span(cash,k,e,depth,self.service,initial))?;
                 let diff = span[0];
                 let marked = utility_gain(cash.anchor.after_maker,k.anchor.after_maker,initial,e.wealth) + (cash.dm-k.dm);
                 if span.iter().any(|v| !v.is_finite()) {
