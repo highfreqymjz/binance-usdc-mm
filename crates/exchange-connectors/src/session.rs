@@ -1550,8 +1550,14 @@ impl DecisionWorker {
         std::thread::Builder::new()
             .name("decision".into())
             .spawn(move || {
-                // Linux nice is per thread: the event thread goes first.
-                crate::model_lifecycle::lower_priority();
+                // Queueing consumes the same wall deadline as valuation.
+                // Keep the writer and transport (nice 0) ahead of decisions,
+                // but do not schedule expiring cuts as background learning (19).
+                crate::model_lifecycle::placement::leave_event_core();
+                #[cfg(target_os = "linux")]
+                if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) } != 0 {
+                    crate::model_lifecycle::lower_priority();
+                }
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
                 mm_core::control::select::DECISION_HEADROOM.set(Some(
                     crate::model_lifecycle::resource_pressure::unreserved_memory_headroom,
