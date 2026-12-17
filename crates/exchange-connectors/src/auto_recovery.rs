@@ -213,7 +213,8 @@ fn read_wave(
             }
             Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
             Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
-            Err(reason) if matches!(query, Query::Order) && reason == crate::service::QUERY_REJECTED => *answer = Some(Err(reason)),
+            Err(reason) if matches!(query, Query::Order)
+                && (reason == crate::service::QUERY_REJECTED || reason == crate::service::ORDER_ABSENT) => *answer = Some(Err(reason)),
             Err(reason) if matches!(query, Query::Instruments) => {
                 engine.apply(Event::AuthorityUnavailable {
                     endpoint: "/fapi/v1/exchangeInfo".into(),
@@ -333,6 +334,9 @@ pub struct Recovery {
     before: Answers,
     after: Answers,
     lookup_answers: Answers,
+    /// Managed orders whose individual lookup in this cycle the venue
+    /// answered with "no such order" (`service::ORDER_ABSENT`).
+    absent_orders: Vec<u64>,
     open_orders_read: bool,
     /// The symbol's open conditional (algo) orders were read this cycle.
     algo_orders_read: bool,
@@ -428,6 +432,7 @@ impl Recovery {
             before: vec![],
             after: vec![],
             lookup_answers: vec![],
+            absent_orders: vec![],
             open_orders_read: false,
             algo_orders_read: false,
             brackets_hash: None,
@@ -754,6 +759,14 @@ impl Recovery {
                         if !attributed.is_empty() {
                             session.apply_history(engine, &attributed, &trade_history_hash, vec![], now)?;
                         }
+                    }
+                }
+                // A placement whose sender is gone and whose request the
+                // venue can no longer accept was never placed when the venue
+                // also reports no such order (`unplaced_after_window`).
+                for order_id in std::mem::take(&mut self.absent_orders) {
+                    for receipt in unplaced_after_window(engine.state(), order_id, self.started_ns) {
+                        engine.apply(Event::Receipt(receipt))?;
                     }
                 }
                 close_venue_terminated(binding, engine, &orders)?;
@@ -1183,6 +1196,11 @@ impl Recovery {
                     return Ok(());
                 }
                 for (answer, (_, client_id)) in self.lookup_answers.iter().zip(&self.lookups) {
+                    if let (Some(Err(reason)), Some(client_id)) = (answer, client_id)
+                        && reason == crate::service::ORDER_ABSENT
+                    {
+                        self.absent_orders.push(binding.order_id(client_id)?);
+                    }
                     let (Some(Ok(r)), Some(client_id)) = (answer, client_id) else {
                         continue;
                     };
@@ -1884,6 +1902,43 @@ fn close_venue_terminated(
         engine.apply(close)?;
     }
     Ok(())
+}
+
+/// Refusals for the placements of `order_id` that were never placed.
+///
+/// A Post is recorded as attempted before its request is handed to the
+/// socket. A process that dies in between leaves the command Unknown and
+/// the order known only locally: no venue order, no history row, no private
+/// report. Absence alone proves nothing while the request could still
+/// arrive. Binance accepts a signed request only while
+/// `serverTime - timestamp <= recvWindow` and `timestamp < serverTime + 1000`
+/// (`rest::BINANCE_RECV_WINDOW_MS`, `rest::BINANCE_AHEAD_MS`), and the
+/// timestamp is taken no later than the attempt. A lookup made later than
+/// the attempt by more than both bounds therefore reads the venue after the
+/// last instant it could have accepted the request, and "no such order"
+/// then means the order was never created (Tokyo 2026-12-17 02:40 UTC: a
+/// Post attempted but not written kept every reconciliation unresolved).
+///
+/// Only an Unknown Post of an order without any booked fill qualifies: an
+/// Attempted command may still have a live writer in this process. Binance
+/// removes an unfilled cancelled or expired order only days after its
+/// creation, far outside the window in which a command stays unresolved.
+fn unplaced_after_window(state: &mm_core::engine::State, order_id: u64, lookup_started_ns: u64) -> Vec<mm_core::engine::Receipt> {
+    use mm_core::engine::CommandStatus;
+    use mm_core::joint::control::Action;
+    let window_ns = (crate::rest::BINANCE_RECV_WINDOW_MS + crate::rest::BINANCE_AHEAD_MS.unsigned_abs())
+        .saturating_mul(1_000_000);
+    let unfilled = state.orders.get(&order_id).is_some_and(|managed| managed.order.filled == 0
+        && matches!(managed.order.pending, mm_core::orders::Pending::Place | mm_core::orders::Pending::UnknownPlace));
+    if !unfilled { return Vec::new(); }
+    state.outstanding_attempts()
+        .filter(|(_, intent)| intent.status == CommandStatus::Unknown
+            && matches!(&intent.command.action, Action::Post { key, .. } if key.id == order_id)
+            && intent.attempted_ns.is_some_and(|attempted|
+                attempted.checked_add(window_ns).is_some_and(|closed| closed < lookup_started_ns)))
+        .map(|(id, _)| crate::execution::refusal(id,
+            "not-sent:no such order at the venue after the request's acceptance window".into(), None))
+        .collect()
 }
 
 /// Retained history does not enumerate every currently active order. Merge the
