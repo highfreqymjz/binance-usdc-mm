@@ -84,6 +84,11 @@ fn terminal_unit(
 // Post may survive H without a fill. Unknown FIFO rank affects only the
 // service obtained. Include every out in [0,capacity], even an overfill
 // past flat. Bound the residual separately on either side of zero.
+// The capacity is the complete trade tape at rank zero, and each lot
+// takes one of these routes whatever the queue was. A level which loses
+// depth coverage during release hides only rank evidence, so it needs no
+// refusal: live, `Unknown: missing release depth` removed 511 candidates
+// in one minute while the reducing side rested a third of the time.
 pub(super) fn carry_cash_hull(
     row: &Sample,
     depth: &PathDepth,
@@ -93,8 +98,8 @@ pub(super) fn carry_cash_hull(
     work: &mut dyn SolverWork,
 ) -> Result<Interval, &'static str> {
     let tail = row.leg[s][leg.k].tail;
-    if tail.carry_gap_at.is_some() || e.inventory.unsigned_abs() > 1u64 << 53 {
-        return Err("Unknown: missing release depth");
+    if e.inventory.unsigned_abs() > 1u64 << 53 {
+        return Err("Unknown: inventory precision");
     }
     let qty = (e.inventory as f64).abs();
     let max = tail.carry.fill(0.).min(leg.n as f64);
@@ -1024,6 +1029,101 @@ fn open_reverse_rank_encloses_every_rank_cap_and_hidden_low() {
                                     lower <= exact.du && exact.du <= upper,
                                     "side {s} lots {lots} rank {rank} cap {cap:?} low {pending:?}: {} outside [{lower}, {upper}]",
                                     exact.du,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn release_fixture(row: &mut Sample, s: usize, last: [i64; 2], loss: f64, min: i64) -> PathDepth {
+    row.last.price = last;
+    let mut depth = PathDepth {
+        fresh_limits: [(1, i64::MAX); 2],
+        renewal_limits: [(min, 6); 2],
+        ..PathDepth::default()
+    };
+    for side in 0..2 {
+        depth.push(side, 2, 1.);
+        depth.push(side, 3, 3.);
+        depth.push(side, 20, 2.);
+    }
+    let mut next = Renewal { post_probability: Some(0.6), ..Renewal::default() };
+    next.entry[s] = Some(1);
+    next.mark_loss[s] = loss;
+    next.volume[s] = 4.;
+    next.expected[s] = 2.;
+    let touch = row.last.price[s];
+    next.fresh[s].record_carry(4, s, touch, touch, 3., true);
+    next.tails[s].record_carry(4, s, touch, touch, 3., true);
+    depth.renewal = Some(next);
+    depth
+}
+
+// T's touch, renewal mark loss in ticks and minimum renewal lots: an
+// unchanged touch with residual-rank renewal, one-tick moves either way,
+// a mark gain which makes a renewal fill a loss, and three-tick moves
+// either way, where a lot filled at H is better or worse than the sweep
+// depending on the ladder level it would have reached, with and without a
+// legal renewal quantity.
+#[cfg(test)]
+const RELEASE_PATHS: [([i64; 2], f64, i64); 8] = [
+    ([99, 101], 1., 1), ([100, 102], -3., 3), ([98, 100], 4., 2), ([99, 101], -3., 1),
+    ([102, 104], 1., 1), ([96, 98], 1., 1), ([102, 104], 1., 7), ([96, 98], 1., 7),
+];
+
+// A reducing Post survives H and its level loses depth coverage during
+// release. Whatever the queue was, at any rank cap and residual renewal
+// rank, each service it can receive leaves cash inside the hull.
+#[test]
+fn carried_post_hull_needs_no_release_depth() {
+    let base = super::tests::sample();
+    for s in 0..2 {
+        for (last, loss, min) in RELEASE_PATHS {
+            for lots in [3, 8, 11] {
+                let mut row = base.clone();
+                let depth = release_fixture(&mut row, s, last, loss, min);
+                let leg = Leg { k: 0, n: 8 };
+                let e = Economics {
+                    inventory: -sign(s) * lots,
+                    wealth: 100.,
+                    tick: 1.,
+                };
+                let tail = &mut row.leg[s][0].tail;
+                tail.carry.at = 6.;
+                tail.carry.through = 1.;
+                tail.carry_gap_at = Some(2.);
+                let mut work = usize::MAX;
+                let bound = carry_cash_hull(&row, &depth, e, s, leg, &mut work).unwrap();
+                let position = FilledPosition::new([(0., 0.); 2], e);
+                for rank in 0..=9 {
+                    for cap in [None, Some(2.), Some(4.)] {
+                        let mut prints = row.leg[s][0].tail.carry;
+                        prints.rank_cap = cap;
+                        let rank = rank as f64;
+                        let exit = ExitOrder {
+                            retain_partial: 8. <= lots as f64,
+                            carry: Some((leg, 8., rank)),
+                            prints,
+                            rank,
+                            posted: 8.,
+                            price: row.start.px(s, 0),
+                            open: None,
+                        };
+                        for out in 0..=exit.capacity() as usize {
+                            for queue in [0., 1., 3.] {
+                                let cash = row
+                                    .settle(row.hold_cash(position, e), exit, e, &depth, None, (out as f64, queue), 0.)
+                                    .unwrap();
+                                assert!(bound.contains(cash.net) && bound.contains(cash.expected_net));
+                                let value = utility(cash.net, e.wealth) + cash.renewal_gain;
+                                assert!(
+                                    utility(bound.lower, e.wealth) <= value && value <= utility(bound.upper, e.wealth),
+                                    "side {s} lots {lots} rank {rank} cap {cap:?} out {out} queue {queue}",
                                 );
                             }
                         }
