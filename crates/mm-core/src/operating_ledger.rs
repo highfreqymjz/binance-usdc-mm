@@ -126,11 +126,6 @@ impl OperatingLedger {
         self.sealed_bookings.last.max(self.bookings.get_max().map(|entry| entry.0))
     }
 
-    pub(crate) fn earliest_gap(&self) -> Option<u64> {
-        self.previous.iter().find_map(|period| period.first_unprojected_sequence)
-            .or(self.first_unprojected_sequence)
-    }
-
     pub(crate) fn reopen(&mut self, opening: crate::engine::OperatingOpening) {
         let attempts = self.attempted_count();
         self.previous.push_back(std::sync::Arc::new(ClosedPeriod {

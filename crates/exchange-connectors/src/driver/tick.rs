@@ -245,7 +245,6 @@ impl Driver {
                 match self.next_cycle(engine, session, now, due)? {
                     Some(Cycle::Full { read_rules }) => {
                         self.recovery = Some(crate::auto_recovery::Recovery::new(
-                            session,
                             self.config.recovery.clone(),
                             now,
                             timestamp,

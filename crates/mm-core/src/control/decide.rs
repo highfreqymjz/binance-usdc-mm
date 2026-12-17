@@ -332,7 +332,7 @@ fn condition_cut(
         }
       }
       if selected.is_none() {
-          return Err(missing.unwrap_or("Unknown: path horizon mismatch").into());
+          return Err(missing.unwrap_or_else(|| surface.unsupported_reason(b, lag)).into());
       }
     }
     if let Some(o) = opening {
@@ -945,12 +945,12 @@ fn prepare(
         .as_ref()
         .ok_or("Unknown: command law")?;
     let baseline = pricing.then(|| RankPages::new(ranks,q.paths()));
-    // Use the discounted private information actually behind ahead_odds.
-    // Lifetime totals can stay positive after the published fit lost its data.
-    let identified = m.execution.queue_removal.as_ref()
-        .is_some_and(|law| law.evidence.information.information > 0.);
-    let robust_fifo = queue.each_ref().map(|side|
-        side.len() > 1 && (side.range_count > 0 || !identified));
+    // A posterior is a probability law over the observed depth changes and
+    // prints. Before the removal odds are privately identified it is formed
+    // under unit odds (`market_refresh`), the base law of entry placement,
+    // and is integrated like any other posterior. Only a rank span, which
+    // carries no probabilities, takes the minimum over its ranks.
+    let robust_fifo = queue.each_ref().map(|side| side.len() > 1 && side.range_count > 0);
     evidence.robust_fifo = robust_fifo.contains(&true);
     let (num,den) = c.contract.initial_margin_rate();
     let capital_share = (b.mid()*e.tick/e.wealth)*(num as f64/den as f64);

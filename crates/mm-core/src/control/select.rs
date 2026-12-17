@@ -956,8 +956,9 @@ pub(crate) fn optimize_live_quotes(
         .checked_sub(inputs.now_ns)
         .filter(|elapsed| *elapsed > 0)
         .ok_or("published reference review deadline has elapsed")?;
-    // The decision runs on the event thread, which must also renew its writer
-    // lease; its compute time is bounded by that host budget as well.
+    // The decision worker sets this from the configured ceiling, less the
+    // time the cut waited in its queue, and from half the market freshness
+    // left (`DecisionWorker`).
     let budget_ns = EVENT_THREAD_COMPUTE_BUDGET_NS.with(std::cell::Cell::get);
     // Only a positive remaining budget starts the economic search; without
     // one the decision is Unknown (no fabricated completed decision), and

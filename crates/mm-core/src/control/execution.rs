@@ -89,12 +89,14 @@ pub struct OrderBelief {
     pub amend_entry: Option<(u64, i64, QueueEntry)>,
     /// The generation rests without a queue law yet, but its entry is being
     /// recorded: its effect time (the private order event's, or the book
-    /// entry its order record states) or the depth update after it has not
-    /// arrived. The effect time comes on the private stream, whose gap halts
-    /// the account until its recovery has read the order record again; the
-    /// depth update comes on the depth stream, whose gap or rebuild ends the
-    /// record. A resting generation with no law and no entry has lost it for
-    /// good.
+    /// entry its order record states), the depth update after it, or the
+    /// aggregate trade after that depth update has not arrived. The effect
+    /// time comes on the private stream, whose gap halts the account until
+    /// its recovery has read the order record again; the depth update comes
+    /// on the depth stream, whose gap or rebuild ends the record; the later
+    /// trade is the only proof that no print up to that depth update is
+    /// still in flight, and a gap in the trade stream ends the record too.
+    /// A resting generation with no law and no entry has lost it for good.
     pub queue_entering: bool,
     /// Events whose shared filter budget refused one of this order's
     /// expansions (its queue law then Unknown): a runtime count for the
@@ -1164,7 +1166,8 @@ pub struct QueueEntry {
 enum QueueRest {
     Deferred(Box<RemovalReduction>),
     Placed(Box<QueueTrack>),
-    /// No depth update at or after the effect time yet.
+    /// No depth update after the effect time yet, or no aggregate trade
+    /// after that depth update yet (`continuous_prints`).
     Waiting,
     Unknown,
 }
