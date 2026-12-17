@@ -28,15 +28,14 @@ impl Spec {
 /// observed grid is only a sampling precision estimate; it does not
 /// establish the source clock precision or any statistical qualification.
 pub(crate) fn timestamp_resolution_ns(times: impl Iterator<Item = u64>) -> Result<f64> {
-    let divisor = times
-        .reduce(|mut a, mut b| {
-            while b != 0 {
-                (a, b) = (b, a % b);
-            }
-            a
-        })
+    let divisor = times.reduce(receipt_gcd)
         .ok_or("cannot infer timestamp resolution from an empty dataset")?;
     Ok(divisor.max(1) as f64 / 1_000_000_000.0)
+}
+
+pub(crate) fn receipt_gcd(mut a:u64,mut b:u64)->u64{
+    while b!=0{(a,b)=(b,a%b);}
+    a
 }
 
 /// One canonical aggregate trade message, in exchange lot units.
@@ -56,6 +55,7 @@ pub(crate) struct PublicTradeMark {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PublicEvent {
+    pub clock_divisor:u64,
     pub end: f64,
     pub receive_ns: u64,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -262,6 +262,7 @@ impl Assembler {
             continues,
             imbalances,
             event: PublicEvent {
+                clock_divisor:frame.receive_ns,
                 end,
                 receive_ns: frame.receive_ns,
                 sampled_receive_ns: observation.and_then(|public| public.sampled_receive_ns),

@@ -408,7 +408,7 @@ impl PreflightWorker {
             .name("watchdog-preflight".into())
             .spawn(move || {
                 while let Ok(preflight) = requests.recv() {
-                    let checked = Engine::verify_offline(&source)
+                    let checked = Engine::verify_during_publication(&source,std::time::Duration::from_nanos(preflight.valid_until_ns.saturating_sub(preflight.started_ns)))
                         .and_then(|_| storage_ready(&emergency_wal, false));
                     if results.send((preflight, checked)).is_err() {
                         break;

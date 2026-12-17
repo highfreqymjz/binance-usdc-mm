@@ -1150,16 +1150,13 @@ impl Driver {
 /// Independent recovery reads in flight at once (`AsyncReads`); each is
 /// still admitted by the request budget on its own. A wave's reads are
 /// independent by construction, so the largest wave goes out together: the
-/// light refresh's reads (`Work::Light`). A full cycle's opening wave
-/// (`auto_recovery::opening_queries`: account, positions, open orders,
-/// account and symbol configuration, Funding info, trading status, order
-/// rate limits) is as large; when the instrument rules are due it has one
-/// more, sent last, which starts as soon as the first answer frees a slot.
-/// A lower bound split waves into sequential round trips, and the full
-/// cycle ran past `maximum_cycle_ms` on every attempt (Tokyo, 2026-12-03:
-/// eleven steps about 80 ms apart, 964–1039 ms).
-pub(crate) const RECOVERY_READS_IN_FLIGHT: usize =
-    crate::binance_request_load::reads(crate::binance_request_load::Work::Light).len();
+/// full opening wave includes instrument rules when they are due.
+/// The in-flight capacity does not grant quota or extend any deadline.
+pub(crate) const RECOVERY_READS_IN_FLIGHT:usize={
+    let light=crate::binance_request_load::reads(crate::binance_request_load::Work::Light).len();
+    let opening=crate::auto_recovery::MAX_OPENING_READS;
+    if light>opening{light}else{opening}
+};
 /// The request budget refused a request before anything was recorded:
 /// shared capacity or tokens exhausted, a throttle cooldown, a counter
 /// update past the capacity.
@@ -1186,6 +1183,7 @@ pub(crate) fn recovery_cycle_failed(reason: &str) -> bool {
         reason,
         crate::service::QUERY_REJECTED
             | crate::service::QUERY_LATE
+            | crate::service::READ_ADMISSION_EXPIRED
             | crate::auto_recovery::EXCHANGE_FACTS_UNAVAILABLE
             | crate::auto_recovery::CYCLE_EXPIRED
             | "REST transport failed; mutation outcome unknown"

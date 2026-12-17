@@ -402,8 +402,10 @@ pub fn fit_hawkes_batches(
             }
         }
     }
-    if counts.contains(&0) || exposure <= 0.0 {
-        return Ok(empty("a channel has no observed mark"));
+    if exposure<=0.{return Ok(empty("no covered exposure"))}
+    if counts.contains(&0){
+        let missing:Vec<_>=counts.iter().enumerate().filter_map(|(j,n)|(*n==0).then_some(j)).collect();
+        return Ok(empty(&format!("unobserved mark channels {missing:?}")));
     }
     // One clock arrival per visible packet. Conditional on packet sizes
     // the constant-law channel shares are the observed mark proportions.
@@ -560,7 +562,8 @@ pub fn fit_hawkes_batches(
         if !gain.is_finite() || gain < 0. { return Err("Unknown: invalid Fisher gain".into()); }
         // Stop only on the full projected step, not on an arbitrarily
         // shortened backtrack near a stability boundary.
-        if gain <= resolution * best.abs() {
+        // Relative projected improvement at square-root floating point precision.
+        if gain <= resolution.sqrt() * best.abs().max(1.) {
             break Termination::Converged;
         }
         let mut step = 1.;

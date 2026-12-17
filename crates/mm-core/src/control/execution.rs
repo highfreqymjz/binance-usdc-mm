@@ -3148,17 +3148,17 @@ fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
         order_id: 1, generation: 1, side: 1, price_ticks: 100, remaining_lots: 1,
         queue_ahead_lots: None, same_level_ahead_lots: None, conditioned_effect_ms: Some(15),
         queue_ahead: None, queue_track: None, deferred: None, amend_entry: None, queue_entering: true,
-        queue_entry: QueueEntry::begin(Some(10), Some((1, 9)), false, Some(2), 0, 1.0, &work),
+        queue_entry: QueueEntry::begin(Some(10), Some((1, 9)), false, Some(2), 0, Some(1.0), &work),
         filter_loss: FilterLoss::default(), filter_refusals: RuntimeCount(0), filter_evaluations: RuntimeCount(0),
         filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
     };
     assert!(order.awaiting_rank());
     assert!(matches!(order.queue_entry.as_ref().unwrap().rest(15, 1, Some((1, 9)), &mut work).unwrap(), QueueRest::Waiting));
-    QueueEntry::follow(&mut order.queue_entry, Some(20), false, Some(3), 0, 1.0, &work);
+    QueueEntry::follow(&mut order.queue_entry, Some(20), false, Some(3), 0, Some(1.0), &work);
     let entry = order.queue_entry.as_ref().unwrap();
     assert!(matches!(entry.rest(15, 1, Some((1, 20)), &mut work).unwrap(), QueueRest::Waiting));
     assert!(matches!(entry.rest(15, 1, Some((1, 21)), &mut work).unwrap(), QueueRest::Placed(_)));
-    QueueEntry::follow(&mut order.queue_entry, Some(21), true, None, 0, 1.0, &work);
+    QueueEntry::follow(&mut order.queue_entry, Some(21), true, None, 0, Some(1.0), &work);
     assert!(!order.awaiting_rank());
 }
 
@@ -3182,11 +3182,11 @@ fn entry_needs_an_observable_pre_effect_window() {
 #[test]
 fn tied_depth_needs_strict_brackets_and_preserves_rank_mass() {
     let mut work = FilterWork::of(Some(super::model::QueueFilterBudget { states: 128, work: 256 }));
-    let mut entry = QueueEntry::begin(Some(10), Some((1,9)), false, Some(8), 0, 1., &work);
-    QueueEntry::follow(&mut entry, Some(15), false, Some(7), 0, 1., &work);
+    let mut entry = QueueEntry::begin(Some(10), Some((1,9)), false, Some(8), 0, Some(1.), &work);
+    QueueEntry::follow(&mut entry, Some(15), false, Some(7), 0, Some(1.), &work);
     let rest = |e: &Option<QueueEntry>, w: &mut FilterWork| e.as_ref().unwrap().rest(15,1,Some((1,21)),w).unwrap();
     assert!(matches!(rest(&entry,&mut work), QueueRest::Waiting));
-    QueueEntry::follow(&mut entry, Some(20), false, Some(5), 0, 1., &work);
+    QueueEntry::follow(&mut entry, Some(20), false, Some(5), 0, Some(1.), &work);
     let QueueRest::Placed(track) = rest(&entry,&mut work) else { panic!() };
     assert_eq!(track.ahead_at_rest_lots, 6.);
     assert_eq!(track.settled.mean(), 4.);

@@ -213,6 +213,15 @@ impl EventKind {
         ticks.checked_mul(2)?.checked_add(side)
     }
 
+    pub fn ladder_index(self)->Option<usize>{
+        let (tick,offset)=match self{
+            Self::ConsumeAsk=>(0,0),Self::ConsumeBid=>(0,1),
+            Self::TradeAt{bid,ticks}=>(ticks,usize::from(bid)),
+            Self::NetDepth{bid,ticks,increase}=>(ticks,2+2*usize::from(bid)+usize::from(!increase)),
+            _=>return None,
+        };
+        usize::try_from(tick).ok()?.checked_mul(6)?.checked_add(offset)
+    }
     pub fn ladder(last_tick: usize) -> impl Iterator<Item = Self> {
         (0..=last_tick as u64).flat_map(|ticks| [
             Self::trade(false, ticks), Self::trade(true, ticks),
@@ -827,4 +836,11 @@ impl MarkContext {
         Ok(law.log_category_probability(mark))
     }
 
+}
+
+#[test]
+fn support_counters_follow_the_canonical_ladder() {
+    for (index, kind) in EventKind::ladder(8).enumerate() {
+        assert_eq!(kind.ladder_index(), Some(index));
+    }
 }

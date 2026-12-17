@@ -10,7 +10,7 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 95;
+pub const MODEL_SCHEMA_VERSION: u32 = 96;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,9 +319,7 @@ impl ReplacementMarket {
         }
         Ok(market.trained_through.sequence > self.trained_through.sequence
             || market.trained_law_sha256()? == self.trained_law_sha256
-            || (market.trained_through == self.trained_through
-                && market.evidence_cut().sequence > self.trained_through.sequence
-                && market.unqualified_law_sha256()? == self.trained_law_sha256))
+        )
     }
 
     pub(crate) fn changes_basis(&self, market: &MarketLaw) -> Result<bool> {
@@ -331,10 +329,10 @@ impl ReplacementMarket {
 
 impl MarketLaw {
     pub fn adaptive_joint(&self) -> bool {
-        self.parameters.connected_ladder()
+        self.parameters.joint_support() && self.parameters.has_excitation()
             && self.parameters.book_refresh_hz > 0. && self.adaptive_updates > 0
             && matches!(self.features.last(), Some(MarketFeature::DepthImbalance { levels })
-                if levels.checked_add(1) == Some(self.parameters.channels.len() / 6))
+                if *levels>0 && self.parameters.channels.len()/6-1 <= *levels)
             && self.qualification.as_ref().is_some_and(|q| q.events > 0
                 && self.parameters.scored_trade_directions(q.channel_events.iter().copied())
                 && q.channel_events.iter().try_fold(0u64, |n, v| n.checked_add(*v)) == Some(q.events)
@@ -348,21 +346,14 @@ impl MarketLaw {
     }
 
     /// Identity of a trained law across memory initialization and execution updates.
-    fn unqualified_law_sha256(&self) -> Result<String> {
-        self.law_identity(None)
-    }
     fn trained_law_sha256(&self) -> Result<String> {
-        self.law_identity(self.qualification.as_ref())
-    }
-    fn law_identity(&self, qualification: Option<&MarketQualification>) -> Result<String> {
         crate::joint::controller::fingerprint(&(
-            "trained-market-law-v2",
+            "trained-market-law-v3",
             self.adaptive_updates,
             (&self.information,&self.shape_covariance),
             self.basis_sha256()?,
             &self.parameters_sha256,
             &self.trained_through,
-            qualification,
         ))
     }
 

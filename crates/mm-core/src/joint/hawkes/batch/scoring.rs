@@ -448,11 +448,11 @@ fn direct_history_sum_checks_packet_law_gradient_and_information() {
                     }
                     let total = lambda[0] + lambda[1];
                     let p = lambda[0] / total;
-                    // Each observed quantity has mass 1/6 in this fixture.
+                    // Each observed quantity has mass 1/2 in this fixture.
                     ll[i] += match i {
-                        0 => (total * (rho * p + (1. - rho) * p * p) / 36.).ln(),
-                        2 => (total * 2. * (1. - rho) * p * (1. - p) / 36.).ln(),
-                        3 => (lambda[1] / 6.).ln(),
+                        0 => (total * (rho * p + (1. - rho) * p * p) / 4.).ln(),
+                        2 => (total * 2. * (1. - rho) * p * (1. - p) / 4.).ln(),
+                        3 => (lambda[1] / 2.).ln(),
                         _ => 0.,
                     };
                 }

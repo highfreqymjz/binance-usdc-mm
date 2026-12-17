@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 265;
+pub const STATE_VERSION: u32 = 266;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -661,6 +661,9 @@ pub struct PublicPrints {
     /// Latest accepted depth packet, keyed by canonical book sequence.
     pub depth_packet: Option<(u64, u64, std::sync::Arc<Vec<(crate::joint::hawkes::EventKind, i64)>>)>,
     pub trade_distance: Option<u64>,
+    // Exchange milliseconds -> native book id and external bid/ask ticks.
+    // An unresolved side blocks use of any older quote on that side.
+    touch_history: imbl::OrdMap<u64,(u64,[Option<i64>;2])>,
     pub from_sequence: u64,
     /// (state sequence when applied, trade), oldest first.
     pub trades: imbl::Vector<(u64, crate::facts::PublicTrade)>,
@@ -673,6 +676,23 @@ impl PublicPrints {
         self.trades.clear();
         self.depth_packet = None;
         self.trade_distance = None;
+        self.touch_history.clear();
+    }
+    fn note_touch(&mut self,ms:u64,id:u64,top:[Option<i64>;2]){
+        if let Some((old,_))=self.touch_history.get(&ms) && *old>id{return}
+        self.touch_history.insert(ms,(id,top));
+        if self.touch_history.len()>Self::CAPACITY{
+            self.touch_history=self.touch_history.without_min().1;
+        }
+    }
+    fn distance_before(&self,ms:u64,side:i8,price:i64)->Option<u64>{
+        let (_,(_,top))=self.touch_history.range(..ms).next_back()?;
+        let distance=match side{
+            1=>price.checked_sub(top[1]?)?,
+            -1=>top[0]?.checked_sub(price)?,
+            _=>return None,
+        };
+        u64::try_from(distance).ok()
     }
     fn record(&mut self, sequence: u64, trade: &crate::facts::PublicTrade) {
         if self.trades.len() >= Self::CAPACITY { self.trades.pop_front(); }
@@ -2519,7 +2539,11 @@ impl Engine {
     }
 
     pub fn verify_offline(path:&Path)->Result<ChainReport> {
-        let (head_sequence,hash,body)=Journal::read(path)?;
+        Self::verify_during_publication(path,std::time::Duration::ZERO)
+    }
+    pub fn verify_during_publication(path:&Path,budget:std::time::Duration)->Result<ChainReport>{
+        let start=std::time::Instant::now();
+        let (head_sequence,hash,body)=Journal::inspect(path,||start.elapsed()<budget)?;
         let (state,_)=account::open(&body,head_sequence,hash)?;
         Ok(ChainReport {certified_stop: state.certified_stop(),head_sequence,head_sha256:crate::journal::hex(&hash),
             instrument:state.config.contract.identity.instrument.clone()})
@@ -3600,4 +3624,22 @@ impl FundedExposureBase {
             reachable_atoms: [low, high], gross_atoms: gross, reserved_atoms: reserved,
         })
     }
+}
+
+#[test]
+fn print_distance_requires_strictly_prior_external_side() {
+    let mut p = PublicPrints {
+        depth_packet: None, trade_distance: None, touch_history: Default::default(),
+        from_sequence: 0, trades: Default::default(),
+    };
+    p.note_touch(10, 1, [Some(99), Some(101)]);
+    p.note_touch(11, 3, [None, Some(103)]);
+    p.note_touch(11, 2, [Some(98), Some(102)]);
+    assert_eq!(p.distance_before(10, 1, 101), None);
+    assert_eq!(p.distance_before(11, 1, 103), Some(2));
+    assert_eq!(p.distance_before(11, -1, 98), Some(1));
+    assert_eq!(p.distance_before(12, -1, 98), None);
+    assert_eq!(p.distance_before(12, 1, 102), None);
+    p.restart(2);
+    assert_eq!(p.distance_before(13, 1, 103), None);
 }

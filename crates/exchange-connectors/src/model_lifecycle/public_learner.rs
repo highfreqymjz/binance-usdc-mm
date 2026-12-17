@@ -253,12 +253,10 @@ impl ProspectiveScore {
                 return;
             }
         }
-        let Some(packet) = record.marks.iter().map(|&(kind, lots)| {
-            learned.channel_index(kind).map(|channel| (channel, lots))
-        }).collect::<Option<Vec<_>>>() else {
-            self.failure=Some("observed event outside fitted joint channels".into());
-            return;
-        };
+        // Project onto the installed event domain. Out-of-domain prints
+        // are never reassigned to the touch.
+        let packet:Vec<_>=record.marks.iter().filter_map(|&(kind,lots)|
+            learned.channel_index(kind).map(|channel|(channel,lots))).collect();
         let events = packet.as_slice();
         if let Err(reason) = self.filter.collect_learning_events(learned, time, events)
         {
@@ -314,21 +312,11 @@ pub(super) struct PublicState {
     /// `collected` when the last fit was started: a fit reads the window, so
     /// the next one waits for a record it did not see.
     fitted_at: u64,
-    /// After a refused fit: the `collected` count before which no refit
-    /// starts, the refused fit's start plus the records its window held.
-    /// Each refit then reads at least twice the records the refused one
-    /// read. With c(n) the cost of a fit over n records, the refused fits
-    /// before one is adopted cost Σ_k c(n/2^k) ≤ 2·c(n) whenever c(n)/n does
-    /// not fall as n grows (each likelihood evaluation reads every record
-    /// and the iterations do not decrease with more data); for a cost that
-    /// is sublinear in n the bound is c(n)·⌈log₂ n⌉ instead. Either way a
-    /// refit no longer starts over one more record as soon as a refusal
-    /// returns. This schedules the warmup only: once a law is adopted the
-    /// recursive online filter learns every record and no full fit runs
-    /// unless its prospective trial rejects it or the depth level count
-    /// changes. No record is dropped: the window keeps collecting
-    /// meanwhile. 0: none.
-    refit_at: u64,
+    // Wake on new marked evidence, not on a window's worth of empty frames.
+    last_marked_record:u64,
+    last_deep_record:u64,
+    window_channels:Vec<u64>,
+    compacted_records:u64,
     /// The records the window held when the running fit started.
     fit_read: u64,
     incumbent: Option<MarketCandidate>,
@@ -440,6 +428,8 @@ struct Status<'a> {
     window_runs: u64,
     window_breaks: std::collections::BTreeMap<String, u64>,
     window_aggressor_events: [u64; 2],
+    window_channel_counts:Vec<(EventKind,u64)>,
+    compacted_records:u64,
     fit_running: bool,
     fits_started: u64,
     fits_refused: u64,
@@ -491,7 +481,7 @@ struct DepthLevelsReport {
 }
 
 fn adaptive_evidence(learned: &Parameters, stats: &mm_core::joint::online::OnlineStats) -> bool {
-    learned.connected_ladder() && learned.book_refresh_hz > 0.
+    learned.joint_support() && learned.has_excitation() && learned.book_refresh_hz > 0.
         && stats.estimator.updates > 0 && stats.unsupported_events == 0
         && learned.scored_trade_directions(stats.channels.iter().map(|c|c.events))
         && stats.exposure_seconds > 0. && stats.log_likelihood().is_finite()
@@ -514,21 +504,19 @@ impl PublicState {
         // The obsolete fit's window and backoff do not describe this scale.
         self.fit_read = 0;
         self.fitted_at = 0;
-        self.refit_at = 0;
         self.fits_refused = self.fits_refused.saturating_add(1);
         true
     }
 
     fn refuse_fit(&mut self, reason: String) {
         self.adopting = None;
-        self.refit_at = self.fitted_at.saturating_add(self.fit_read.max(1));
         self.fits_refused = self.fits_refused.saturating_add(1);
         self.last_refusal = Some(reason);
     }
 
     fn interrupt_scores(&mut self) -> Result<()> {
         self.depth_levels.interrupt();
-        if self.adopting.is_some() {
+        if self.adopting.is_some() && !self.qualified {
             return Ok(());
         }
         if let Some((trainer, learned)) = &mut self.trainer {
@@ -565,8 +553,7 @@ impl PublicState {
         self.trainer = None;
         self.qualified = false;
         self.runs = Default::default();
-        self.refit_at = 0;
-        self.held = 0;
+        self.held = 0; self.window_channels.clear();
         self.aggressors = [0;2];
         self.last_decision = Some(format!("depth imbalance levels {levels} selected by {reason}; collecting a new fit"));
         Ok(())
@@ -590,8 +577,9 @@ impl PublicState {
             gate.end("receive_clock_regressed");
         }
         // The Core journal holds no original wire bytes: canonical identity.
-        // The window is held until a law is published.
-        let windowing = !self.qualified;
+        // Keep observing deeper rows while a narrower law is in service.
+        let windowing = !self.qualified || self.incumbent.as_ref().is_some_and(|c|
+            c.parameters.channels.len()/6<=self.depth_levels.in_force);
         let piece = gate.push_public(state, batch, core_trade_clock_rejected)?;
         let coverage_open = gate.has_open_run();
         let mut selected_depth = None;
@@ -640,10 +628,10 @@ impl PublicState {
                     learned, &trainer.score,
                 )?;
             }
-            let event = piece.event;
+            let mut event = piece.event;
             self.collected = self.collected.saturating_add(1);
             let ordinal = self.run_serial;
-            if self.adopting.is_none() && let Some((trainer, learned)) = &mut self.trainer {
+            if (self.adopting.is_none() || self.qualified) && let Some((trainer, learned)) = &mut self.trainer {
                 trainer.score.observe(
                     &event,
                     Some(&trainer.candidate.parameters),
@@ -663,9 +651,27 @@ impl PublicState {
                 if bound == 0 {
                     self.window_evicted = self.window_evicted.saturating_add(self.held as u64).saturating_add(1);
                     self.runs = Default::default();
-                    self.held = 0;
+                    self.held = 0; self.window_channels.clear();
                     self.aggressors = [0; 2];
                 } else {
+                    // The compensator on a constant-feature silent interval is
+                    // additive. Keep the origin and terminal cut, including the
+                    // timestamp gcd; never collapse a packet or a gap boundary.
+                    if let Some(run)=self.runs.back_mut() {
+                        let events=&mut Arc::make_mut(run).events;
+                        if let Some(prev)=events.back()
+                            && prev.trade.is_none() && prev.marks.is_empty()
+                            && prev.end<event.end
+                            && let Some(left)=events.len().checked_sub(2).and_then(|j|events.get(j))
+                            && left.end<prev.end && left.covariates==prev.covariates
+                            && left.trade.is_none()
+                        {
+                            event.clock_divisor=crate::learning_window::receipt_gcd(prev.clock_divisor,event.clock_divisor);
+                            events.pop_back();
+                            self.held-=1;
+                            self.compacted_records=self.compacted_records.saturating_add(1);
+                        }
+                    }
                     // Evict before appending to keep the live suffix bounded.
                     self.evict_beyond(bound - 1);
                     let run = self
@@ -673,6 +679,18 @@ impl PublicState {
                         .back_mut()
                         .ok_or("public window has no open run")?;
                     self.held += 1;
+                    if !event.marks.is_empty(){
+                        self.last_marked_record=self.collected;
+                        self.window_channels.resize((self.depth_levels.in_force+1)*6,0);
+                        for &(kind,_) in &event.marks{
+                            if let Some(j)=kind.ladder_index(){
+                                self.window_channels[j]+=1;
+                                if self.incumbent.as_ref().is_some_and(|c| j>=c.parameters.channels.len()){
+                                    self.last_deep_record=self.collected;
+                                }
+                            }
+                        }
+                    }
                     for (count, observed) in self.aggressors.iter_mut().zip(event.aggressor_counts()) {
                         *count += observed;
                     }
@@ -761,7 +779,7 @@ impl PublicState {
         if bound == 0 {
             self.window_evicted = self.window_evicted.saturating_add(self.held as u64);
             self.runs = Default::default();
-            self.held = 0;
+            self.held = 0; self.window_channels.clear();
             self.aggressors = [0; 2];
         } else {
             self.evict_beyond(bound);
@@ -794,6 +812,9 @@ impl PublicState {
                         oldest.start_covariates = Some(event.covariates);
                     }
                     self.held -= 1;
+                    for &(kind,_) in &event.marks{
+                        if let Some(j)=kind.ladder_index(){self.window_channels[j]-=1;}
+                    }
                     self.window_evicted = self.window_evicted.saturating_add(1);
                     for (count, observed) in
                         self.aggressors.iter_mut().zip(event.aggressor_counts())
@@ -939,11 +960,15 @@ impl PublicState {
     ) -> Option<FitJob> {
         // Both aggressors must have observed marks. The fit checks each fitted channel.
         let [buys, sells] = self.aggressors;
-        if self.qualified
-            || self.trainer.is_some()
+        // Continue scoring the installed basis during a wider batch fit.
+        let expanding = self.qualified && self.last_deep_record > self.fitted_at
+            && self.incumbent.as_ref().is_some_and(|c| self.window_channels.chunks_exact(6)
+                .take_while(|row| !row.contains(&0)).count() > c.parameters.channels.len()/6);
+        if (!expanding && (self.qualified || self.trainer.is_some()))
             || self.adopting.is_some()
             || self.collected == self.fitted_at
-            || self.collected < self.refit_at
+            || self.last_marked_record <= self.fitted_at
+            || self.window_channels.len()<6 || self.window_channels[..6].contains(&0)
             || buys == 0
             || sells == 0
         {
@@ -1001,7 +1026,11 @@ impl PublicState {
         let mut learned = trainer.candidate.parameters.clone();
         if trainer.candidate.imbalance_levels != self.depth_levels.in_force {
             self.refuse_fit("depth coverage changed while fitting".into());
-            self.refit_at = 0;
+            return Ok(());
+        }
+        if self.qualified && self.incumbent.as_ref().is_some_and(|c|
+            c.parameters.channels.len() >= learned.channels.len()) {
+            self.refuse_fit("no wider causal channel support".into());
             return Ok(());
         }
         let candidate = trainer.candidate.clone();
@@ -1016,9 +1045,9 @@ impl PublicState {
             self.mark_bins = warmup.mark_bins.clone();
         }
         self.depth_levels.reset_fit();
+        self.qualified = false;
         self.trainer = Some((trainer, learned));
         self.last_refusal = None;
-        self.refit_at = 0;
         Ok(())
     }
 
@@ -1114,9 +1143,11 @@ impl PublicState {
         ));
         if !self.qualified {
             self.qualified = true;
+            if candidate.parameters.channels.len()/6>self.depth_levels.in_force{
             self.runs = Default::default();
-            self.held = 0;
+            self.held = 0; self.window_channels.clear();
             self.aggressors = [0; 2];
+            }
         }
         self.incumbent = Some(candidate);
         self.parameter_publications += 1;
@@ -1129,8 +1160,8 @@ impl PublicState {
         let (seed, _) = self.trainer.take().ok_or("public trial without a trainer")?;
         self.depth_levels.reset_fit();
         self.mark_discount = Some(seed.score.filter.stats.estimator.forgetting.rate);
+        if self.qualified { self.incumbent = None; }
         self.qualified = false;
-        self.incumbent = None;
         self.last_decision = Some(reason.clone());
         self.fits_refused += 1;
         self.last_refusal = Some(reason);
@@ -1197,6 +1228,8 @@ impl PublicState {
                 window_runs: self.runs.len() as u64,
                 window_breaks: breaks.into_iter().collect(),
                 window_aggressor_events: self.aggressors,
+                compacted_records:self.compacted_records,
+                window_channel_counts:EventKind::ladder(self.depth_levels.in_force).zip(self.window_channels.iter().copied()).collect(),
                 fit_running,
                 fits_started: self.fits_started,
                 fits_refused: self.fits_refused,
@@ -1270,7 +1303,7 @@ fn fit_public_market(
     cancelled: &std::sync::atomic::AtomicBool,
     between: &mut dyn FnMut(),
 ) -> Result<PublicMarketFit> {
-    let plan = HawkesPlan {
+    let mut plan = HawkesPlan {
         channels: EventKind::ladder(levels).collect(),
         mark_edges: trade_lots.to_vec(),
     };
@@ -1317,7 +1350,7 @@ fn fit_public_market(
             if event.end > window.start && segment_endpoints.last() != Some(&event.end) {
                 segment_endpoints.push(event.end);
             }
-            receive_times.push(event.receive_ns);
+            receive_times.push(event.clock_divisor);
         }
         let is_open = last_run_open && index + 1 == runs.len();
         if is_open {
@@ -1336,6 +1369,21 @@ fn fit_public_market(
         }
     }
 
+    // Price support and imbalance depth have different units. Estimate
+    // the largest contiguous ladder whose physical mark laws exist.
+    let mut counts=vec![0usize;plan.channels.len()];
+    for w in &windows{
+        for &(t,j,_) in &w.events{if t>w.start{counts[j]+=1;}}
+    }
+    let width=counts.chunks_exact(6).take_while(|row|!row.contains(&0)).count()*6;
+    if width==0{
+        let missing:Vec<_>=plan.channels.iter().zip(&counts).take(6).filter_map(|(k,n)|(*n==0).then_some(k)).collect();
+        return Err(format!("no identifiable touch law: missing {missing:?}, eligible counts {counts:?}"));
+    }
+    plan.channels.truncate(width);
+    for w in windows.iter_mut().chain(open_zero_duration.iter_mut()){
+        w.events.retain(|&(_,j,_)|j<width);
+    }
     let time_resolution = crate::learning_window::timestamp_resolution_ns(receive_times.into_iter())?;
     let request = fitting::HawkesRequest {
         kinds: plan.channels.clone(),

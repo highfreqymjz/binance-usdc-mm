@@ -414,6 +414,8 @@ const OPENING_ACCOUNT_CONFIG: usize = 3;
 const OPENING_SYMBOL_CONFIG: usize = 4;
 const OPENING_FUNDING_INFO: usize = 5;
 const OPENING_RULES: usize = 8;
+pub(crate) const MAX_OPENING_READS:usize=OPENING_RULES+1;
+const CLOSING_READS:[(Query,Option<String>);3]=[(Query::Account,None),(Query::Positions,None),(Query::Mark,None)];
 /// The first wave of a full cycle, in sending order: the reads later reads
 /// wait for (account, open orders, Funding adjustment) before the ones that
 /// are only validated.
@@ -906,7 +908,15 @@ impl Recovery {
     /// within the declared bound, given up past it.
     fn wait(&self, expired: bool, now: u64) -> Result<Progress> {
         if expired {
-            eprintln!("recovery cycle expired in {:?} after {} ms", self.stage,
+            let missing=|qs:&[(Query,Option<String>)],answers:&Answers|qs.iter().enumerate().filter_map(|(i,(q,_))|
+                answers.get(i).is_none_or(Option::is_none).then_some(*q)).collect::<Vec<_>>();
+            let pending=match self.stage{
+                Stage::Opening=>missing(&self.opening_queries,&self.opening),
+                Stage::AccountAfter=>missing(&CLOSING_READS,&self.after),
+                Stage::Lookups=>missing(&self.lookups,&self.lookup_answers),
+                _=>Vec::new(),
+            };
+            eprintln!("recovery cycle expired in {:?} after {} ms; pending={pending:?}", self.stage,
                 now.saturating_sub(self.started_ns) / 1_000_000);
             return Err(CYCLE_EXPIRED.into());
         }
@@ -1248,12 +1258,7 @@ impl Recovery {
                 self.stage = Stage::AccountAfter;
             }
             Stage::AccountAfter => {
-                let queries = [
-                    (Query::Account, None),
-                    (Query::Positions, None),
-                    (Query::Mark, None),
-                ];
-                let done = read_wave(engine, binding, io, &queries, &mut self.after, false)?;
+                let done=read_wave(engine,binding,io,&CLOSING_READS,&mut self.after,false)?;
                 self.account_after.observe(binding, &self.after)?;
                 // The private transport cursor once both account reads are
                 // in: the commit waits for a frame after it.
@@ -2105,6 +2110,7 @@ mod startup_tests {
     fn rule_refresh_preserves_opening_query_indices() {
         for rules in [false, true] {
             let queries = opening_queries(rules);
+            assert!(queries.len()<=crate::driver::RECOVERY_READS_IN_FLIGHT);
             assert_eq!(matches!(queries.get(OPENING_RULES), Some((Query::Instruments, _))), rules);
             assert!(matches!(queries[0].0, Query::Account));
             assert!(matches!(queries[1].0, Query::Positions));

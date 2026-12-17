@@ -604,12 +604,15 @@ impl State {
                 // Trade feed evidence only: account health is unaffected.
                 // Every accepted print goes into the same bounded suffix.
                 // Alternative kernels require their own decay and marks.
-                self.public_prints.trade_distance = self.external_touch().ok().and_then(|top| {
-                    let tick = self.book.units.tick;
-                    if tick <= 0 || trade.price % tick != 0 { return None; }
-                    let price = trade.price / tick;
-                    let distance = if trade.side > 0 { price - top.ask_ticks } else { top.bid_ticks - price };
-                    u64::try_from(distance).ok()
+                // Compare with the latest strictly earlier exchange-time
+                // quote. The current L2 may already contain this execution.
+                let tick=self.book.units.tick;
+                self.public_prints.trade_distance=self.public_sources.get(crate::input::PublicStream::AggregateTrade.source())
+                    .filter(|c| c.last_receive_ns == trade.receive_ns && c.gap.is_none())
+                    .and_then(|c| c.last.as_ref()).filter(|o| !o.historical)
+                    .and_then(|o| o.transaction_ms).and_then(|ms|{
+                    if tick<=0 || trade.price%tick!=0{return None}
+                    self.public_prints.distance_before(ms,trade.side,trade.price/tick)
                 });
                 self.public_prints.record(self.sequence, trade);
                 let units = *self.config.contract.units();
@@ -692,11 +695,26 @@ impl State {
                     return Err("crossed or invalid ticker".into());
                 }
                 // Top-of-book evidence only: account health is unaffected.
+                if let Some(cursor)=self.public_sources.get(crate::input::PublicStream::BookTicker.source())
+                    && cursor.last_receive_ns==ticker.receive_ns && cursor.gap.is_none()
+                    && let Some(id)=cursor.native_sequence
+                    && let Some(ms)=cursor.last.as_ref().and_then(|o|o.transaction_ms)
+                {
+                    let own=self.own_displayed_bounds()?;
+                    let units=self.config.contract.units();
+                    let price=|side,p:i64,q:i64| {
+                        let displayed=own.get(&(side,p)).copied().unwrap_or(0);
+                        (p%units.tick==0 && i128::from(q)-displayed>=i128::from(units.lot)).then_some(p/units.tick)
+                    };
+                    let top=[price(1,ticker.bid,ticker.bid_quantity),price(-1,ticker.ask,ticker.ask_quantity)];
+                    self.public_prints.note_touch(ms,id,top);
+                }
                 self.last_ticker = Some(ticker.clone());
             }
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
                 self.book.snapshot(snapshot)?;
+                self.public_prints.touch_history.clear();
                 self.public_prints.depth_packet = None;
                 self.health = None;
                 self.booked = None;
@@ -708,6 +726,7 @@ impl State {
                 let prior = self.external_touch().ok();
                 if self.book.delta(delta).is_err() {
                     self.public_prints.depth_packet = None;
+                    self.public_prints.touch_history.clear();
                     self.interrupt_observation("canonical depth discontinuity")?;
                     self.health = None;
                     self.booked = None;
@@ -719,7 +738,15 @@ impl State {
                     }
                 } else {
                     let mut marks = Vec::new();
-                    if let (Some(prior), Ok(next)) = (prior, self.external_touch()) {
+                    let next=self.external_touch_bounds(&[],&[]).ok();
+                    if let Some(ms)=self.execution.depth_ms{
+                        let top=next.as_ref().map(|(a,b)|[
+                            b.as_ref().is_none_or(|v|v.bid_ticks==a.bid_ticks).then_some(a.bid_ticks),
+                            b.as_ref().is_none_or(|v|v.ask_ticks==a.ask_ticks).then_some(a.ask_ticks)
+                        ]).unwrap_or([None,None]);
+                        self.public_prints.note_touch(ms,delta.sequence,top);
+                    }
+                    if let (Some(prior), Some((next,_))) = (prior, next) {
                         let own = self.own_displayed_bounds()?;
                         let certain = self.own_displayed_certain()?;
                         let units = self.book.units;

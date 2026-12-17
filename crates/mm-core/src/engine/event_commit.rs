@@ -206,8 +206,13 @@ impl State {
         for fact in &frame.facts {
             if let crate::input::Fact::PublicObservation(o) = fact {
                 let cursor = self.public_sources.entry(frame.source.clone()).or_default();
+                if matches!(o.stream,crate::input::PublicStream::BookTicker|crate::input::PublicStream::DepthDelta)
+                    && cursor.epoch!=o.epoch {self.public_prints.touch_history.clear();}
                 let previous_id = cursor.native_sequence;
                 cursor.observe(o, frame.receive_ns)?;
+                if cursor.gap.is_some() && matches!(o.stream,crate::input::PublicStream::BookTicker|crate::input::PublicStream::DepthDelta) {
+                    self.public_prints.touch_history.clear();
+                }
                 // A missing mark has unknown price and size. No active entry
                 // bridge may cross it, even after backfill or a source rebase.
                 if o.stream == crate::input::PublicStream::AggregateTrade && !o.historical {

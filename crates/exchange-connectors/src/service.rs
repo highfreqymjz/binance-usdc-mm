@@ -245,6 +245,7 @@ impl Default for AsyncReads {
     }
 }
 pub(crate) const RENEWAL_PROOF_EXPIRED: &str = "deadman health expired before admission";
+pub(crate) const READ_ADMISSION_EXPIRED:&str="recovery read expired before dispatch";
 pub(crate) const READ_PENDING: &str = "recovery read pending";
 /// The request identity of a command-connection read: its method and
 /// parameters (the channel adds the timestamp and the signature).
@@ -402,7 +403,7 @@ impl AsyncReads {
             let worker = move || {
                 let result = (|| {
                     if std::time::Instant::now() >= deadline {
-                        Err("read admission expired".into())
+                        Err(if write.is_none(){READ_ADMISSION_EXPIRED}else{"write admission expired"}.into())
                     } else {
                         let _guard = if let Some(proof) = write {
                             let authority = mm_core::fencing::Authority::open(
@@ -571,7 +572,7 @@ impl AsyncReads {
         let worker = move || {
             let result = (|| {
                 if std::time::Instant::now() >= deadline {
-                    return Err("read admission expired".into());
+                    return Err(READ_ADMISSION_EXPIRED.into());
                 }
                 if worker_permit
                     .compare_exchange(0, 1, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)

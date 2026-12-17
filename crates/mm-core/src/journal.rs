@@ -113,14 +113,23 @@ fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>)> {
 
 impl Journal {
     pub(crate) fn read(path: &Path) -> Result<(u64, [u8; 32], Vec<u8>)> {
-        let mut file = regular(path, false)?;
-        let snapshot = decode(&mut file)?;
-        let m = file.metadata().map_err(err)?;
-        let n = std::fs::symlink_metadata(path).map_err(err)?;
-        if (m.dev(), m.ino()) != (n.dev(), n.ino()) {
-            return Err("account changed during inspection".into());
+        Self::inspect(path, || false)
+    }
+    // A publisher may exchange the path during verification. Never return
+    // a stale inode. Retry only a proven generation change within the lease.
+    pub(crate) fn inspect(path:&Path, mut retry:impl FnMut()->bool)->Result<(u64,[u8;32],Vec<u8>)>{
+        loop {
+            let mut file=regular(path,false)?;
+            let before=file.metadata().map_err(err)?;
+            let result=decode(&mut file);
+            let after=file.metadata().map_err(err)?;
+            let current=std::fs::symlink_metadata(path).map_err(err)?;
+            if !current.is_file() || current.nlink()!=1 {return Err("invalid account path".into())}
+            if (before.dev(),before.ino())==(current.dev(),current.ino())
+                && before.modified().map_err(err)?==after.modified().map_err(err)?
+                && before.len()==after.len() {return result}
+            if !retry(){return Err("account changed during inspection".into())}
         }
-        Ok(snapshot)
     }
     pub(crate) fn new(path: &Path, max_record: usize, head: (u64, [u8; 32])) -> Self {
         Self {
@@ -277,7 +286,9 @@ impl Journal {
         if page == 0 {
             return Err("invalid account filesystem block size".into());
         }
-        let mut prior = vec![0u8; page];
+        let existing=usize::try_from(metadata.len().min(body.len() as u64+80)).map_err(err)?;
+        let mut prior=vec![0u8;existing];
+        if existing>0{file.read_exact_at(&mut prior,0).map_err(err)?;}
         let mut offset = 0u64;
         let mut written = 0u64;
         for bytes in [&header[..], body.as_slice(), &checksum[..]] {
@@ -285,11 +296,7 @@ impl Journal {
                 let end = offset
                     .checked_add(chunk.len() as u64)
                     .ok_or("ledger offset overflow")?;
-                let old = &mut prior[..chunk.len()];
-                if end <= metadata.len() {
-                    file.read_exact_at(old, offset).map_err(err)?;
-                }
-                if end > metadata.len() || &*old != chunk {
+                if prior.get(offset as usize..end as usize)!=Some(chunk) {
                     file.write_all_at(chunk, offset).map_err(err)?;
                     written += chunk.len() as u64;
                 }
@@ -387,4 +394,23 @@ impl Drop for Journal {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+#[test]
+fn inactive_blocks_are_reused_and_stable_corruption_is_fatal() {
+    let path = std::env::temp_dir().join(format!("mm-ledger-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let mut journal = Journal::new(&path, 65536, (1, [0; 32]));
+    for seq in 1..=3 {
+        let before = journal.appended_bytes();
+        let body = vec![(seq % 2) as u8; 16384];
+        let hash = [seq as u8; 32];
+        journal.accept(seq, hash, Class::Safety, Some(body.clone())).unwrap();
+        assert_eq!(Journal::read(&path).unwrap(), (seq, hash, body));
+        if seq == 3 { assert_eq!(journal.appended_bytes() - before, 80); }
+    }
+    regular(&path, true).unwrap().write_all_at(&[42], 48).unwrap();
+    assert!(Journal::inspect(&path, || panic!("stable integrity error retried")).is_err());
+    drop(journal);
+    std::fs::remove_file(path).unwrap();
 }

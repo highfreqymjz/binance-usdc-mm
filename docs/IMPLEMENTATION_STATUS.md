@@ -1,6 +1,6 @@
 # 实施状态
 
-2026-12-17　本地源码已连接连续双侧报价、订单差分、持久化准备、Attempt 和 ws-fapi 发送入口。显式设置 MM_QUOTE_READ_ONLY 时禁止 Post 和 Amend。保护撤单、减仓与核账独立运行。本次启动清理仅做 Rust 语法解析和源码检查，未编译、测试、部署或发单。生产资格 NotVerified。
+2026-12-17　本地源码已连接连续双侧报价、订单差分、持久化准备、Attempt 和 ws-fapi 发送入口。显式设置 MM_QUOTE_READ_ONLY 时禁止 Post 和 Amend。保护撤单、减仓与核账独立运行。本地 mm-core 库测试 33 项通过，Linux x86_64 GNU 2.39 release 交叉构建通过，保留 7 条编译警告。未部署或发单，尚无新版本实盘发布和报价证据。生产资格 NotVerified。
 
 - [实现合同与边界](QUOTE_IMPLEMENTATION.md)
 - [数学定义](FINAL_SYSTEM_DESIGN.md)
