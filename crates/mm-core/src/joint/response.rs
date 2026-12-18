@@ -504,24 +504,10 @@ fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(Conditio
 pub(crate) struct ImpactCut {
     pub moments:Vec<ConditionalImpact>,
     terms:Vec<(usize,usize,f64,f64)>,
-    probabilities:Vec<Vec<f64>>,
     pub(crate) imbalance_slopes: Vec<f64>,
     pub(crate) ordinary_probabilities: Vec<Vec<f64>>,
 }
 impl ImpactCut {
-    pub(crate) fn gradient(&self,classes:&[Vec<QuantityImpact>],features:&[f64],counts:&[f64])->Vec<f64>{
-        let mut g=Vec::new();
-        for (i,row) in classes.iter().enumerate(){
-            for (c,&p) in row.iter().zip(&self.probabilities[i]){
-                if c.jump_weight <= 0. {continue;}
-                let d=counts[i]*p*(c.jump_ticks-self.moments[i].jump_ticks);
-                g.push(d);
-                g.extend(features.iter().map(|x|d*x));
-                g.push(counts[i]*p);
-            }
-        }
-        g
-    }
     pub(crate) fn variance(&self,counts:&[f64])->Result<(f64,f64,[f64;2])>{
         if counts.len()!=self.moments.len(){return Err("impact exposure mismatch".into());}
         let mut side=[0_f64;2];
@@ -543,7 +529,6 @@ impl PriceResponse {
     pub(crate) fn impact_cut(&self,features:&[f64])->Result<ImpactCut>{
         if self.classes.is_empty() || self.classes.len()!=self.impacts.len(){return Err("missing per-level impacts".into());}
         let mut moments=Vec::new();
-        let mut probabilities=Vec::new();
         let mut ordinary_probabilities=Vec::new();
         let mut imbalance_slopes=Vec::with_capacity(self.classes.len());
         let mut influence=std::collections::BTreeMap::new();
@@ -565,7 +550,6 @@ impl PriceResponse {
                 influence.insert(key,p/c.jump_weight);
             }
             moments.push(moment);
-            probabilities.push(probs);
         }
         // Contract category pairs into same-timestamp row scores once.
         let n = moments.len();
@@ -601,7 +585,7 @@ impl PriceResponse {
             if m.standard_error < -eps*scales[i] {return Err("negative row impact variance".into());}
             m.standard_error=m.standard_error.max(0.).sqrt();
         }
-        Ok(ImpactCut{moments,terms,probabilities,ordinary_probabilities,imbalance_slopes})
+        Ok(ImpactCut{moments,terms,ordinary_probabilities,imbalance_slopes})
     }
     pub fn conditioned(&self, features: &[f64]) -> Result<Vec<ConditionalImpact>> {
         Ok(self.impact_cut(features)?.moments)
@@ -964,8 +948,7 @@ impl ResponseOperator {
     /// includes all descendants, not only the first excitation.
     pub(crate) fn parameter_variance(&self, law: &crate::control::model::MarketLaw,
         memory: &[Vec<f64>], features: &[f64], base: &[f64], ns: u64,
-        impacts: &[ConditionalImpact]) -> Result<([f64;4],[Vec<f64>;7])> {
-        let mut gradients:[Vec<f64>;7]=Default::default();
+        impacts: &[ConditionalImpact]) -> Result<[f64;4]> {
         let n = self.rates[0].len();
         let m = n + 1;
         let h = self.beta.len() * self.rates.len();
@@ -1056,7 +1039,6 @@ impl ResponseOperator {
                 strength_grad+=b*dot(row,&self.rates[i]);
             }
             let (var,derivative)=c.marks.strength_risk(c.mark_scale)?;
-            gradients[1].push(strength_grad);
             marks+=strength_grad.powi(2)*var;
             shape[i]=strength_grad*derivative;
             shape[channels+i]=e[(h+i)*m+n]*base[i];
@@ -1069,7 +1051,6 @@ impl ResponseOperator {
                 }
                 z.push(self.multiplicity*derivative);
             }
-            gradients[0].extend_from_slice(&z);
             // I=R'R. Solve R' z = gradient without constructing an inverse.
             for j in 0..dim {
                 let d=r[j*dim+j];
@@ -1089,14 +1070,7 @@ impl ResponseOperator {
             x*shape.iter().zip(row).map(|(y,c)|y*c).sum::<f64>()).sum::<f64>();
         let parts=[variance,marks,packet,fixed];
         if parts.iter().any(|v|!v.is_finite() || *v<0.) {return Err("invalid Hawkes uncertainty".into());}
-        gradients[2].push(packet_grad);
-        // Strength is itself an observed coordinate. Its scale derivative
-        // belongs only in the fixed-fit block, never twice in joint risk.
-        shape[..channels].fill(0.);
-        gradients[3]=shape;
-        gradients[3].push((0..channels).map(|i|g[(h+i)*m+n-1]*self.mean_baseline[i]-g[(h+i)*m+h+i]).sum());
-        gradients[3].extend((0..channels).map(|i|g[(h+i)*m+n-1]*self.refresh));
-        Ok((parts,gradients))
+        Ok(parts)
     }
 
     pub fn numerical_check(&self, memory: &[Vec<f64>], base: &[f64], impacts: &[ConditionalImpact]) -> Result<()> {

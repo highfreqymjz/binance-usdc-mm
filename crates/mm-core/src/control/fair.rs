@@ -2,7 +2,6 @@
 use super::{model::Model, select::ControlInputs, snapshot::LocalContinuation};
 use crate::Result;
 mod calibration;
-mod joint_covariance;
 
 fn measured_service_ns(horizon: u64, measured: Option<f64>) -> Result<u64> {
     let t=measured.filter(|t|t.is_finite() && *t>0.).ok_or("missing measured order residence")?;
@@ -26,12 +25,6 @@ pub(crate) use calibration::Calibration;
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceRisk {
-    /// Projected fit blocks, then count, liquidity, residual and calibration
-    /// innovations, on the very same completed windows (tick squared).
-    pub joint_forecast_covariance:[[f64;11];11],
-    pub joint_parameter_covariance:[[f64;7];7],
-    pub joint_parameter_variance:f64,
-    pub joint_parameter_samples:u64,
     /// Upper cross contribution for unidentified dependence across estimators.
     pub estimator_sigma_ticks: [f64; 7],
     pub variance_bounds: [f64; 2],
@@ -602,7 +595,7 @@ pub(crate) fn projection(
     if amend.is_none() {
         active.copy_from_slice(&total);
     }
-    let (parameter,mut gradients) =
+    let parameter =
         op.parameter_variance(law, memory, features, &base, horizon_ns, &conditional)?;
     let excitation_dominant = rates.iter().sum::<f64>() > 2. * base.iter().sum::<f64>();
     let aggregate = |n: &[f64]| {
@@ -786,8 +779,7 @@ pub(crate) fn projection(
         flow_lots,
         ordinary_fraction,
     };
-    gradients[4]=cut.gradient(&response.classes,features,&impact_counts);
-    scores.apply(&mut f, parameter,model,gradients)?;
+    scores.apply(&mut f, parameter)?;
     f.risk.impact_diagonal = impact_diagonal;
     f.risk.impact_cross = impact_cross;
     Ok((f,integrals))

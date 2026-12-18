@@ -7,12 +7,11 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Calibration {
     basis: String,
+    layout: Vec<Vec<(usize, i64)>>,
     /// Freeze clocks for this fitted basis so a rate revision cannot
     /// continually postpone an open deadline or pool incompatible horizons.
     public_ns: Vec<u64>,
     support_ns: u64,
-    refinement_epoch: u32,
-    refined_ns: std::collections::BTreeSet<u64>,
     refresh_ns: Option<u64>,
     next_refresh_ns: Option<u64>,
     last_failure: Option<String>,
@@ -31,7 +30,6 @@ struct Origin {
     x: f64,
     proposal: Option<f64>,
     predicted_change: Option<f64>,
-    frozen: Option<joint_covariance::Frozen>,
     qv: f64,
     discount: f64,
     jumps: Vec<f64>,
@@ -43,7 +41,6 @@ struct Origin {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Scores {
-    joint: joint_covariance::Joint,
     estimating_equations: CalibrationFactor,
     windows: u64,
     last_end: u64,
@@ -178,7 +175,7 @@ impl Scores {
         (weight > 0. && weight.is_finite()).then_some((weight, b * gain))
     }
     fn rank(&self, horizon: u64) -> Option<f64> {
-        self.objective(horizon).filter(|v| *v > 0.)
+        self.objective(horizon).filter(|_| self.gain_mean > 0.)
     }
     fn objective(&self, horizon: u64) -> Option<f64> {
         self.coefficients()?;
@@ -211,17 +208,11 @@ impl Scores {
         if self.coefficients().is_none() {
             return Some("no_positive_forward_covariance");
         }
-        if !self.joint.ready() {
-            return Some("joint_effective_sample");
-        }
         if self.objective(h).is_none() {
             return Some("paired_sample_or_variation");
         }
         if self.gain_mean <= 0. {
             return Some("paired_loss_not_better_than_mid");
-        }
-        if self.rank(h).is_none() {
-            return Some("paired_gain_below_standard_error");
         }
         None
     }
@@ -231,7 +222,6 @@ impl Scores {
             return Err("invalid fair window chronology or discount".into());
         }
         let decay = (-o.discount * (o.end - self.last_end) as f64 * 1e-9).exp();
-        self.joint.discount(decay);
         self.last_end = o.end;
         self.windows = self.windows.saturating_add(1);
         let previous = self.mass * decay;
@@ -263,26 +253,6 @@ impl Scores {
         self.validation_square *= decay * decay;
         if let Some(change) = o.predicted_change {
             let v = [flow, liquidity, y - x - flow - liquidity, x - change];
-            let frozen = o.frozen.ok_or("missing origin coordinates")?;
-            self.joint.observe(frozen, v, o.end)?;
-            // No validation from an incompatible coordinate system may
-            // certify this projection. Keep the separate raw regression.
-            if self.joint.samples == 1 {
-                self.validation_mass = 0.;
-                self.validation_square = 0.;
-                self.validated = 0;
-                self.components = [0.; 4];
-                self.covariance = [[0.; 4]; 4];
-                self.row_squares = 0.;
-                self.validated_raw_loss = 0.;
-                self.mid_loss = 0.;
-                self.fair_loss = 0.;
-                self.fair_bias = 0.;
-                self.downside = [0.; 2];
-                self.gain_mean = 0.;
-                self.gain_variance = 0.;
-                self.error_variance = 0.;
-            }
             let previous = self.validation_mass;
             self.validated = self.validated.saturating_add(1);
             self.validation_mass += 1.;
@@ -326,8 +296,6 @@ impl Scores {
         &self,
         f: &mut Fair,
         parameter_parts: [f64; 4],
-        model: &Model,
-        mut gradients: joint_covariance::Blocks,
     ) -> Result<()> {
         let parameter: f64 = parameter_parts.iter().sum();
         let (weight, bias) = self
@@ -348,25 +316,7 @@ impl Scores {
             .sqrt();
         let impact = f.impact_se_ticks.powi(2);
         let covariance = self.covariance;
-        for block in &mut gradients[..5] {
-            for v in block {
-                *v *= weight;
-            }
-        }
-        gradients[5].push(x);
-        gradients[6].push(1.);
-        let full = self.joint.project(model, &gradients)?;
-        let joint: [[f64; 7]; 7] = std::array::from_fn(|i| std::array::from_fn(|j| full[i][j]));
-        let sum = joint.iter().flatten().sum::<f64>();
-        let scale = joint.iter().flatten().map(|v| v.abs()).sum::<f64>();
-        if !scale.is_finite() || sum < -49. * f64::EPSILON * scale {
-            return Err("invalid joint parameter risk".into());
-        }
         f.risk = PriceRisk {
-            joint_forecast_covariance: full,
-            joint_parameter_covariance: joint,
-            joint_parameter_variance: sum.max(0.),
-            joint_parameter_samples: self.joint.samples,
             estimator_sigma_ticks: [0.; 7],
             variance_bounds: [0.; 2],
             dependence_upper: 0.,
@@ -420,7 +370,7 @@ impl Scores {
         f.risk.estimator_sigma_ticks = parts;
         // Sharp PSD bounds with fixed marginal variances and unknown correlations.
         f.risk.variance_bounds = [(2. * largest - upper).max(0.).powi(2), upper.powi(2)];
-        f.uncertainty_ticks = upper.max(f.risk.joint_parameter_variance.sqrt());
+        f.uncertainty_ticks = upper;
         let diagonal = weight.powi(2) * (parameter + impact) + combined.powi(2);
         f.risk.dependence_upper = (upper.powi(2) - diagonal).max(0.);
         f.volatility_scale = self.var_y / self.qv;
@@ -451,6 +401,16 @@ impl Scores {
 }
 
 impl Calibration {
+    // One alignment key per calibration, shared by all regimes and horizons.
+    fn matches_layout(&self, model: &Model) -> bool {
+        let Ok(response) = model.public_response.as_deref() else { return false };
+        self.layout.len() == response.classes.len()
+            && self.layout.iter().zip(&response.classes).all(|(keys, row)| {
+                keys.iter().copied().eq(row.iter().filter(|c| c.jump_weight > 0.)
+                    .map(|c| (c.category, c.lower_lots)))
+            })
+    }
+
     pub(crate) fn trade(&mut self, row: usize, now: u64) -> Result<()> {
         for o in self.pending.values_mut().filter(|o| now <= o.end) {
             let jump = o.jumps.get(row).ok_or("missing frozen trade impact")?;
@@ -469,7 +429,7 @@ impl Calibration {
         upper: u64,
         operations: Option<[bool; 2]>,
     ) -> Result<(u64, &Scores)> {
-        if self.basis != model.market_basis_sha256()? {
+        if self.basis != model.market_basis_sha256()? || !self.matches_layout(model) {
             return Err("Fair Value basis warming".into());
         }
         if let Some(reason) = &self.last_failure {
@@ -502,28 +462,21 @@ impl Calibration {
             .iter()
             .filter(|(h, _)| **h > 0 && **h <= upper && self.public_ns.contains(h))
             .filter_map(|(&h, s)| {
-                if !s.joint.compatible(model) {
-                    return None;
-                }
                 let score = s.rank(h)?;
                 price_available = true;
-                if let Some((clocks, ops)) = execution {
-                    // Existing orders can be retained without amending.
-                    // Cancellation risk is priced separately at its actual lag.
-                    if !ops.iter().any(|&amend| {
-                        amend
-                            || clocks
-                                .clock(0)
-                                .last()
-                                .is_some_and(|&(t, _)| ((t * 1e9).ceil() as u64) < h)
-                    }) {
-                        return None;
-                    }
+                // Prefer a horizon that admits the missing side. A shorter
+                // horizon can still support Keep if no Post horizon qualifies.
+                let covers_post = execution.is_none_or(|(clocks, ops)| {
+                    !ops.contains(&false) || clocks.clock(0).last()
+                        .is_some_and(|&(t, _)| ((t * 1e9).ceil() as u64) < h)
+                });
+                if !covers_post && operations == Some([false, false]) {
+                    return None;
                 }
-                (score.is_finite() && score > 0.).then_some((h, s, score))
+                Some((h, s, score, covers_post))
             })
-            .max_by(|a, b| a.2.total_cmp(&b.2))
-            .map(|(h, s, _)| (h, s))
+            .max_by(|a, b| a.3.cmp(&b.3).then_with(|| a.2.total_cmp(&b.2)))
+            .map(|(h, s, _, _)| (h, s))
             .ok_or_else(|| {
                 if price_available {
                     "entry latency exceeds every validated pricing horizon".into()
@@ -534,8 +487,6 @@ impl Calibration {
                             "outside_current_support"
                         } else if let Some(reason) = s.blocker(h) {
                             reason
-                        } else if !s.joint.compatible(model) {
-                            "joint_layout_changed"
                         } else {
                             continue;
                         };
@@ -548,95 +499,6 @@ impl Calibration {
             })
     }
 
-    /// Derivative-free optimization on the exchange nanosecond domain.
-    /// Samples are expensive prospective experiments, never interpolated
-    /// labels. Bisect the largest unsampled interval as well as the two
-    /// intervals adjoining each regime maximum. No unimodality assumption.
-    fn refine(&mut self, model: &Model, support: u64, knots: &mut Vec<u64>) {
-        self.refined_ns.retain(|&t| t <= support);
-        let completed = self
-            .scores
-            .iter()
-            .flat_map(|m| m.values())
-            .map(|s| s.windows)
-            .max()
-            .unwrap_or(0);
-        // Doubling information controls computation growth, not eligibility.
-        let epoch = u64::BITS - completed.leading_zeros();
-        if self.refined_ns.is_empty() || epoch > self.refinement_epoch {
-            self.refinement_epoch = epoch;
-            self.refined_ns.insert(support);
-            let mut mesh = knots.clone();
-            mesh.extend(self.refined_ns.iter().copied());
-            mesh.push(0); // excluded boundary, never a forecast
-            mesh.sort_unstable();
-            mesh.dedup();
-            let split = |set: &mut std::collections::BTreeSet<u64>, a: u64, b: u64| {
-                if b - a > 1 {
-                    set.insert(a + (b - a) / 2);
-                }
-            };
-            if let Some(pair) = mesh.windows(2).max_by_key(|w| w[1] - w[0]) {
-                split(&mut self.refined_ns, pair[0], pair[1]);
-            }
-            for scores in &self.scores {
-                let observations: Vec<_> = scores
-                    .iter()
-                    .filter_map(|(&h, s)| {
-                        (h <= support && s.joint.compatible(model)).then_some(())?;
-                        Some((h, s.objective(h)?))
-                    })
-                    .collect();
-                // A continuous stationary point proposes new deadlines only.
-                // The polynomial is never used to price, score, or authorize.
-                // Include negative observed scores to bracket narrow maxima.
-                let best = observations
-                    .iter()
-                    .copied()
-                    .max_by(|a, b| a.1.total_cmp(&b.1));
-                // Only refine the incumbent bracket in each regime. Other
-                // basins remain in the widest-interval search. This avoids
-                // exponential growth of live covariance factors on noisy cuts.
-                for w in observations.windows(3).filter(|w| Some(w[1]) == best) {
-                    let [(l, fl), (m, fm), (r, fr)] = [w[0], w[1], w[2]];
-                    if fm < fl || fm < fr {
-                        continue;
-                    }
-                    let a = (m - l) as f64;
-                    let b = (r - m) as f64;
-                    let dl = (fm - fl) / a;
-                    let dr = (fr - fm) / b;
-                    let curvature = (dr - dl) / (a + b);
-                    if curvature >= 0. || !curvature.is_finite() {
-                        continue;
-                    }
-                    let offset = -(dl + curvature * a) / (2. * curvature);
-                    if !offset.is_finite() || offset <= -a || offset >= b {
-                        continue;
-                    }
-                    for delta in [offset.floor(), offset.ceil()] {
-                        let h = i128::from(m) + delta as i128;
-                        if h > i128::from(l) && h < i128::from(r) {
-                            self.refined_ns.insert(h as u64);
-                        }
-                    }
-                }
-                if let Some((h, _)) = best
-                    && let Ok(i) = mesh.binary_search(&h)
-                {
-                    self.refined_ns.insert(h);
-                    if i > 0 {
-                        split(&mut self.refined_ns, mesh[i - 1], h);
-                    }
-                    if i + 1 < mesh.len() {
-                        split(&mut self.refined_ns, h, mesh[i + 1]);
-                    }
-                }
-            }
-        }
-        knots.extend(self.refined_ns.iter().copied());
-    }
-
     pub(crate) fn observe(
         &mut self,
         model: &Model,
@@ -647,9 +509,13 @@ impl Calibration {
         memory: impl FnOnce() -> Result<Vec<Vec<f64>>>,
     ) -> Result<()> {
         let basis = model.market_basis_sha256()?;
-        if self.basis != basis {
+        let response = model.public_response.as_deref().map_err(Clone::clone)?;
+        if self.basis != basis || !self.matches_layout(model) {
             *self = Self {
                 basis,
+                layout: response.classes.iter().map(|row| row.iter()
+                    .filter(|c| c.jump_weight > 0.)
+                    .map(|c| (c.category, c.lower_lots)).collect()).collect(),
                 ..Default::default()
             };
         }
@@ -657,7 +523,6 @@ impl Calibration {
         self.last_failure = None;
         let imbalance = *features.get(1).ok_or("missing measured imbalance")?;
         let mut due = Vec::new();
-        let response = model.public_response.as_deref().map_err(Clone::clone)?;
         let p = &model.market.parameters;
         // Keep a prospective refresh candidate alive through complete
         // windows even when the fitted refresh rate changes every publication.
@@ -684,7 +549,6 @@ impl Calibration {
                 for m in &self.scores {
                     let rank = |h: u64| {
                         m.get(&h)
-                            .filter(|s| s.joint.compatible(model))
                             .and_then(|s| s.rank(h))
                     };
                     let incumbent = rank(*current);
@@ -701,7 +565,6 @@ impl Calibration {
                         m.get(&next).is_some_and(|s| {
                             s.validation_square > 0.
                                 && s.validation_mass.powi(2) > s.validation_square
-                                && s.joint.compatible(model)
                         })
                     })
                 {
@@ -720,7 +583,7 @@ impl Calibration {
             .collect::<Result<Vec<_>>>()?;
         scales.push(*current);
         scales.extend(self.next_refresh_ns);
-        self.refine(model, support, &mut scales);
+        scales.push(support);
         scales.sort_unstable();
         scales.dedup();
         self.support_ns = support;
@@ -787,9 +650,6 @@ impl Calibration {
             let sensitivity =
                 mix_sensitivity + op.imbalance_sensitivity(&law.parameters, features, h, &jumps)?;
             let coeff = self.scores[regime].get(&h).and_then(Scores::coefficients);
-            let frozen = coeff
-                .map(|c| joint_covariance::Frozen::capture(model, c))
-                .transpose()?;
             let predicted_change = coeff.map(|(w, b)| w * x + b);
             self.pending.insert(
                 h,
@@ -805,7 +665,6 @@ impl Calibration {
                         .and_then(Scores::proposal)
                         .map(|(w, b)| w * x + b),
                     predicted_change,
-                    frozen,
                     qv,
                     discount: response.forgetting_per_second,
                     jumps: jumps.clone(),
@@ -816,8 +675,7 @@ impl Calibration {
                 },
             );
         }
-        // Rank after refreshing every joint factor. Report only a forecast
-        // whose own window opened on this exact cut.
+        // Report only a forecast opened on this cut.
         if let Ok((h, _)) = self.select(model, &base, &rates, support, None)
             && let Some(o) = self.pending.get(&h)
             && o.end.checked_sub(h) == Some(now)
@@ -845,21 +703,11 @@ impl Calibration {
                 "blocker":s.blocker(ns),"raw_slope":(s.var_x>0.).then(||s.cov_xy/s.var_x),
                 "mid_variance":s.var_y,"raw_variance":s.var_x,"proposal_xy":s.proposal_xy,"proposal_xx":s.proposal_xx,
                 "paired_gain":s.gain_mean,"paired_gain_variance":s.gain_variance,
-                "joint_samples":s.joint.samples,"joint_ready":s.joint.ready(),"closed":s.windows,"proposal_mass":s.proposal_mass,"coefficients":s.coefficients(),"paired":s.validated,"gain_lower_ticks2_per_second":s.objective(ns)})
+                "closed":s.windows,"proposal_mass":s.proposal_mass,"coefficients":s.coefficients(),"paired":s.validated,"gain_lower_ticks2_per_second":s.objective(ns)})
                 })
             })
             .collect();
-        let largest_gap_ns = std::iter::once(0)
-            .chain(self.public_ns.iter().copied())
-            .zip(
-                self.public_ns
-                    .iter()
-                    .copied()
-                    .chain(std::iter::once(self.support_ns.saturating_add(1))),
-            )
-            .map(|(l, r)| r.saturating_sub(l).saturating_sub(1))
-            .max();
-        serde_json::json!({"largest_unsampled_gap_ns":largest_gap_ns,"refinement_epoch":self.refinement_epoch,"refined_ns":self.refined_ns,"public_ns":self.public_ns,"support_ns":self.support_ns,"refresh_ns":self.refresh_ns,"next_refresh_ns":self.next_refresh_ns,
+        serde_json::json!({"public_ns":self.public_ns,"support_ns":self.support_ns,"refresh_ns":self.refresh_ns,"next_refresh_ns":self.next_refresh_ns,
         "open_windows":self.pending.len(),"failure":self.last_failure,"scores":rows,
         "latest_public_prediction":self.opened.map(|(origin,horizon,mid,change)|serde_json::json!({
             "origin_ns":origin,"horizon_ns":horizon,"price_ticks":mid+change,"predicted_change_ticks":change
@@ -924,6 +772,15 @@ fn shrink_before_scoring_against_mid() {
         ..Scores::default()
     };
     assert_eq!(s.coefficients(), Some((0.25, 0.)));
+    assert_eq!(s.rank(10), None);
+    s.validation_mass = 2.;
+    s.validation_square = 2.;
+    s.mid_loss = 1.;
+    s.qv = 1.;
+    s.gain_mean = 0.25;
+    s.gain_variance = 1.;
+    assert!(s.rank(10).is_some_and(|score| score < 0.));
+    s.gain_mean = 0.;
     assert_eq!(s.rank(10), None);
     s.proposal_xy = -0.25;
     assert_eq!(s.coefficients(), None);
