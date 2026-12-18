@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 275;
+pub const STATE_VERSION: u32 = 276;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -2174,17 +2174,19 @@ pub type BeforeFact = Arc<dyn Fn() + Send + Sync>;
 pub struct Encoded<T: ?Sized> {
     value: Arc<T>,
     json: Arc<str>,
+    // The digest of `json`, computed once for every holder of this text.
+    sha256: Arc<OnceLock<String>>,
 }
 impl<T: ?Sized> Clone for Encoded<T> {
     fn clone(&self) -> Self {
-        Self { value: Arc::clone(&self.value), json: Arc::clone(&self.json) }
+        Self { value: Arc::clone(&self.value), json: Arc::clone(&self.json), sha256: Arc::clone(&self.sha256) }
     }
 }
 impl<T: Serialize + ?Sized> Encoded<T> {
     pub fn of(value: Arc<T>) -> Result<Self> {
         crate::finite::check(&*value)?;
         let json = serde_json::to_string(&*value).map_err(|e| e.to_string())?.into();
-        Ok(Self { value, json })
+        Ok(Self { value, json, sha256: Default::default() })
     }
 }
 impl<T: ?Sized> std::ops::Deref for Encoded<T> {
@@ -2205,7 +2207,7 @@ impl<T: ?Sized> Encoded<T> {
     /// this same text), without serializing the value a second time.
     pub fn sha256(&self) -> String {
         use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(self.json.as_bytes()))
+        self.sha256.get_or_init(|| format!("{:x}", Sha256::digest(self.json.as_bytes()))).clone()
     }
 }
 
@@ -2737,7 +2739,7 @@ impl Engine {
         Ok(())
     }
     fn commit(&mut self, event: Event) -> Result<u64> {
-        self.commit_payload(event, &[])
+        self.commit_payload(event, &[], &[])
     }
     fn authenticate_publication_cuts(&mut self, cuts: Vec<&crate::control::model::Watermark>) -> Result<()> {
         if cuts.is_empty() {
@@ -2772,6 +2774,8 @@ impl Engine {
         &mut self,
         mut event: Event,
         values: &[&str],
+        // The SHA-256 of each embedded value, or none.
+        digests: &[String],
     ) -> Result<u64> {
         // Phase times of a slow commit (event thread budget diagnostics).
         let started = std::time::Instant::now();
@@ -2870,7 +2874,7 @@ impl Engine {
             _ => wire(&mut shell_text, &event, values)?,
         };
         lap(3);
-        let (sequence, hash) = self.journal.propose(&pieces)?;
+        let (sequence, hash) = self.journal.propose_embedded(&pieces, digests)?;
         // The event's tag: the first key of its record.
         let head: Vec<&str> = shell_text.split('"').nth(1).into_iter().collect();
         self.committed(event, next, sequence, hash, class, started, phases, mark, &head)
@@ -3017,7 +3021,7 @@ impl Engine {
             command_id,
             now_ns,
             accounting_time,
-        }, &[])?;
+        }, &[], &[])?;
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(sequence)
     }
@@ -3046,7 +3050,7 @@ impl Engine {
     pub fn install_model(&mut self, model: &Encoded<Model>, now_ns: u64, memory_cut: Option<u64>) -> Result<u64> {
         self.apply_embedding(
             Event::InstallModel { model: Arc::clone(model.value()), now_ns, memory_cut, cuts_verified: false },
-            &[model.json()],
+            &[model.json()], &[model.sha256()],
         )
     }
     /// The state sequence at a recent durable journal cut with this hash.
@@ -3074,7 +3078,7 @@ impl Engine {
     pub fn install_control(&mut self, snapshot: &Encoded<ControlSnapshot>, now_ns: u64) -> Result<WalCommit> {
         self.committing(|engine| engine.apply_embedding(
             Event::InstallControl { snapshot: Arc::clone(snapshot.value()), cuts_verified: false, now_ns },
-            &[snapshot.json()],
+            &[snapshot.json()], &[snapshot.sha256()],
         ))
     }
     /// Switch to a model on the same memory basis, with its control
@@ -3089,8 +3093,9 @@ impl Engine {
             now_ns,
         };
         self.committing(|engine| match snapshot {
-            Some(snapshot) => engine.apply_embedding(event, &[model.json(), snapshot.json()]),
-            None => engine.apply_embedding(event, &[model.json()]),
+            Some(snapshot) => engine.apply_embedding(event, &[model.json(), snapshot.json()],
+                &[model.sha256(), snapshot.sha256()]),
+            None => engine.apply_embedding(event, &[model.json()], &[model.sha256()]),
         })
     }
     /// One commit with the WAL bytes it appended (frame and payload).
@@ -3110,12 +3115,12 @@ impl Engine {
     }
     /// Commit the decision record its evaluator encoded.
     pub fn commit_decision(&mut self, record: &Encoded<DecisionRecord>, now_ns: u64) -> Result<()> {
-        self.apply_embedding(Event::Decision { record: Arc::clone(record.value()), now_ns }, &[record.json()]).map(|_| ())
+        self.apply_embedding(Event::Decision { record: Arc::clone(record.value()), now_ns }, &[record.json()], &[record.sha256()]).map(|_| ())
     }
     /// Commit the raw response of service request `id`, encoded by the
     /// worker that read it.
     pub fn service_response(&mut self, id: u64, raw: &Encoded<str>) -> Result<()> {
-        self.apply_embedding(Event::ServiceResponse { id, raw: Arc::clone(raw.value()) }, &[raw.json()]).map(|_| ())
+        self.apply_embedding(Event::ServiceResponse { id, raw: Arc::clone(raw.value()) }, &[raw.json()], &[raw.sha256()]).map(|_| ())
     }
     /// Coverage returned after an outage: re-form the market memory.
     pub fn recover_market(&mut self, now_ns: u64) -> Result<u64> {
@@ -3124,9 +3129,12 @@ impl Engine {
     /// `apply` of an event whose embedded values came with their journal
     /// JSON: the same checks, state transition, journal class and
     /// durability; the record holds the same payload.
-    fn apply_embedding(&mut self, event: Event, values: &[&str]) -> Result<u64> {
+    fn apply_embedding(&mut self, event: Event, values: &[&str], digests: &[String]) -> Result<u64> {
         self.check_wal_risk_headroom()?;
-        self.commit_payload(event, values)
+        if digests.len() != values.len() {
+            return Err("an embedded value came without its digest".into());
+        }
+        self.commit_payload(event, values, digests)
     }
     /// Persist the protective cancel lifetime before a decision uses it.
     pub fn configure_feedback_protection(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {

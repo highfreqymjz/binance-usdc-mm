@@ -282,18 +282,32 @@ impl Journal {
         Ok(())
     }
     pub(crate) fn propose(&self, pieces: &[&str]) -> Result<(u64, [u8; 32])> {
+        self.propose_embedded(pieces, &[])
+    }
+    /// With `digests`, every odd piece is an embedded value whose SHA-256
+    /// its publisher already holds (`Encoded::sha256`). The chain then
+    /// binds that digest in place of the text: the same commitment, and
+    /// a 2 MB model installed three times a second is not hashed again on
+    /// the event thread each time. The capacity still counts the text.
+    pub(crate) fn propose_embedded(&self, pieces: &[&str], digests: &[String]) -> Result<(u64, [u8; 32])> {
         self.ensure_ready()?;
+        if !digests.is_empty() && pieces.len() != 2 * digests.len() + 1 {
+            return Err("embedded digests do not match the record pieces".into());
+        }
         let (seq, prev) = self.head;
         seq.checked_add(1).ok_or("commit sequence overflow")?;
         let mut digest = Sha256::new();
         digest.update(prev);
         digest.update(seq.to_le_bytes());
         let mut remaining = self.max_record;
-        for piece in pieces {
+        for (i, piece) in pieces.iter().enumerate() {
             remaining = remaining
                 .checked_sub(piece.len())
                 .ok_or("record capacity exceeded")?;
-            digest.update(piece.as_bytes());
+            match digests.get(i / 2).filter(|_| i % 2 == 1) {
+                Some(embedded) => digest.update(embedded.as_bytes()),
+                None => digest.update(piece.as_bytes()),
+            }
         }
         Ok((seq, digest.finalize().into()))
     }

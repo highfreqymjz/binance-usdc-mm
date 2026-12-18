@@ -217,8 +217,8 @@ pub(crate) fn target(
         let supported = super::risk::distance(i, s, o.price_ticks)
             .and_then(|d| {
                 let row = fair.ladder.get(d)?;
-                let ahead = o.queue_ahead_lots.as_ref()?.upper;
-                let clear = clock.display_service(row, s, false, exposure_ns, ahead)?;
+                o.queue_ahead_lots.as_ref()?;
+                let clear = clock.display_service(row, s, false, exposure_ns)?;
                 Some((clear, i.external_ladder.get(d)?[s]? as f64))
             })
             .is_some_and(|(flow, depth)| {
@@ -283,7 +283,7 @@ pub(crate) fn target(
             .and_then(|d| fair.ladder.get(d))
             .and_then(|row| {
                 let depth = row.projected_depth[s]?;
-                Some((clock.display_service(row, s, true, exposure_ns, depth)?, depth))
+                Some((clock.display_service(row, s, true, exposure_ns)?, depth))
             });
         let Some((service, projected_depth)) = evidence else {
             eligibility[s] = Eligibility::ServiceUnavailable;

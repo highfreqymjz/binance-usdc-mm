@@ -220,7 +220,7 @@ impl<'a> ServiceClock<'a> {
     // A non-renewed order may trade through the first review and
     // cancellation. Do not credit any service beyond model support.
     pub(super) fn display_service(&self, row: &LevelForecast, side: usize,
-        planned: bool, through: u64, ahead: f64) -> Option<f64>
+        planned: bool, through: u64) -> Option<f64>
     {
         let release = row.release[side].as_ref()?;
         let end = through.min(release.through_ns);
@@ -230,10 +230,10 @@ impl<'a> ServiceClock<'a> {
             let lag = (seconds * 1e9).ceil() as u64;
             served += mass * self.count(channel, end.min(self.review_ns.saturating_add(lag)))?;
         }
-        // Positive part after expectation is a lower bound for every
-        // coupling of placement and cancellation clocks.
+        // Size against flow at the level. Rank changes the wait, not the
+        // display budget. This is not an estimate of private fills.
         let cost = if planned { row.entry_cost[side]? } else { 0. };
-        Some((served * release.lots_per_mark - cost - ahead).max(0.))
+        Some((served * release.lots_per_mark - cost).max(0.))
     }
 
     pub(super) fn into_integrals(self) -> Integrals { self.counts.into_inner() }

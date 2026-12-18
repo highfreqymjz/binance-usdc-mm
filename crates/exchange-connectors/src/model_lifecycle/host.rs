@@ -375,6 +375,9 @@ impl Dependencies {
     }
 
     /// The first input that differs from `later`, by name.
+    fn spread(&self) -> Option<i64> {
+        self.external_touch.as_ref().and_then(|t| t.ask_ticks.checked_sub(t.bid_ticks))
+    }
     fn changed(&self, later: &Self) -> Option<&'static str> {
         [
             (self.memory_formation != later.memory_formation, "memory_formation"),
@@ -384,7 +387,12 @@ impl Dependencies {
             (!self.candidate_stays && later.candidate_stays, "candidate_stays"),
             (later.due_review.is_some() && self.due_review != later.due_review, "market_review"),
             (self.booked_trades != later.booked_trades, "booked_trades"),
-            (self.touch != later.touch || self.external_touch != later.external_touch, "touch"),
+            // The pass reads the external spread and nothing else of the
+            // touch (`SolveJob::spread`). Every ticker update changes a
+            // touch size: 4542 of 5843 passes in five minutes on Tokyo
+            // started for that alone. A reference which the new prices
+            // leave unserved asks for its pass by the cut below.
+            (self.spread() != later.spread() || self.touch.is_some() != later.touch.is_some(), "touch"),
             (self.impact_evidence != later.impact_evidence, "trade_attribution"),
             (self.order_root != later.order_root, "order_obligations"),
             (self.covered_mark_start != later.covered_mark_start, "mark_coverage"),
@@ -1274,7 +1282,7 @@ impl Driver {
                         .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
                     let job = SolveJob {
                         started,
-                        spread: dependencies.external_touch.as_ref().and_then(|t| t.ask_ticks.checked_sub(t.bid_ticks)),
+                        spread: dependencies.spread(),
                         memory_continuity_interrupted: self.learning.control.take_memory_continuity_interrupted(),
                         statistics: self.learning.control.snapshot_at(Arc::clone(&state))?,
                         incumbent: self.learning.public.incumbent().cloned(),

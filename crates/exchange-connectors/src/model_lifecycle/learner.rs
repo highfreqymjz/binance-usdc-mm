@@ -1184,6 +1184,12 @@ impl MarketStatistics {
     }
 }
 
+/// A published count rate x / t against the current y / u, in standard
+/// errors of the current count.
+pub(super) fn rate_refuted(x: f64, t: f64, y: f64, u: f64) -> bool {
+    t <= 0. || u < t || y < x || (y / u - x / t).abs() > y.sqrt() / u
+}
+
 /// The touch laws' sufficient statistics: best-quote shifts and the
 /// improving ones per side, over the covered touch exposure.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1198,18 +1204,31 @@ impl TouchEvidence {
         Self { shifts: evidence.touch_shifts, up: evidence.touch_shift_up, exposure_seconds: evidence.touch_exposure_seconds }
     }
 
-    /// Invalidate a cached observation when its empirical rate or
-    /// direction mix changes. No distributional variance assumption.
+    /// Invalidate a cached observation when the counts since refute its
+    /// empirical rate or direction mix. The exposure grows at every cut,
+    /// so an exact comparison of rates refuted every published law at
+    /// every cut and each refutation started a full control pass (2409 in
+    /// five minutes on Tokyo). A count of n shifts estimates its rate to
+    /// sqrt(n) shifts, and a share of n to sqrt(p (1 - p) / n): the
+    /// published value is refuted beyond one such standard error of the
+    /// current estimate.
     pub(super) fn refuted_by(&self, current: &Self) -> Result<bool> {
         if current.exposure_seconds < self.exposure_seconds || self.exposure_seconds <= 0. {
             return Ok(true);
         }
         Ok((0..2).any(|i| {
-            current.shifts[i] < self.shifts[i] || current.up[i] < self.up[i]
-                || current.shifts[i] as f64 / current.exposure_seconds
-                    != self.shifts[i] as f64 / self.exposure_seconds
-                || u128::from(current.up[i]) * u128::from(self.shifts[i])
-                    != u128::from(self.up[i]) * u128::from(current.shifts[i])
+            if current.shifts[i] < self.shifts[i] || current.up[i] < self.up[i] {
+                return true;
+            }
+            let (n, published) = (current.shifts[i] as f64, self.shifts[i] as f64);
+            if rate_refuted(published, self.exposure_seconds, n, current.exposure_seconds) {
+                return true;
+            }
+            if n == 0. || published == 0. {
+                return n != published;
+            }
+            let (share, was) = (current.up[i] as f64 / n, self.up[i] as f64 / published);
+            (share - was).abs() > (share * (1. - share) / n).sqrt()
         }))
     }
 }
@@ -1651,8 +1670,6 @@ pub(super) struct ExecutionInputs {
     pub(super) channel_samples: u64,
     disposal_depth_revision: u64,
     depth_levels_revision: u64,
-    best_level_evidence: [[u64; 2]; 4],
-
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -2768,7 +2785,9 @@ impl LearnerState {
     /// Every positive-duration closed track changes the residence sample.
     pub(super) fn execution_inputs(&self) -> ExecutionInputs {
         let execution = &self.execution;
-        let removal = &self.statistics.level_removal;
+        // The best-level removal and addition integrals grow at every cut.
+        // A pass tests the published rates against them (`rates_refuted`);
+        // their growth alone does not ask for one.
         ExecutionInputs {
             entry_revision: execution.entry.revision,
             queue_removal: (
@@ -2780,8 +2799,6 @@ impl LearnerState {
             channel_samples: execution.commands.channel_samples(),
             disposal_depth_revision: self.exit_depth.revision(),
             depth_levels_revision: self.statistics.depth_levels.revision,
-            best_level_evidence: [removal.removed_lots, removal.lot_seconds,
-                removal.added_lots, removal.level_seconds].map(|values| values.map(f64::to_bits)),
         }
     }
 
