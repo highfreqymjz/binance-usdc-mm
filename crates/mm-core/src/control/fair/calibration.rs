@@ -1,5 +1,5 @@
 //! Non-overlapping prospective windows by horizon and excitation regime.
-//! Every window is priced with the coefficients known at its origin.
+//! Every window is priced with the Hawkes response known at its origin.
 use super::*;
 use std::collections::BTreeMap;
 
@@ -28,8 +28,6 @@ struct Origin {
     start: f64,
     last: f64,
     x: f64,
-    predicted_change: Option<f64>,
-    qv: f64,
     discount: f64,
     jumps: Vec<f64>,
     errors: Vec<f64>,
@@ -40,85 +38,21 @@ struct Origin {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Scores {
-    estimating_equations: CalibrationFactor,
-    windows: u64,
     last_end: u64,
-    mass: f64,
-    square: f64,
-    x: f64,
-    y: f64,
-    var_x: f64,
-    cov_xy: f64,
-    var_y: f64,
-    qv: f64,
+    joint_mass: f64,
     // Raw prediction error = flow + liquidity + residual. Cross terms
     // remain signed. Row squares separate co-movement from marginal risk.
-    components: [f64; 4],
-    covariance: [[f64; 4]; 4],
+    components: [f64; 3],
+    covariance: [[f64; 3]; 3],
     row_squares: f64,
     validation_mass: f64,
     validated: u64,
-    validated_raw_loss: f64,
     validation_square: f64,
     mid_loss: f64,
     fair_loss: f64,
     fair_bias: f64,
     downside: [f64; 2],
     gain_mean: f64,
-    gain_variance: f64,
-    error_variance: f64,
-}
-
-/// Weighted signed regression. RᵀR holds squared-weight row cross products.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct CalibrationFactor([[f64; 5]; 5]);
-
-impl CalibrationFactor {
-    fn insert(&mut self, decay: f64, x: f64, y: f64) -> Result<()> {
-        let mut row = [1., x, y, x * x, x * y];
-        if row.iter().any(|a| !a.is_finite()) {
-            return Err("invalid calibration observation".into());
-        }
-        for i in 0..5 {
-            let r = &mut self.0[i];
-            for v in &mut r[i..] {
-                *v *= decay;
-            }
-            if row[i] == 0. {
-                continue;
-            }
-            let norm = r[i].hypot(row[i]);
-            if !norm.is_finite() {
-                return Err("invalid calibration factor".into());
-            }
-            let (c, s) = (r[i] / norm, row[i] / norm);
-            r[i] = norm;
-            for j in i + 1..5 {
-                (r[j], row[j]) = (c * r[j] + s * row[j], c * row[j] - s * r[j]);
-            }
-        }
-        Ok(())
-    }
-
-    fn project(&self, fit: &Scores, forecast: f64) -> Result<[[f64; 2]; 2]> {
-        let (w, b) = fit.coefficients().ok_or("missing regression")?;
-        let mut cov = [[0.; 2]; 2];
-        for &[one, x, y, xx, xy] in &self.0 {
-            let residual = y - w * x - b * one;
-            let dw = (xy - w * xx - b * x - fit.x * residual) / (fit.var_x * fit.mass);
-            let db = residual / fit.mass - fit.x * dw;
-            let influence = [forecast * dw, db];
-            for i in 0..2 {
-                for j in 0..2 {
-                    cov[i][j] += influence[i] * influence[j];
-                }
-            }
-        }
-        if cov.iter().flatten().any(|v| !v.is_finite()) {
-            return Err("nonfinite calibration covariance".into());
-        }
-        Ok(cov)
-    }
 }
 
 fn regime(base: &[f64], rates: &[f64]) -> usize {
@@ -127,52 +61,9 @@ fn regime(base: &[f64], rates: &[f64]) -> usize {
 }
 
 impl Scores {
-    fn effective(&self) -> f64 {
-        self.mass * self.mass / self.square
-    }
-
-    fn coefficients(&self) -> Option<(f64, f64)> {
-        let variance = self.var_x;
-        if !(self.effective() > 2. && variance.is_finite() && self.var_y > 0.) {
-            return None;
-        }
-        if variance <= 0. {
-            return None;
-        }
-        let weight = self.cov_xy / variance;
-        let offset = self.y - weight * self.x;
-        (weight.is_finite() && offset.is_finite()).then_some((weight, offset))
-    }
-
     fn objective(&self, horizon: u64) -> Option<f64> {
-        self.coefficients()?;
-        let n = self.validation_mass.powi(2) / self.validation_square;
-        if !(n.is_finite() && n > 1. && self.var_y > 0. && self.mid_loss > 0. && self.qv > 0.) {
-            return None;
-        }
-        let gain = self.gain_mean;
-        let se = (self.gain_variance / (n - 1.)).sqrt();
-        let value = (gain - se) * 1e9 / horizon as f64;
-        value.is_finite().then_some(value)
-    }
-
-    fn blocker(&self, h: u64) -> Option<&'static str> {
-        if !(self.effective() > 2.) {
-            return Some("regression_effective_sample");
-        }
-        if !(self.var_y > 0.) {
-            return Some("no_mid_variation");
-        }
-        if !(self.var_x > 0.) {
-            return Some("no_raw_prediction_variation");
-        }
-        if self.coefficients().is_none() {
-            return Some("invalid_slope");
-        }
-        if self.objective(h).is_none() {
-            return Some("paired_sample_or_variation");
-        }
-        None
+        let score = self.gain_mean * 1e9 / horizon as f64;
+        (self.validation_mass > 0. && score.is_finite()).then_some(score)
     }
 
     fn record(&mut self, o: &Origin) -> Result<()> {
@@ -181,67 +72,46 @@ impl Scores {
         }
         let decay = (-o.discount * (o.end - self.last_end) as f64 * 1e-9).exp();
         let y = o.last - o.start;
-        let x = o.x;
-        let mut factor = self.estimating_equations.clone();
-        factor.insert(decay, x, y)?;
-        self.estimating_equations = factor;
+        let e = y - o.x;
+        let gain = o.x * (2. * y - o.x);
+        if ![gain, y*y, e*e].iter().all(|v| v.is_finite()) {
+            return Err("invalid realized price loss".into());
+        }
         self.last_end = o.end;
-        self.windows = self.windows.saturating_add(1);
-        let previous = self.mass * decay;
-        self.mass = previous + 1.;
-        self.square = self.square * decay * decay + 1.;
-        let flow = o.errors.iter().sum::<f64>();
-        // Normalized weighted Welford updates avoid subtracting nearly
-        // equal raw moments when the fitted forecast varies by sub-ticks.
-        let (dx, dy) = (x - self.x, y - self.y);
-        let share = 1. / self.mass;
-        let retained = previous / self.mass;
-        self.var_x = retained * (self.var_x + share * dx * dx);
-        self.cov_xy = retained * (self.cov_xy + share * dx * dy);
-        self.var_y = retained * (self.var_y + share * dy * dy);
-        self.x += share * dx;
-        self.y += share * dy;
-        self.qv += share * (o.qv - self.qv);
-        self.validation_mass *= decay;
-        self.validation_square *= decay * decay;
-        if let (Some(change), Some(terminal)) = (o.predicted_change, o.last_imbalance) {
+        self.validated = self.validated.saturating_add(1);
+        self.validation_mass = self.validation_mass * decay + 1.;
+        self.validation_square = self.validation_square * decay * decay + 1.;
+        for (mean, value) in [
+            (&mut self.gain_mean, gain),
+            (&mut self.mid_loss, y*y),
+            (&mut self.fair_loss, e*e),
+            (&mut self.fair_bias, e),
+        ] {
+            *mean += (value - *mean) / self.validation_mass;
+        }
+        for (s, sign) in [-1., 1.].into_iter().enumerate() {
+            let loss = (sign * e).max(0.);
+            self.downside[s] += (loss * loss - self.downside[s]) / self.validation_mass;
+        }
+        // Price labels do not depend on a simultaneous depth update.
+        self.joint_mass *= decay;
+        if let Some(terminal) = o.last_imbalance {
+            let flow = o.errors.iter().sum::<f64>();
             let liquidity = o.sensitivity * (terminal - o.imbalance);
-            let v = [flow, liquidity, y - x - flow - liquidity, x - change];
-            let previous = self.validation_mass;
-            self.validated = self.validated.saturating_add(1);
-            self.validation_mass += 1.;
-            self.validation_square += 1.;
-            let e = y - change;
-            let gain = change * (2. * y - change);
-            let share = 1. / self.validation_mass;
-            let retained = previous / self.validation_mass;
-            self.gain_variance =
-                retained * (self.gain_variance + share * (gain - self.gain_mean).powi(2));
-            self.gain_mean += share * (gain - self.gain_mean);
-            self.error_variance =
-                retained * (self.error_variance + share * (e - self.fair_bias).powi(2));
-            let delta: [f64; 4] = std::array::from_fn(|i| v[i] - self.components[i]);
-            for i in 0..4 {
+            let v = [flow, liquidity, e - flow - liquidity];
+            let previous = self.joint_mass;
+            self.joint_mass += 1.;
+            let share = 1. / self.joint_mass;
+            let retained = previous / self.joint_mass;
+            let delta: [f64; 3] = std::array::from_fn(|i| v[i] - self.components[i]);
+            for i in 0..3 {
                 self.components[i] += share * delta[i];
-                for j in 0..4 {
+                for j in 0..3 {
                     self.covariance[i][j] =
-                        retained * (self.covariance[i][j] + share * (delta[i] * delta[j]));
+                        retained * (self.covariance[i][j] + share * delta[i] * delta[j]);
                 }
             }
-            self.row_squares += (o.errors.iter().map(|x| x * x).sum::<f64>() - self.row_squares)
-                / self.validation_mass;
-            for (s, sign) in [-1., 1.].into_iter().enumerate() {
-                let loss = (sign * e).max(0.);
-                self.downside[s] += (loss * loss - self.downside[s]) / self.validation_mass;
-            }
-            for (mean, value) in [
-                (&mut self.validated_raw_loss, (y - x).powi(2)),
-                (&mut self.mid_loss, y * y),
-                (&mut self.fair_loss, e * e),
-                (&mut self.fair_bias, e),
-            ] {
-                *mean += (value - *mean) / self.validation_mass;
-            }
+            self.row_squares += (o.errors.iter().map(|x| x*x).sum::<f64>() - self.row_squares) * share;
         }
         Ok(())
     }
@@ -252,34 +122,17 @@ impl Scores {
         parameter_parts: [f64; 4],
     ) -> Result<()> {
         let parameter: f64 = parameter_parts.iter().sum();
-        let (weight, bias) = self
-            .coefficients()
-            .ok_or("unidentified price calibration")?;
         let n = self.validation_mass.powi(2) / self.validation_square;
-        let x = f.raw_contribution_ticks.iter().sum::<f64>();
-        let variance = self.var_x;
-        let scatter = self.error_variance;
-        if !(variance > 0. && self.effective() > 2. && n > 1. && n.is_finite()) {
-            return Err("unidentified calibration variance".into());
-        }
-        let calibration_covariance = self.estimating_equations.project(self, x)?;
-        let calibration = calibration_covariance[0][0];
-        let bias_variance = calibration_covariance[1][1];
-        let combined = (calibration + bias_variance + 2. * calibration_covariance[0][1])
-            .max(0.)
-            .sqrt();
         let impact = f.impact_se_ticks.powi(2);
         let covariance = self.covariance;
         f.risk = PriceRisk {
-            estimator_sigma_ticks: [0.; 7],
+            estimator_sigma_ticks: [0.; 5],
             variance_bounds: [0.; 2],
             dependence_upper: 0.,
             parameter,
             parameter_parts,
             impact,
-            calibration,
-            calibration_covariance,
-            bias_variance,
+            joint_mass: self.joint_mass,
             impact_diagonal: 0.,
             impact_cross: 0.,
             validation_bias: self.fair_bias,
@@ -290,65 +143,38 @@ impl Scores {
             validation_windows: n,
         };
         f.paired_windows = self.validated;
-        f.effective_windows = self.effective();
+        f.effective_windows = n;
         f.mid_mse = self.mid_loss;
-        f.raw_mse = self.validated_raw_loss;
         f.price_mse = self.fair_loss;
         f.downside_mse = self.downside;
-        f.raw_skill = 1. - self.validated_raw_loss / self.mid_loss;
-        f.fair_skill = self.gain_mean / self.mid_loss;
-        f.weight = weight;
-        f.bias_ticks = bias;
-        f.price = f.mid + (weight * x + bias);
+        f.fair_skill = (self.mid_loss > 0.).then(|| self.gain_mean / self.mid_loss);
         // Forecast uncertainty is epistemic. The paired future return
         // variance is market risk and is never added to it as a second MSE.
         // The separate learners do not identify their mutual correlations.
         // The sharp supremum over all PSD correlation matrices is attained
         // when the signed forecast perturbations are perfectly aligned.
-        let [a, b, c, d] = parameter_parts.map(|v| weight.abs() * v.sqrt());
-        let parts = [
-            a,
-            b,
-            c,
-            d,
-            weight.abs() * impact.sqrt(),
-            calibration.sqrt(),
-            bias_variance.sqrt(),
-        ];
+        let [a, b, c, d] = parameter_parts.map(f64::sqrt);
+        let parts = [a, b, c, d, impact.sqrt()];
         if parts.iter().any(|x| !x.is_finite()) {
             return Err("invalid estimator dispersion".into());
         }
-        // Treat the identified calibration pair as a single correlated block.
-        let upper = parts[..5].iter().sum::<f64>() + combined;
-        let largest = parts[..5].iter().copied().fold(combined, f64::max);
+        let upper = parts.iter().sum::<f64>();
+        let largest = parts.iter().copied().fold(0., f64::max);
         f.risk.estimator_sigma_ticks = parts;
         // Sharp PSD bounds with fixed marginal variances and unknown correlations.
         f.risk.variance_bounds = [(2. * largest - upper).max(0.).powi(2), upper.powi(2)];
         f.uncertainty_ticks = upper;
-        let diagonal = weight.powi(2) * (parameter + impact) + combined.powi(2);
-        f.risk.dependence_upper = (upper.powi(2) - diagonal).max(0.);
-        f.volatility_scale = self.var_y / self.qv;
-        f.horizon_qv *= f.volatility_scale;
-        for v in &mut f.side_lag_qv {
-            *v *= f.volatility_scale;
-        }
-        f.lag_qv = 0.;
-        for clock in &mut f.timing {
-            clock.expected_qv *= f.volatility_scale;
-            clock.shift_variance *= weight.powi(2);
-            f.lag_qv = f.lag_qv.max(clock.expected_qv + clock.shift_variance);
-        }
-        f.error_rate = scatter * 1e9 / f.horizon_ns as f64;
+        f.risk.dependence_upper = (upper.powi(2) - parameter - impact).max(0.);
+        f.error_rate = self.fair_loss * 1e9 / f.horizon_ns as f64;
         if !(f.price.is_finite()
             && f.price > 0.
             && f.uncertainty_ticks.is_finite()
-            && f.volatility_scale > 0.
             && f.horizon_qv.is_finite()
             && f.lag_qv.is_finite()
             && f.error_rate.is_finite()
             && covariance.iter().flatten().all(|v| v.is_finite()))
         {
-            return Err("invalid joint calibrated moments".into());
+            return Err("invalid forward risk moments".into());
         }
         Ok(())
     }
@@ -429,8 +255,8 @@ impl Calibration {
                     for (&h, s) in &self.scores[regime] {
                         let reason = if h > upper || !self.public_ns.contains(&h) {
                             "outside_current_support"
-                        } else if let Some(reason) = s.blocker(h) {
-                            reason
+                        } else if s.objective(h).is_none() {
+                            "missing_realized_loss"
                         } else {
                             continue;
                         };
@@ -576,7 +402,6 @@ impl Calibration {
                 Err(error) => { self.window_failure = Some((h, error)); continue; }
             };
             let mut errors = vec![0.; jumps.len()];
-            let mut qv = 0.;
             let mut mix_sensitivity = 0.;
             let mut contribution = [0.; 2];
             for (channel, n) in law.parameters.channels.iter().zip(counts) {
@@ -584,7 +409,6 @@ impl Calibration {
                     errors[j] = -n * jumps[j];
                     contribution[j % 2] -= errors[j];
                     mix_sensitivity += n * cut.imbalance_slopes[j];
-                    qv += n * marks[j].second;
                 }
             }
             let x = contribution.iter().sum::<f64>();
@@ -593,8 +417,6 @@ impl Calibration {
                 Err(error) => { self.window_failure = Some((h, error)); continue; }
             };
             let sensitivity = mix_sensitivity + slope;
-            let coeff = self.scores[regime].get(&h).and_then(Scores::coefficients);
-            let predicted_change = coeff.map(|(w, b)| w * x + b);
             self.pending.insert(
                 h,
                 Origin {
@@ -604,8 +426,6 @@ impl Calibration {
                     start: mid,
                     last: mid,
                     x,
-                    predicted_change,
-                    qv,
                     discount: response.forgetting_per_second,
                     jumps: jumps.clone(),
                     errors,
@@ -620,9 +440,8 @@ impl Calibration {
             && let Some(o) = self.pending.get(&h)
             && o.end.checked_sub(h) == Some(now)
             && o.regime == regime
-            && let Some(change) = o.predicted_change
         {
-            self.opened = Some((now, h, o.start, change));
+            self.opened = Some((now, h, o.start, o.x));
         }
         Ok(())
     }
@@ -639,11 +458,8 @@ impl Calibration {
             .flat_map(|(regime, map)| {
                 map.iter().map(move |(&ns, s)| {
                     serde_json::json!({"excitation_dominant":regime==1,"horizon_ns":ns,
-                "effective_windows":s.effective(),"effective_pairs":(s.validation_square>0.).then(||s.validation_mass.powi(2)/s.validation_square),
-                "blocker":s.blocker(ns),"raw_slope":(s.var_x>0.).then(||s.cov_xy/s.var_x),
-                "mid_variance":s.var_y,"raw_variance":s.var_x,
-                "paired_gain":s.gain_mean,"paired_gain_variance":s.gain_variance,
-                "closed":s.windows,"coefficients":s.coefficients(),"paired":s.validated,"gain_lower_ticks2_per_second":s.objective(ns)})
+                "effective_windows":s.validation_mass.powi(2)/s.validation_square,
+                "paired_gain":s.gain_mean,"paired":s.validated,"gain_ticks2_per_second":s.objective(ns)})
                 })
             })
             .collect();
@@ -672,7 +488,7 @@ impl Calibration {
             .unwrap_or(0)
     }
     // A newer ticker identifies a label, but not a fresh depth covariate.
-    // A ticker-only endpoint supports raw regression, not joint attribution.
+    // A ticker-only endpoint supports loss evaluation, not joint attribution.
     pub(crate) fn advance_labels(&mut self, now: u64, mid: f64, until: u64) {
         self.opened = None;
         self.pending.retain(|&h, o| {
@@ -699,14 +515,8 @@ impl Calibration {
 }
 
 #[test]
-fn signed_regression_and_negative_skill_are_identifiable() {
-    let s = Scores {
-        mass: 4., square: 4., var_x: 1., var_y: 1., cov_xy: -0.25,
-        validation_mass: 2., validation_square: 2., mid_loss: 1., qv: 1.,
-        gain_mean: -0.25, gain_variance: 1.,
-        ..Scores::default()
-    };
-    assert_eq!(s.coefficients(), Some((-0.25, 0.)));
+fn negative_skill_still_ranks_an_observed_horizon() {
+    let s = Scores { validation_mass: 1., gain_mean: -0.25, ..Scores::default() };
     assert!(s.objective(10).is_some_and(|score| score < 0.));
-    assert_eq!(s.blocker(10), None);
+    assert!(Scores::default().objective(10).is_none());
 }

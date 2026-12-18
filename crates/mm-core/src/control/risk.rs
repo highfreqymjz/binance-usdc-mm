@@ -693,7 +693,6 @@ pub struct SideRisk {
     pub size_factor: f64,
     pub size_risk_ticks: f64,
     pub cancel_ticks: f64,
-    pub relative_loss: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -809,7 +808,6 @@ struct MarketRisk {
     latency_ticks: f64,
     market_width: f64,
     cancel_var: f64,
-    relative_loss: f64,
     forecast_variance: f64,
     calibrated_variance: f64,
     scale: f64,
@@ -828,10 +826,6 @@ fn market_risk(
         .iter()
         .find(|t| t.operation == 1)
         .ok_or("missing cancellation timing")?;
-    if !(f.mid_mse > 0. && f.mid_mse.is_finite() && f.price_mse.is_finite() && f.price_mse >= 0.) {
-        return Err("invalid paired sizing losses".into());
-    }
-    let relative_loss = f.price_mse / f.mid_mse;
     let timing_variance = |t: &super::fair::Timing| {
         (t.expected_qv + t.shift_variance).max(rate * t.mean_ns as f64 * 1e-9)
     };
@@ -865,7 +859,7 @@ fn market_risk(
         // Both bounds cover impact. Never subtract a marginal deviation
         // from a joint deviation to invent an independent residual.
         let uncertainty = f.uncertainty_ticks.max(
-            2. * f.weight.abs() * f.side_impact_se_ticks[s],
+            2. * f.side_impact_se_ticks[s],
         );
         let entry_var = directional.powi(2).max(timing_risk[s]);
         let latency_ticks = entry_var.max(cancel_var).sqrt();
@@ -877,7 +871,7 @@ fn market_risk(
         // conditional and public variance estimates by earned information.
         // Keep the timing and parameter envelopes even if fills look benign.
         let reference = spread.max(0.5);
-        let forecast_variance = (f.horizon_qv * relative_loss).max(2. * f.downside_mse[s]);
+        let forecast_variance = f.horizon_qv.max(f.price_mse).max(2. * f.downside_mse[s]);
         let calibrated_variance =
             forecast_variance + selection.variance_weight * selection.excess(forecast_variance);
         let exposure_variance = calibrated_variance.max(entry_var).max(cancel_var);
@@ -891,7 +885,6 @@ fn market_risk(
             latency_ticks,
             market_width,
             cancel_var,
-            relative_loss,
             forecast_variance,
             calibrated_variance,
             scale,
@@ -1013,7 +1006,6 @@ pub(crate) fn assess(
             latency_ticks,
             market_width,
             cancel_var,
-            relative_loss,
             forecast_variance,
             calibrated_variance,
             scale,
@@ -1067,7 +1059,6 @@ pub(crate) fn assess(
             uncertainty_ticks: uncertainty,
             latency_ticks,
             cancel_ticks: cancel_var.sqrt(),
-            relative_loss,
             size_risk_ticks,
             margin_pressure,
             reachable_lots: exposed,
@@ -1095,7 +1086,6 @@ pub(crate) fn assess(
             !s.half_width.is_finite()
                 || !s.calibrated_variance.is_finite()
                 || !s.size_risk_ticks.is_finite()
-                || !s.relative_loss.is_finite()
                 || !(0. ..=1.).contains(&s.size_factor)
                 || !s.curvature.is_finite()
                 || s.release_seconds.is_some_and(|v| !v.is_finite())
