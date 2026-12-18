@@ -701,7 +701,6 @@ struct Exit {
     rate: f64,
     ahead: f64,
     available: f64,
-    distance: usize,
 }
 fn exit(f: &Fair, s: usize, d: usize, order: Option<&OrderBelief>, planned: bool) -> Option<Exit> {
     let row = f.ladder.get(d)?;
@@ -721,7 +720,6 @@ fn exit(f: &Fair, s: usize, d: usize, order: Option<&OrderBelief>, planned: bool
         rate,
         ahead,
         available: row.exit_volume(s, entering)?,
-        distance: d,
     })
 }
 pub(crate) fn distance(i: &ControlInputs<'_>, s: usize, price: i64) -> Option<usize> {
@@ -744,12 +742,9 @@ fn capacity(
     let [low, high] = i.reachable_inventory_lots;
     let other = if s == 0 { high } else { low.saturating_neg() }.saturating_sub(held);
     let budget = exit.map_or(0, |e| {
-        let clear = (e.available - e.ahead).max(0.);
-        let room = if other > 0 {
-            (clear - other as f64).max(0.)
-        } else {
-            clear
-        };
+        // Flow capacity limits participation. FIFO ahead is inventory
+        // waiting time, not a competing inventory obligation.
+        let room = (e.available - other.max(0) as f64).max(0.);
         room.floor() as i64
     });
     budget.saturating_add(other.saturating_neg().max(0))
@@ -765,8 +760,9 @@ fn rejoin(
     let delay = clock.restart_ns[r]?;
     if delay >= release.through_ns { return None; }
     let mut e = exit(f, r, 0, None, false)?;
-    e.ahead = e.ahead.max(i.touch.depth_lots[r] as f64)
-        + clock.count(release.channel, delay)? * release.lots_per_mark;
+    let consumed = clock.count(release.channel, delay)? * release.lots_per_mark;
+    e.available = (e.available - consumed).max(0.);
+    e.ahead = e.ahead.max(i.touch.depth_lots[r] as f64) + delay as f64 * 1e-9 * e.rate;
     Some(e)
 }
 
@@ -779,10 +775,7 @@ pub(crate) fn withdrawal_limit(
         let mut e = rejoin(i, f, clock, r)?;
         // A slower release would invalidate the inventory premium already
         // quoted. Only credit volume reachable within that priced time.
-        let release = f.ladder.first()?.release[r].as_ref()?;
-        let end = ((seconds * 1e9).floor() as u64).min(release.through_ns);
-        if end <= clock.restart_ns[r]? { return None; }
-        e.available = e.available.min(clock.count(release.channel, end)? * release.lots_per_mark);
+        e.available = e.available.min((seconds * e.rate - e.ahead).max(0.));
         Some(e)
     });
     capacity(i, s, held, replacement)
@@ -1038,16 +1031,12 @@ pub(crate) fn assess(
         let remaining = (1. - utilization.max(margin_pressure)).max(1. / bound);
         let curvature = cash / (wealth * remaining);
         let reducing = if s == 0 { q < 0 } else { q > 0 };
-        let queue_time =
-            reverse.and_then(|e| f.ladder[e.distance].passage(clock, r, !restarting && old[r].is_none(), e.ahead));
-        let release = reverse.and_then(|e| {
-            let time = f.ladder[e.distance].passage(
-                clock,
-                r,
-                !restarting && old[r].is_none(),
-                e.ahead + exposed.max(1.),
-            )?;
-            Some(i.holding_by_side[s].map_or(time, |observed| time.max(observed)))
+        // Fluid time at the measured service rate. Extrapolate waiting
+        // cost only, never grant volume beyond the measured service budget.
+        let queue_time = reverse.map(|e| e.ahead / e.rate);
+        let release = reverse.map(|e| {
+            let time = (e.ahead + exposed.max(1.)) / e.rate;
+            i.holding_by_side[s].map_or(time, |observed| time.max(observed))
         });
         if q != 0
             && !reducing

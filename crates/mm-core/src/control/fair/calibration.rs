@@ -28,7 +28,6 @@ struct Origin {
     start: f64,
     last: f64,
     x: f64,
-    proposal: Option<f64>,
     predicted_change: Option<f64>,
     qv: f64,
     discount: f64,
@@ -68,28 +67,19 @@ pub(super) struct Scores {
     gain_mean: f64,
     gain_variance: f64,
     error_variance: f64,
-    proposal_mass: f64,
-    proposal_xy: f64,
-    proposal_xx: f64,
 }
 
-/// Weighted estimating equations for slope, intercept and the independent
-/// prospective gain. R'R is the sum of squared-weight row products, including
-/// all cross moments. Absence of a proposal contributes no gain score.
+/// Weighted signed regression. RᵀR holds squared-weight row cross products.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct CalibrationFactor([[f64; 7]; 7]);
+struct CalibrationFactor([[f64; 5]; 5]);
 
 impl CalibrationFactor {
-    fn insert(&mut self, decay: f64, x: f64, y: f64, p: Option<f64>) -> Result<()> {
-        let mut row = [1., x, y, x * x, x * y, 0., 0.];
-        if let Some(p) = p {
-            row[5] = p * p;
-            row[6] = p * y;
-        }
+    fn insert(&mut self, decay: f64, x: f64, y: f64) -> Result<()> {
+        let mut row = [1., x, y, x * x, x * y];
         if row.iter().any(|a| !a.is_finite()) {
             return Err("invalid calibration observation".into());
         }
-        for i in 0..7 {
+        for i in 0..5 {
             let r = &mut self.0[i];
             for v in &mut r[i..] {
                 *v *= decay;
@@ -103,7 +93,7 @@ impl CalibrationFactor {
             }
             let (c, s) = (r[i] / norm, row[i] / norm);
             r[i] = norm;
-            for j in i + 1..7 {
+            for j in i + 1..5 {
                 (r[j], row[j]) = (c * r[j] + s * row[j], c * row[j] - s * r[j]);
             }
         }
@@ -111,23 +101,13 @@ impl CalibrationFactor {
     }
 
     fn project(&self, fit: &Scores, forecast: f64) -> Result<[[f64; 2]; 2]> {
-        let (w, b) = fit.proposal().ok_or("missing calibration proposal")?;
-        let gain = fit.forward_gain().ok_or("missing calibration gain")?;
+        let (w, b) = fit.coefficients().ok_or("missing regression")?;
         let mut cov = [[0.; 2]; 2];
-        for &[one, x, y, xx, xy, pp, py] in &self.0 {
+        for &[one, x, y, xx, xy] in &self.0 {
             let residual = y - w * x - b * one;
-            let dw = if fit.cov_xy > fit.var_x {
-                0.
-            } else {
-                (xy - w * xx - b * x - fit.x * residual) / (fit.var_x * fit.mass)
-            };
+            let dw = (xy - w * xx - b * x - fit.x * residual) / (fit.var_x * fit.mass);
             let db = residual / fit.mass - fit.x * dw;
-            let dg = if fit.proposal_xy > fit.proposal_xx {
-                0.
-            } else {
-                (py - gain * pp) / (fit.proposal_xx * fit.proposal_mass)
-            };
-            let influence = [forecast * (gain * dw + w * dg), gain * db + b * dg];
+            let influence = [forecast * dw, db];
             for i in 0..2 {
                 for j in 0..2 {
                     cov[i][j] += influence[i] * influence[j];
@@ -151,7 +131,7 @@ impl Scores {
         self.mass * self.mass / self.square
     }
 
-    fn proposal(&self) -> Option<(f64, f64)> {
+    fn coefficients(&self) -> Option<(f64, f64)> {
         let variance = self.var_x;
         if !(self.effective() > 2. && variance.is_finite() && self.var_y > 0.) {
             return None;
@@ -159,28 +139,11 @@ impl Scores {
         if variance <= 0. {
             return None;
         }
-        let weight = (self.cov_xy / variance).clamp(0., 1.);
+        let weight = self.cov_xy / variance;
         let offset = self.y - weight * self.x;
-        (weight > 0. && weight.is_finite() && offset.is_finite()).then_some((weight, offset))
+        (weight.is_finite() && offset.is_finite()).then_some((weight, offset))
     }
 
-    fn forward_gain(&self) -> Option<f64> {
-        if !(self.proposal_mass > 0. && self.proposal_xy.is_finite()
-            && self.proposal_xx.is_finite() && self.proposal_xx > 0.) {
-            return None;
-        }
-        let gain = (self.proposal_xy / self.proposal_xx).min(1.);
-        (gain > 0.).then_some(gain)
-    }
-
-    fn coefficients(&self) -> Option<(f64, f64)> {
-        let (w, b) = self.proposal()?;
-        let gain = self.forward_gain()?;
-        (w * gain > 0.).then_some((w * gain, b * gain))
-    }
-    fn rank(&self, horizon: u64) -> Option<f64> {
-        self.objective(horizon).filter(|_| self.gain_mean > 0.)
-    }
     fn objective(&self, horizon: u64) -> Option<f64> {
         self.coefficients()?;
         let n = self.validation_mass.powi(2) / self.validation_square;
@@ -203,20 +166,11 @@ impl Scores {
         if !(self.var_x > 0.) {
             return Some("no_raw_prediction_variation");
         }
-        if self.proposal().is_none() {
-            return Some("invalid_slope");
-        }
-        if !(self.proposal_mass > 0.) {
-            return Some("missing_proposal_variation");
-        }
         if self.coefficients().is_none() {
-            return Some("invalid_forward_covariance");
+            return Some("invalid_slope");
         }
         if self.objective(h).is_none() {
             return Some("paired_sample_or_variation");
-        }
-        if self.gain_mean <= 0. {
-            return Some("paired_loss_not_better_than_mid");
         }
         None
     }
@@ -229,7 +183,7 @@ impl Scores {
         let y = o.last - o.start;
         let x = o.x;
         let mut factor = self.estimating_equations.clone();
-        factor.insert(decay, x, y, o.proposal)?;
+        factor.insert(decay, x, y)?;
         self.estimating_equations = factor;
         self.last_end = o.end;
         self.windows = self.windows.saturating_add(1);
@@ -248,12 +202,6 @@ impl Scores {
         self.x += share * dx;
         self.y += share * dy;
         self.qv += share * (o.qv - self.qv);
-        self.proposal_mass *= decay;
-        if let Some(p) = o.proposal {
-            self.proposal_mass += 1.;
-            self.proposal_xy += (p * y - self.proposal_xy) / self.proposal_mass;
-            self.proposal_xx += (p * p - self.proposal_xx) / self.proposal_mass;
-        }
         self.validation_mass *= decay;
         self.validation_square *= decay * decay;
         if let (Some(change), Some(terminal)) = (o.predicted_change, o.last_imbalance) {
@@ -457,7 +405,7 @@ impl Calibration {
             .iter()
             .filter(|(h, _)| **h > 0 && **h <= upper && self.public_ns.contains(h))
             .filter_map(|(&h, s)| {
-                let score = s.rank(h)?;
+                let score = s.objective(h)?;
                 price_available = true;
                 // Prefer covering a missing side, then feasible amendments.
                 // A shorter horizon may still support retention.
@@ -542,7 +490,7 @@ impl Calibration {
                 for m in &self.scores {
                     let rank = |h: u64| {
                         m.get(&h)
-                            .and_then(|s| s.rank(h))
+                            .and_then(|s| s.objective(h))
                     };
                     let incumbent = rank(*current);
                     let candidate = rank(next);
@@ -656,10 +604,6 @@ impl Calibration {
                     start: mid,
                     last: mid,
                     x,
-                    proposal: self.scores[regime]
-                        .get(&h)
-                        .and_then(Scores::proposal)
-                        .map(|(w, b)| w * x + b),
                     predicted_change,
                     qv,
                     discount: response.forgetting_per_second,
@@ -697,9 +641,9 @@ impl Calibration {
                     serde_json::json!({"excitation_dominant":regime==1,"horizon_ns":ns,
                 "effective_windows":s.effective(),"effective_pairs":(s.validation_square>0.).then(||s.validation_mass.powi(2)/s.validation_square),
                 "blocker":s.blocker(ns),"raw_slope":(s.var_x>0.).then(||s.cov_xy/s.var_x),
-                "mid_variance":s.var_y,"raw_variance":s.var_x,"proposal_xy":s.proposal_xy,"proposal_xx":s.proposal_xx,
+                "mid_variance":s.var_y,"raw_variance":s.var_x,
                 "paired_gain":s.gain_mean,"paired_gain_variance":s.gain_variance,
-                "closed":s.windows,"proposal_mass":s.proposal_mass,"coefficients":s.coefficients(),"paired":s.validated,"gain_lower_ticks2_per_second":s.objective(ns)})
+                "closed":s.windows,"coefficients":s.coefficients(),"paired":s.validated,"gain_lower_ticks2_per_second":s.objective(ns)})
                 })
             })
             .collect();
@@ -755,29 +699,14 @@ impl Calibration {
 }
 
 #[test]
-fn shrink_before_scoring_against_mid() {
-    let mut s = Scores {
-        mass: 4.,
-        square: 4.,
-        var_x: 1.,
-        var_y: 1.,
-        cov_xy: 1.,
-        proposal_mass: 4.,
-        proposal_xy: 0.25,
-        proposal_xx: 1.,
+fn signed_regression_and_negative_skill_are_identifiable() {
+    let s = Scores {
+        mass: 4., square: 4., var_x: 1., var_y: 1., cov_xy: -0.25,
+        validation_mass: 2., validation_square: 2., mid_loss: 1., qv: 1.,
+        gain_mean: -0.25, gain_variance: 1.,
         ..Scores::default()
     };
-    assert_eq!(s.coefficients(), Some((0.25, 0.)));
-    assert_eq!(s.rank(10), None);
-    s.validation_mass = 2.;
-    s.validation_square = 2.;
-    s.mid_loss = 1.;
-    s.qv = 1.;
-    s.gain_mean = 0.25;
-    s.gain_variance = 1.;
-    assert!(s.rank(10).is_some_and(|score| score < 0.));
-    s.gain_mean = 0.;
-    assert_eq!(s.rank(10), None);
-    s.proposal_xy = -0.25;
-    assert_eq!(s.coefficients(), None);
+    assert_eq!(s.coefficients(), Some((-0.25, 0.)));
+    assert!(s.objective(10).is_some_and(|score| score < 0.));
+    assert_eq!(s.blocker(10), None);
 }
