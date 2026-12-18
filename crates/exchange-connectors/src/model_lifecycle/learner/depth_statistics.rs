@@ -695,9 +695,8 @@ pub(super) fn rates_refuted(installed: &ExecutionLaw, current: &ExecutionLaw) ->
         if a.depth[side].len() != b.depth[side].len() {
             return true;
         }
-        let changed = |x: f64, t: f64, y: f64, u: f64| {
-            t <= 0. || u < t || y < x || x / t != y / u
-        };
+        // One standard error of the current count, as for the touch laws.
+        let changed = super::rate_refuted;
         if changed(
             a.removed_lots[side],
             a.lot_seconds[side],
