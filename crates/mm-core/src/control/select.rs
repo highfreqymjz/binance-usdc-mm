@@ -487,7 +487,7 @@ pub(crate) fn continuous_decision(
     if budget_ns == 0 {
         return Err("Unknown: no event-thread decision budget remains".into());
     }
-    let work = super::inventory::ResourceLimitedWork::new(
+    let mut work = super::inventory::ResourceLimitedWork::new(
         check_solver_resources,
         started,
         std::time::Duration::from_nanos(room_ns.min(budget_ns)),
