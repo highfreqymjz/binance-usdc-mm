@@ -604,7 +604,22 @@ fn capacity(
         };
         room.floor() as i64
     });
-    budget.saturating_add(other.saturating_neg().max(0))
+    // Trial rule approved by the maintainer on 2026-12-18. The exit budget
+    // above subtracts the whole external touch depth from the reverse
+    // service of the release window and was zero on every SOLUSDC cut
+    // observed (338 of 338 decisions on Tokyo), so nothing was ever
+    // quoted and no private fill could be measured. While this side has
+    // no other reachable exposure, one minimum legal order at the touch
+    // is admitted. A position in this direction admits nothing more.
+    let trial = if other <= 0 {
+        [i.touch.bid_ticks, i.touch.ask_ticks][s]
+            .checked_mul(i.tick_atoms)
+            .and_then(|price| i.contract.minimum_post_lots(price).ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    budget.saturating_add(other.saturating_neg().max(0)).max(trial)
 }
 
 // A canceled generation contributes no rank. Charge service consumed
