@@ -82,6 +82,21 @@ impl OperatingMetrics {
                 Choice::Unknown(_) => totals.decisions_unknown += 1,
             }
         });
+        // Keep the decision refusal distinct from elapsed depth outage time.
+        if let Choice::Unknown(reason)=&record.decision.choice {
+            let key=match reason.as_str() {
+                r if r.contains("missing measured order residence")=>"residence",
+                r if r.contains("no placement timing")=>"post_clock",
+                r if r.contains("no cancellation timing")=>"cancel_clock",
+                r if r.contains("no execution timing")=>"execution_clock",
+                r if r.contains("entry latency exceeds")=>"entry_horizon",
+                r if r.contains("no identified forward Fair Value")=>"fair_horizon",
+                r if r.contains("Fair Value")=>"fair_calibration",
+                r if r.contains("independent price clusters")=>"impact_clusters",
+                other=>GAP_NAMES[unknown_gap(other) as usize],
+            };
+            *self.window.unknown_decision_counts.entry(key).or_default()+=1;
+        }
         self.valuation = match &record.decision.choice {
             Choice::Unknown(reason) => Some(Valuation {
                 review_ns: record.review_ns,

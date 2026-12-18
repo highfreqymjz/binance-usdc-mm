@@ -574,6 +574,15 @@ fn print_monitor_panel(status: &mm_core::status::Status) {
         status.control_sha256, status.control_valid_until_ns
     );
     println!("  Market         : degraded={:?}  trades={:?}", status.market_degraded, status.market_trades);
+    match &status.public_fair {
+        Ok(f) => println!("  Public FV      : ticks={} horizon_ns={} paired={}",f.price,f.horizon_ns,f.paired_windows),
+        Err(reason) => println!("  Public FV      : unavailable ({reason})"),
+    }
+    println!("  Placement data : sufficient={:?} post/cancel/amend/residence={:?}",
+        status.placement_evidence,status.execution_observations);
+    println!("  Actual quotes  : bid/ask resting seconds={:?} both resting fraction={:?} matched reports={}",
+        status.execution_quality.resting_seconds,status.execution_quality.both_resting_fraction,
+        status.execution_quality.matched_reports);
     println!("  Model fault    : {:?}", status.model_fault);
     println!("  Model unavailable: {:?}", status.model_unavailable);
     println!(
@@ -593,8 +602,17 @@ fn print_monitor_panel(status: &mm_core::status::Status) {
             "  Decision       : seq={}  choice={}  prepared_commands={}  current={}",
             decision.sequence, decision.choice, decision.prepared_commands, decision.current
         );
+        if let Some(eligibility)=decision.eligibility {
+            println!("  Bid/ask target : eligibility={eligibility:?} lots={:?} deferred={:?}",
+                decision.target_lots,decision.deferred);
+        }
     } else {
         println!("  Decision       : none");
+    }
+    if let Some(clock)=status.authority_sources.get("/fapi/v1/time") {
+        println!("  Clock proof    : offset_ms={:?} remaining_ns={:?} latched={}",
+            clock.clock_offset_ms,clock.valid_until_ns.map(|t|t.saturating_sub(status.clock_ns)),
+            status.halt_reasons.iter().any(|r|r=="server_clock_offset"));
     }
     println!("  Deadman armed  : {}", status.deadman_armed);
     println!("  Halt reasons   : {:?}", status.halt_reasons);

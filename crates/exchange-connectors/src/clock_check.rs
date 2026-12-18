@@ -46,7 +46,7 @@ pub(crate) fn calibrate(offset: (i64, i64)) -> Result<(u64, u64)> {
     if lower > upper {
         return Err("inverted server clock offset interval".into());
     }
-    let width = u64::try_from(upper - lower).map_err(|_| "clock width overflow")?.saturating_add(1);
+    let width = upper.abs_diff(lower).checked_add(1).ok_or("clock width overflow")?;
     let ahead = lower.saturating_add(crate::rest::BINANCE_AHEAD_MS).saturating_sub(1);
     let behind = i64::try_from(crate::rest::BINANCE_RECV_WINDOW_MS).map_err(|_| "overflow")?
         .saturating_sub(upper).saturating_sub(1);
@@ -141,6 +141,14 @@ impl ClockCheck {
     pub(crate) fn tripped(&self) -> bool {
         self.tripped
     }
+    pub(crate) fn expire_if_due(&mut self, engine: &mut Engine, now: Instant) -> Result<Option<Outcome>> {
+        if !self.tripped && self.proof_expires.is_some_and(|expires| now >= expires) {
+            return self.trip(engine,
+                "server clock evidence expired without a successful measurement".into()).map(Some);
+        }
+        Ok(None)
+    }
+
     fn schedule_before_expiry(&mut self, sampled: Instant, now_ns: u64, valid_until_ns: u64) -> Result<()> {
         let remaining = Duration::from_nanos(valid_until_ns.saturating_sub(now_ns));
         // The previous schedule left exactly one permit plus one transport.
@@ -148,7 +156,9 @@ impl ClockCheck {
         // Reserve both reads and that wait, without extending the proof.
         let attempt = self.admission.saturating_add(self.timeout);
         let reserve = attempt.saturating_add(self.admission).saturating_add(attempt);
-        let dispatch = remaining.saturating_sub(reserve);
+        // A delayed event loop must not consume the entire retry allowance.
+        // Start no later than the midpoint, preserving the original expiry.
+        let dispatch = remaining.saturating_sub(reserve).min(remaining / 2);
         let latest_start = sampled.checked_add(dispatch).ok_or("clock refresh deadline overflow")?;
         self.next_due = latest_start;
         self.proof_expires = Some(sampled.checked_add(remaining).ok_or("clock expiry overflow")?);
@@ -169,9 +179,8 @@ impl ClockCheck {
         client: &crate::rest::Client,
         clock: &crate::driver::Clock,
     ) -> Result<Option<Outcome>> {
-        if !self.tripped && self.proof_expires.is_some_and(|expires| now >= expires) {
-            return self.trip(engine,
-                "server clock evidence expired without a successful measurement".into()).map(Some);
+        if let Some(trip) = self.expire_if_due(engine, now)? {
+            return Ok(Some(trip));
         }
         if self.inflight.is_some() || now < self.next_due {
             return Ok(None);
@@ -191,7 +200,7 @@ impl ClockCheck {
             Err(reason) if crate::driver::budget_refused(&reason) => {
                 // No measurement was attempted. Keep the previous proof
                 // until its actual expiry and retry at the next admission.
-                self.next_due = now.checked_add(self.admission).ok_or("clock retry overflow")?;
+                self.schedule_retry(now)?;
                 return Ok(None);
             }
             Err(reason) => {
@@ -386,7 +395,13 @@ impl ClockCheck {
             return self
                 .fail(
                     engine,
-                    "clock response incomplete, expired or outside its causal interval".into(),
+                    format!("clock response unusable: status={} complete={} old_epoch={} causal={} proof_remaining_ns={:?} worker_overdue_ns={} receipt_to_commit_ns={}",
+                        response.status, response.complete, measured.request_started_ns<self.minimum_request_ns,
+                        measured.receive_ns>=measured.request_started_ns && measured.receive_ns<=now_ns
+                            && measured.received_ms.checked_mul(1_000_000).is_some_and(|ns|ns<=measured.anchor_wall_ns),
+                        valid_until.map(|end|end.saturating_sub(now_ns)),
+                        sampled.saturating_duration_since(pending.deadline).as_nanos(),
+                        now_ns.saturating_sub(measured.receive_ns)),
                 )
                 .map(Some);
         }
@@ -403,6 +418,7 @@ impl ClockCheck {
             .get("/fapi/v1/time")
             .is_some_and(|old| old.receive_ns >= measured.receive_ns)
         {
+            self.schedule_retry(Instant::now())?;
             return Ok(Some(Outcome::Failed(
                 "clock response superseded by a newer receipt".into(),
             )));
@@ -425,6 +441,10 @@ impl ClockCheck {
             measured.request_started_ns, measured.anchor_wall_ns, valid_until, offset,
             Some(uncertainty), self.admission, self.timeout,
         )?;
+        // Durable accounting may have consumed the balance of the old lease.
+        if let Some(trip) = self.expire_if_due(engine, Instant::now())? {
+            return Ok(Some(trip));
+        }
         engine.apply(Event::AuthorityObservation(observation))?;
         self.schedule_before_expiry(sampled, now_ns, valid_until.ok_or("clock validity overflow")?)?;
         Ok(Some(Outcome::Within(offset)))
@@ -435,10 +455,19 @@ impl ClockCheck {
             reason: reason.clone(),
             now_ns: engine.state().clock_ns,
         })?;
-        // Retry once a request could again be admitted; the live proof, if
-        // any, still holds until it expires (`start` latches the halt then).
-        self.next_due = Instant::now().checked_add(self.admission).ok_or("clock retry overflow")?;
+        // Retry within the old proof when possible. start() still checks
+        // admission, cooldown, worker ownership and the unmodified expiry.
+        self.schedule_retry(Instant::now())?;
         Ok(Outcome::Failed(reason))
+    }
+
+    fn schedule_retry(&mut self, now: Instant) -> Result<()> {
+        let delay=self.proof_expires.filter(|_| !self.tripped).map_or(self.admission, |expiry|
+            expiry.saturating_duration_since(now)
+                .saturating_sub(self.admission.saturating_add(self.timeout))
+                .min(self.admission));
+        self.next_due=now.checked_add(delay).ok_or("clock retry overflow")?;
+        Ok(())
     }
     fn trip(&mut self, engine: &mut Engine, reason: String) -> Result<Outcome> {
         self.tripped = true;
@@ -498,7 +527,7 @@ fn refresh_reserves_a_failed_read_and_retry_without_renewing_authority() {
     let now = Instant::now();
     let mut check = ClockCheck::new(245, 350, now).unwrap();
     check.schedule_before_expiry(now, 0, 4_000_000_000).unwrap();
-    assert_eq!(check.next_due, now + Duration::from_millis(2460));
+    assert_eq!(check.next_due, now + Duration::from_millis(2000));
     assert_eq!(check.proof_expires, Some(now + Duration::from_secs(4)));
     check.schedule_before_expiry(now, 0, 100_000_000).unwrap();
     assert_eq!(check.next_due, now);

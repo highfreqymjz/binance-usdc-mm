@@ -1338,6 +1338,18 @@ impl Session {
             }
             self.account_reconciled();
             for reason in self.reconcile_clears() {
+                // The snapshot itself may have advanced canonical time or
+                // invalidated the proof since the driver granted permission.
+                if reason == crate::clock_check::SERVER_CLOCK_HALT {
+                    let state = engine.state();
+                    let endpoint = "/fapi/v1/time";
+                    if state.authority_faults.contains_key(endpoint)
+                        || state.authority_sources.get(endpoint)
+                            .and_then(|proof| proof.request_accounting_range(state.clock_ns)).is_none()
+                    {
+                        continue;
+                    }
+                }
                 if engine.state().halted.contains(reason) {
                     engine.apply(Event::ClearTrip {
                         reason: reason.into(),

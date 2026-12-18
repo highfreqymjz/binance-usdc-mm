@@ -43,6 +43,7 @@ pub struct PriceRisk {
     pub impact_diagonal: f64,
     pub impact_cross: f64,
     pub calibration: f64,
+    pub calibration_covariance: [[f64;2];2],
     pub bias_variance: f64,
     pub validation_bias: f64,
     pub innovation_means: [f64; 4],
@@ -93,7 +94,7 @@ pub struct Fair {
     pub amend: Option<[bool; 2]>,
     pub risk: PriceRisk,
     pub excitation_dominant: bool,
-    /// Empty for public as-of pricing. Timing.source identifies operation-specific or authenticated RTT samples.
+    /// Empty for public as-of pricing. Timing.source identifies operation-specific samples.
     pub timing: Vec<Timing>,
     pub entry_clock_supported: [bool; 2],
     pub service_ns: u64,

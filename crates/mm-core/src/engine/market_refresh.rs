@@ -48,8 +48,12 @@ impl State {
         let ttl = self.config.safety_policy.health_ttl_ms.checked_mul(1_000_000)
             .ok_or("public health TTL overflow")?;
         let until = depth_until.min(ticker.receive_ns.saturating_add(ttl));
-        if self.has_depth_gap() || !self.depth_evidence(now).book_matches() {
-            return Err("public book or trade history incomplete".into());
+        if self.has_depth_gap() {
+            return Err("public depth stream gap".into());
+        }
+        let evidence=self.depth_evidence(now);
+        if !evidence.book_matches() {
+            return Err(evidence.reason().into());
         }
         Ok(until)
     }

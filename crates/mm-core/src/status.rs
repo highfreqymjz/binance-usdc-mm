@@ -162,6 +162,9 @@ pub struct DecisionSummary {
     pub review_ns: u64,
     pub choice: String,
     pub prepared_commands: usize,
+    pub eligibility: Option<[crate::control::quote::Eligibility;2]>,
+    pub target_lots: Option<[i64;2]>,
+    pub deferred: Option<[Option<String>;2]>,
     pub current: bool,
 }
 
@@ -189,6 +192,9 @@ pub struct Status {
     pub execution_quality: crate::engine::realized::Quality,
     pub online_evaluation: Option<crate::control::evaluation::Report>,
     pub public_fair: Result<crate::control::fair::Fair>,
+    pub placement_evidence: Option<bool>,
+    /// Post, Cancel, Amend and completed residence intervals.
+    pub execution_observations: Option<[u64;4]>,
     pub model_sha256: Option<String>,
     pub model_epoch: u64,
     pub model_fault: Option<String>,
@@ -267,6 +273,9 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                     Choice::Unknown(reason) => format!("unknown: {reason}"),
                 },
                 prepared_commands: record.plan.commands.len(),
+                eligibility: record.decision.target.as_ref().map(|t|t.eligibility),
+                target_lots: record.decision.target.as_ref().map(|t|t.size_lots),
+                deferred: record.decision.target.as_ref().map(|t|t.deferred.clone()),
                 current: decision_current(state, record, now_ns)?,
             })
         })
@@ -283,6 +292,11 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         execution_quality: state.quality(),
         online_evaluation: state.market.as_ref().map(|m|m.evaluation.report()),
         public_fair: state.public_fair_at(now_ns),
+        placement_evidence: state.model.as_ref().map(|m|m.placement_evidence()),
+        execution_observations: state.model.as_ref().and_then(|m|{
+            let [post,cancel,amend]=m.execution.confirmation_latency.as_ref()?.basis.map(|b|b.own_samples);
+            Some([post,cancel,amend,m.execution.evidence.tracked_orders])
+        }),
         model_sha256: state.model.as_ref().map(|model| model.sha256()).transpose()?,
         model_epoch: state.model_epoch,
         model_fault: state.model_fault.clone(),

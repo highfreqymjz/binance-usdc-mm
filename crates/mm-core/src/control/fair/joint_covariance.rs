@@ -29,6 +29,7 @@ impl Frozen {
 pub(super) struct Joint {
     layout: Vec<Vec<(usize, i64)>>,
     lengths: [usize; 7],
+    pending_decay: f64,
     mass: f64,
     squares: f64,
     mean: Vec<f64>,
@@ -87,13 +88,13 @@ impl Joint {
             })
             .collect())
     }
-    pub(super) fn observe(
-        &mut self,
-        origin: Frozen,
-        errors: [f64; 4],
-        now: u64,
-        rate: f64,
-    ) -> Result<()> {
+    // Carry every intervening window's actual discount without scanning the
+    // full QR factor until a new paired innovation arrives.
+    pub(super) fn discount(&mut self, decay: f64) {
+        self.pending_decay *= decay;
+    }
+
+    pub(super) fn observe(&mut self, origin: Frozen, errors: [f64; 4], now: u64) -> Result<()> {
         let Frozen {
             layout,
             lengths,
@@ -101,26 +102,26 @@ impl Joint {
         } = origin;
         let mut delta = Arc::unwrap_or_clone(values);
         delta.extend(errors);
-        if delta.iter().any(|v| !v.is_finite()) || now < self.time || !rate.is_finite() || rate < 0.
+        if delta.iter().any(|v| !v.is_finite())
+            || now <= self.time
+            || !(0.0..=1.0).contains(&self.pending_decay)
         {
             return Err("invalid joint forecast observation".into());
         }
-        let decay = (-rate * (now - self.time) as f64 * 1e-9).exp();
+        let decay = std::mem::replace(&mut self.pending_decay, 1.);
         let old = self.mass * decay;
         if self.layout != layout || self.lengths != lengths || old == 0. {
             *self = Self {
                 layout,
                 lengths,
                 mean: delta,
+                pending_decay: 1.,
                 mass: 1.,
                 squares: 1.,
                 samples: 1,
                 time: now,
                 ..Self::default()
             };
-            return Ok(());
-        }
-        if now == self.time {
             return Ok(());
         }
         self.mass = old + 1.;

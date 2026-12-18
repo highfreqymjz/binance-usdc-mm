@@ -165,6 +165,7 @@ impl OperatingMetrics {
             (Reason::InstalledMarket, state.hawkes_diagnostics(self.last_ns)),
             (Reason::MarketEvidence, serde_json::json!({
                 "unknown_ns_by_reason": self.window.depth_reason_ns,
+                "unknown_decision_counts":self.window.unknown_decision_counts,
                 "depth": state.depth_diagnostics(self.last_ns),
             })),
         ] {

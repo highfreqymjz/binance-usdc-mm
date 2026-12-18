@@ -813,20 +813,29 @@ impl Driver {
         let Some(mut check) = self.clock_check.take() else {
             return Ok(());
         };
-        let result = check
-            .poll(engine, &self.clock)
-            .and_then(|done| match done {
+        // Expiry is independent of dispatch permission and worker availability.
+        let result = (|| -> Result<Option<Outcome>> {
+            if let Some(trip) = check.expire_if_due(engine, now)? {
+                return Ok(Some(trip));
+            }
+            let done = check.poll(engine, &self.clock)?;
+            let current = Instant::now();
+            if let Some(trip) = check.expire_if_due(engine, current)? {
+                return Ok(Some(trip));
+            }
+            match done {
                 Some(outcome) => Ok(Some(outcome)),
                 None if allow_start => check.start(
                     engine,
-                    now,
+                    current,
                     wall_ms,
                     |engine| self.admit_stream(engine, Kind::QueryWeighted { weight: 1 }),
                     &self.client,
                     &self.clock,
                 ),
                 None => Ok(None),
-            });
+            }
+        })();
         let result = result.and_then(|outcome| {
             if !self.initial_clock_verified
                 && let Some(Outcome::Within((lower, upper))) = &outcome
@@ -840,7 +849,14 @@ impl Driver {
             }
             Ok(outcome)
         });
-        session.set_clear_clock_halt_on_reconcile(self.initial_clock_verified && !check.tripped());
+        let state = engine.state();
+        let endpoint = "/fapi/v1/time";
+        session.set_clear_clock_halt_on_reconcile(
+            result.is_ok() && self.initial_clock_verified && !check.tripped()
+                && !state.authority_faults.contains_key(endpoint)
+                && self.clock.now_ns().is_ok_and(|ns| state.authority_sources.get(endpoint)
+                    .and_then(|proof| proof.request_accounting_range(ns)).is_some()),
+        );
         self.clock_check = Some(check);
         match result? {
             Some(Outcome::Tripped(reason)) => self.runlog.emit(

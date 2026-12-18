@@ -44,6 +44,7 @@ struct Origin {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Scores {
     joint: joint_covariance::Joint,
+    estimating_equations: CalibrationFactor,
     windows: u64,
     last_end: u64,
     mass: f64,
@@ -73,6 +74,74 @@ pub(super) struct Scores {
     proposal_mass: f64,
     proposal_xy: f64,
     proposal_xx: f64,
+}
+
+/// Weighted estimating equations for slope, intercept and the independent
+/// prospective gain. R'R is the sum of squared-weight row products, including
+/// all cross moments. Absence of a proposal contributes no gain score.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct CalibrationFactor([[f64; 7]; 7]);
+
+impl CalibrationFactor {
+    fn insert(&mut self, decay: f64, x: f64, y: f64, p: Option<f64>) -> Result<()> {
+        let mut row = [1., x, y, x * x, x * y, 0., 0.];
+        if let Some(p) = p {
+            row[5] = p * p;
+            row[6] = p * y;
+        }
+        if row.iter().any(|a| !a.is_finite()) {
+            return Err("invalid calibration observation".into());
+        }
+        for i in 0..7 {
+            let r = &mut self.0[i];
+            for v in &mut r[i..] {
+                *v *= decay;
+            }
+            if row[i] == 0. {
+                continue;
+            }
+            let norm = r[i].hypot(row[i]);
+            if !norm.is_finite() {
+                return Err("invalid calibration factor".into());
+            }
+            let (c, s) = (r[i] / norm, row[i] / norm);
+            r[i] = norm;
+            for j in i + 1..7 {
+                (r[j], row[j]) = (c * r[j] + s * row[j], c * row[j] - s * r[j]);
+            }
+        }
+        Ok(())
+    }
+
+    fn project(&self, fit: &Scores, forecast: f64) -> Result<[[f64; 2]; 2]> {
+        let (w, b) = fit.proposal().ok_or("missing calibration proposal")?;
+        let gain = (fit.proposal_xy / fit.proposal_xx).min(1.);
+        let mut cov = [[0.; 2]; 2];
+        for &[one, x, y, xx, xy, pp, py] in &self.0 {
+            let residual = y - w * x - b * one;
+            let dw = if fit.cov_xy > fit.var_x {
+                0.
+            } else {
+                (xy - w * xx - b * x - fit.x * residual) / (fit.var_x * fit.mass)
+            };
+            let db = residual / fit.mass - fit.x * dw;
+            let dg = if fit.proposal_xy > fit.proposal_xx {
+                0.
+            } else {
+                (py - gain * pp) / (fit.proposal_xx * fit.proposal_mass)
+            };
+            let influence = [forecast * (gain * dw + w * dg), gain * db + b * dg];
+            for i in 0..2 {
+                for j in 0..2 {
+                    cov[i][j] += influence[i] * influence[j];
+                }
+            }
+        }
+        if cov.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("nonfinite calibration covariance".into());
+        }
+        Ok(cov)
+    }
 }
 
 fn regime(base: &[f64], rates: &[f64]) -> usize {
@@ -109,6 +178,9 @@ impl Scores {
         (weight > 0. && weight.is_finite()).then_some((weight, b * gain))
     }
     fn rank(&self, horizon: u64) -> Option<f64> {
+        self.objective(horizon).filter(|v| *v > 0.)
+    }
+    fn objective(&self, horizon: u64) -> Option<f64> {
         self.coefficients()?;
         let n = self.validation_mass.powi(2) / self.validation_square;
         if !(n.is_finite() && n > 1. && self.var_y > 0. && self.mid_loss > 0. && self.qv > 0.) {
@@ -117,12 +189,24 @@ impl Scores {
         let gain = self.gain_mean;
         let se = (self.gain_variance / (n - 1.)).sqrt();
         let value = (gain - se) * 1e9 / horizon as f64;
-        (value.is_finite() && value > 0.).then_some(value)
+        value.is_finite().then_some(value)
     }
 
     fn blocker(&self, h: u64) -> Option<&'static str> {
+        if !(self.effective() > 2.) {
+            return Some("regression_effective_sample");
+        }
+        if !(self.var_y > 0.) {
+            return Some("no_mid_variation");
+        }
+        if !(self.var_x > 0.) {
+            return Some("no_raw_prediction_variation");
+        }
         if self.proposal().is_none() {
-            return Some("unidentified_positive_slope");
+            return Some("nonpositive_or_invalid_slope");
+        }
+        if !(self.proposal_mass > 0. && self.proposal_xx > 0.) {
+            return Some("missing_proposal_variation");
         }
         if self.coefficients().is_none() {
             return Some("no_positive_forward_covariance");
@@ -130,14 +214,24 @@ impl Scores {
         if !self.joint.ready() {
             return Some("joint_effective_sample");
         }
+        if self.objective(h).is_none() {
+            return Some("paired_sample_or_variation");
+        }
+        if self.gain_mean <= 0. {
+            return Some("paired_loss_not_better_than_mid");
+        }
         if self.rank(h).is_none() {
-            return Some("paired_gain_or_variation");
+            return Some("paired_gain_below_standard_error");
         }
         None
     }
 
     fn record(&mut self, o: Origin) -> Result<()> {
-        let decay = (-o.discount * o.end.saturating_sub(self.last_end) as f64 * 1e-9).exp();
+        if o.end <= self.last_end || !o.discount.is_finite() || o.discount < 0. {
+            return Err("invalid fair window chronology or discount".into());
+        }
+        let decay = (-o.discount * (o.end - self.last_end) as f64 * 1e-9).exp();
+        self.joint.discount(decay);
         self.last_end = o.end;
         self.windows = self.windows.saturating_add(1);
         let previous = self.mass * decay;
@@ -145,6 +239,7 @@ impl Scores {
         self.square = self.square * decay * decay + 1.;
         let y = o.last - o.start;
         let x = o.x;
+        self.estimating_equations.insert(decay, x, y, o.proposal)?;
         let flow = o.errors.iter().sum::<f64>();
         let liquidity = o.sensitivity * (o.last_imbalance - o.imbalance);
         // Normalized weighted Welford updates avoid subtracting nearly
@@ -169,7 +264,25 @@ impl Scores {
         if let Some(change) = o.predicted_change {
             let v = [flow, liquidity, y - x - flow - liquidity, x - change];
             let frozen = o.frozen.ok_or("missing origin coordinates")?;
-            self.joint.observe(frozen, v, o.end, o.discount)?;
+            self.joint.observe(frozen, v, o.end)?;
+            // No validation from an incompatible coordinate system may
+            // certify this projection. Keep the separate raw regression.
+            if self.joint.samples == 1 {
+                self.validation_mass = 0.;
+                self.validation_square = 0.;
+                self.validated = 0;
+                self.components = [0.; 4];
+                self.covariance = [[0.; 4]; 4];
+                self.row_squares = 0.;
+                self.validated_raw_loss = 0.;
+                self.mid_loss = 0.;
+                self.fair_loss = 0.;
+                self.fair_bias = 0.;
+                self.downside = [0.; 2];
+                self.gain_mean = 0.;
+                self.gain_variance = 0.;
+                self.error_variance = 0.;
+            }
             let previous = self.validation_mass;
             self.validated = self.validated.saturating_add(1);
             self.validation_mass += 1.;
@@ -227,8 +340,12 @@ impl Scores {
         if !(variance > 0. && self.effective() > 2. && n > 1. && n.is_finite()) {
             return Err("unidentified calibration variance".into());
         }
-        let calibration = scatter * (x - self.x).powi(2) / variance / (self.effective() - 2.);
-        let bias_variance = scatter / (n - 1.);
+        let calibration_covariance = self.estimating_equations.project(self, x)?;
+        let calibration = calibration_covariance[0][0];
+        let bias_variance = calibration_covariance[1][1];
+        let combined = (calibration + bias_variance + 2. * calibration_covariance[0][1])
+            .max(0.)
+            .sqrt();
         let impact = f.impact_se_ticks.powi(2);
         let covariance = self.covariance;
         for block in &mut gradients[..5] {
@@ -257,6 +374,7 @@ impl Scores {
             parameter_parts,
             impact,
             calibration,
+            calibration_covariance,
             bias_variance,
             impact_diagonal: 0.,
             impact_cross: 0.,
@@ -296,13 +414,14 @@ impl Scores {
         if parts.iter().any(|x| !x.is_finite()) {
             return Err("invalid estimator dispersion".into());
         }
-        let upper = parts.iter().sum::<f64>();
-        let largest = parts.into_iter().fold(0., f64::max);
+        // Treat the identified calibration pair as a single correlated block.
+        let upper = parts[..5].iter().sum::<f64>() + combined;
+        let largest = parts[..5].iter().copied().fold(combined, f64::max);
         f.risk.estimator_sigma_ticks = parts;
         // Sharp PSD bounds with fixed marginal variances and unknown correlations.
         f.risk.variance_bounds = [(2. * largest - upper).max(0.).powi(2), upper.powi(2)];
         f.uncertainty_ticks = upper.max(f.risk.joint_parameter_variance.sqrt());
-        let diagonal = weight.powi(2) * (parameter + impact) + calibration + bias_variance;
+        let diagonal = weight.powi(2) * (parameter + impact) + combined.powi(2);
         f.risk.dependence_upper = (upper.powi(2) - diagonal).max(0.);
         f.volatility_scale = self.var_y / self.qv;
         f.horizon_qv *= f.volatility_scale;
@@ -377,8 +496,9 @@ impl Calibration {
         } else {
             None
         };
+        let regime = regime(base, rates);
         let mut price_available = false;
-        self.scores[regime(base, rates)]
+        self.scores[regime]
             .iter()
             .filter(|(h, _)| **h > 0 && **h <= upper && self.public_ns.contains(h))
             .filter_map(|(&h, s)| {
@@ -408,7 +528,22 @@ impl Calibration {
                 if price_available {
                     "entry latency exceeds every validated pricing horizon".into()
                 } else {
-                    "no identified forward Fair Value horizon in this regime".into()
+                    let mut reasons = BTreeMap::new();
+                    for (&h, s) in &self.scores[regime] {
+                        let reason = if h > upper || !self.public_ns.contains(&h) {
+                            "outside_current_support"
+                        } else if let Some(reason) = s.blocker(h) {
+                            reason
+                        } else if !s.joint.compatible(model) {
+                            "joint_layout_changed"
+                        } else {
+                            continue;
+                        };
+                        *reasons.entry(reason).or_insert(0usize) += 1;
+                    }
+                    format!(
+                        "no identified forward Fair Value horizon in regime {regime}: {reasons:?}"
+                    )
                 }
             })
     }
@@ -445,15 +580,47 @@ impl Calibration {
                 split(&mut self.refined_ns, pair[0], pair[1]);
             }
             for scores in &self.scores {
-                let best = scores
+                let observations: Vec<_> = scores
                     .iter()
                     .filter_map(|(&h, s)| {
-                        if h > support || !s.joint.compatible(model) {
-                            return None;
-                        }
-                        Some((h, s.rank(h)?))
+                        (h <= support && s.joint.compatible(model)).then_some(())?;
+                        Some((h, s.objective(h)?))
                     })
+                    .collect();
+                // A continuous stationary point proposes new deadlines only.
+                // The polynomial is never used to price, score, or authorize.
+                // Include negative observed scores to bracket narrow maxima.
+                let best = observations
+                    .iter()
+                    .copied()
                     .max_by(|a, b| a.1.total_cmp(&b.1));
+                // Only refine the incumbent bracket in each regime. Other
+                // basins remain in the widest-interval search. This avoids
+                // exponential growth of live covariance factors on noisy cuts.
+                for w in observations.windows(3).filter(|w| Some(w[1]) == best) {
+                    let [(l, fl), (m, fm), (r, fr)] = [w[0], w[1], w[2]];
+                    if fm < fl || fm < fr {
+                        continue;
+                    }
+                    let a = (m - l) as f64;
+                    let b = (r - m) as f64;
+                    let dl = (fm - fl) / a;
+                    let dr = (fr - fm) / b;
+                    let curvature = (dr - dl) / (a + b);
+                    if curvature >= 0. || !curvature.is_finite() {
+                        continue;
+                    }
+                    let offset = -(dl + curvature * a) / (2. * curvature);
+                    if !offset.is_finite() || offset <= -a || offset >= b {
+                        continue;
+                    }
+                    for delta in [offset.floor(), offset.ceil()] {
+                        let h = i128::from(m) + delta as i128;
+                        if h > i128::from(l) && h < i128::from(r) {
+                            self.refined_ns.insert(h as u64);
+                        }
+                    }
+                }
                 if let Some((h, _)) = best
                     && let Ok(i) = mesh.binary_search(&h)
                 {
@@ -675,9 +842,10 @@ impl Calibration {
                 map.iter().map(move |(&ns, s)| {
                     serde_json::json!({"excitation_dominant":regime==1,"horizon_ns":ns,
                 "effective_windows":s.effective(),"effective_pairs":(s.validation_square>0.).then(||s.validation_mass.powi(2)/s.validation_square),
-                "blocker":s.blocker(ns),"proposal_xy":s.proposal_xy,"proposal_xx":s.proposal_xx,
+                "blocker":s.blocker(ns),"raw_slope":(s.var_x>0.).then(||s.cov_xy/s.var_x),
+                "mid_variance":s.var_y,"raw_variance":s.var_x,"proposal_xy":s.proposal_xy,"proposal_xx":s.proposal_xx,
                 "paired_gain":s.gain_mean,"paired_gain_variance":s.gain_variance,
-                "joint_samples":s.joint.samples,"joint_ready":s.joint.ready(),"closed":s.windows,"proposal_mass":s.proposal_mass,"coefficients":s.coefficients(),"paired":s.validated,"gain_lower_ticks2_per_second":s.rank(ns)})
+                "joint_samples":s.joint.samples,"joint_ready":s.joint.ready(),"closed":s.windows,"proposal_mass":s.proposal_mass,"coefficients":s.coefficients(),"paired":s.validated,"gain_lower_ticks2_per_second":s.objective(ns)})
                 })
             })
             .collect();

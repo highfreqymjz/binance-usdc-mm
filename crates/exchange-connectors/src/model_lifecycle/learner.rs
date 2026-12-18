@@ -7,7 +7,6 @@ mod depth_statistics;
 use depth_statistics::DepthLevelStatistics;
 mod private_calibration;
 mod measured_history;
-pub(super) use measured_history::Checkpoint;
 mod queue_entry;
 mod removal_observations;
 mod funding;
@@ -1643,13 +1642,12 @@ impl QueueRemovalCalibration {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ExecutionInputs {
     entry_revision: u64,
-    closed_tracks:u64,
     /// The matured labels of the queue removal odds: reached and unreached
     /// generations, the informative ones, and the bits of Σ h_obs and Σ J
     /// (`QueueRemovalCalibration`).
     queue_removal: (u64, u64, u64, u64, u64),
-    /// The command law's samples (`CommandCalibration::inputs`).
-    commands: [u64; 4],
+    /// Post, Cancel, Amend and closed positive-duration order tracks.
+    pub(super) commands: [u64; 4],
     disposal_depth_revision: u64,
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
@@ -2772,7 +2770,6 @@ impl LearnerState {
         let removal = &self.statistics.level_removal;
         ExecutionInputs {
             entry_revision: execution.entry.revision,
-            closed_tracks:execution.tracked_orders,
             queue_removal: (
                 execution.queue_removal.reached_generations, execution.queue_removal.unreached_generations,
                 execution.queue_removal.informative_generations,

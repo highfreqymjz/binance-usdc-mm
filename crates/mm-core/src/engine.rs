@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 269;
+pub const STATE_VERSION: u32 = 271;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
