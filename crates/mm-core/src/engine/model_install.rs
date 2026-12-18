@@ -1,6 +1,29 @@
 use super::*;
 
 impl State {
+    fn catch_up(&self, market: &mut MarketState, model: &Model, cut: Option<u64>, now: u64) -> Result<()> {
+        let cut = cut.ok_or("missing initialization cut")?;
+        let replay = &self.public_prints.replay.events;
+        let (mut start, mut end) = (0, replay.len());
+        while start < end {
+            let mid = start + (end - start) / 2;
+            if replay[mid].0 < cut { start = mid + 1; } else { end = mid; }
+        }
+        for index in start..replay.len() {
+            let event = &replay[index].1;
+            let at = match event { Excitation::Trade(t, _) => t.receive_ns, Excitation::Depth(t, _) => *t };
+            if at > now || model.model_time(at)? < market.memory.time {
+                return Err("nonchronological market suffix".into());
+            }
+            match event {
+                Excitation::Trade(t, d) => market.observe_trade(&model.market, t, self.config.contract.units().lot, *d)?,
+                Excitation::Depth(t, marks) => market.observe_depth_marks(&model.market, *t, marks)?,
+            }
+        }
+        market.advance(&model.market, now)
+    }
+
+
     pub(super) fn apply_model_install(
         &mut self,
         model: &Arc<Model>,
@@ -43,7 +66,7 @@ impl State {
                 || !bound.through.covers(model.market.evidence_cut())
                 || bound.formed_from_ns > now_ns
                 || model.market.memory_initialization.as_ref().is_some_and(|m| m.through != bound.through)
-                || !memory_cut.is_some_and(|cut| self.public_prints.unchanged_since(cut))
+                || !memory_cut.is_some_and(|cut| self.public_prints.covers_since(cut))
             {
                 return Err("market basis replacement requires a covered initialization cut".into());
             }
@@ -57,12 +80,12 @@ impl State {
             return Err("model installation does not match the recorded replacement market".into());
         }
         // A strictly newer fit may supersede the retired target only
-        // with a fresh reconstruction and an unchanged trade head.
+        // with a fresh reconstruction and a continuous replay suffix.
         if let Some(expected) = &self.replacement_market
             && expected.changes_basis(&model.market)?
             && !(model.market.prehistory_cut.as_ref().is_some_and(|bound|
                 bound.formed_from_ns <= now_ns && bound.through.covers(&model.market.trained_through))
-                && memory_cut.is_some_and(|cut| self.public_prints.unchanged_since(cut)))
+                && memory_cut.is_some_and(|cut| self.public_prints.covers_since(cut)))
         {
             return Err("market memory reconstruction does not match the installation cut".into());
         }
@@ -71,13 +94,6 @@ impl State {
         }
         let model: Arc<Model> = Arc::clone(model);
         let mut market = MarketState::new(&model, model.sha256()?, now_ns)?;
-        if let Some(previous)=self.market.as_deref().filter(|m| m.degraded.is_none())
-            && !self.has_model_input_gap() && !self.has_depth_gap()
-            && let Some(old)=self.model.as_ref()
-            && old.market_basis_sha256()? == model.market_basis_sha256()? {
-            market.calibration=previous.calibration.clone();
-            market.evaluation=previous.evaluation.clone();
-        }
         let mut formed_ns = now_ns;
         if let Some(carried) = self.carried_memory.take()
             && carried.matches(&model.market)
@@ -102,10 +118,10 @@ impl State {
                 .unwrap_or(model.market.time_origin_ns)
                 .max(model.market.time_origin_ns);
             let mismatch = "market memory reconstruction does not match the installation cut";
-            if !memory_cut.is_some_and(|cut| self.public_prints.unchanged_since(cut)) {
+            if !memory_cut.is_some_and(|cut| self.public_prints.covers_since(cut)) {
                 return Err(mismatch.into());
             }
-            let prior = self.public_prints.trades.back().map(|(_, trade)| trade.receive_ns);
+            let prior = self.public_prints.replay.prior(memory_cut.ok_or(mismatch)?);
             if initial.last_trade_receive_ns != prior.filter(|at| *at >= memory_trade_origin_ns)
                 || initial.formed_ns > now_ns
             {
@@ -118,7 +134,7 @@ impl State {
             )?;
             market.trades = initial.trades;
             market.last_trade_receive_ns = initial.last_trade_receive_ns;
-            market.advance(&model.market, now_ns)?;
+            self.catch_up(&mut market, model, memory_cut, now_ns)?;
             formed_ns = model.market.prehistory_cut.as_ref()
                 .filter(|bound| bound.formed_from_ns <= initial.formed_ns)
                 .map_or(initial.formed_ns, |bound| bound.formed_from_ns);
@@ -129,8 +145,8 @@ impl State {
         } else if let Some(bound) = model.market.prehistory_cut.as_ref()
             && bound.formed_from_ns <= now_ns
         {
-            if !memory_cut.is_some_and(|cut| self.public_prints.unchanged_since(cut))
-                || !self.public_prints.trades.is_empty()
+            if !memory_cut.is_some_and(|cut| self.public_prints.covers_since(cut))
+                || memory_cut.and_then(|cut| self.public_prints.replay.prior(cut)).is_some()
             {
                 return Err("live market memory required for observed trades".into());
             }
@@ -138,9 +154,16 @@ impl State {
                 &model.market.parameters,
                 model.model_time(bound.formed_from_ns)?,
             )?;
-            market.advance(&model.market, now_ns)?;
+            self.catch_up(&mut market, model, memory_cut, now_ns)?;
             formed_ns = bound.formed_from_ns;
             market.omitted_prehistory_from_ns = Some(bound.formed_from_ns);
+        }
+        if let Some(previous)=self.market.as_deref().filter(|m| m.degraded.is_none())
+            && !self.has_model_input_gap() && !self.has_depth_gap()
+            && let Some(old)=self.model.as_ref()
+            && old.market_basis_sha256()? == model.market_basis_sha256()? {
+            market.calibration=previous.calibration.clone();
+            market.evaluation=previous.evaluation.clone();
         }
         if replacing {
             model.market.prehistory_cut_at(Some(formed_ns), now_ns)?;

@@ -7,7 +7,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Only the current binding may authorize new commands.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 152;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 153;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.

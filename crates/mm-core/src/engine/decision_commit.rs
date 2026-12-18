@@ -81,20 +81,28 @@ impl State {
         // deadline and plan from exactly these inputs
         // (`decide`): they are not recomputed. A later cut
         // derives them again from the current state.
+        let mut economic_until = record.decision.economic_until_ns.min(control.valid_until_ns);
+        if same_cut && matches!(record.decision.choice, Choice::Quote { .. }) {
+            let (_, clock, (funding, _)) = self.current_inventory_funding(now_ns)?;
+            economic_until = economic_until.min(Self::economic_review_deadline(
+                control, funding.min(clock.valid_until_ns.unwrap_or(now_ns)),
+            ));
+        }
         if deferred && (record.certificate.is_some() || matches!(record.decision.choice,Choice::Quote{..})) {
             let market = self.market.as_deref().ok_or("no market state")?;
             let (inputs, market_until) = self.control_inputs_for_model(&model, market, now_ns, &account, memory_h)?;
-            if record.review_ns > market_until.min(Self::economic_review_deadline(control, inputs.funding_review_limit_ns)) {
+            economic_until = economic_until.min(Self::economic_review_deadline(control, inputs.funding_review_limit_ns));
+            if record.review_ns > market_until.min(economic_until) {
                 return Err("economic decision exceeds its review deadline".into());
             }
             if matches!(record.decision.choice,Choice::Quote{..}) {
                 let original = record.decision.target.as_ref().ok_or("missing quote target")?;
-                let mut remaining = original.external_bounds.map_or(0, |(_, count)| count);
-                let next = crate::control::select::current_target(&inputs,&model,&control.continuation,|| {
-                    remaining = remaining.checked_sub(1).ok_or("expanded external support")?;
-                    Ok(())
-                })?;
-                if original.fair.horizon_ns!=next.fair.horizon_ns || original.fair.excitation_dominant!=next.fair.excitation_dominant || (0..2).any(|s| original.deferred[s].is_none() && (original.sides[s] != next.sides[s]
+                let cases = original.external_bounds.map_or(0, |(_, count)| count);
+                if inputs.displays.as_ref().is_some_and(|set| set.count > cases) {
+                    return Err("expanded external support".into());
+                }
+                let next = crate::control::select::current_target(&inputs,&model,&control.continuation,economic_until,|| Ok(()))?;
+                if original.fair.horizon_ns!=next.fair.horizon_ns || (original.external_bounds.is_none() && original.fair.excitation_dominant!=next.fair.excitation_dominant) || (0..2).any(|s| original.deferred[s].is_none() && (original.sides[s] != next.sides[s]
                     || original.eligibility[s] != next.eligibility[s])) {
                     return Err("deferred quote target changed".into());
                 }
@@ -144,7 +152,7 @@ impl State {
                 let deadline = record.review_ns;
                 let maker_deadline=if certificate.risk_increasing {
                     let proof=certificate.pricing.as_ref().ok_or("missing pricing evidence")?;
-                    let end=super::maker_cutoff(evaluated_ns,proof.horizon_ns,deadline,proof.cancel_ns);
+                    let end=super::maker_cutoff(evaluated_ns,proof.horizon_ns,economic_until,proof.cancel_ns).min(deadline);
                     if end<=now_ns {return Err("maker no longer has time to withdraw".into());}
                     Some(end)
                 } else {None};
@@ -206,14 +214,15 @@ impl State {
         {
             use crate::control::quote::{Eligibility,Side};
             let cancel=t.fair.timing.iter().find(|t| t.operation==1).ok_or("missing withdrawal evidence")?;
-            let deadline=super::maker_cutoff(evaluated_ns,t.fair.horizon_ns,record.review_ns,cancel.last_ns);
+            let deadline=super::maker_cutoff(evaluated_ns,t.fair.horizon_ns,economic_until,cancel.last_ns).min(record.review_ns);
             if deadline>now_ns && t.external_bounds.is_none()
                 && let (Ok(basis),Ok(response),Some(ms),Ok(view))=(model.market_basis_sha256(),
                     model.public_response.as_deref(),self.execution.depth_ms,self.public_mid(now_ns)) {
                 let live=self.live_quality_keys();
                 self.realized.feedback.advance(Some(&basis),now_ns,Some(view),live);
+                let budget = self.calibration_index_budget_bytes() as usize;
                 self.realized.feedback.observe_decision(&record.decision,record.sequence,now_ns,ms,
-                    view.1,response.forgetting_per_second);
+                    view.1,response.forgetting_per_second,budget);
             }
             for s in 0..2 {
                 if deadline>now_ns && t.deferred[s].is_none() && (matches!(t.sides[s], Side::Quote{..})

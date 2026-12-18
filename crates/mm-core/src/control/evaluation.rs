@@ -7,16 +7,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub(crate) const CLOCKS: [u64; 7] = [
-    10_000_000,
-    50_000_000,
-    100_000_000,
-    250_000_000,
-    500_000_000,
-    1_000_000_000,
-    5_000_000_000,
-];
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metrics {
     pub windows: u64,
@@ -62,7 +52,7 @@ struct Window {
     until: u64,
     counts: [u64; 2],
     raw: f64,
-    predicted_change: Option<f64>,
+    predicted_change: f64,
     frozen: Option<(f64, f64)>,
     expected: [f64; 2],
     qv: f64,
@@ -91,9 +81,8 @@ impl Series {
         m.last_model_epoch = o.epoch;
         let n = m.windows as f64;
         let update = |mean: &mut f64, v: f64| *mean += (v - *mean) / n;
-        // Fixed-clock comparisons have no calibrated forecast. They must
-        // never report an uncalibrated raw forecast as Fair Value.
-        if let Some(x) = o.predicted_change {
+        {
+            let x = o.predicted_change;
             m.fair_windows = m.fair_windows.saturating_add(1);
             let paired = m.fair_windows as f64;
             let update = |mean: &mut f64, v: f64| *mean += (v - *mean) / paired;
@@ -154,7 +143,7 @@ struct Reference {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Evaluation {
     reference: Option<Arc<Reference>>,
-    clocks: BTreeMap<u64, Series>,
+    selected: Series,
     production: BTreeMap<u64, BTreeMap<u64, Series>>,
     counts: [u64; 2],
     previous: [u64; 2],
@@ -164,7 +153,7 @@ pub(crate) struct Evaluation {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub reference_epoch: Option<u64>,
-    pub fixed_ns: BTreeMap<u64, Metrics>,
+    pub selected: Metrics,
     pub production_by_lag_and_horizon_ns: BTreeMap<u64, BTreeMap<u64, Metrics>>,
     pub unavailable: Option<String>,
 }
@@ -173,7 +162,7 @@ impl Evaluation {
         let map = |b: &BTreeMap<u64, Series>| b.iter().map(|(&k, v)| (k, v.m.clone())).collect();
         Report {
             reference_epoch: self.reference.as_ref().map(|r| r.epoch),
-            fixed_ns: map(&self.clocks),
+            selected: self.selected.m.clone(),
             production_by_lag_and_horizon_ns: self
                 .production
                 .iter()
@@ -187,9 +176,7 @@ impl Evaluation {
         self.counts[i] = self.counts[i].saturating_add(1);
     }
     pub(crate) fn interrupt(&mut self) {
-        for s in self
-            .clocks
-            .values_mut()
+        for s in std::iter::once(&mut self.selected)
             .chain(self.production.values_mut().flat_map(|b| b.values_mut()))
         {
             if s.open.take().is_some() {
@@ -203,9 +190,7 @@ impl Evaluation {
         if self.last_ns.is_some_and(|t| t > now) {
             self.interrupt();
         }
-        for s in self
-            .clocks
-            .values_mut()
+        for s in std::iter::once(&mut self.selected)
             .chain(self.production.values_mut().flat_map(|b| b.values_mut()))
         {
             let counts = if s.open.as_ref().is_some_and(|o| now > o.end) {
@@ -218,6 +203,13 @@ impl Evaluation {
         self.previous = self.counts;
         self.last_ns = Some(now);
     }
+    pub(crate) fn retain_horizons(&mut self, active: &[u64]) {
+        self.production.retain(|_, rows| {
+            rows.retain(|h, _| active.binary_search(h).is_ok());
+            !rows.is_empty()
+        });
+    }
+
     pub(crate) fn observe<'a>(
         &mut self,
         model: &Model,
@@ -240,22 +232,8 @@ impl Evaluation {
         {
             return;
         }
-        let due = |t: u64| {
-            t as f64 * 1e-9 <= r.maximum_seconds
-                && self.clocks.get(&t).is_none_or(|s| s.open.is_none())
-        };
-        let mut tasks = Vec::new();
-        for t in CLOCKS {
-            if due(t) {
-                tasks.push((t, None))
-            }
-        }
-        if let Some((lag, t, change)) = production {
-            tasks.push((t, Some((lag, change))))
-        }
-        if tasks.is_empty() {
-            return;
-        }
+        let Some((lag,t,change)) = production else { return };
+        let Some(end) = now.checked_add(t) else { return };
         let first = self.reference.is_none();
         let reference = self.reference.get_or_insert_with(|| {
             Arc::new(Reference {
@@ -278,58 +256,33 @@ impl Evaluation {
                 Ok((old, fixed, frozen))
             })();
             let mut issue = baseline.as_ref().err().cloned();
-            for (t, change) in tasks {
-                let Some(end) = now.checked_add(t) else {
-                    continue;
-                };
-                let (current, delta, qv) = match op.forecast_moments(memory, &live, t, &d) {
-                    Ok(v) if v.1.is_finite() && v.2.is_finite() => v,
-                    Ok(_) => {
-                        issue = Some("invalid forecast moments".into());
-                        continue;
-                    }
-                    Err(e) => {
-                        issue = Some(e);
-                        continue;
-                    }
-                };
-                let mut shadow = None;
-                if t as f64 * 1e-9 <= reference.response.maximum_seconds
-                    && let Ok((old, fixed, frozen)) = &baseline
-                {
-                    match fixed.forecast_moments(memory, old, t, frozen) {
-                        Ok((_, x, v)) if x.is_finite() && v.is_finite() => shadow = Some((x, v)),
-                        Ok(_) => issue = Some("invalid frozen forecast".into()),
-                        Err(e) => issue = Some(e),
-                    }
-                }
-                let series = if let Some((lag, _)) = change {
-                    self.production.entry(lag).or_default()
-                } else {
-                    &mut self.clocks
-                };
-                let s = series.entry(t).or_default();
-                if s.open.is_none() {
-                    s.open = Some(Window {
-                        start: now,
-                        end,
-                        epoch,
-                        mid,
-                        last: mid,
-                        until,
-                        counts: self.counts,
-                        raw: delta,
-                        predicted_change: change.map(|(_, p)| p),
-                        frozen: shadow,
-                        expected: [current[1], current[0]],
-                        qv,
-                    });
+            let (current, delta, qv) = op.forecast_moments(memory, &live, t, &d)?;
+            if !delta.is_finite() || !qv.is_finite() {
+                return Err("invalid forecast moments".into());
+            }
+            let mut shadow = None;
+            if t as f64 * 1e-9 <= reference.response.maximum_seconds
+                && let Ok((old, fixed, frozen)) = &baseline
+            {
+                match fixed.forecast_moments(memory, old, t, frozen) {
+                    Ok((_, x, v)) if x.is_finite() && v.is_finite() => shadow = Some((x, v)),
+                    Ok(_) => issue = Some("invalid frozen forecast".into()),
+                    Err(e) => issue = Some(e),
                 }
             }
+            let window = Window {
+                start: now, end, epoch, mid, last: mid, until, counts: self.counts,
+                raw: delta, predicted_change: change, frozen: shadow,
+                expected: [current[1], current[0]], qv,
+            };
+            // One non-overlapping stream across horizon switches, distinct
+            // from the per-horizon selection statistics.
+            self.selected.open.get_or_insert_with(|| window.clone());
+            self.production.entry(lag).or_default().entry(t).or_default().open.get_or_insert(window);
             issue.map_or(Ok(()), Err)
         };
         self.failure = run().err();
-        if first && self.failure.is_some() && self.clocks.is_empty() && self.production.is_empty() {
+        if first && self.failure.is_some() && self.production.is_empty() {
             self.reference = None;
         }
     }

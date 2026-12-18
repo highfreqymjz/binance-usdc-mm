@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Calibration {
     basis: String,
-    layout: Vec<Vec<(usize, i64)>>,
     /// Freeze clocks for this fitted basis so a rate revision cannot
     /// continually postpone an open deadline or pool incompatible horizons.
     public_ns: Vec<u64>,
@@ -15,6 +14,7 @@ pub(crate) struct Calibration {
     refresh_ns: Option<u64>,
     next_refresh_ns: Option<u64>,
     last_failure: Option<String>,
+    window_failure: Option<(u64, String)>,
     scores: [BTreeMap<u64, Scores>; 2],
     pending: BTreeMap<u64, Origin>,
     opened: Option<(u64, u64, f64, f64)>,
@@ -112,19 +112,17 @@ impl CalibrationFactor {
 
     fn project(&self, fit: &Scores, forecast: f64) -> Result<[[f64; 2]; 2]> {
         let (w, b) = fit.proposal().ok_or("missing calibration proposal")?;
-        let gain = if fit.proposal_xx > 0. {
-            (fit.proposal_xy / fit.proposal_xx).clamp(0.,1.)
-        } else { 0. };
+        let gain = fit.forward_gain().ok_or("missing calibration gain")?;
         let mut cov = [[0.; 2]; 2];
         for &[one, x, y, xx, xy, pp, py] in &self.0 {
             let residual = y - w * x - b * one;
-            let dw = if fit.cov_xy < 0. || fit.cov_xy > fit.var_x {
+            let dw = if fit.cov_xy > fit.var_x {
                 0.
             } else {
                 (xy - w * xx - b * x - fit.x * residual) / (fit.var_x * fit.mass)
             };
             let db = residual / fit.mass - fit.x * dw;
-            let dg = if fit.proposal_xy <= 0. || fit.proposal_xy > fit.proposal_xx {
+            let dg = if fit.proposal_xy > fit.proposal_xx {
                 0.
             } else {
                 (py - gain * pp) / (fit.proposal_xx * fit.proposal_mass)
@@ -163,33 +161,28 @@ impl Scores {
         }
         let weight = (self.cov_xy / variance).clamp(0., 1.);
         let offset = self.y - weight * self.x;
-        (weight.is_finite() && offset.is_finite()).then_some((weight, offset))
+        (weight > 0. && weight.is_finite() && offset.is_finite()).then_some((weight, offset))
     }
 
-    // Proposals learn independently before any production price exists.
-    fn coefficients(&self) -> Option<(f64, f64)> {
-        let (w, b) = self.proposal()?;
-        if !(self.proposal_mass > 0. && self.proposal_xy.is_finite()) {
+    fn forward_gain(&self) -> Option<f64> {
+        if !(self.proposal_mass > 0. && self.proposal_xy.is_finite()
+            && self.proposal_xx.is_finite() && self.proposal_xx > 0.) {
             return None;
         }
-        if self.proposal_xx <= 0. || self.proposal_xy <= 0. { return None; }
         let gain = (self.proposal_xy / self.proposal_xx).min(1.);
-        let weight = w * gain;
-        (weight.is_finite()).then_some((weight, b * gain))
+        (gain > 0.).then_some(gain)
     }
-    // Only fall back to mid after a frozen proposal has matured.
-    fn pricing_coefficients(&self) -> Option<(f64, f64)> {
-        self.proposal()?;
-        if !(self.proposal_mass>0. && self.proposal_xy.is_finite()
-            && self.proposal_xx.is_finite() && self.proposal_xx>=0.) {return None;}
-        if self.proposal_xx==0. || self.proposal_xy<=0. {return Some((0.,0.));}
-        self.coefficients()
+
+    fn coefficients(&self) -> Option<(f64, f64)> {
+        let (w, b) = self.proposal()?;
+        let gain = self.forward_gain()?;
+        (w * gain > 0.).then_some((w * gain, b * gain))
     }
     fn rank(&self, horizon: u64) -> Option<f64> {
         self.objective(horizon).filter(|_| self.gain_mean > 0.)
     }
     fn objective(&self, horizon: u64) -> Option<f64> {
-        self.pricing_coefficients()?;
+        self.coefficients()?;
         let n = self.validation_mass.powi(2) / self.validation_square;
         if !(n.is_finite() && n > 1. && self.var_y > 0. && self.mid_loss > 0. && self.qv > 0.) {
             return None;
@@ -216,7 +209,7 @@ impl Scores {
         if !(self.proposal_mass > 0.) {
             return Some("missing_proposal_variation");
         }
-        if self.pricing_coefficients().is_none() {
+        if self.coefficients().is_none() {
             return Some("invalid_forward_covariance");
         }
         if self.objective(h).is_none() {
@@ -228,19 +221,21 @@ impl Scores {
         None
     }
 
-    fn record(&mut self, o: Origin) -> Result<()> {
+    fn record(&mut self, o: &Origin) -> Result<()> {
         if o.end <= self.last_end || !o.discount.is_finite() || o.discount < 0. {
             return Err("invalid fair window chronology or discount".into());
         }
         let decay = (-o.discount * (o.end - self.last_end) as f64 * 1e-9).exp();
+        let y = o.last - o.start;
+        let x = o.x;
+        let mut factor = self.estimating_equations.clone();
+        factor.insert(decay, x, y, o.proposal)?;
+        self.estimating_equations = factor;
         self.last_end = o.end;
         self.windows = self.windows.saturating_add(1);
         let previous = self.mass * decay;
         self.mass = previous + 1.;
         self.square = self.square * decay * decay + 1.;
-        let y = o.last - o.start;
-        let x = o.x;
-        self.estimating_equations.insert(decay, x, y, o.proposal)?;
         let flow = o.errors.iter().sum::<f64>();
         // Normalized weighted Welford updates avoid subtracting nearly
         // equal raw moments when the fitted forecast varies by sub-ticks.
@@ -310,7 +305,7 @@ impl Scores {
     ) -> Result<()> {
         let parameter: f64 = parameter_parts.iter().sum();
         let (weight, bias) = self
-            .pricing_coefficients()
+            .coefficients()
             .ok_or("unidentified price calibration")?;
         let n = self.validation_mass.powi(2) / self.validation_square;
         let x = f.raw_contribution_ticks.iter().sum::<f64>();
@@ -412,16 +407,8 @@ impl Scores {
 }
 
 impl Calibration {
-    // One alignment key per calibration, shared by all regimes and horizons.
-    fn matches_layout(&self, model: &Model) -> bool {
-        let Ok(response) = model.public_response.as_deref() else { return false };
-        self.layout.len() == response.classes.len()
-            && self.layout.iter().zip(&response.classes).all(|(keys, row)| {
-                keys.iter().copied().eq(row.iter().filter(|c| c.jump_weight > 0.)
-                    .map(|c| (c.category, c.lower_lots)))
-            })
-    }
-
+    // Frozen jump contributions are indexed by market row. A new aligned
+    // quantity class within the same basis cannot change an open label.
     pub(crate) fn trade(&mut self, row: usize, now: u64) -> Result<()> {
         for o in self.pending.values_mut().filter(|o| now <= o.end) {
             let jump = o.jumps.get(row).ok_or("missing frozen trade impact")?;
@@ -440,7 +427,7 @@ impl Calibration {
         upper: u64,
         operations: Option<[bool; 2]>,
     ) -> Result<(u64, &Scores)> {
-        if self.basis != model.market_basis_sha256()? || !self.matches_layout(model) {
+        if self.basis != model.market_basis_sha256()? {
             return Err("Fair Value basis warming".into());
         }
         if let Some(reason) = &self.last_failure {
@@ -519,12 +506,9 @@ impl Calibration {
     ) -> Result<()> {
         let basis = model.market_basis_sha256()?;
         let response = model.public_response.as_deref().map_err(Clone::clone)?;
-        if self.basis != basis || !self.matches_layout(model) {
+        if self.basis != basis {
             *self = Self {
                 basis,
-                layout: response.classes.iter().map(|row| row.iter()
-                    .filter(|c| c.jump_weight > 0.)
-                    .map(|c| (c.category, c.lower_lots)).collect()).collect(),
                 ..Default::default()
             };
         }
@@ -616,9 +600,7 @@ impl Calibration {
                     continue;
                 }
                 let score = self.scores[o.regime].entry(h).or_default();
-                if score.record(o).is_err() {
-                    *score = Scores::default();
-                }
+                if let Err(error) = score.record(&o) { self.window_failure = Some((h, error)); }
             }
             if h as f64 * 1e-9 <= response.maximum_seconds {
                 due.push(h);
@@ -641,7 +623,10 @@ impl Calibration {
         let jumps: Vec<_> = marks.iter().map(|c| c.jump_ticks).collect();
 
         for h in due {
-            let counts = op.conditional_marks(memory, &base, h)?;
+            let counts = match op.conditional_marks(memory, &base, h) {
+                Ok(counts) => counts,
+                Err(error) => { self.window_failure = Some((h, error)); continue; }
+            };
             let mut errors = vec![0.; jumps.len()];
             let mut qv = 0.;
             let mut mix_sensitivity = 0.;
@@ -655,8 +640,11 @@ impl Calibration {
                 }
             }
             let x = contribution.iter().sum::<f64>();
-            let sensitivity =
-                mix_sensitivity + op.imbalance_sensitivity(&law.parameters, features, h, &jumps)?;
+            let slope = match op.imbalance_sensitivity(&law.parameters, features, h, &jumps) {
+                Ok(slope) => slope,
+                Err(error) => { self.window_failure = Some((h, error)); continue; }
+            };
+            let sensitivity = mix_sensitivity + slope;
             let coeff = self.scores[regime].get(&h).and_then(Scores::coefficients);
             let predicted_change = coeff.map(|(w, b)| w * x + b);
             self.pending.insert(
@@ -716,11 +704,13 @@ impl Calibration {
             })
             .collect();
         serde_json::json!({"public_ns":self.public_ns,"support_ns":self.support_ns,"refresh_ns":self.refresh_ns,"next_refresh_ns":self.next_refresh_ns,
-        "open_windows":self.pending.len(),"failure":self.last_failure,"scores":rows,
+        "last_window_failure":self.window_failure,"open_windows":self.pending.len(),"failure":self.last_failure,"scores":rows,
         "latest_public_prediction":self.opened.map(|(origin,horizon,mid,change)|serde_json::json!({
             "origin_ns":origin,"horizon_ns":horizon,"price_ticks":mid+change,"predicted_change_ticks":change
         }))})
     }
+    pub(crate) fn horizons(&self) -> &[u64] { &self.public_ns }
+
     pub(crate) fn opened(&self, now: u64) -> Option<(u64, u64, f64)> {
         self.opened
             .filter(|o| o.0 == now)
@@ -752,9 +742,7 @@ impl Calibration {
             }
             if now >= o.end {
                 let score = self.scores[o.regime].entry(h).or_default();
-                if score.record(o.clone()).is_err() {
-                    *score = Scores::default();
-                }
+                if let Err(error) = score.record(o) { self.window_failure = Some((h, error)); }
                 return false;
             }
             true

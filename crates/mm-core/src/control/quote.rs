@@ -25,11 +25,7 @@ pub struct Target {
     pub price_ticks: [i64; 2],
     pub size_lots: [i64; 2],
     pub headroom_lots: [i64; 2],
-    /// Exposure before replacing this side, excluding its own prior generation.
-    pub other_exposure_lots: [i64; 2],
     pub external_depth_lots: [Option<i64>; 2],
-    pub check_planned: [bool; 2],
-    pub previous_ticks: [Option<i64>; 2],
     pub joint_extra_lots: i64,
     pub inventory_lots: i64,
     pub inventory_fraction: f64,
@@ -100,8 +96,6 @@ fn priority(
     s: usize,
     price: i64,
     o: &super::execution::OrderBelief,
-    top: [i64; 2],
-    factor: f64,
 ) -> Option<Priority> {
     if !i.contract.capabilities.amend_loses_priority
         || (if s == 0 {
@@ -109,29 +103,12 @@ fn priority(
         } else {
             o.price_ticks <= price
         })
-        || !i
-            .depth
-            .permits(s, o.price_ticks.checked_mul(i.tick_atoms)?, top)
     {
         return None;
     }
     let level = |p| f.ladder.get(super::risk::distance(i, s, p)?);
     let old = level(o.price_ticks)?;
     let new = level(price)?;
-    let minimum = i
-        .contract
-        .minimum_post_lots(o.price_ticks.checked_mul(i.tick_atoms)?)
-        .ok()?;
-    if o.remaining_lots
-        > display_lots(
-            old.public_service[s]?,
-            old.public_depth[s]?,
-            factor,
-            minimum,
-        )
-    {
-        return None;
-    }
     let keep_seconds = old.passage(clock, s, false, o.queue_ahead_lots.as_ref()?.upper + 1.)?;
     let replace_seconds = new.passage(clock, s, true, new.projected_depth[s]? + 1.)?;
     (keep_seconds.is_finite() && replace_seconds.is_finite()).then_some(Priority {
@@ -157,7 +134,9 @@ pub(crate) fn target(
     c: &LocalContinuation,
     model: &super::model::Model,
     (fair, integrals): (Fair, super::fair::Integrals),
-) -> Result<Target> {
+    common_price: Option<[i64; 2]>,
+    economic_until_ns: u64,
+) -> Result<(Target, super::fair::Integrals)> {
     let clock = super::fair::ServiceClock::new(i, model, &fair, integrals)?;
     let q = i.inventory_lots;
     let bbo = i.economic_bbo.ok_or("missing passive boundaries")?;
@@ -194,6 +173,8 @@ pub(crate) fn target(
     };
     let x = (q as f64 / bound.max(1) as f64).clamp(-1., 1.);
     let held = old.map(|o| o.map_or(0, |o| o.remaining_lots));
+    let before = [high.saturating_sub(held[0]), low.saturating_neg().saturating_sub(held[1])];
+    let exposure_ns = economic_until_ns.saturating_sub(i.now_ns);
     let (center, mut risk) = super::risk::assess(
         &clock,
         i,
@@ -217,11 +198,18 @@ pub(crate) fn target(
     if let Some(o) = old[0] {
         prices[1] = prices[1].max(o.price_ticks.checked_add(1).ok_or("price overflow")?);
     }
-    let keep = super::risk::keep_risk(i, &fair, &risk)?;
+    if let Some(limit) = common_price {
+        prices[0] = prices[0].min(limit[0]);
+        prices[1] = prices[1].max(limit[1]);
+    }
+    let keep = if old.iter().any(Option::is_some) {
+        super::risk::keep_risk(i, &fair, &risk)
+    } else { risk };
     let can_keep = |s: usize, limit: i64| {
         let Some(o) = old[s] else { return false };
-        let boundary = center - [1., -1.][s] * keep[s].0;
-        let safe = (o.price_ticks as f64 - boundary) * [1., -1.][s] <= 0.;
+        let boundary = center - [1., -1.][s] * keep[s].half_width;
+        let safe = (o.price_ticks as f64 - boundary) * [1., -1.][s] <= 0.
+            && held[s] <= super::risk::priced_lots(&keep, s, before[s], o.price_ticks, &fair);
         let covered = o
             .price_ticks
             .checked_mul(tick)
@@ -229,14 +217,16 @@ pub(crate) fn target(
         let supported = super::risk::distance(i, s, o.price_ticks)
             .and_then(|d| {
                 let row = fair.ladder.get(d)?;
-                row.public_service[s].zip(i.external_ladder.get(d)?[s].map(|q| q as f64))
+                let ahead = o.queue_ahead_lots.as_ref()?.upper;
+                let clear = clock.display_service(row, s, false, exposure_ns, ahead)?;
+                Some((clear, i.external_ladder.get(d)?[s]? as f64))
             })
             .is_some_and(|(flow, depth)| {
                 o.price_ticks
                     .checked_mul(tick)
                     .and_then(|p| i.contract.minimum_post_lots(p).ok())
                     .is_some_and(|min| {
-                        held[s] <= display_lots(flow, depth, keep[s].1 * [1. - x, 1. + x][s], min)
+                        held[s] <= display_lots(flow, depth, keep[s].size_factor * [1. - x, 1. + x][s], min)
                     })
             });
         safe && covered && supported && held[s] <= limit
@@ -291,7 +281,10 @@ pub(crate) fn target(
             .min(held[s].saturating_add(cap[s]));
         let evidence = super::risk::distance(i, s, prices[s])
             .and_then(|d| fair.ladder.get(d))
-            .and_then(|row| row.service[s].zip(row.projected_depth[s]));
+            .and_then(|row| {
+                let depth = row.projected_depth[s]?;
+                Some((clock.display_service(row, s, true, exposure_ns, depth)?, depth))
+            });
         let Some((service, projected_depth)) = evidence else {
             eligibility[s] = Eligibility::ServiceUnavailable;
             continue;
@@ -308,7 +301,7 @@ pub(crate) fn target(
             minimum,
         )
         .min(limit)
-        .min(risk[s].exit_limit_lots);
+        .min(super::risk::priced_lots(&risk, s, before[s], prices[s], &fair));
 
     }
     // A missing or retained opposite target creates no hypothetical
@@ -425,8 +418,6 @@ pub(crate) fn target(
                     s,
                     price,
                     o,
-                    top,
-                    risk[s].size_factor * [1. - x, 1. + x][s],
                 )
             });
         }
@@ -489,13 +480,11 @@ pub(crate) fn target(
     }
     for s in 0..2 {
         if eligibility[s] == Eligibility::RetainPriority {
-            risk[s].selection = keep[s].2;
-            risk[s].calibrated_variance = keep[s].3;
-            risk[s].half_width = keep[s].0;
-            risk[s].size_factor = keep[s].1;
+            let exit_limit_lots = risk[s].exit_limit_lots;
+            risk[s] = super::risk::SideRisk { exit_limit_lots, ..keep[s] };
         }
     }
-    Ok(Target {
+    Ok((Target {
         scenario_risk: None,
         external_bounds: None,
         deferred: [None, None],
@@ -508,16 +497,6 @@ pub(crate) fn target(
                 .and_then(|d| i.external_ladder.get(d))
                 .and_then(|row| row[s])
         }),
-        previous_ticks: [0, 1].map(|s| {
-            old[s]
-                .filter(|o| !i.locked[s] && o.resting && !o.command_pending && !o.awaiting_rank())
-                .map(|o| o.price_ticks)
-        }),
-        check_planned: [0, 1].map(|s| matches!(sides[s], Side::Quote { .. })),
-        other_exposure_lots: [
-            high.saturating_sub(held[0]),
-            low.saturating_neg().saturating_sub(held[1]),
-        ],
         joint_extra_lots: free,
         inventory_lots: q,
         inventory_fraction: x,
@@ -527,7 +506,7 @@ pub(crate) fn target(
         risk,
         center,
         sides,
-    })
+    }, clock.into_integrals()))
 }
 
 /// Durations are measured on the Core booking clock. A crossing closes

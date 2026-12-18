@@ -502,7 +502,6 @@ fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(Conditio
 }
 
 pub(crate) struct ImpactCut {
-    pub(crate) excluded: Vec<bool>,
     pub moments:Vec<ConditionalImpact>,
     terms:Vec<(usize,usize,f64,f64)>,
     pub(crate) imbalance_slopes: Vec<f64>,
@@ -597,7 +596,7 @@ impl PriceResponse {
             if m.standard_error < -eps*scales[i] {return Err("negative row impact variance".into());}
             m.standard_error=m.standard_error.max(0.).sqrt();
         }
-        Ok(ImpactCut{excluded,moments,terms,ordinary_probabilities,imbalance_slopes})
+        Ok(ImpactCut{moments,terms,ordinary_probabilities,imbalance_slopes})
     }
     pub fn conditioned(&self, features: &[f64]) -> Result<Vec<ConditionalImpact>> {
         Ok(self.impact_cut(features)?.moments)
@@ -810,8 +809,6 @@ pub struct ResponseOperator {
     // Immutable operator owns the cache. Only the adjoint is reusable:
     // information roots, observations, service and risk are read every cut.
     adjoint:std::sync::Mutex<Option<Arc<Adjoint>>>,
-    // Cache all joint channels at each scored public horizon.
-    evaluation_rows: Vec<Vec<Vec<f64>>>,
     refresh: f64,
     mean_baseline: Vec<f64>,
     rates: Vec<Vec<f64>>,
@@ -1198,22 +1195,15 @@ impl ResponseOperator {
         let nodes = dyadic_nodes.into_iter().map(|(propagator, integral)| Node {
             propagator, counts: integrate(&integral),
         }).collect();
-        let mut op = Self {
+        let op = Self {
             adjoint:Default::default(),
-            evaluation_rows: Vec::new(), directions,
+            directions,
             beta: law.beta.clone(), excitation: law.excitation.clone(), multiplicity,
             strengths,
             refresh: law.book_refresh_hz, mean_baseline: law.mean_baseline.clone(), rates,
             step_seconds, nodes, drift, maximum_seconds, defect,
             horizon_error, horizon_rounding, channel_rows,
         };
-        for ns in crate::control::evaluation::CLOCKS {
-            let seconds=ns as f64*1e-9;
-            if seconds>maximum_seconds {break}
-            let rows=(0..channels)
-                .map(|i|op.integrated_row(i,seconds)).collect::<Result<Vec<_>>>()?;
-            op.evaluation_rows.push(rows);
-        }
         Ok(op)
     }
 
@@ -1292,12 +1282,7 @@ impl ResponseOperator {
         }
         let seconds=ns as f64*1e-9;
         if seconds>self.maximum_seconds {return Err("outside marked-flow horizon".into())}
-        let counts=if let Ok(i)=crate::control::evaluation::CLOCKS.binary_search(&ns) {
-            self.evaluation_rows.get(i).ok_or("uncovered evaluation window")?.iter()
-                .map(|r|self.project(r,memory,base)).collect::<Result<Vec<_>>>()?
-        } else {
-            // Apply the identical full propagator to one state for irregular
-            // empirical clock atoms, rather than rebuilding every output row.
+        let counts = {
             let mut state:Vec<_>=memory.iter().flatten().chain(base).copied().chain([1.]).collect();
             let n=state.len();
             let whole=((seconds/self.step_seconds).floor() as u128).min(1u128<<(self.nodes.len()-1));

@@ -714,8 +714,7 @@ impl State {
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
                 self.book.snapshot(snapshot)?;
-                self.public_prints.touch_history.clear();
-                self.public_prints.depth_packet = None;
+                self.public_prints.reset_depth(self.sequence.saturating_add(1));
                 self.health = None;
                 self.booked = None;
                 self.safety.health = None;
@@ -725,8 +724,7 @@ impl State {
                 let old = self.book.clone();
                 let prior = self.external_touch().ok();
                 if self.book.delta(delta).is_err() {
-                    self.public_prints.depth_packet = None;
-                    self.public_prints.touch_history.clear();
+                    self.public_prints.reset_depth(self.sequence.saturating_add(1));
                     self.interrupt_observation("canonical depth discontinuity")?;
                     self.health = None;
                     self.booked = None;
@@ -771,19 +769,16 @@ impl State {
                             }
                         }
                     }
-                    if let (Some(model), Some(market)) = (self.model.as_ref(), self.market.as_mut())
-                        && self.model_unavailable.is_none() && !marks.is_empty()
-                    {
-                        let market = Arc::make_mut(market);
-                        market.advance(&model.market, delta.receive_ns)?;
-                        let law = &model.market.parameters;
-                        for &(kind, quantity) in &marks {
-                            if let Some(channel) = law.channel_index(kind) {
-                                market.memory.excite(law, channel, &crate::joint::hawkes::Mark { quantity, offset: 0 })?;
-                            }
+                    let marks = Arc::new(marks);
+                    if !marks.is_empty() {
+                        if let (Some(model), Some(market)) = (self.model.as_ref(), self.market.as_mut())
+                            && self.model_unavailable.is_none()
+                        {
+                            Arc::make_mut(market).observe_depth_marks(&model.market, delta.receive_ns, &marks)?;
                         }
+                        self.public_prints.replay.push(self.sequence, Excitation::Depth(delta.receive_ns, Arc::clone(&marks)));
                     }
-                    self.public_prints.depth_packet = Some((self.sequence, delta.sequence, Arc::new(marks)));
+                    self.public_prints.depth_packet = Some((self.sequence, delta.sequence, marks));
                 }
             }
             Event::BookInvalid { reason } => {

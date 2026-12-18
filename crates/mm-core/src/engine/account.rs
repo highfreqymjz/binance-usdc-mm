@@ -1,6 +1,11 @@
 //! Only facts and outstanding obligations cross process boundaries.
 use super::*;
 
+type Services = imbl::OrdMap<u64, crate::service::Record>;
+type Terminals = imbl::OrdMap<u64, TerminalReport>;
+type Settled = crate::ledger::cold::Index<u64, TerminalReport>;
+type Cached<T> = Option<(T, Box<serde_json::value::RawValue>)>;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Account<
@@ -8,6 +13,9 @@ struct Account<
     L = Ledger,
     O = imbl::OrdMap<u64, ManagedOrder>,
     F = Arc<Config>,
+    S = Services,
+    T = Terminals,
+    A = Settled,
 > {
     config: F,
     config_ready: bool,
@@ -19,12 +27,12 @@ struct Account<
     source_epochs: BTreeMap<String, u64>,
     funding_history: Option<crate::facts::FundingHistory>,
     last_service_id: u64,
-    services: imbl::OrdMap<u64, crate::service::Record>,
+    services: S,
     adapter_binding: Option<String>,
     ledger: L,
     orders: O,
-    terminal_reports: imbl::OrdMap<u64, TerminalReport>,
-    settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
+    terminal_reports: T,
+    settled_reports: A,
     commands: C,
     identity_watermarks: IdentityWatermarks,
     protective_cancel_ttl_ns: Option<u64>,
@@ -47,12 +55,6 @@ struct Account<
 
 impl State {
     /// Whether a command is an obligation or a fact a later process needs.
-    ///
-    /// The account file is rewritten whole for every persisted record, so
-    /// whatever it carries is paid for on each order write and each account
-    /// read. It kept every command ever issued (Tokyo 2026-12-17: 735
-    /// commands were 63% of a 1.3 MB file, 15 ms per publication, and the
-    /// reconciliation cycle no longer fit its time bound).
     ///
     /// A command stays durable while it is unresolved, while its order can
     /// still change (not terminal, a command of it pending, or its terminal
@@ -93,12 +95,12 @@ impl State {
 #[derive(Default)]
 pub(super) struct CommandEncoding {
     last: Option<Encoded>,
-    ledger: Option<(Ledger, Box<serde_json::value::RawValue>)>,
-    orders: Option<(
-        imbl::OrdMap<u64, ManagedOrder>,
-        Box<serde_json::value::RawValue>,
-    )>,
-    config: Option<(Arc<Config>, Box<serde_json::value::RawValue>)>,
+    ledger: Cached<Ledger>,
+    orders: Cached<imbl::OrdMap<u64, ManagedOrder>>,
+    config: Cached<Arc<Config>>,
+    services: Cached<Services>,
+    terminals: Cached<Terminals>,
+    settled: Cached<Settled>,
 }
 
 struct Encoded {
@@ -112,7 +114,7 @@ struct Encoded {
 // Reuse only an exact typed match. Keep one immutable generation per
 // component, so memory usage does not grow with the number of snapshots.
 fn component<'a, T: Serialize + Clone>(
-    slot: &'a mut Option<(T, Box<serde_json::value::RawValue>)>,
+    slot: &'a mut Cached<T>,
     value: &T,
     equal: impl FnOnce(&T, &T) -> bool,
 ) -> Result<&'a serde_json::value::RawValue> {
@@ -189,12 +191,14 @@ pub(super) fn encode(
             .collect(),
         funding_history: s.funding_history.clone(),
         last_service_id: s.last_service_id,
-        services: s.services.clone(),
+        services: component(&mut cache.services, &s.services, |a, b| a.ptr_eq(b))?,
         adapter_binding: s.adapter_binding.clone(),
         ledger,
         orders,
-        terminal_reports: s.terminal_reports.clone(),
-        settled_reports: s.settled_reports.clone(),
+        terminal_reports: component(&mut cache.terminals, &s.terminal_reports, |a, b| a.ptr_eq(b))?,
+        // The archive compares count and authenticated root. An unchanged
+        // index requires no cold segment reads to publish the next account.
+        settled_reports: component(&mut cache.settled, &s.settled_reports, |a, b| a == b)?,
         commands,
         identity_watermarks: s.identity_watermarks,
         protective_cancel_ttl_ns: s.protective_cancel_ttl_ns,

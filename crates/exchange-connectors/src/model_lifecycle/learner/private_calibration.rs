@@ -227,39 +227,90 @@ impl Information {
 
 // ---------------------------------------------------------------- clocks
 
-/// Persistent complete empirical distribution. Snapshot clones share the tree.
+/// Adapt the empirical CDF from strictly forward losses. Times are
+/// observations, not configurable clock bins. The scale defers tree scans.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClockSketch {
-    // Positive finite IEEE bits preserve numeric order exactly.
-    counts: imbl::OrdMap<u64, u64>,
-    count:u64,
+    weights: imbl::OrdMap<u64, f64>,
+    scale: f64,
+    count: u64,
+    last_ns: u64,
+    rate: f64,
+    mass: f64,
+    mean_age: f64,
+    moments: [f64; 2],
+    sensitivity: [f64; 2],
 }
 impl ClockSketch {
-    pub(super) fn insert(&mut self,seconds:f64){
-        if !seconds.is_finite() || seconds<=0. {return;}
-        self.count=self.count.saturating_add(1);
+    pub(super) fn insert(&mut self, now_ns: u64, seconds: f64) {
+        if !seconds.is_finite() || seconds <= 0. { return; }
+        let values = [seconds, seconds * seconds];
+        let dt = if self.last_ns == 0 { 0. } else { now_ns.saturating_sub(self.last_ns) as f64 * 1e-9 };
+        self.last_ns = self.last_ns.max(now_ns);
+        let age = self.mean_age + dt;
+        if self.count == 0 {
+            self.scale = 1.;
+        } else {
+            // Score the prior law before adding the sample. J = -Cov(age, x^k)
+            // gives its response to a common perturbation of past discount rates.
+            let retain = (-self.rate * dt).exp();
+            let mut cross = 0.;
+            let mut energy = 0.;
+            for k in 0..2 {
+                let d = self.sensitivity[k] / self.moments[k];
+                cross += d * (values[k] / self.moments[k] - 1.);
+                energy += d * d;
+            }
+            if dt > 0. && energy > 0. {
+                let radius = dt / age.powi(2);
+                self.rate = (self.rate + (cross / energy).clamp(-radius, radius)).max(0.);
+            }
+            self.mass *= retain;
+            self.scale *= retain;
+            if self.scale < f64::EPSILON {
+                self.weights = self.weights.iter().filter_map(|(&k,&v)| {
+                    let w = v * self.scale;
+                    (w > 0.).then_some((k,w))
+                }).collect();
+                self.scale = 1.;
+            }
+        }
+        self.count = self.count.saturating_add(1);
+        let old = self.mass;
+        self.mass += 1.;
+        let share = 1. / self.mass;
+        self.mean_age = age * (old / self.mass);
+        for k in 0..2 {
+            let innovation = values[k] - self.moments[k];
+            self.sensitivity[k] = (old / self.mass) *
+                (self.sensitivity[k] + age * share * innovation);
+            self.moments[k] = self.moments[k] * (old / self.mass) + share * values[k];
+        }
         let key = seconds.to_bits();
-        let n = self.counts.get(&key).copied().unwrap_or_default();
-        self.counts.insert(key, n.saturating_add(1));
+        let prior = self.weights.get(&key).copied().unwrap_or_default();
+        self.weights.insert(key, prior + self.scale.recip());
     }
-    // Least stochastic upper envelope. Compare the two empirical CDFs
-    // on their common integer denominator, with no pseudo-observations.
+
     fn envelope(&self, op: &Self) -> Vec<(f64, f64)> {
-        let mut channel = self.counts.iter().peekable();
-        let mut action = op.counts.iter().peekable();
+        let mut channel = self.weights.iter().peekable();
+        let mut action = op.weights.iter().peekable();
+        let total = self.mass / self.scale;
+        let other = if op.count > 0 { Some(op.mass / op.scale) } else { None };
         let mut rows = Vec::new();
-        let (mut a, mut b, mut previous) = (0_u128, 0_u128, 0_u128);
+        let (mut a, mut b, mut previous) = (0., 0., 0.);
         while let Some(k) = [channel.peek().map(|x| *x.0), action.peek().map(|x| *x.0)]
             .into_iter().flatten().min()
         {
-            if let Some((_, &n)) = channel.next_if(|x| *x.0 == k) { a += u128::from(n); }
-            if let Some((_, &n)) = action.next_if(|x| *x.0 == k) { b += u128::from(n); }
-            let mass = if op.count == 0 { a } else {
-                (a * u128::from(op.count)).min(b * u128::from(self.count))
+            if let Some((_, &w)) = channel.next_if(|x| *x.0 == k) { a += w; }
+            if let Some((_, &w)) = action.next_if(|x| *x.0 == k) { b += w; }
+            let cdf = if channel.peek().is_none() { 1. } else { (a / total).min(1.) };
+            let mass = match other {
+                Some(n) if action.peek().is_some() => cdf.min(b / n),
+                _ => cdf,
             };
             if mass > previous {
-                rows.push((f64::from_bits(k), (mass - previous) as f64));
+                rows.push((f64::from_bits(k), mass - previous));
                 previous = mass;
             }
         }
@@ -310,33 +361,24 @@ pub(super) fn crossing_refusal(rule: Option<&str>) -> bool {
 const OWN_ACTION_CENSORING: &str =
     "Exposure ends at confirmed command effect. Ambiguous fill timing stays unattributed.";
 impl CommandCalibration {
+    pub(super) fn channel_samples(&self) -> u64 { self.channel.count }
     pub(super) fn has_channel(&self)->bool {
         self.channel.count>0 && self.request_timeout_ns.is_some_and(|v|v>0)
     }
-    pub(super) fn carry_channel(&mut self, old:&Self) {
-        self.channel=old.channel.clone();
-        self.request_timeout_ns=old.request_timeout_ns;
-    }
-    pub(super) fn measured(&self)->[ClockSketch;3] {
-        self.own.each_ref().map(|c|c.resolved.clone())
-    }
-    pub(super) fn restore_measured(&mut self, clocks:[ClockSketch;3])->Result<()> {
-        for (own,clock) in self.own.iter_mut().zip(clocks) {
-            let expected=clock.count;
-            if clock.counts.values().try_fold(0_u64, |a, &b| a.checked_add(b)) != Some(expected)
-                || clock.counts.iter().any(|(&k,&n)| {
-                    let x = f64::from_bits(k);
-                    n == 0 || !x.is_finite() || x <= 0.
-                }) {
-                return Err("invalid operation measurement history".into());
-            }
-            own.resolved=clock;
-        }
-        Ok(())
+    pub(super) fn carry_clocks(&mut self, old: &Self) {
+        self.channel = old.channel.clone();
+        self.request_timeout_ns = old.request_timeout_ns;
+        self.own = old.own.clone();
     }
 
     /// A reconciliation read cannot identify a placement or cancel distribution.
     pub(super) fn observe_channel(&mut self, event: &Event) {
+        if let Event::ClockDiscontinuity { .. } = event {
+            // Preserve measured durations, never integrate an unobserved gap.
+            self.channel.last_ns = 0;
+            for action in &mut self.own { action.resolved.last_ns = 0; }
+            return;
+        }
         let Event::WsAccountAnswered {
             sent_ns,
             receive_ns,
@@ -349,7 +391,7 @@ impl CommandCalibration {
         self.request_timeout_ns = Some(*timeout_ns);
         let elapsed = receive_ns.saturating_sub(*sent_ns);
         if elapsed > 0 && elapsed <= *timeout_ns {
-            self.channel.insert(elapsed as f64 / 1e9);
+            self.channel.insert(*receive_ns, elapsed as f64 / 1e9);
         }
     }
 
@@ -408,7 +450,7 @@ impl CommandCalibration {
             && timeout.is_none_or(|limit| follow_up <= limit);
         let resolution = seconds(follow_up_ns - decided);
         let own = &mut self.own[operation];
-        own.resolved.insert(resolution);
+        own.resolved.insert(follow_up_ns, resolution);
         if direct {
             own.timed = own.timed.saturating_add(1);
         }
@@ -2047,7 +2089,7 @@ fn channel_is_distinct_from_operation_measurements() {
     let mut c = CommandCalibration::default();
     c.request_timeout_ns=Some(20);
     assert_eq!(c.source(),CommandLawSource::Missing);
-    c.own[0].resolved.insert(0.01);
+    c.own[0].resolved.insert(10_000_000, 0.01);
     assert_eq!(c.own_samples(0), 1);
     assert_eq!(c.source(),CommandLawSource::Missing);
 }

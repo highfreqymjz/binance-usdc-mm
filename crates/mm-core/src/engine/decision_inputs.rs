@@ -100,6 +100,13 @@ impl State {
                 lots.checked_sub(i64::try_from(owned / i128::from(units.lot)).ok()?).filter(|v| *v >= 0)
             })
         }).collect();
+        let open = self.exit_tier() != ExitTier::Reduce;
+        let support = [0, 1].map(|s| {
+            if !open || !self.config.mandate.allows_side(if s == 0 { 1 } else { -1 }) {
+                return (false, false);
+            }
+            self.execution.entry_support(model.queue_filter_budget, self.service_through_ms[s])
+        });
         Ok((ControlInputs {
             displayed_touch:[0,1].map(|s|crate::control::execution::covered_depth_lots(
                 &self.book,if s==0 {1}else{-1},[touch.bid_ticks,touch.ask_ticks][s].checked_mul(units.tick)?,units.lot)),
@@ -113,9 +120,8 @@ impl State {
             memory,features,
             lattice: [*lattice.start(),*lattice.end()],
             next_order_id: self.next_order_id()?,
-            entry: [0,1].map(|s| self.config.mandate.allows_side(if s==0 {1} else {-1})
-                && self.exit_tier()!=ExitTier::Reduce
-                && self.execution.can_start_entry(model.queue_filter_budget,self.service_through_ms[s])),
+            entry: support.map(|(immediate, _)| immediate),
+            exit_supported: support.map(|(_, projected)| projected),
             now_ns,
             economic_wealth,
             official_mark: mark,
@@ -272,14 +278,14 @@ impl State {
         let epochs = crate::control::snapshot::EpochTrace::of(
             core_cut.clone(), release.model_install.clone(), release.control.model_sha256.clone(), release.control,
         )?;
+        let economic_until_ns = Self::economic_review_deadline(release.control, inputs.funding_review_limit_ns);
         let decision = {
             let control = release.control;
-            let deadline = Self::economic_review_deadline(control, inputs.funding_review_limit_ns);
             // The decision holds while its cut applies: until the market
             // facts it read lapse or a calendar node (`deadline`); a new
             // relevant event supersedes it earlier. Certificate, send limit,
             // labels and compute budget all use this.
-            let review_ns = market_until.min(deadline);
+            let review_ns = market_until.min(economic_until_ns);
             // The legal domain's candidate-independent parts, once per
             // decision (`check_live_plan`).
             let risk = self.plan_risk_cut(now_ns, account.depth, account.funded_account.map(|(health, _, _)| health));
@@ -294,7 +300,7 @@ impl State {
             let mut overlay = Vec::new();
             let mut certain = Vec::new();
             crate::control::select::continuous_decision(model,
-                &inputs, control, &epochs, review_ns, started, check_solver_resources,
+                &inputs, control, &epochs, review_ns, economic_until_ns, started, check_solver_resources,
                 |plan, review_ns, work| {
                     self.check_live_plan(
                         plan, now_ns, review_ns, model, &account.obligations, &risk, &maker, (&mut overlay, &mut certain), Some(work),
@@ -330,7 +336,7 @@ impl State {
             && matches!(decision.choice,Choice::Quote{..}) {
             let cancel=target.fair.timing.iter().find(|t|t.operation==1)
                 .ok_or("quote without measured cancellation time")?;
-            let expiry=super::maker_cutoff(now_ns,target.fair.horizon_ns,review_ns,cancel.last_ns);
+            let expiry=super::maker_cutoff(now_ns,target.fair.horizon_ns,economic_until_ns,cancel.last_ns).min(review_ns);
             if expiry<=now_ns && certificate.as_ref().is_some_and(|c|c.risk_increasing) {
                 return Err("insufficient review time for measured withdrawal".into());
             }

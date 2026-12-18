@@ -924,6 +924,10 @@ struct JointTradeSum {
 }
 
 impl JointTradeSum {
+    fn has_quantity(&self) -> bool {
+        self.unresolved_quantity_weight > 0. || self.quantity_weights.iter().any(|x| x.1 > 0.)
+    }
+
     fn observe_quantity(&mut self, lots: i64, weight: f64) {
         let unresolved = &mut self.unresolved_quantity_weight;
         match self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0) {
@@ -1392,9 +1396,7 @@ impl TradeImpacts {
         let weighted_strength = weight * strength;
         if let Some(class) = self.joint_sum(current) {
             class.observe_quantity(trade.quantity / state.config.contract.units().lot, weight);
-            let sum = &mut class.sums;
-            sum[WEIGHT] += weight;
-            sum[STRENGTH] += weighted_strength;
+            class.sums[STRENGTH] += weighted_strength;
         }
         if let Some(category) = current.category {
             let sum = self.sum(current.row, category);
@@ -1514,7 +1516,7 @@ impl TradeImpacts {
                         bid_change_ticks != 0 || ask_change_ticks != 0));
                     let weight = trade.joint_weight;
                     if let Some(class) = self.joint_sum(trade)
-                        && class.sums[WEIGHT] > 0.0
+                        && class.has_quantity()
                     {
                         // The joint class's touch and jump sums count the
                         // same prints as its aligned marks, each with the
@@ -1550,7 +1552,7 @@ impl TradeImpacts {
                 // An alignable print was counted with its mark above.
                 if !alignable
                     && let Some(class) = self.joint_sum(*trade)
-                    && class.sums[WEIGHT] > 0.0
+                    && class.has_quantity()
                 {
                     record_jump(&mut class.sums, trade.joint_weight, jump, changed);
                 }
@@ -1664,7 +1666,10 @@ impl TradeImpacts {
         let mut classes = Vec::new();
         for class in &self.joint_sums[side] {
             let sum = &class.sums;
-            if sum[WEIGHT] == 0.0 {
+            // Each event lands in exactly one quantity bucket or unresolved.
+            let weight = class.quantity_weights.iter().map(|entry| entry.1).sum::<f64>()
+                + class.unresolved_quantity_weight;
+            if weight == 0.0 {
                 continue;
             }
             let (total_lower_lots, total_upper_lots) = ClassKey::interval(marks, class.total)
@@ -1686,15 +1691,15 @@ impl TradeImpacts {
             };
             // These counts are nested subsets of the same weighted trades.
             // Accumulating attributed trades later can change rounding.
-            let touch_weight = sum[JUMP_WEIGHT].min(sum[WEIGHT]);
+            let touch_weight = sum[JUMP_WEIGHT].min(weight);
             classes.push(JointQuantityImpact {
                 total_lower_lots,
                 total_upper_lots,
                 ordinary_lower_lots,
                 ordinary_upper_lots,
-                weight: sum[WEIGHT],
+                weight,
                 tilt: Vec::new(),
-                excitation_strength: sum[STRENGTH] / sum[WEIGHT],
+                excitation_strength: sum[STRENGTH] / weight,
                 jump_weight: touch_weight,
                 jump_ticks: jump_mean(JUMP),
                 jump_ticks_squared: jump_mean(JUMP_SQUARED),

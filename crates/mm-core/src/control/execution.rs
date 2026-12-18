@@ -292,10 +292,21 @@ impl ExecutionBelief {
         (through <= last).then_some((first,through))
     }
 
+    // Projecting a later queue needs a continuous trade span and storage.
+    // Entering now additionally needs the pre-effect book inside that span.
+    pub(crate) fn entry_support(&self, budget: Option<super::model::QueueFilterBudget>, service: Option<u64>)
+        -> (bool, bool)
+    {
+        if self.depth_rebased || !budget.is_some_and(|b| b.states >= 3 && b.work > 0) {
+            return (false, false);
+        }
+        let Some((first, through)) = self.entry_span(service) else { return (false, false) };
+        let immediate = self.depth_ms.is_some_and(|depth| first < depth && through <= depth);
+        (immediate, true)
+    }
+
     pub(crate) fn can_start_entry(&self, budget: Option<super::model::QueueFilterBudget>, service: Option<u64>) -> bool {
-        !self.depth_rebased && self.depth_ms.zip(self.entry_span(service))
-            .is_some_and(|(depth, (first, through))| first < depth && through <= depth)
-            && budget.is_some_and(|b| b.states >= 3 && b.work > 0)
+        self.entry_support(budget, service).0
     }
 
     pub(crate) fn reached(&mut self, key: OrderKey, fill: &crate::ledger::Trade) -> Result<()> {

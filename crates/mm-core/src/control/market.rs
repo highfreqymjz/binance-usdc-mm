@@ -42,6 +42,17 @@ pub struct MarketState {
     pub omitted_prehistory_from_ns: Option<u64>,
 }
 impl MarketState {
+    pub(crate) fn observe_depth_marks(&mut self, law: &MarketLaw, at: u64,
+        marks: &[(crate::joint::hawkes::EventKind, i64)]) -> Result<()> {
+        self.advance(law, at)?;
+        for &(kind, quantity) in marks {
+            if let Some(channel) = law.parameters.channel_index(kind) {
+                self.memory.excite(&law.parameters, channel, &Mark { quantity, offset: 0 })?;
+            }
+        }
+        Ok(())
+    }
+
     /// A state formed at `now_ns` from rest: the memory is empty until real
     /// trades excite it, and the covariates are unobserved (degraded) until
     /// `observe_book` runs.

@@ -10,7 +10,7 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 101;
+pub const MODEL_SCHEMA_VERSION: u32 = 102;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1075,7 +1075,7 @@ impl ConfirmationLatencyLaw {
             if rows.windows(2).any(|w| w[0].0 >= w[1].0)
                 || rows
                     .iter()
-                    .any(|&(t, w)| !t.is_finite() || t <= 0. || !w.is_finite() || w <= 0. || w.fract()!=0.)
+                    .any(|&(t, w)| !t.is_finite() || t <= 0. || !w.is_finite() || w <= 0.)
             {
                 return Err("invalid measured clock".into());
             }
@@ -1085,8 +1085,8 @@ impl ConfirmationLatencyLaw {
                 CommandLawSource::Missing => self.planning_seconds[op].is_empty(),
                 CommandLawSource::PlanningEnvelope { timeout_ns, channel_samples } => {
                     timeout_ns > 0 && channel_samples > 0 && !self.planning_seconds[op].is_empty()
-                        && self.planning_seconds[op].iter().map(|(_,w)| *w).sum::<f64>()
-                            == (u128::from(channel_samples) * u128::from(b.own_samples.max(1))) as f64
+                        && (self.planning_seconds[op].iter().map(|(_,w)| *w).sum::<f64>() - 1.).abs()
+                            <= f64::EPSILON * self.planning_seconds[op].len() as f64
                 }
             };
             if !valid {

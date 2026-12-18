@@ -184,7 +184,7 @@ impl State {
             .as_ref()
             .and_then(|c| c.pricing.as_ref())
             .ok_or("missing maker pricing certificate")?;
-        if pricing.amend[s] != matches!(intent.command.action, Action::Amend { .. })
+        if !pricing.check_planned[s] || pricing.amend[s] != matches!(intent.command.action, Action::Amend { .. })
             || self.maker_valid_until_ns[s]
                 .is_none_or(|end| now_ns >= end)
         {
@@ -223,12 +223,14 @@ impl State {
         if inputs.reduction_outstanding || inputs.unallocated.as_ref().map_err(Clone::clone)?!=&[0,0] {
             return Err("unsettled exposure before maker dispatch".into());
         }
-        let mut cases=pricing.external_cases.unwrap_or(0);
-        let target=crate::control::select::current_target(&inputs,model,&control.continuation,||{
-            cases=cases.checked_sub(1).ok_or("expanded external support at dispatch")?;
-            Ok(())
-        })?;
-        let hard = intent.decision_certificate.as_ref().ok_or("missing decision")?.expires_ns;
+        let cases = pricing.external_cases.unwrap_or(0);
+        if inputs.displays.as_ref().is_some_and(|set| set.count > cases) {
+            return Err("expanded external support at dispatch".into());
+        }
+        let hard = Self::economic_review_deadline(control, inputs.funding_review_limit_ns);
+        let target = crate::control::select::current_target(
+            &inputs, model, &control.continuation, hard, || Ok(()),
+        )?;
         let cancel = target.fair.timing.iter().find(|t| t.operation==1).ok_or("missing cancel timing")?;
         if hard.saturating_sub(now_ns) <= pricing.cancel_ns.max(cancel.last_ns) {
             return Err("withdrawal exceeds remaining authorization".into());

@@ -1016,29 +1016,33 @@ impl PublicState {
         })
     }
 
-    pub(super) fn adopt(&mut self, outcome: Result<Scored>) -> Result<()> {
-        if self.drain_cancelled() { return Ok(()); }
+    pub(super) fn adopt(&mut self, outcome: Result<Scored>) {
+        if self.drain_cancelled() { return; }
         if self.adopting.take().is_none() {
-            return Err("public fit result lacks its adoption state".into());
+            self.refuse_fit("public fit result lacks its adoption state".into());
+            return;
         }
         let mut trainer = match outcome {
             Ok(t) => t,
-            Err(reason) => { self.refuse_fit(reason); return Ok(()); }
+            Err(reason) => { self.refuse_fit(reason); return; }
         };
         let mut learned = trainer.candidate.parameters.clone();
         if trainer.candidate.imbalance_levels != self.depth_levels.in_force {
             self.refuse_fit("depth coverage changed while fitting".into());
-            return Ok(());
+            return;
         }
         if self.qualified && self.incumbent.as_ref().is_some_and(|c|
             c.parameters.channels.len() >= learned.channels.len()) {
             self.refuse_fit("no wider causal channel support".into());
-            return Ok(());
+            return;
         }
         let candidate = trainer.candidate.clone();
         // Start prospective scoring at adoption, across no unobserved interval.
         trainer.score.interrupt(&mut learned);
-        if let Some(reason) = &trainer.score.failure { return Err(reason.clone()); }
+        if let Some(reason) = trainer.score.failure.take() {
+            self.refuse_fit(reason);
+            return;
+        }
         self.last_decision = Some(format!(
             "fitted joint seed {} through record {}; awaiting adaptive evidence",
             candidate.parameters_sha256, candidate.trained_through.sequence
@@ -1050,7 +1054,6 @@ impl PublicState {
         self.qualified = false;
         self.trainer = Some((trainer, learned));
         self.last_refusal = None;
-        Ok(())
     }
 
     /// Predictable marked Hawkes likelihood through the last closed packet.

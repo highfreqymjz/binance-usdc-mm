@@ -79,7 +79,13 @@ struct FillBatch {
 struct Pending {
     key: OrderKey,
     start: u64,
-    bias: f64,
+    bias: Option<f64>,
+    origin_mid: f64,
+    exposed: bool,
+    settled: bool,
+    coverage: Vec<(u64, u64)>,
+    unresolved: Vec<u64>,
+    ambiguous: bool,
     sequence: u64,
     hit: Option<FillBatch>,
     proposed_premium: f64,
@@ -124,9 +130,15 @@ impl Calibration {
 }
 #[derive(Debug, Clone, Default)]
 struct Estimate {
+    exposure_mass: f64,
+    exposure_bias: f64,
+    mid_mse: f64,
+    fair_mse: f64,
+    exposure_end: u64,
     waits: [Wait; 2],
     last: Option<Attribution>,
     predicted_variance: f64,
+    applied_mse: f64,
     end: u64,
     mass: f64,
     mass2: f64,
@@ -139,6 +151,9 @@ struct Estimate {
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Selection {
+    pub exposure_fair_skill: Option<f64>,
+    pub exposure_bias_ticks: Option<f64>,
+    pub exposure_mass: f64,
     pub last: Option<Attribution>,
     pub variance_ratio: Option<f64>,
     pub variance_information: f64,
@@ -164,13 +179,90 @@ impl Selection {
     }
 }
 impl Feedback {
+    pub(crate) fn retain_horizons(&mut self, active: &[u64]) {
+        let supported = |h: u64| active.binary_search(&h).is_ok();
+        for pool in [&mut self.samples, &mut self.renewal_samples] {
+            if pool.keys().any(|&(_, h)| !supported(h)) {
+                Arc::make_mut(pool).retain(|&(_, h), _| supported(h));
+            }
+        }
+        for pool in self.pending.iter_mut().chain(self.renewals.iter_mut()) {
+            pool.retain(|_, o| supported(o.horizon));
+        }
+        for race in &mut self.races {
+            if race.as_ref().is_some_and(|r| !supported(r.end - r.start)) { *race = None; }
+        }
+    }
+
     pub(crate) fn for_basis(&self, basis: &str) -> Self {
         if self.basis == basis {
-            self.clone()
+            // Pricing only reads completed statistics.
+            Self {
+                basis: self.basis.clone(),
+                samples: Arc::clone(&self.samples),
+                renewal_samples: Arc::clone(&self.renewal_samples),
+                ..Self::default()
+            }
         } else {
             Self::default()
         }
     }
+    // A settled generation proves no further fills for that key. An
+    // exhaustive reconciliation proves only its covered exchange interval.
+    pub(crate) fn reconcile(&mut self, terminals: &[crate::engine::SettledNativeTerminal],
+        covered: Option<(u64, u64)>) {
+        for windows in self.pending.iter_mut().chain(self.renewals.iter_mut()) {
+            for o in windows.values_mut() {
+                if o.settled { continue; }
+                if terminals.iter().any(|t| t.order == o.key) {
+                    o.settled = true;
+                    continue;
+                }
+                let Some((mut a, mut b)) = covered else { continue };
+                if a >= b || b <= o.start || a > o.end { continue; }
+                o.coverage.retain(|&(left, right)| {
+                    if right < a || left > b { return true; }
+                    a = a.min(left);
+                    b = b.max(right);
+                    false
+                });
+                o.settled = a <= o.start && o.end < b;
+                if !o.settled { o.coverage.push((a, b)); }
+            }
+        }
+    }
+
+    // A terminal confirms cumulative quantity, not maker role, exchange
+    // timestamp or generation. Block just the potentially affected windows.
+    pub(crate) fn identify(&mut self, t: &crate::ledger::Trade, receipt: u64,
+        bounds: Option<(u64, u64)>) {
+        let Some(id) = t.managed_order_id else { return };
+        let side = usize::from(t.side < 0);
+        for pool in [&mut self.pending[side], &mut self.renewals[side]] {
+            for o in pool.values_mut().filter(|o| o.key.id == id) {
+                o.unresolved.retain(|key| *key != t.id);
+                if receipt <= o.start || t.maker == Some(false) || t.forced_close_reason.is_some()
+                    || t.managed_order_generation.is_some_and(|g| g != o.key.generation)
+                    || bounds.is_some_and(|(a,b)| a > o.end || b <= o.start)
+                { continue; }
+                if t.maker.is_none() || t.execution_ms.is_none() || t.managed_order_generation.is_none() {
+                    o.unresolved.push(t.id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn acknowledge(&mut self, live: [Option<OrderKey>; 2], now: u64) {
+        for (s, key) in live.into_iter().enumerate() {
+            let Some(key) = key else { continue };
+            for pool in [&mut self.pending[s], &mut self.renewals[s]] {
+                if let Some(o) = pool.get_mut(&key) && o.start <= now && now < o.end {
+                    o.exposed = true;
+                }
+            }
+        }
+    }
+
     pub(crate) fn advance(
         &mut self,
         basis: Option<&str>,
@@ -188,14 +280,9 @@ impl Feedback {
                 ..Default::default()
             };
         }
-        let Some((mid, until)) = cut else {
-            self.pending = Default::default();
-            self.renewals = Default::default();
-            self.races = [None, None];
-            return;
-        };
         for (s, slot) in self.races.iter_mut().enumerate() {
             let Some(mut r) = slot.take() else { continue };
+            let Some((_, until)) = cut else { continue };
             if r.until <= now.min(r.end) {
                 continue;
             }
@@ -229,49 +316,77 @@ impl Feedback {
             (&mut self.renewals, &mut self.renewal_samples),
         ] {
             for (s, windows) in batch.iter_mut().enumerate() {
-                windows.retain(|_, o| o.until > now.min(o.end));
                 let mut mature = Vec::new();
-                for o in windows.values_mut() {
+                windows.retain(|_, o| {
+                    if o.until <= now.min(o.end) { return false; }
                     if now <= o.end {
+                        let Some((mid, until)) = cut else { return false };
                         o.last = mid;
                         o.until = until;
                     }
-                    if now >= o.end {
+                    if now >= o.end && o.settled && o.unresolved.is_empty() {
                         mature.push((o.end, o.key));
                     }
-                }
+                    true
+                });
+                if mature.is_empty() { continue; }
                 mature.sort_unstable();
+                let mut starts = BTreeMap::new();
+                for o in windows.values() {
+                    starts.entry((o.regime, o.horizon)).or_insert_with(Vec::new).push(o.start);
+                }
+                for times in starts.values_mut() { times.sort_unstable(); }
                 for (_, key) in mature {
                     let Some(o) = windows.remove(&key) else {
                         continue;
                     };
-                    let Some(b) = o.hit else { continue };
-                    let quantity_atoms = b.qty;
-                    let price_ticks = b.price;
-                    let loss = [1., -1.][s] * (o.expected - o.last);
+                    if o.ambiguous || !(o.exposed || o.hit.is_some()) { continue; }
                     let v = &mut Arc::make_mut(samples)
                         .entry((o.regime, o.horizon))
                         .or_default()[s];
-                    let decay = (-o.discount * o.end.saturating_sub(v.end) as f64 * 1e-9).exp();
+                    // Same sampling unit on both populations: one exposed
+                    // generation-window, regardless of partial-fill count.
+                    let stamp = v.exposure_end.max(o.end);
+                    let decay = |dt: u64| (-o.discount * dt as f64 * 1e-9).exp();
+                    let w = decay(stamp - o.end);
+                    if w == 0. { continue; }
+                    v.exposure_mass = v.exposure_mass * decay(stamp - v.exposure_end) + w;
+                    let fraction = w / v.exposure_mass;
+                    let residual = o.last - o.expected;
+                    v.exposure_bias += (residual - v.exposure_bias) * fraction;
+                    v.mid_mse += ((o.last - o.origin_mid).powi(2) - v.mid_mse) * fraction;
+                    v.fair_mse += (residual.powi(2) - v.fair_mse) * fraction;
+                    v.exposure_end = stamp;
+                    let (Some(b), Some(bias)) = (o.hit, o.bias) else { continue };
+                    let quantity_atoms = b.qty;
+                    let price_ticks = b.price;
+                    let loss = [1., -1.][s] * (o.expected + bias - o.last);
+                    let stamp = v.end.max(o.end);
+                    let weight = decay(stamp - o.end);
+                    let decay = decay(stamp - v.end);
                     let old = v.mass * decay;
-                    let weight = quantity_atoms as f64;
                     v.mass = old + weight;
                     let share = weight / v.mass;
                     // Exact overlap fraction of equal-horizon intervals within
                     // the same regime, under a common continuous innovation.
-                    while v.overlap.front().is_some_and(|(end, _)| *end <= o.start) {
-                        v.overlap.pop_front();
-                    }
+                    // Settlement may be out of order. Keep any endpoint
+                    // still overlapping an unresolved window in this cohort.
+                    let times = &starts[&(o.regime, o.horizon)];
+                    v.overlap.retain(|(end, _)| {
+                        let n = times.partition_point(|t| t < end);
+                        n > 0 && *end - times[n - 1] < o.horizon.saturating_mul(2)
+                    });
                     let mut shared = 0.;
                     for (end, w) in &mut v.overlap {
                         *w *= decay;
-                        shared += *w * end.saturating_sub(o.start) as f64 / o.horizon as f64;
+                        shared += *w * o.horizon.saturating_sub(end.abs_diff(o.end)) as f64 / o.horizon as f64;
                     }
                     v.mass2 = v.mass2 * decay * decay + weight * (weight + 2. * shared);
                     v.overlap.push_back((o.end, weight));
                     v.premium_fit
                         .update(o.proposed_premium, o.applied_premium, loss, share);
                     let squared = (loss - o.applied_premium).powi(2);
+                    v.applied_mse += (squared - v.applied_mse) * share;
                     v.variance_fit.update(
                         o.proposed_excess,
                         o.applied_excess,
@@ -290,11 +405,11 @@ impl Feedback {
                         position_before: b.before,
                         position_after: b.after,
                         price_ticks,
-                        fair_ticks: o.expected - o.bias,
-                        bias_ticks: o.bias,
+                        fair_ticks: o.expected,
+                        bias_ticks: bias,
                         terminal_ticks: o.last,
                         pre_report_mid_ticks: b.mid,
-                        edge_at_origin_ticks: [1., -1.][s] * (o.expected - o.bias - price_ticks),
+                        edge_at_origin_ticks: [1., -1.][s] * (o.expected - price_ticks),
                         markout_ticks: [1., -1.][s] * (o.last - price_ticks),
                         adverse_ticks: loss,
                         decision_sequence: o.sequence,
@@ -305,7 +420,7 @@ impl Feedback {
                     let diff = loss - v.mean;
                     v.variance = old / v.mass * (v.variance + diff * diff * share);
                     v.mean += diff * share;
-                    v.end = o.end;
+                    v.end = stamp;
                     v.discount = o.discount;
                 }
             }
@@ -321,6 +436,7 @@ impl Feedback {
         after_ms: u64,
         until: u64,
         discount: f64,
+        budget: usize,
     ) {
         let (Some(t), Some(desired)) = (d.target.as_deref(), d.desired_state.as_ref()) else {
             return;
@@ -345,6 +461,11 @@ impl Feedback {
             {
                 continue;
             }
+            // Use disjoint (start,end] intervals for each actual generation.
+            // Private settlement may trail the public endpoint.
+            if self.pending[s].get(&key).is_some_and(|o| o.end > d.now_ns)
+                || self.renewals[s].get(&key).is_some_and(|o| o.end > d.now_ns)
+            { continue; }
             if let Some(p) = t.priority[s]
                 && self.races[s].is_none()
             {
@@ -368,11 +489,17 @@ impl Feedback {
                 });
             }
             // A replacement must freeze its own fair and exposure clock.
-            let bias = f.risk.validation_bias;
+            let bias = t.risk[s].selection.exposure_bias_ticks;
             let frozen = Pending {
                 key,
                 start: d.now_ns,
                 bias,
+                origin_mid: f.mid,
+                exposed: retained,
+                settled: false,
+                coverage: Vec::new(),
+                unresolved: Vec::new(),
+                ambiguous: false,
                 sequence,
                 hit: None,
                 retained,
@@ -384,18 +511,25 @@ impl Feedback {
                 end,
                 regime: f.excitation_dominant,
                 horizon: f.horizon_ns,
-                expected: f.price + bias,
+                expected: f.price,
                 discount,
                 last: f.mid,
                 until,
             };
-            // Latest retention has its own estimator. Never pool a fill twice.
-            if retained && self.renewals[s].get(&key).is_none_or(|o| o.hit.is_none()) {
-                self.renewals[s].insert(key, frozen.clone());
+            // Keep zero-fill controls until the same settlement boundary
+            // as fills. Repeated reviews cannot continually move their end.
+            let pool = if retained { &mut self.renewals } else { &mut self.pending };
+            if pool[s].contains_key(&key) { continue; }
+            // Censor the oldest unresolved observation under index pressure.
+            // Never turn a missing private proof into a zero-fill sample.
+            let cap = budget / (4 * std::mem::size_of::<Pending>());
+            if cap == 0 { continue; }
+            if pool[s].len() >= cap
+                && let Some(old) = pool[s].values().min_by_key(|o| o.start).map(|o| o.key)
+            {
+                pool[s].remove(&old);
             }
-            if !retained {
-                self.pending[s].entry(key).or_insert(frozen);
-            }
+            pool[s].insert(key, frozen);
         }
     }
     pub(crate) fn fill(
@@ -405,13 +539,14 @@ impl Feedback {
         receipt: u64,
         ms: u64,
         execution_bounds: Option<(u64, u64)>,
+        realtime: bool,
         price: f64,
         qty: i64,
         mid: Option<f64>,
         before: i64,
         after: i64,
     ) -> Option<(f64, Option<u64>)> {
-        if let Some(r) = self.races[s].as_mut()
+        if realtime && let Some(r) = self.races[s].as_mut()
             && r.key == key
             && ms > r.after_ms
             && receipt > r.start
@@ -423,10 +558,16 @@ impl Feedback {
         let record = |o: &mut Pending| {
             // The execution precedes receipt. A late receipt can still
             // identify an in-window execution while the origin is open.
-            let (earliest, latest) = execution_bounds?;
             let start = o.start;
+            if receipt <= start { return None; }
+            let Some((earliest, latest)) = execution_bounds else {
+                o.ambiguous = true;
+                return None;
+            };
+            if latest <= start || earliest > o.end { return None; }
             if qty <= 0 || !price.is_finite() || earliest <= start
                 || earliest > receipt || latest.min(receipt) > o.end {
+                o.ambiguous = true;
                 return None;
             }
             let first = if let Some(b) = o.hit.as_mut() {
@@ -457,7 +598,7 @@ impl Feedback {
                 });
                 Some(receipt - o.start)
             };
-            Some((o.expected - o.bias, first))
+            Some((o.expected, first))
         };
         let renewal = self.renewals[s].get_mut(&key).and_then(record);
         self.pending[s].get_mut(&key).and_then(record).or(renewal)
@@ -485,8 +626,11 @@ impl Feedback {
             return Selection::default();
         };
         let v = &rows[s];
+        let exposure_fair_skill = (v.mid_mse > 0.).then(|| 1. - v.fair_mse / v.mid_mse)
+            .filter(|value| value.is_finite());
+        let exposure_bias_ticks = (v.exposure_mass > 0.).then_some(v.exposure_bias);
         if v.mass2 <= 0. {
-            return Selection::default();
+            return Selection { exposure_fair_skill, exposure_bias_ticks, exposure_mass: v.exposure_mass, ..Default::default() };
         }
         let n = v.mass * v.mass / v.mass2;
         let age = (-v.discount * now.saturating_sub(v.end) as f64 * 1e-9).exp();
@@ -498,11 +642,15 @@ impl Feedback {
         } else {
             0.
         };
+        let premium_weight = v.premium_fit.coefficient();
         Selection {
+            exposure_fair_skill,
+            exposure_bias_ticks,
+            exposure_mass: v.exposure_mass,
             last: v.last,
             variance_information: information,
             variance_ratio: if n > 1. && v.predicted_variance > 0. {
-                let ratio = v.variance * n / (n - 1.) / v.predicted_variance;
+                let ratio = v.applied_mse / v.predicted_variance;
                 ratio.is_finite().then_some(ratio)
             } else {
                 None
@@ -514,9 +662,9 @@ impl Feedback {
             applied_variance_gain_ticks4: Some(v.variance_fit.deployed_gain),
             mean_adverse_ticks: Some(v.mean),
             proposed_premium_ticks: premium,
-            premium_weight: v.premium_fit.coefficient(),
+            premium_weight,
             variance_weight: v.variance_fit.coefficient(),
-            premium_ticks: premium * v.premium_fit.coefficient(),
+            premium_ticks: premium * premium_weight,
         }
     }
 }
@@ -612,7 +760,7 @@ fn capacity(
 fn rejoin(
     i: &ControlInputs<'_>, f: &Fair, clock: &super::fair::ServiceClock<'_>, r: usize,
 ) -> Option<Exit> {
-    if !i.entry[r] || !i.cancel_allowed { return None; }
+    if !i.exit_supported[r] || !i.cancel_allowed { return None; }
     let release = f.ladder.first()?.release[r].as_ref()?;
     let delay = clock.restart_ns[r]?;
     if delay >= release.through_ns { return None; }
@@ -680,7 +828,6 @@ fn market_risk(
     spread: f64,
     feedback: &Feedback,
     now: u64,
-    entering: bool,
 ) -> Result<[MarketRisk; 2]> {
     let rate = (f.horizon_qv * 1e9 / f.horizon_ns as f64).max(f.error_rate);
     let cancel = f
@@ -692,15 +839,13 @@ fn market_risk(
         return Err("invalid paired sizing losses".into());
     }
     let relative_loss = f.price_mse / f.mid_mse;
-    let cancel_risk_ns=match cancel.source {
-        super::model::CommandLawSource::PlanningEnvelope{..} => cancel.last_ns,
-        _ => cancel.mean_ns,
+    let timing_variance = |t: &super::fair::Timing| {
+        (t.expected_qv + t.shift_variance).max(rate * t.mean_ns as f64 * 1e-9)
     };
-    let cancel_var =
-        (cancel.expected_qv + cancel.shift_variance).max(rate * cancel_risk_ns as f64 * 1e-9);
+    let cancel_var = timing_variance(cancel);
     let mut timing_risk = [0.; 2];
     for s in 0..2 {
-        if !entering || !f.entry_clock_supported[s] {
+        if !f.entry_clock_supported[s] {
             continue;
         }
         let operation = if f.amend.ok_or("missing execution side")?[s] {
@@ -713,15 +858,12 @@ fn market_risk(
             .iter()
             .find(|t| t.operation == operation)
             .ok_or("missing side timing")?;
-        let timing_variance = |t: &super::fair::Timing| {
-            (t.expected_qv + t.shift_variance).max(rate * t.mean_ns as f64 * 1e-9)
-        };
         timing_risk[s] = timing_variance(clock);
     }
     let horizon = f.horizon_ns as f64 * 1e-9;
 
     Ok([0usize, 1].map(|s| {
-        let selection = feedback.at(s, now, f, entering);
+        let selection = feedback.at(s, now, f, true);
         let tail_rate = f.downside_mse[s] * 2. / horizon;
         let variance = rate.max(tail_rate);
         let directional = (2. * f.side_lag_qv[s])
@@ -732,11 +874,7 @@ fn market_risk(
         let uncertainty = f.uncertainty_ticks.max(
             2. * f.weight.abs() * f.side_impact_se_ticks[s],
         );
-        let entry_var = if entering {
-            directional.powi(2).max(timing_risk[s])
-        } else {
-            0.
-        };
+        let entry_var = directional.powi(2).max(timing_risk[s]);
         let latency_ticks = entry_var.max(cancel_var).sqrt();
         let market_width = 0.5_f64
             .max(uncertainty)
@@ -769,29 +907,76 @@ fn market_risk(
     }))
 }
 
-/// Time and market evidence can change after Prepare. Never increase
-/// an approved size or reduce a price concession at dispatch.
+/// Renewal only changes timing and the decision-conditioned feedback.
 pub(crate) fn keep_risk(
-    i: &ControlInputs<'_>,
-    f: &Fair,
-    risk: &[SideRisk; 2],
-) -> Result<[(f64, f64, Selection, f64); 2]> {
-    let m = market_risk(
-        f,
-        (i.touch.ask_ticks - i.touch.bid_ticks) as f64 * 0.5,
-        &i.feedback,
-        i.now_ns,
-        false,
-    )?;
-    Ok([0, 1].map(|s| {
-        let charge = risk[s].inventory_width + m[s].selection.premium_ticks;
-        (
-            m[s].market_width + charge,
-            m[s].reference / (m[s].scale + charge),
-            m[s].selection,
-            m[s].calibrated_variance,
-        )
-    }))
+    i: &ControlInputs<'_>, f: &Fair, risk: &[SideRisk; 2],
+) -> [SideRisk; 2] {
+    let reference = ((i.touch.ask_ticks - i.touch.bid_ticks) as f64 * 0.5).max(0.5);
+    [0, 1].map(|s| {
+        let base = risk[s];
+        let selection = i.feedback.at(s, i.now_ns, f, false);
+        let calibrated_variance = base.forecast_variance
+            + selection.variance_weight * selection.excess(base.forecast_variance);
+        let latency_ticks = base.cancel_ticks;
+        let market_width = 0.5_f64.max(base.uncertainty_ticks)
+            .max(latency_ticks).max((2. * f.downside_mse[s]).sqrt());
+        let size_risk_ticks = (reference.powi(2) + base.uncertainty_ticks.powi(2)
+            + calibrated_variance.max(latency_ticks.powi(2))).sqrt();
+        SideRisk {
+            selection, market_width, latency_ticks, calibrated_variance, size_risk_ticks,
+            half_width: market_width + base.inventory_width + selection.premium_ticks,
+            size_factor: reference / size_risk_ticks,
+            ..base
+        }
+    })
+}
+
+/// Invert R(x+n) - R(x) <= n*b for the largest whole remaining order.
+/// R(x) = (k_s x_+² + k_peer x_-²)/2. x excludes the order replaced.
+/// Convexity preserves the bound under partial fills and later downsizing.
+pub(crate) fn priced_lots(
+    risk: &[SideRisk; 2], s: usize, x: i64, price: i64, fair: &Fair,
+) -> i64 {
+    let b = [1., -1.][s] * (fair.price - price as f64)
+        - risk[s].market_width - risk[s].selection.premium_ticks;
+    let cost = |j: usize| {
+        let row = risk[j];
+        let rate = (fair.horizon_qv * 1e9 / fair.horizon_ns as f64)
+            .max(fair.error_rate).max(row.downside_rate);
+        row.release_seconds.map(|time| row.curvature * rate * time)
+    };
+    let k = cost(s);
+    let max = risk[s].exit_limit_lots;
+    let x = x as f64;
+    if x >= 0. {
+        return match k {
+            Some(v) if v > 0. => max.min(((2. * (b / v - x)).floor() as i64).max(0)),
+            Some(_) if b >= 0. => max,
+            _ => 0,
+        };
+    }
+    let a = -x;
+    // Without a measured release, no liquidation credit or crossing.
+    let Some(peer) = cost(1 - s) else {
+        return if b >= 0. { max.min(a as i64) } else { 0 };
+    };
+    let credit = b + peer * a * 0.5;
+    if credit < 0. {
+        return if peer > 0. {
+            max.min(((2. * (a + b / peer)).floor() as i64).max(0))
+        } else { 0 };
+    }
+    let Some(v) = k else { return max.min(a as i64) };
+    // Remaining opening quantity y = n - a satisfies v*y²/2 <= b*y + a*credit.
+    let root = (b*b + 2.*v*a*credit).sqrt();
+    let y = if b < 0. {
+        2.*a*credit / (root - b)
+    } else if v > 0. {
+        (root + b) / v
+    } else {
+        return max;
+    };
+    max.min((a + y).floor() as i64)
 }
 
 pub(crate) fn assess(
@@ -812,7 +997,7 @@ pub(crate) fn assess(
     let spare = i.joint_extra_lots.max(0) as f64;
     let margin_pressure = gross / (gross + spare).max(1.);
     let spread = (i.touch.ask_ticks - i.touch.bid_ticks) as f64 * 0.5;
-    let market = market_risk(f, spread, &i.feedback, i.now_ns, true)?;
+    let market = market_risk(f, spread, &i.feedback, i.now_ns)?;
     let mut center = f.price;
     let sides = [0usize, 1].map(|s| {
         let r = 1 - s;
@@ -824,7 +1009,7 @@ pub(crate) fn assess(
             Some(o) if !i.locked[r] && o.resting && !o.command_pending && !o.awaiting_rank() => {
                 distance(i, r, o.price_ticks).and_then(|d| exit(f, r, d, Some(o), false))
             }
-            None if !i.locked[r] && i.entry[r] && f.entry_clock_supported[r] => exit(f, r, 0, None, true),
+            None if !i.locked[r] && i.exit_supported[r] && f.entry_clock_supported[r] => exit(f, r, 0, None, true),
             _ => None,
         };
         let MarketRisk {
@@ -871,14 +1056,15 @@ pub(crate) fn assess(
             center -= q as f64 * curvature * variance * time;
         }
         let inventory_width = if let Some(time) = release.filter(|_| !reducing) {
-            // Marginal cost of one lot, plus the reachable unbooked tail.
-            let unbooked = (exposed - q.unsigned_abs() as f64).max(0.);
+            // The working generation is replaced, not added to the new order.
+            // It still consumes funded capacity until confirmed.
+            let unbooked = (exposed - held as f64 - q.unsigned_abs() as f64).max(0.);
             curvature * variance * time * (0.5 + unbooked)
         } else {
             0.
         };
         let half_width = market_width + inventory_width + selection.premium_ticks;
-        let size_risk_ticks = scale + inventory_width + selection.premium_ticks;
+        let size_risk_ticks = scale;
         let size_factor = reference / size_risk_ticks;
         SideRisk {
             selection,

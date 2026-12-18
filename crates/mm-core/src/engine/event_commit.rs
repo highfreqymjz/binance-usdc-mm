@@ -42,11 +42,12 @@ impl State {
         // were already frozen by the admitted generation's decision.
         let receipt=match event {
             Event::EvidenceApplied{frame,..}|Event::EvidenceFrame(frame)
-                if matches!(frame.source.as_str(),"private/ORDER_TRADE_UPDATE"|"private/TRADE_LITE")
-                && frame.facts.iter().any(|f|matches!(f,crate::input::Fact::Fill{..})) => {
+                if frame.facts.iter().any(|f|matches!(f,crate::input::Fact::Fill{..})) => {
                     let origin=frame.receive_ns;
                     let mid=(origin>=from).then(||self.public_mid(origin).ok().map(|v|v.0)).flatten();
-                    Some((self.ledger.clone(),origin,mid))
+                    let realtime = matches!(frame.source.as_str(),
+                        "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE");
+                    Some((self.ledger.clone(),origin,mid,realtime))
                 }
             _=>None,
         };
@@ -73,7 +74,21 @@ impl State {
             self.system_health = Some(health);
         }
         if advanced.is_some() { self.observe_public_fair(); }
-        if advanced.is_some() || receipt.is_some() {self.observe_quality(receipt);}
+        let covered = match event {
+            Event::Reconciliation(snapshot) | Event::ResumeReconciliation(snapshot)
+                if snapshot.complete_fills && self.recovery.as_ref().is_some_and(|r| r.issues.is_empty()) => {
+                snapshot.fill_history_ms.and_then(|[a,b]| {
+                    let proof = self.current_exchange_clock(self.clock_ns)?;
+                    Some((proof.exchange_clock_bounds_ns(a)?.1, proof.exchange_clock_bounds_ns(b)?.0))
+                })
+            }
+            _ => None,
+        };
+        let closed = covered.is_some() || !self.settled_native_terminals.is_empty();
+        if closed { self.realized.feedback.reconcile(&self.settled_native_terminals, covered); }
+        let live = self.live_quality_keys();
+        self.realized.feedback.acknowledge(live, self.clock_ns);
+        if advanced.is_some() || receipt.is_some() || closed {self.observe_quality(receipt);}
         Ok(())
     }
     /// One event's transitions, with the frames of its ledger rows. Nested

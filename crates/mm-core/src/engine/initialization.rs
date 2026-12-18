@@ -46,6 +46,7 @@ impl State {
             model_since_ns: None,
             carried_memory: None,
             public_prints: PublicPrints {
+                replay: Default::default(),
                 depth_packet: None, trade_distance: None, touch_history:Default::default(),
                 from_sequence: 0,
                 trades: imbl::Vector::new(),

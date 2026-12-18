@@ -95,7 +95,7 @@ impl Learning {
         if matches!(event, Event::BeginWarmup) {
             if self.control.observed().is_some() {
                 let mut next=Self::new(Arc::clone(&self.config))?;
-                next.control.carry_measurements(&self.control)?;
+                next.control.carry_measurements(&self.control);
                 *self=next;
             }
         } else {
@@ -155,6 +155,7 @@ impl Learning {
 /// A committed record as the commit path hands it over: the event and the
 /// writer's state after it.
 struct Record {
+    slots: u64,
     sequence: u64,
     hash: [u8; 32],
     event: Event,
@@ -187,7 +188,7 @@ struct Flow {
     /// The last record observed and the Core clock there.
     cut: AtomicU64,
     cut_clock_ns: AtomicU64,
-    /// Records the observation thread has taken off the queue.
+    /// Record-sized slots released by the observation thread.
     dequeued: AtomicU64,
     capacity: AtomicU64,
     overflows: AtomicU64,
@@ -242,12 +243,28 @@ fn commit_observer(records: mpsc::Sender<Record>, flow: Arc<Flow>)
     move |sequence, chain_hash, event, after| {
         let capacity = (u64::from(after.calibration_index_budget_bytes()) / size_of::<Record>() as u64).max(1);
         flow.capacity.store(capacity, Ordering::Relaxed);
-        if queued.saturating_sub(flow.dequeued.load(Ordering::Acquire)) < capacity {
-            let record = Record { sequence, hash: chain_hash, event, after: Arc::clone(after) };
+        // Charge the retained facts without serializing the event on the writer.
+        let facts = match &event {
+            Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } =>
+                frame.facts.capacity() * size_of::<mm_core::input::Fact>()
+                + frame.facts.iter().map(|fact| {
+                    let levels = match fact {
+                        mm_core::input::Fact::BookDelta(d) => d.bids.capacity() + d.asks.capacity(),
+                        mm_core::input::Fact::BookSnapshot(b) => b.bids.capacity() + b.asks.capacity(),
+                        _ => 0,
+                    };
+                    levels * size_of::<mm_core::facts::Level>()
+                }).sum::<usize>(),
+            _ => 0,
+        };
+        let slots = 1 + facts.div_ceil(size_of::<Record>()) as u64;
+        let occupied = queued.saturating_sub(flow.dequeued.load(Ordering::Acquire));
+        if occupied == 0 || occupied.saturating_add(slots) <= capacity {
+            let record = Record { slots, sequence, hash: chain_hash, event, after: Arc::clone(after) };
             if records.send(record).is_err() {
                 flow.stopped.store(true, Ordering::Release);
             }
-            queued += 1;
+            queued += slots;
         } else {
             flow.last_gap.store(sequence, Ordering::Release);
             flow.overflows.fetch_add(1, Ordering::Relaxed);
@@ -938,9 +955,7 @@ impl Driver {
                 state.model.is_none() && state.model_fault.is_none()
                     && state.session_settled() && state.ledger.missing_fees() == 0
                     && !self.learning.control.memory_interrupted()
-                    && state.public_prints.unchanged_since(state_cut)
-                    && self.follower.cut().0.checked_sub(wal_cut)
-                        .is_some_and(|lag| lag < Engine::APPENDED_CUTS as u64)
+                    && state.public_prints.covers_publication(state_cut, wal_cut, self.follower.cut().0)
                     && self.latest.as_ref().is_some_and(|release|
                         release.snapshot.is_none() && state.clock_ns < release.model.review_at_ns)
             }
@@ -960,14 +975,18 @@ impl Driver {
     }
 
     fn take(&mut self, record: Record) -> bool {
-        self.flow.dequeued.fetch_add(1, Ordering::Release);
-        let Record { sequence, hash, event, after } = record;
+        self.flow.dequeued.fetch_add(record.slots, Ordering::Release);
+        let Record { sequence, hash, event, after, .. } = record;
         let previous = self.follower.cut().0;
         if sequence <= previous { return false; }
         if let Some(before) = self.follower.adopt(sequence, hash, Arc::clone(&after)) {
             self.learning.observe(sequence, hash, &before, &event, &after, &self.contract);
         } else {
-            self.learning.failure = Some(format!("live observation gap after {previous}, next {sequence}"));
+            let dropped = self.flow.last_gap.load(Ordering::Acquire);
+            let reason = if dropped > previous && dropped < sequence {
+                "local learner queue overflow"
+            } else { "unverified learner sequence or chain" };
+            self.learning.failure = Some(format!("{reason} after {previous}, next {sequence}"));
             self.follower = Follower::at(Arc::clone(&after), (sequence, hash));
         }
         self.flow.cut_clock_ns.store(after.clock_ns, Ordering::Relaxed);
@@ -984,9 +1003,7 @@ impl Driver {
                 if generation != self.generation {
                     return Ok(());
                 }
-                if let Err(reason) = self.learning.public.adopt(outcome) {
-                    self.learning.failure.get_or_insert(format!("public warmup adoption: {reason}"));
-                }
+                self.learning.public.adopt(outcome);
             }
             Outcome::Solved {
                 generation, publication, refusal, awaits, measured,
@@ -1083,11 +1100,7 @@ impl Driver {
             self.flow.stopped.store(true, Ordering::Release);
             return;
         };
-        if let Err(e)=fresh.control.carry_measurements(&self.learning.control){
-            self.flow.stopped.store(true, Ordering::Release);
-            eprintln!("invalid measured clocks: {e}");
-            return;
-        }
+        fresh.control.carry_measurements(&self.learning.control);
         fresh.cost = self.learning.cost;
         fresh.control.begin_live(cut);
         fresh.public.begin_live(cut);
@@ -1167,7 +1180,7 @@ impl Driver {
                 // A measured own command can identify a required clock
                 // even when a previous solve was waiting on public inputs.
                 Some(last) if (dependencies.execution.commands != last.dependencies.execution.commands
-                    || dependencies.execution.channel_ready != last.dependencies.execution.channel_ready)
+                    || dependencies.execution.channel_samples != last.dependencies.execution.channel_samples)
                     && state.model.as_ref().is_some_and(|m| !m.placement_evidence()) =>
                     Some("placement_clock"),
                 Some(_) if awaiting && self.awaiting == Some(Awaits::MarketLaw) => None,

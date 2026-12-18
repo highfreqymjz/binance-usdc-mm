@@ -183,28 +183,25 @@ impl State {
     pub(super) fn live_quality_keys(&self) -> [Option<crate::joint::control::OrderKey>; 2] {
         let mut keys = [None, None];
         for (&key, o) in self.execution.orders.iter() {
-            if o.resting && !o.reduce_only && !o.command_pending && o.remaining_lots > 0 {
+            if o.resting && !o.reduce_only && o.remaining_lots > 0 {
                 keys[usize::from(o.side < 0)] = Some(key);
             }
         }
         keys
     }
-    pub(super) fn observe_quality(&mut self, before: Option<(Ledger, u64, Option<f64>)>) {
+    pub(super) fn observe_quality(&mut self, before: Option<(Ledger, u64, Option<f64>, bool)>) {
         let now = self.clock_ns;
-        let cut = self.public_mid(now).ok();
+        let cut = self.public_mid(now).ok().or_else(|| self.ahead_mid_label(now));
         self.realized.mark(now, cut);
         let basis = self
             .model
             .as_ref()
             .and_then(|m| m.market_basis_sha256().ok());
         let tick = self.config.contract.units().tick;
-        // Only the first transition to a fully attributed real maker fill
-        // qualifies. Role enrichment cannot duplicate a previously scored fill.
-        let mut matched_fair = BTreeMap::new();
-        if let Some((ledger, origin, pre_mid)) = before.as_ref()
-            && tick > 0
-            && *origin <= now
-        {
+        if let Some((ledger, origin, pre_mid, realtime)) = before {
+            let lot = self.config.contract.units().lot;
+            let cap = self.calibration_index_budget_bytes() as usize
+                / std::mem::size_of::<FillOrigin>();
             let identified = |t: &crate::ledger::Trade| {
                 t.maker == Some(true)
                     && t.forced_close_reason.is_none()
@@ -213,96 +210,74 @@ impl State {
                     && t.execution_ms.is_some()
             };
             for (prev, t) in ledger.trade_changes(&self.ledger) {
-                if !identified(t) || prev.is_some_and(identified) {
+                let bounds = t.execution_ms.and_then(|ms| {
+                    self.current_exchange_clock(now)?.exchange_clock_bounds_ns(ms)
+                });
+                // A terminal quantity may arrive before attribution. Resolve
+                // each identity before settling any window from this frame.
+                self.realized.feedback.identify(t, origin, bounds);
+                if t.maker != Some(true) || t.forced_close_reason.is_some()
+                    || prev.is_some_and(identified) || tick <= 0 || origin > now
+                {
                     continue;
                 }
-                let (Some(id), Some(generation), Some(ms)) = (
-                    t.managed_order_id,
-                    t.managed_order_generation,
-                    t.execution_ms,
-                ) else {
-                    continue;
-                };
-                let key = crate::joint::control::OrderKey { id, generation };
                 let side = usize::from(t.side < 0);
-                let lot = self.config.contract.units().lot;
+                let price = t.price as f64 / tick as f64;
+                // Later metadata can supply a label but cannot reconstruct
+                // a first private receipt or its contemporaneous mid.
+                let direct = realtime && prev.is_none();
+                let matched = match (t.managed_order_id, t.managed_order_generation, t.execution_ms) {
+                    (Some(id), Some(generation), Some(ms)) => self.realized.feedback.fill(
+                        side,
+                        crate::joint::control::OrderKey { id, generation },
+                        origin,
+                        ms,
+                        bounds,
+                        direct,
+                        price,
+                        t.quantity,
+                        if direct { pre_mid } else { None },
+                        ledger.position,
+                        self.ledger.position,
+                    ),
+                    _ => None,
+                };
+                if !direct { continue; }
                 if cut.is_some() && lot > 0 && t.quantity > 0 {
                     self.realized.lots[side] += t.quantity as f64 / lot as f64;
                 }
-                let execution_bounds = self.current_exchange_clock(now)
-                    .and_then(|clock| clock.exchange_clock_bounds_ns(ms));
-                let matched = self.realized.feedback.fill(
-                    usize::from(t.side < 0),
-                    key,
-                    *origin,
-                    ms,
-                    execution_bounds,
-                    t.price as f64 / tick as f64,
-                    t.quantity,
-                    *pre_mid,
-                    ledger.position,
-                    self.ledger.position,
-                );
                 let report = &mut self.realized.report;
-                let n = if let Some((price, wait)) = matched {
-                    matched_fair.insert(t.id, price);
+                let fair = if let Some((forecast, wait)) = matched {
+                    report.matched_reports = report.matched_reports.saturating_add(1);
                     if let Some(ns) = wait {
                         report.matched_windows = report.matched_windows.saturating_add(1);
                         report.mean_first_receipt_wait_ns =
                             Some(match report.mean_first_receipt_wait_ns {
-                                Some(old) => {
-                                    old + (ns as f64 - old) / report.matched_windows as f64
-                                }
+                                Some(old) => old + (ns as f64 - old) / report.matched_windows as f64,
                                 None => ns as f64,
                             });
                     }
-                    &mut report.matched_reports
+                    Some(forecast)
                 } else {
-                    &mut report.unmatched_maker_reports
+                    report.unmatched_maker_reports = report.unmatched_maker_reports.saturating_add(1);
+                    None
                 };
-                *n = n.saturating_add(1);
+                for horizon in [100_000_000, 1_000_000_000] {
+                    let Some(((mid, _), end)) = cut.zip(now.checked_add(horizon))
+                        .filter(|_| report.pending_endpoints < cap)
+                    else {
+                        report.censored_endpoints = report.censored_endpoints.saturating_add(1);
+                        continue;
+                    };
+                    self.realized.pending.entry(end).or_default().push(FillOrigin {
+                        side, price, qty: t.quantity as f64, mid, fair, horizon,
+                    });
+                    report.pending_endpoints += 1;
+                }
             }
         }
         let live = self.live_quality_keys();
-        self.realized
-            .feedback
-            .advance(basis.as_deref(), now, cut, live);
-        let Some((ledger, _, _)) = before else {
-            return;
-        };
-
-        // Bounded by the existing Core index memory budget. Refused samples
-        // count as censored and never affect the ledger.
-        let cap =
-            self.calibration_index_budget_bytes() as usize / std::mem::size_of::<FillOrigin>();
-        for (_, trade) in ledger.trade_changes(&self.ledger).filter(|(prev, t)| {
-            prev.is_none() && t.maker == Some(true) && t.forced_close_reason.is_none()
-        }) {
-            let fair = matched_fair.get(&trade.id).copied();
-            for horizon in [100_000_000, 1_000_000_000] {
-                let Some(((mid, _), end)) = cut
-                    .zip(now.checked_add(horizon))
-                    .filter(|_| tick > 0 && self.realized.report.pending_endpoints < cap)
-                else {
-                    self.realized.report.censored_endpoints =
-                        self.realized.report.censored_endpoints.saturating_add(1);
-                    continue;
-                };
-                self.realized
-                    .pending
-                    .entry(end)
-                    .or_default()
-                    .push(FillOrigin {
-                        side: usize::from(trade.side < 0),
-                        price: trade.price as f64 / tick as f64,
-                        qty: trade.quantity as f64,
-                        mid,
-                        fair,
-                        horizon,
-                    });
-                self.realized.report.pending_endpoints += 1;
-            }
-        }
+        self.realized.feedback.advance(basis.as_deref(), now, cut, live);
     }
     pub(crate) fn quality(&self) -> Quality {
         let q = &self.realized;

@@ -91,7 +91,7 @@ impl State {
             &m.calibration,None,u64::MAX).map(|(fair,_)|fair)
     }
 
-    fn ahead_mid_label(&self, now: u64) -> Option<(f64, u64)> {
+    pub(super) fn ahead_mid_label(&self, now: u64) -> Option<(f64, u64)> {
         self.check_model_available().ok()?;
         let evidence = self.depth_evidence(now);
         if self.has_depth_gap() || !evidence.usable() || evidence.book_matches()
@@ -117,6 +117,7 @@ impl State {
         let market = Arc::make_mut(m);
         let mut evaluation = std::mem::take(&mut market.evaluation);
         let mut calibration = std::mem::take(&mut market.calibration);
+        let previous = calibration.horizons().to_vec();
         if let (Some(model), Some(m)) = (self.model.as_deref(), self.market.as_deref())
             && m.degraded.is_none()
             && let Ok((mid, until)) = self.public_mid(now)
@@ -137,6 +138,10 @@ impl State {
             calibration.advance_labels(now, mid, until);
             evaluation.advance_labels(now, mid, until);
         } else {calibration.interrupt(); evaluation.interrupt();}
+        if previous.as_slice() != calibration.horizons() {
+            self.realized.feedback.retain_horizons(calibration.horizons());
+            evaluation.retain_horizons(calibration.horizons());
+        }
         if let Some(m)=self.market.as_mut() {
             let m=Arc::make_mut(m);
             m.calibration=calibration;

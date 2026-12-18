@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 272;
+pub const STATE_VERSION: u32 = 275;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -576,7 +576,8 @@ impl MakerPricing {
             horizon_ns:fair.horizon_ns, amend:fair.amend?, endogenous:fair.excitation_dominant,
             cancel_ns:fair.timing.iter().find(|t|t.operation==1)?.last_ns,
             planned_prices:target.price_ticks,
-            check_planned:target.check_planned,
+            check_planned: [0,1].map(|s| target.deferred[s].is_none()
+                && matches!(target.sides[s], crate::control::quote::Side::Quote { .. })),
         })
     }
 }
@@ -645,8 +646,43 @@ impl DecisionRecord {
 /// Positions are `State::sequence` values (the kernel's applied-event
 /// count), not journal record sequences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum Excitation {
+    Trade(Arc<crate::facts::PublicTrade>, Option<u64>),
+    Depth(u64, Arc<Vec<(crate::joint::hawkes::EventKind, i64)>>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Replay {
+    floor: u64,
+    prior_trade: Option<u64>,
+    events: imbl::Vector<(u64, Excitation)>,
+}
+
+impl Replay {
+    fn push(&mut self, sequence: u64, event: Excitation) {
+        if self.events.len() == PublicPrints::CAPACITY
+            && let Some((seq, dropped)) = self.events.pop_front()
+        {
+            self.floor = seq.saturating_add(1);
+            if let Excitation::Trade(t, _) = dropped {
+                self.prior_trade = Some(t.receive_ns);
+            }
+        }
+        self.events.push_back((sequence, event));
+    }
+
+    fn prior(&self, cut: u64) -> Option<u64> {
+        self.events.iter().rev().find_map(|(seq, event)| match event {
+            Excitation::Trade(t, _) if *seq < cut => Some(t.receive_ns),
+            _ => None,
+        }).or(self.prior_trade)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicPrints {
+    replay: Replay,
     /// Latest accepted depth packet, keyed by canonical book sequence.
     pub depth_packet: Option<(u64, u64, std::sync::Arc<Vec<(crate::joint::hawkes::EventKind, i64)>>)>,
     pub trade_distance: Option<u64>,
@@ -655,13 +691,23 @@ pub struct PublicPrints {
     touch_history: imbl::OrdMap<u64,(u64,[Option<i64>;2])>,
     pub from_sequence: u64,
     /// (state sequence when applied, trade), oldest first.
-    pub trades: imbl::Vector<(u64, crate::facts::PublicTrade)>,
+    pub trades: imbl::Vector<(u64, Arc<crate::facts::PublicTrade>)>,
 }
 impl PublicPrints {
     /// Trades kept at most; older ones leave and move `from_sequence` up.
     pub const CAPACITY: usize = 8192;
+    fn reset_depth(&mut self, next: u64) {
+        self.depth_packet = None;
+        self.touch_history.clear();
+        self.replay = Replay {
+            floor: next,
+            prior_trade: self.trades.back().map(|(_,t)| t.receive_ns),
+            events: Default::default(),
+        };
+    }
     fn restart(&mut self, from_sequence: u64) {
         self.from_sequence = from_sequence;
+        self.replay = Replay::default();
         self.trades.clear();
         self.depth_packet = None;
         self.trade_distance = None;
@@ -684,11 +730,22 @@ impl PublicPrints {
         u64::try_from(distance).ok()
     }
     fn record(&mut self, sequence: u64, trade: &crate::facts::PublicTrade) {
-        if self.trades.len() >= Self::CAPACITY { self.trades.pop_front(); }
-        self.trades.push_back((sequence, trade.clone()));
+        if self.trades.len() >= Self::CAPACITY
+            && let Some((seq, _)) = self.trades.pop_front()
+        {
+            self.from_sequence = self.from_sequence.max(seq.saturating_add(1));
+        }
+        let trade = Arc::new(trade.clone());
+        self.replay.push(sequence, Excitation::Trade(trade.clone(), self.trade_distance));
+        self.trades.push_back((sequence, trade));
     }
-    pub fn unchanged_since(&self, cut: u64) -> bool {
-        self.from_sequence <= cut && self.depth_packet.as_ref().is_none_or(|(seq, _, _)| *seq < cut) && self.trades.back().is_none_or(|(seq, _)| *seq < cut)
+    /// Both the state suffix and the journal authentication cut must survive.
+    pub fn covers_publication(&self, cut: u64, through: u64, head: u64) -> bool {
+        self.covers_since(cut) && head.checked_sub(through)
+            .is_some_and(|lag| lag < Engine::APPENDED_CUTS as u64)
+    }
+    pub fn covers_since(&self, cut: u64) -> bool {
+        cut >= self.from_sequence.max(self.replay.floor)
     }
 }
 /// A retired epoch's public memory and the basis it is bound to.
@@ -3618,6 +3675,7 @@ impl FundedExposureBase {
 #[test]
 fn print_distance_requires_strictly_prior_external_side() {
     let mut p = PublicPrints {
+        replay: Default::default(),
         depth_packet: None, trade_distance: None, touch_history: Default::default(),
         from_sequence: 0, trades: Default::default(),
     };

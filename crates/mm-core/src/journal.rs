@@ -62,15 +62,83 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
 
 const MAGIC: &[u8; 8] = b"MMACCT01";
 
+// An inode is either a checkpoint or that checkpoint plus authenticated
+// splices. Its last 32 bytes authenticate the complete committed generation.
+const DELTA: &[u8; 8] = b"MMDLT001";
+struct Image {
+    body: Vec<u8>,
+    root: [u8; 32],
+    base: usize,
+    end: usize,
+    stamp: (i64, i64, u64),
+}
+fn stamp(m: &std::fs::Metadata) -> (i64, i64, u64) {
+    (m.ctime(), m.ctime_nsec(), m.len())
+}
+fn extend(root: [u8; 32], frame: &[u8]) -> [u8; 32] {
+    Sha256::new().chain_update(DELTA).chain_update(root).chain_update(frame).finalize().into()
+}
+fn seal(header: &[u8], base: usize, root: [u8; 32]) -> [u8; 32] {
+    Sha256::new().chain_update(header).chain_update((base as u64).to_le_bytes())
+        .chain_update(root).finalize().into()
+}
+fn number(bytes: &[u8]) -> Result<usize> {
+    usize::try_from(u64::from_le_bytes(bytes.try_into().map_err(err)?)).map_err(err)
+}
+
+// Same-length changes use disjoint spans. Bridging a gap up to a frame
+// header costs no more than another header. A length change splices the
+// differing middle only, preserving the common tail.
+fn splices(old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |start: usize, removed: usize, data: &[u8]| {
+        for n in [start, removed, data.len()] { out.extend_from_slice(&(n as u64).to_le_bytes()); }
+        out.extend_from_slice(data);
+    };
+    if old.len() != new.len() {
+        let start = old.iter().zip(new).take_while(|(a,b)| a == b).count();
+        let tail = old[start..].iter().rev().zip(new[start..].iter().rev())
+            .take_while(|(a,b)| a == b).count();
+        put(start, old.len()-start-tail, &new[start..new.len()-tail]);
+    } else {
+        let mut run: Option<usize> = None;
+        let mut end = 0usize;
+        for (i,(a,b)) in old.iter().zip(new).enumerate() {
+            if a == b { continue; }
+            if let Some(start) = run && i - end > 3 * size_of::<u64>() {
+                put(start, end-start, &new[start..end]);
+                run = None;
+            }
+            run.get_or_insert(i);
+            end = i+1;
+        }
+        if let Some(start) = run { put(start, end-start, &new[start..end]); }
+    }
+    out
+}
+
+fn frames(mut bytes: &[u8], mut visit: impl FnMut(&[u8],usize,usize) -> Result<()>) -> Result<()> {
+    while !bytes.is_empty() {
+        let h = bytes.get(..24).ok_or("truncated ledger delta")?;
+        let n = number(&h[16..])?.checked_add(24).ok_or("ledger delta overflow")?;
+        visit(bytes.get(..n).ok_or("short ledger delta")?, number(&h[..8])?, number(&h[8..16])?)?;
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
 pub(crate) struct Journal {
     path: PathBuf,
     owner: Option<File>,
+    active: Option<Image>,
+    inactive: Option<Image>,
     stage: Option<(PathBuf, File)>,
     head: (u64, [u8; 32]),
     durable: u64,
     max_record: usize,
     limit: u64,
     bytes: u64,
+    checkpoint_bytes: u64,
     inactive_bytes: u64,
     written: u64,
     syncs: u64,
@@ -94,21 +162,44 @@ fn regular(path: &Path, writable: bool) -> Result<File> {
 fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>)> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(err)?;
-    if bytes.len() <= 80 || &bytes[..8] != MAGIC {
-        return Err("invalid permanent ledger format".into());
-    }
+    if bytes.len() <= 80 { return Err("short permanent ledger".into()); }
     let end = bytes.len() - 32;
-    if Sha256::digest(&bytes[..end])[..] != bytes[end..] {
-        return Err("account ledger checksum mismatch".into());
-    }
     let sequence = u64::from_le_bytes(bytes[8..16].try_into().map_err(err)?);
     if sequence == 0 || sequence == u64::MAX {
         return Err("invalid ledger sequence".into());
     }
     let hash = bytes[16..48].try_into().map_err(err)?;
-    bytes.truncate(end);
-    bytes.drain(..48);
-    Ok((sequence, hash, bytes))
+    let body = if &bytes[..8] == MAGIC {
+        if Sha256::digest(&bytes[..end])[..] != bytes[end..] {
+            return Err("account ledger checksum mismatch".into());
+        }
+        bytes.truncate(end);
+        bytes.drain(..48);
+        // Header fields have already been captured.
+        bytes
+    } else if &bytes[..8] == DELTA && end > 56 {
+        let base = number(&bytes[end-8..end])?;
+        let (initial, log) = bytes[48..end-8].split_at_checked(base).ok_or("invalid checkpoint length")?;
+        if initial.is_empty() || log.is_empty() { return Err("empty ledger generation".into()); }
+        let mut root = Sha256::digest(initial).into();
+        frames(log, |frame,_,_| { root = extend(root,frame); Ok(()) })?;
+        if seal(&bytes[..48],base,root)[..] != bytes[end..] {
+            return Err("account delta checksum mismatch".into());
+        }
+        // Split the tree at edit boundaries. A length change near the
+        // beginning must not shift the entire tail on every frame.
+        let mut body: imbl::Vector<u8> = initial.iter().copied().collect();
+        frames(log, |frame, pos, remove| {
+            let to = pos.checked_add(remove).filter(|&n| n <= body.len()).ok_or("invalid ledger splice")?;
+            let tail = body.split_off(to);
+            body.truncate(pos);
+            body.extend(frame[24..].iter().copied());
+            body.append(tail);
+            Ok(())
+        })?;
+        body.into_iter().collect()
+    } else { return Err("invalid permanent ledger format".into()); };
+    Ok((sequence, hash, body))
 }
 
 impl Journal {
@@ -126,8 +217,7 @@ impl Journal {
             let current=std::fs::symlink_metadata(path).map_err(err)?;
             if !current.is_file() || current.nlink()!=1 {return Err("invalid account path".into())}
             if (before.dev(),before.ino())==(current.dev(),current.ino())
-                && before.modified().map_err(err)?==after.modified().map_err(err)?
-                && before.len()==after.len() {return result}
+                && stamp(&before) == stamp(&after) && stamp(&after) == stamp(&current) {return result}
             if !retry(){return Err("account changed during inspection".into())}
         }
     }
@@ -135,12 +225,15 @@ impl Journal {
         Self {
             path: path.into(),
             owner: None,
+            active: None,
+            inactive: None,
             stage: None,
             head,
             durable: 0,
             max_record,
             limit: u64::MAX,
             bytes: 0,
+            checkpoint_bytes: 0,
             inactive_bytes: 0,
             written: 0,
             syncs: 0,
@@ -151,8 +244,13 @@ impl Journal {
     pub(crate) fn open(path: &Path, max_record: usize) -> Result<(Self, Vec<u8>)> {
         let mut file = regular(path, true)?;
         file.try_lock().map_err(err)?;
+        let before = stamp(&file.metadata().map_err(err)?);
         let (seq, hash, body) = decode(&mut file)?;
+        if stamp(&file.metadata().map_err(err)?) != before {
+            return Err("account changed during recovery".into());
+        }
         let mut j = Self::new(path, max_record, (seq + 1, hash));
+        j.checkpoint_bytes = body.len() as u64 + 80;
         j.bytes = file.metadata().map_err(err)?.len();
         j.owner = Some(file);
         j.durable = seq;
@@ -163,6 +261,9 @@ impl Journal {
         if let Some(owner) = &self.owner {
             let m = owner.metadata().map_err(err)?;
             let n = std::fs::symlink_metadata(&self.path).map_err(err)?;
+            if self.active.as_ref().is_some_and(|image| image.stamp != stamp(&m)) {
+                return Err("active ledger changed outside publisher".into());
+            }
             if !n.is_file() || (m.dev(), m.ino()) != (n.dev(), n.ino()) {
                 return Err("ledger writer lost ownership".into());
             }
@@ -221,9 +322,10 @@ impl Journal {
             }
             let start = Instant::now();
             self.failed = true;
-            let written = self.publish(seq, hash, body)?;
+            let (written, physical) = self.publish(seq, hash, body, self.limit - reserve)?;
             self.failed = false;
-            self.bytes = size;
+            self.checkpoint_bytes = size;
+            self.bytes = physical;
             self.written = self.written.saturating_add(written);
             self.durable = seq;
             self.syncs += 1;
@@ -233,7 +335,7 @@ impl Journal {
         self.head = (seq + 1, hash);
         Ok(())
     }
-    fn publish(&mut self, seq: u64, hash: [u8; 32], body: Vec<u8>) -> Result<u64> {
+    fn publish(&mut self, seq: u64, hash: [u8; 32], body: Vec<u8>, budget: u64) -> Result<(u64, u64)> {
         let started = Instant::now();
         let (tmp, file) = if let Some(pair) = self.stage.take() {
             pair
@@ -271,50 +373,45 @@ impl Journal {
         };
         verify(&file)?;
         self.check_owner()?;
-        // Preserve the exact account bytes and atomic replacement protocol.
+        let metadata = file.metadata().map_err(err)?;
+        let inspected = Instant::now();
+        let prior = self.inactive.take();
+        if prior.as_ref().is_some_and(|image| image.stamp != stamp(&metadata)) {
+            return Err("inactive ledger changed outside publisher".into());
+        }
+        let patch = prior.as_ref().map(|image| splices(&image.body,&body));
         let mut header = [0u8; 48];
-        header[..8].copy_from_slice(MAGIC);
         header[8..16].copy_from_slice(&seq.to_le_bytes());
         header[16..].copy_from_slice(&hash);
-        let checksum = Sha256::new()
-            .chain_update(header)
-            .chain_update(&body)
-            .finalize();
-        // Compare against the actual inactive inode, never the active
-        // account or an assumed in-memory copy. Preserve the reader format.
-        let metadata = file.metadata().map_err(err)?;
-        let page = usize::try_from(metadata.blksize()).map_err(err)?;
-        if page == 0 {
-            return Err("invalid account filesystem block size".into());
-        }
-        let inspected = Instant::now();
-        // Compare only the inactive body. Sequence and digest change on
-        // every publication. Write each contiguous dirty extent once.
-        let existing = usize::try_from(metadata.len().saturating_sub(80).min(body.len() as u64)).map_err(err)?;
-        let mut prior = vec![0u8; existing];
-        if existing != 0 {
-            file.read_exact_at(&mut prior, 48).map_err(err)?;
-        }
         let compared = Instant::now();
-        file.write_all_at(&header, 0).map_err(err)?;
         let mut written = 80u64;
-        let mut extents = 0;
-        let mut start = None;
-        for pos in (0..body.len()).step_by(page).chain(std::iter::once(body.len())) {
-            let end = pos.saturating_add(page).min(body.len());
-            if pos < end && prior.get(pos..end) != Some(&body[pos..end]) {
-                start.get_or_insert(pos);
-            } else if let Some(from) = start.take() {
-                file.write_all_at(&body[from..pos], 48 + from as u64).map_err(err)?;
-                written += (pos - from) as u64;
-                extents += 1;
-            }
-        }
-        file.write_all_at(&checksum, 48 + body.len() as u64).map_err(err)?;
-        let offset = body.len() as u64 + 80;
-        if offset < metadata.len() {
-            file.set_len(offset).map_err(err)?;
-        }
+        let mut extents = 0usize;
+        let (root,base,end,checksum,offset) = if let (Some(image),Some(delta)) = (&prior,&patch)
+            && (image.end > image.base || !delta.is_empty())
+            && let Some(end) = image.end.checked_add(delta.len())
+            && end - image.base + 8 < body.len()
+            && end as u64 + 88 <= budget
+        {
+            header[..8].copy_from_slice(DELTA);
+            let mut root = image.root;
+            frames(delta, |frame,_,_| { root = extend(root,frame); extents += 1; Ok(()) })?;
+            file.write_all_at(delta, 48 + image.end as u64).map_err(err)?;
+            file.write_all_at(&(image.base as u64).to_le_bytes(), 48 + end as u64).map_err(err)?;
+            written += delta.len() as u64 + 8;
+            (root, image.base, end, seal(&header,image.base,root), 88 + end as u64)
+        } else {
+            header[..8].copy_from_slice(MAGIC);
+            // A delta image may equal the requested logical body while its
+            // physical payload still starts with a different checkpoint.
+            file.write_all_at(&body, 48).map_err(err)?;
+            written += body.len() as u64;
+            extents = 1;
+            let checksum: [u8;32] = Sha256::new().chain_update(header).chain_update(&body).finalize().into();
+            (Sha256::digest(&body).into(), body.len(), body.len(), checksum, 80 + body.len() as u64)
+        };
+        file.write_all_at(&header, 0).map_err(err)?;
+        file.write_all_at(&checksum,offset-32).map_err(err)?;
+        if offset < metadata.len() { file.set_len(offset).map_err(err)?; }
         let updated = Instant::now();
         file.sync_all().map_err(err)?;
         let synced = Instant::now();
@@ -335,6 +432,8 @@ impl Journal {
         let durable = Instant::now();
         if let Some(old) = self.owner.replace(file) {
             self.inactive_bytes = self.bytes;
+            self.inactive = self.active.take();
+            if let Some(image) = &mut self.inactive { image.stamp = stamp(&old.metadata().map_err(err)?); }
             self.stage = Some((tmp, old));
         }
         self.check_owner()?;
@@ -344,7 +443,9 @@ impl Journal {
                 (updated-compared).as_micros(), (synced-updated).as_micros(),
                 (swapped-synced).as_micros(), (durable-swapped).as_micros());
         }
-        Ok(written)
+        self.active = Some(Image { body, root, base, end,
+            stamp: stamp(&self.owner.as_ref().ok_or("missing ledger owner")?.metadata().map_err(err)?) });
+        Ok((written,offset))
     }
     pub(crate) fn fit_to_disk(&mut self, configured: u64) -> Result<()> {
         let free = available_bytes(directory(&self.path))?;
@@ -355,10 +456,10 @@ impl Journal {
         Ok(())
     }
     pub(crate) fn risk_headroom_exhausted(&self) -> bool {
-        self.bytes.saturating_add(self.max_record as u64) > self.limit - self.limit / 8
+        self.checkpoint_bytes.saturating_add(self.max_record as u64) > self.limit - self.limit / 8
     }
     pub(crate) fn routine_headroom_exhausted(&self) -> bool {
-        self.bytes.saturating_add(self.max_record as u64) > self.limit - self.limit / 16
+        self.checkpoint_bytes.saturating_add(self.max_record as u64) > self.limit - self.limit / 16
     }
     pub(crate) fn appended_bytes(&self) -> u64 {
         self.written

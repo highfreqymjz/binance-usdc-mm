@@ -598,7 +598,7 @@ impl CandidateExposure {
         let mut channel = None;
         if let Some(trade) = trade {
             let (seq, accepted) = after.public_prints.trades.back().ok_or("missing accepted trade")?;
-            if accepted != trade { return Err("market memory receipt differs from Core".into()); }
+            if accepted.as_ref() != trade { return Err("market memory receipt differs from Core".into()); }
             channel = memory.append(law, after, *seq, trade)?;
         }
         if !memory.matches_head(after) { return Err("market memory missed a trade".into()); }
@@ -1648,7 +1648,7 @@ pub(super) struct ExecutionInputs {
     queue_removal: (u64, u64, u64, u64, u64),
     /// Post, Cancel, Amend and closed positive-duration order tracks.
     pub(super) commands: [u64; 4],
-    pub(super) channel_ready: bool,
+    pub(super) channel_samples: u64,
     disposal_depth_revision: u64,
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
@@ -2777,7 +2777,7 @@ impl LearnerState {
                 execution.queue_removal.odds_score.to_bits(), execution.queue_removal.odds_information.to_bits(),
             ),
             commands: self.measurement_counts(),
-            channel_ready: execution.commands.has_channel(),
+            channel_samples: execution.commands.channel_samples(),
             disposal_depth_revision: self.exit_depth.revision(),
             depth_levels_revision: self.statistics.depth_levels.revision,
             best_level_evidence: [removal.removed_lots, removal.lot_seconds,
@@ -3446,9 +3446,8 @@ impl QuotePublisher {
             let memory_watermark = market.prehistory_cut.as_ref().map(|bound| {
                 market.memory_initialization.as_ref().map_or(&bound.through, |initialization| &initialization.through)
             });
-            !(pending_memory_cut.is_some_and(|cut| state.public_prints.unchanged_since(cut))
-                && memory_watermark.is_some_and(|through| sequence.checked_sub(through.sequence)
-                    .is_some_and(|lag| lag < mm_core::engine::Engine::APPENDED_CUTS as u64)))
+            !pending_memory_cut.zip(memory_watermark).is_some_and(|(cut, through)|
+                state.public_prints.covers_publication(cut, through.sequence, sequence))
         };
         let initialize_market = |market: &mut MarketLaw, state: &State, through: &Watermark| -> Result<()> {
             market.memory_initialization = initialize_observed_memory(

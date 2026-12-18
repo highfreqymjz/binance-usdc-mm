@@ -165,7 +165,7 @@ impl LevelForecast {
             atoms
                 .iter()
                 .map(|&(seconds, w)| {
-                    Some((clock.count(j, (seconds * 1e9).ceil() as u64)?, w / mass))
+                    Some((clock.count(j, ((seconds * 1e9).ceil() as u64).min(release.through_ns))?, w / mass))
                 })
                 .collect::<Option<Vec<_>>>()?
         } else {
@@ -211,10 +211,33 @@ pub(crate) struct ServiceClock<'a> {
     memory: &'a [Vec<f64>],
     base: Vec<f64>,
     delays: [&'a [(f64, f64)]; 2],
+    cancellation: &'a [(f64, f64)],
+    review_ns: u64,
     pub(super) restart_ns: [Option<u64>;2],
     counts: std::cell::RefCell<Integrals>,
 }
 impl<'a> ServiceClock<'a> {
+    // A non-renewed order may trade through the first review and
+    // cancellation. Do not credit any service beyond model support.
+    pub(super) fn display_service(&self, row: &LevelForecast, side: usize,
+        planned: bool, through: u64, ahead: f64) -> Option<f64>
+    {
+        let release = row.release[side].as_ref()?;
+        let end = through.min(release.through_ns);
+        let channel = release.channel;
+        let mut served = 0.;
+        for &(seconds, mass) in self.cancellation {
+            let lag = (seconds * 1e9).ceil() as u64;
+            served += mass * self.count(channel, end.min(self.review_ns.saturating_add(lag)))?;
+        }
+        // Positive part after expectation is a lower bound for every
+        // coupling of placement and cancellation clocks.
+        let cost = if planned { row.entry_cost[side]? } else { 0. };
+        Some((served * release.lots_per_mark - cost - ahead).max(0.))
+    }
+
+    pub(super) fn into_integrals(self) -> Integrals { self.counts.into_inner() }
+
     pub(super) fn count(&self, j: usize, t: u64) -> Option<f64> {
         let mut cache = self.counts.borrow_mut();
         if let std::collections::btree_map::Entry::Vacant(slot) = cache.entry(t) {
@@ -251,6 +274,8 @@ impl<'a> ServiceClock<'a> {
             memory: &i.memory,
             base,
             delays,
+            cancellation: latency.clock(1),
+            review_ns: f.horizon_ns,
             // No current queue credit. Budget the in-flight operation,
             // a confirmed withdrawal and a new Post in sequence.
             restart_ns: [0,1].map(|s| {
@@ -280,7 +305,6 @@ impl<'a> ServiceClock<'a> {
 // probabilities and every risk decision belong to the individual cut.
 #[derive(Default)]
 struct ServiceClass {
-    mass: f64,
     exposure: f64,
     volume: f64,
     ordinary: f64,
@@ -290,7 +314,7 @@ struct ServiceClass {
 
 struct LevelEvidence {
     classes: Vec<ServiceClass>,
-    complete: bool,
+    classified: f64,
 }
 
 pub(crate) struct Projection<'a> {
@@ -315,17 +339,17 @@ impl<'a> Projection<'a> {
         };
         let mut evidence = LevelEvidence {
             classes: (0..classes.len()).map(|_| ServiceClass::default()).collect(),
-            complete: true,
+            classified: 0.,
         };
         let offset = if s == 0 { -(d as i64) } else { d as i64 };
+        let mut exposure = 0.;
         for cell in joint {
-            let Some(lower) = cell.ordinary_lower_lots else { return Ok(None) };
-            if cell.unresolved_quantity_weight > 0. || cell.aligned_marks.is_empty() {
-                return Ok(None);
-            }
+            exposure += cell.weight;
+            let Some(lower) = cell.ordinary_lower_lots else { continue };
             let Ok(index) = classes.binary_search_by_key(&lower, |class| class.lower_lots) else {
-                return Ok(None);
+                continue;
             };
+            evidence.classified += cell.weight;
             let totals = &mut evidence.classes[index];
             totals.exposure += cell.weight;
             for (mark, w) in &cell.aligned_marks {
@@ -333,7 +357,6 @@ impl<'a> Projection<'a> {
                     return Err("misaligned service price level".into());
                 }
                 let Some(n) = mark.ordinary_lots else { return Ok(None) };
-                totals.mass += *w;
                 totals.volume += *w * mark.total_lots as f64;
                 totals.ordinary += *w * n as f64;
                 if n == 0 {
@@ -341,14 +364,11 @@ impl<'a> Projection<'a> {
                 } else if let Some(probability) = law.public_print(s, d as i64, n as u64) {
                     totals.allocated += *w * n as f64 * probability;
                     totals.covered += *w;
-                } else {
-                    evidence.complete = false;
                 }
             }
         }
-        if evidence.classes.iter().any(|c| !(c.mass > 0. && c.exposure.is_finite() && c.exposure > 0.)) {
-            return Ok(None);
-        }
+        if !(exposure.is_finite() && evidence.classified > 0.) { return Ok(None); }
+        evidence.classified /= exposure;
         Ok(Some(evidence))
     }
 
@@ -359,7 +379,6 @@ impl<'a> Projection<'a> {
         s: usize,
     ) -> Result<(Option<(f64, f64, f64)>, Option<f64>)> {
         let row = 2 * d + 1 - s;
-        if cut.excluded[row] {return Ok((None,None));}
         let cached = match self.service.entry(row) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => e.insert(Self::collect_service(self.model, row, d, s)?),
@@ -370,15 +389,14 @@ impl<'a> Projection<'a> {
             .ok_or("price and service class coordinates differ")?;
         let (mut total, mut ordinary, mut served, mut supported) = (0., 0., 0., 0.);
         for (class, &p) in evidence.classes.iter().zip(probabilities) {
-            total += p * class.volume / class.mass;
-            ordinary += p * class.ordinary / class.mass;
-            served += p * class.allocated / class.mass;
-            supported += p * class.covered / class.exposure;
+            if class.exposure <= 0. { continue; }
+            let weight = evidence.classified * p / class.exposure;
+            total += weight * class.volume;
+            ordinary += weight * class.ordinary;
+            served += weight * class.allocated;
+            supported += weight * class.covered;
         }
-        if !(total.is_finite() && total > 0.) {
-            return Ok((None, None));
-        }
-        if !evidence.complete || supported <= 0. {
+        if !(total.is_finite() && total > 0. && supported > 0.) {
             return Ok((None, Some(supported.min(1.))));
         }
         if !(0.0..=1.0).contains(&(served / total)) || !(0.0..=1.0).contains(&(ordinary / total)) {
@@ -504,7 +522,7 @@ impl<'a> Projection<'a> {
                 }
                 let atoms = latency.clock(operation);
                 if operation != 1
-                    && !atoms.iter().any(|a| ((a.0 * 1e9).ceil() as u64) < horizon_ns)
+                    && !atoms.first().is_some_and(|a| ((a.0 * 1e9).ceil() as u64) < horizon_ns)
                 {
                     continue;
                 }
@@ -523,17 +541,14 @@ impl<'a> Projection<'a> {
                 let mut integrated = vec![0.; base.len()];
                 for &(seconds, w) in atoms {
                     let ns = (seconds * 1e9).ceil() as u64;
-                    if ns == 0 || ns >= limit {
-                        return Err("command outside execution horizon".into());
-                    }
+                    // Beyond support the event cannot contribute service.
+                    // Keep its full latency in timing risk and authorization.
                     let probability = w / mass;
-                    let counts = integrate(ns)?;
-                    if operation != 1 {
-                        let interval = horizon_ns.saturating_sub(ns);
-                        duration += probability * interval as f64;
-                        let end = integrate(ns + interval)?;
+                    let counts = integrate(ns.min(upper))?;
+                    if operation != 1 && ns < horizon_ns {
+                        duration += probability * (horizon_ns - ns) as f64;
                         for j in 0..counts.len() {
-                            let n = end[j] - counts[j];
+                            let n = public[j] - counts[j];
                             if !n.is_finite() || n < 0. {
                                 return Err("invalid service integral".into());
                             }

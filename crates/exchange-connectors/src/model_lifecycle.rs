@@ -707,7 +707,7 @@ impl Lifecycle {
                 let through = model.market.memory_initialization.as_ref()
                     .map_or(&bound.through, |initialization| &initialization.through);
                 self.status.publication_lag_records = engine.committed_watermark().0.checked_sub(through.sequence);
-                // Only a publication on the current trade head can be installed.
+                // Core replays the authenticated suffix before committing the new memory.
                 let Some(memory_cut) = mm_core::journal::parse_hex(&through.chain_sha256)
                     .and_then(|hash| engine.state_sequence_at(through.sequence, &hash))
                 else {
@@ -715,9 +715,9 @@ impl Lifecycle {
                     self.status.refusal = Some("market installation awaits evidence at a Core cut of this run".into());
                     return Ok(());
                 };
-                if !engine.state().public_prints.unchanged_since(memory_cut) {
+                if !engine.state().public_prints.covers_since(memory_cut) {
                     self.status.installation_history_refusals = self.status.installation_history_refusals.saturating_add(1);
-                    self.status.refusal = Some("market installation awaits current live trade memory".into());
+                    self.status.refusal = Some("market installation requires a newer cut inside the retained market suffix".into());
                     return Ok(());
                 }
                 let install_started = std::time::Instant::now();
