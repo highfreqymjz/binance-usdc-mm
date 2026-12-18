@@ -863,14 +863,14 @@ fn market_risk(
         );
         let entry_var = directional.powi(2).max(timing_risk[s]);
         let latency_ticks = entry_var.max(cancel_var).sqrt();
-        let market_width = 0.5_f64
-            .max(uncertainty)
+        // Tick separation is enforced by passive_prices after outward rounding.
+        let market_width = uncertainty
             .max(latency_ticks)
             .max((2. * f.downside_mse[s]).sqrt());
         // Overlapping forecasts describe one price path. Combine the
         // conditional and public variance estimates by earned information.
         // Keep the timing and parameter envelopes even if fills look benign.
-        let reference = spread.max(0.5);
+        let reference = spread;
         let forecast_variance = f.horizon_qv.max(f.price_mse).max(2. * f.downside_mse[s]);
         let calibrated_variance =
             forecast_variance + selection.variance_weight * selection.excess(forecast_variance);
@@ -897,14 +897,14 @@ fn market_risk(
 pub(crate) fn keep_risk(
     i: &ControlInputs<'_>, f: &Fair, risk: &[SideRisk; 2],
 ) -> [SideRisk; 2] {
-    let reference = ((i.touch.ask_ticks - i.touch.bid_ticks) as f64 * 0.5).max(0.5);
+    let reference = (i.touch.ask_ticks - i.touch.bid_ticks) as f64 * 0.5;
     [0, 1].map(|s| {
         let base = risk[s];
         let selection = i.feedback.at(s, i.now_ns, f, false);
         let calibrated_variance = base.forecast_variance
             + selection.variance_weight * selection.excess(base.forecast_variance);
         let latency_ticks = base.cancel_ticks;
-        let market_width = 0.5_f64.max(base.uncertainty_ticks)
+        let market_width = base.uncertainty_ticks
             .max(latency_ticks).max((2. * f.downside_mse[s]).sqrt());
         let size_risk_ticks = (reference.powi(2) + base.uncertainty_ticks.powi(2)
             + calibrated_variance.max(latency_ticks.powi(2))).sqrt();
