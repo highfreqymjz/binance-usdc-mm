@@ -194,7 +194,6 @@ impl State {
         // The authoritative state below still funds every live liability.
         let mut view=self.clone();
         let peer=intent.prepared_working_cut.as_ref().and_then(|cut|cut.peer);
-        let mut unsent_peer=false;
         for id in [Some(intent.command.id),peer].into_iter().flatten() {
             let local=view.commands.get_mut(&id).ok_or("missing dispatch peer")?;
             if local.sent_ns.is_some() || local.status==CommandStatus::Confirmed {
@@ -205,7 +204,6 @@ impl State {
                 || local.decision_certificate!=intent.decision_certificate {
                 return Err("maker preparation changed".into());
             }
-            unsent_peer |= id!=intent.command.id;
             let order=view.orders.get_mut(&Self::command_order_id(&local.command))
                 .ok_or("missing prepared generation")?;
             order.order.reject_command()?;
@@ -235,9 +233,8 @@ impl State {
         if hard.saturating_sub(now_ns) <= pricing.cancel_ns.max(cancel.last_ns) {
             return Err("withdrawal exceeds remaining authorization".into());
         }
-        if target.fair.horizon_ns!=pricing.horizon_ns || target.fair.excitation_dominant!=pricing.endogenous
-            || ticks!=pricing.planned_prices[s] || lots<=0 {
-            return Err("maker forecast or price changed".into());
+        if ticks!=pricing.planned_prices[s] || lots<=0 {
+            return Err("maker price or quantity changed".into());
         }
         // A more passive price also changes the service row. Never validate
         // quantity at a different price or accept an unavailable opposite exit.
@@ -245,10 +242,6 @@ impl State {
             crate::control::quote::Side::Quote{price,lots:allowed}
                 if ticks==price && lots<=allowed => {}
             _=> return Err("maker outside current joint target".into()),
-        }
-        let r=1-s;
-        if unsent_peer && pricing.check_planned[r] && !matches!(target.sides[r],crate::control::quote::Side::Quote{price,..} if price==pricing.planned_prices[r]){
-            return Err("reverse quote changed before dispatch".into());
         }
         model
             .market

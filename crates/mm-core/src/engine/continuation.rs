@@ -13,8 +13,8 @@ impl State {
 
     ) -> Result<(crate::control::snapshot::LocalContinuation, Option<ReleaseMetrics>)> {
         use crate::control::{
-            inventory::{InventoryBoundary, InventoryFunding, SolverWork, ResourceLimitedWork},
-            snapshot::{ContinuationApproximation, LocalContinuation},
+            inventory::{InventoryBoundary, InventoryFunding, ResourceLimitedWork},
+            snapshot::LocalContinuation,
         };
         self.check_model_contract(model)?;
         through.validate()?;
@@ -35,8 +35,6 @@ impl State {
             }
             end
         };
-        let remaining = end.checked_sub(now_ns).filter(|&duration| duration > 0)
-            .ok_or("Unknown: continuation operating horizon has elapsed")? as f64 / 1e9;
         // The funded domain already requires a reconciled account at this cut.
         let valid_until_ns = end;
         if !settled_flat {
@@ -44,8 +42,6 @@ impl State {
                 format!("Unknown: inventory {}..={} lacks {reason}", lattice.start(), lattice.end())
             })?;
             let funding_scope = inputs.funding?;
-            let solver = inputs.solver;
-            solver.validate()?;
             let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(now_ns)?;
             // Structural end only: the next official settlement window. The
             // clock proof's freshness does not end the valuation: the proof
@@ -74,16 +70,8 @@ impl State {
             if funding_scope.first_excluded_earliest_ns <= end {
                 return Err("Unknown: Funding calendar does not exclude another settlement through the operating end".into());
             }
-            // Time-homogeneous release (A0, rolling remaining time): no
-            // Funding settlement in (now, T_g], so rows, rewards and the
-            // terminal do not depend on absolute time. Its values then
-            // depend only on the remaining economic time, and every later
-            // cut reads it at this cut's table time, with the same
-            // look-ahead T − now, while the window it reads still ends
-            // before the next settlement can start: until
-            // earliest(next) − (T_g − now). The account, orders, Mark,
-            // and proofs are the later cut's own, rechecked at each
-            // use. Inside a calendar boundary the release stays absolute.
+            // Only a settlement-free operating and disposal interval can
+            // roll forward, and only until the next possible settlement.
             let window_ns = funding_scope.disposal_cutoff_ns.saturating_sub(now_ns);
             let rolling_until_ns = (funding_scope.settlements.is_empty() && funding_scope.disposal.is_empty())
                 .then(|| funding_scope.first_excluded_earliest_ns.saturating_sub(window_ns))
@@ -105,7 +93,7 @@ impl State {
             // the solve's resources independently.
             let solve_until_ns = valid_until_ns.saturating_sub(inputs.publication_reserve_ns);
             let mut work = ResourceLimitedWork::new(
-                solver.maximum_solver_work, check_solver_resources, started,
+                check_solver_resources, started,
                 std::time::Duration::from_nanos(solve_until_ns.saturating_sub(now_ns)),
             )?;
             let funding = if end < earliest_ns {
@@ -125,17 +113,14 @@ impl State {
                 if next.rate.lower > forecast_rate.lower || next.rate.upper < forecast_rate.upper {
                     return Err("Unknown: horizon Funding rate does not enclose the current forecast".into());
                 }
-                // SettlementCash is a per-lot function with sparse overrides.
-                // The signed schedule already owns it. Charge its actual
-                // entries for validation, never the Cartesian inventory grid.
                 let count = funding_scope.settlements.len();
-                work.charge(count)?;
+                work.check_deadline()?;
                 work.reserve_memory(count.checked_mul(std::mem::size_of::<InventoryFunding>())
                     .ok_or("inventory allocation size overflow")?)?;
                 let mut previous = None;
                 let mut funding = Vec::with_capacity(count);
                 for settlement in &funding_scope.settlements {
-                    work.charge(settlement.cash.conditional_per_long_lot.len())?;
+                    work.check_deadline()?;
                     if !crate::control::model::is_sha256(&settlement.rate_evidence_sha256) {
                         return Err("Unknown: a Funding settlement lacks independent signed rate evidence".into());
                     }
@@ -159,61 +144,36 @@ impl State {
                 }
                 funding
             };
-            // The commands the release's disposal may still need: through
-            // its cutoff T_g, where the release stops valuing.
-            let request_horizon_ms = funding_scope.disposal_cutoff_ns.checked_sub(now_ns)
-                .ok_or("Unknown: disposal request horizon has elapsed")?.div_ceil(1_000_000);
-            let maximum_command_attempts = self.config.requests.maximum_command_attempts(
-                request_horizon_ms,
-                clock.accounting_time_policy.ok_or("Unknown: request bound lacks its accounting-time policy")?,
-            )?;
             let boundary = InventoryBoundary {
                 inventory_lattice: lattice, funding,
-                maximum_solver_work: solver.maximum_solver_work,
-                maximum_command_attempts,
             };
-            // An expiring release has no authority to switch the exit tier.
-            let rolling = rolling_until_ns.is_some();
-            let (released, solve) = self.release_from_facts(
+            let (released, metrics) = self.bind_market(
                 model, now_ns, end, (&account, &boundary.inventory_lattice),
-                // A rolling release's switch horizon H is economic, inside
-                // (now, T]; only an absolute one is cut at its validity.
-                if rolling { end } else { valid_until_ns },
-                rolling, &mut work,
+                rolling_until_ns.is_some(), &mut work,
             )?;
-            let valid_until_ns = if rolling { valid_until_ns } else { valid_until_ns.min(released.bridge_ns) };
-            if valid_until_ns <= now_ns {
-                return Err("Unknown: the release's selected horizon ends at the continuation's cut".into());
-            }
             // Publication bookkeeping is independent of execution outcomes.
-            let states = released.observations.max(1);
             work.reserve_memory(crate::joint::controller::FINGERPRINT_BUFFER_BYTES)?;
-            let solve_bytes_per_state = work.peak_bytes() as f64 / states as f64;
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
-                "continuation-facts-v11", through, &cut_sha, &mark,
+                "continuation-facts-v12", through, &cut_sha, &mark,
                 &funding_scope, &boundary, now_ns, valid_until_ns,
             ))?;
             let continuation = LocalContinuation {
                 evidence_sha256, market_parameters_sha256: model.market.parameters_sha256.clone(),
                 operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
-                maximum_remaining_seconds: remaining, maximum_gross_lots,
-                approximation: ContinuationApproximation::Released,
+                maximum_gross_lots,
                 official_mark_risk: Some(mark), inventory_boundary: boundary,
                 funding_evidence: Some(funding_scope),
                 released: Some(released),
-                solve_bytes_per_state: Some(solve_bytes_per_state),
             };
             continuation.validate()?;
             self.check_official_mark_risk_units(&continuation)?;
             self.check_inventory_funding_at(&continuation, now_ns)?;
-            return Ok((continuation, Some(solve)));
+            return Ok((continuation, Some(metrics)));
         }
         // The exact flat policy has no event transitions and no
         // approximation error.
         let boundary = InventoryBoundary {
             inventory_lattice: 0..=0,
-            maximum_solver_work: usize::MAX,
-            maximum_command_attempts: 0,
             funding: Vec::new(),
         };
         let continuation = LocalContinuation {
@@ -223,38 +183,36 @@ impl State {
             ))?,
             market_parameters_sha256: model.market.parameters_sha256.clone(),
             operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
-            maximum_remaining_seconds: remaining, maximum_gross_lots: 0,
-            approximation: ContinuationApproximation::ExactSettledFlat,
+            maximum_gross_lots: 0,
             official_mark_risk: None, funding_evidence: None, inventory_boundary: boundary,
-            released: None, solve_bytes_per_state: None,
+            released: None,
         };
         continuation.validate()?;
         self.check_inventory_funding_at(&continuation, now_ns)?;
         Ok((continuation, None))
     }
 
-    fn release_from_facts(
+    fn bind_market(
         &self,model:&Model,now_ns:u64,operating_end_ns:u64,
         funded: (&ControlAccountCut, &std::ops::RangeInclusive<i64>),
-        valid_until_ns:u64,rolling:bool,
+        rolling:bool,
         work: &mut crate::control::inventory::ResourceLimitedWork,
     )->Result<(crate::control::publication::MarketBinding, ReleaseMetrics)>{
         use crate::control::publication;
-        use crate::control::inventory::SolverWork;
-        work.charge(1)?;
+        work.check_deadline()?;
         let market=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("Unknown: market unavailable")?;
         let installed=self.model.as_deref().ok_or("Unknown: missing market basis")?;
         if !model.market.shares_memory_basis(&installed.market){return Err("Unknown: market basis changed".into())}
         let (cut, _)=self.control_inputs_at_lattice(model,market,now_ns,funded,None)?;
         if cut.economic_wealth.is_none_or(|v|v.lower<=0.) {return Err("Unknown: operating wealth".into())}
-        let bridge_ns=valid_until_ns.min(operating_end_ns);
         let matured = market.calibration.paired(&model.market_basis_sha256()?);
-        let observations = usize::try_from(matured).unwrap_or(usize::MAX);
-        let table=publication::MarketBinding{rolling,start_ns:now_ns,operating_end_ns,bridge_ns,
-            external_touch:cut.touch.clone(),parameters:model.market.parameters_sha256.clone(),observations};
+        let table = publication::MarketBinding {
+            rolling, start_ns: now_ns, operating_end_ns,
+            external_touch: cut.touch.clone(), parameters: model.market.parameters_sha256.clone(),
+        };
         table.validate()?;
         let bytes=std::mem::size_of_val(&table)+table.parameters.len();
         work.reserve_memory(bytes)?;
-        Ok((table,ReleaseMetrics{observations,parameter_bytes:bytes,matured}))
+        Ok((table,ReleaseMetrics { binding_bytes: bytes, matured }))
     }
 }

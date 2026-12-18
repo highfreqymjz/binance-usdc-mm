@@ -229,11 +229,14 @@ impl State {
                 if cut.is_some() && lot > 0 && t.quantity > 0 {
                     self.realized.lots[side] += t.quantity as f64 / lot as f64;
                 }
+                let execution_bounds = self.current_exchange_clock(now)
+                    .and_then(|clock| clock.exchange_clock_bounds_ns(ms));
                 let matched = self.realized.feedback.fill(
                     usize::from(t.side < 0),
                     key,
                     *origin,
                     ms,
+                    execution_bounds,
                     t.price as f64 / tick as f64,
                     t.quantity,
                     *pre_mid,

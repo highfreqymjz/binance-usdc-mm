@@ -83,8 +83,12 @@ pub(crate) fn display_lots(flow: f64, depth: f64, factor: f64, minimum: i64) -> 
     if capacity < minimum {
         return 0;
     }
-    let allowed = ((flow * factor).floor() as i64).min(capacity);
-    if allowed >= minimum { allowed } else { 0 }
+    // Nearest legal display to expected service. Ties conserve capacity.
+    let target = flow * factor;
+    if target <= minimum as f64 / 2. {
+        return 0;
+    }
+    ((target - 0.5).ceil() as i64).clamp(minimum, capacity)
 }
 
 // Compare time to the first lot at the two actual levels. A less passive
@@ -193,7 +197,6 @@ pub(crate) fn target(
     let (center, mut risk) = super::risk::assess(
         &clock,
         i,
-        c,
         &fair,
         old,
         [hi, lo.saturating_neg()],
@@ -201,8 +204,8 @@ pub(crate) fn target(
         wealth,
     )?;
     // Project onto the passive external ladder before pricing service or inventory.
-    let bid = (center - risk[0].half_width).round();
-    let ask = (center + risk[1].half_width).round();
+    let bid = (center - risk[0].half_width).floor();
+    let ask = (center + risk[1].half_width).ceil();
     if !(bid >= 1. && ask > bid && ask < (1_u64 << 53) as f64) {
         return Err("quote grid out of range".into());
     }
@@ -217,7 +220,7 @@ pub(crate) fn target(
     let keep = super::risk::keep_risk(i, &fair, &risk)?;
     let can_keep = |s: usize, limit: i64| {
         let Some(o) = old[s] else { return false };
-        let boundary = (center - [1., -1.][s] * keep[s].0).round();
+        let boundary = center - [1., -1.][s] * keep[s].0;
         let safe = (o.price_ticks as f64 - boundary) * [1., -1.][s] <= 0.;
         let covered = o
             .price_ticks
@@ -306,6 +309,7 @@ pub(crate) fn target(
         )
         .min(limit)
         .min(risk[s].exit_limit_lots);
+
     }
     // A missing or retained opposite target creates no hypothetical
     // replacement obligation. Current reachable liabilities remain charged.
@@ -319,7 +323,7 @@ pub(crate) fn target(
         if !replacing[r] || eligibility[s] == Eligibility::Pending {
             continue;
         }
-        let limit = super::risk::planned_limit(i, c, &fair, s, held[s], prices[r], old[r]);
+        let limit = super::risk::planned_limit(i, &fair, s, held[s], prices[r], old[r]);
         risk[s].exit_limit_lots = risk[s].exit_limit_lots.min(limit);
         if eligibility[s] == Eligibility::Ready {
             size[s] = size[s].min(limit);
@@ -451,20 +455,22 @@ pub(crate) fn target(
             }
         };
     }
-    // If an exit is withdrawn, or never admitted, only certain inventory
-    // reduction remains feasible. A newly withdrawn side can bind its peer.
+    // With no resting peer, assess() already charged joining at the
+    // back of the external queue. A missing target loses no priority.
+    // Withdrawing an actual peer invalidates its measured exit rank.
     for _ in 0..2 {
         for s in 0..2 {
             let r = 1 - s;
-            if eligibility[s] == Eligibility::Pending
+            if old[r].is_none() || eligibility[s] == Eligibility::Pending
                 || matches!(eligibility[r], Eligibility::Pending | Eligibility::QueueLost)
                 || matches!(sides[r], Side::Quote { .. })
                 || (sides[r] == Side::Hold && eligibility[r] == Eligibility::RetainPriority)
             {
                 continue;
             }
-            let other = if s == 0 { high } else { low.saturating_neg() }.saturating_sub(held[s]);
-            let limit = other.saturating_neg().max(0);
+            let limit = super::risk::withdrawal_limit(
+                i, &fair, &clock, s, held[s], risk[s].release_seconds,
+            );
             risk[s].exit_limit_lots = risk[s].exit_limit_lots.min(limit);
             if size[s] <= limit {
                 continue;

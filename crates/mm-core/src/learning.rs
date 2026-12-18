@@ -366,12 +366,6 @@ impl ForgettingRate {
         &self.candidates[SHARED].members
     }
 
-    /// Bytes of the block's member tables per member: one registration per
-    /// candidate and its place in the split, with the tree's keys and links.
-    pub const MEMBER_BYTES: usize = CANDIDATES
-        * (size_of::<u64>() + size_of::<BlockMember>() + 4 * size_of::<usize>())
-        + size_of::<u64>() + size_of::<MemberSplit>() + 4 * size_of::<usize>();
-
     /// Member `key` is about to discount its copy under `candidate` to
     /// `now_ns`: a candidate the member learns is projected onto the
     /// member's ceiling first (`CandidateRate::project`).

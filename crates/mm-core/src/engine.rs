@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 271;
+pub const STATE_VERSION: u32 = 272;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -238,8 +238,7 @@ pub struct WalCommit {
 /// Frozen support and memory of this release, without fabricated graph counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReleaseMetrics {
-    pub observations: usize,
-    pub parameter_bytes: usize,
+    pub binding_bytes: usize,
     pub matured: u64,
 }
 

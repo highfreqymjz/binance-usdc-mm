@@ -6,15 +6,12 @@ pub struct MarketBinding {
     pub rolling: bool,
     pub start_ns: u64,
     pub operating_end_ns: u64,
-    pub bridge_ns: u64,
     pub external_touch: super::market::Touch,
     pub parameters: String,
-    pub observations: usize,
 }
 impl MarketBinding {
     pub fn validate(&self) -> Result<()> {
-        if self.start_ns >= self.bridge_ns
-            || self.bridge_ns > self.operating_end_ns
+        if self.start_ns >= self.operating_end_ns
             || !super::model::is_sha256(&self.parameters)
         {
             return Err("invalid market cut".into());

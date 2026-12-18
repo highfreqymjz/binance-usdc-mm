@@ -4,6 +4,13 @@
 use super::*;
 use std::sync::Arc;
 
+// Wall time must never affect model equality, publication or replay.
+#[derive(Default,Debug,Clone)]
+struct UpdateTime(u64);
+impl PartialEq for UpdateTime {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
 pub(super) type Blocks = [Vec<f64>; 7];
 
 /// Forecast coordinates are fixed before the return is observed. Only a
@@ -37,6 +44,8 @@ pub(super) struct Joint {
     factor: Arc<std::collections::BTreeMap<usize, Vec<f64>>>,
     time: u64,
     pub(super) samples: u64,
+    #[serde(skip)]
+    last_update_ns: UpdateTime,
 }
 
 fn coordinates(model: &Model, w: f64, b: f64) -> Result<Blocks> {
@@ -94,7 +103,18 @@ impl Joint {
         self.pending_decay *= decay;
     }
 
+    pub(super) fn resources(&self) -> (usize,usize,u128,u128,u64) {
+        let d=self.mean.len() as u128;
+        let bytes=self.factor.values().map(|v|v.capacity() as u128*8).sum();
+        (self.mean.len(), self.factor.len(), bytes, 4*d*(d+1), self.last_update_ns.0)
+    }
     pub(super) fn observe(&mut self, origin: Frozen, errors: [f64; 4], now: u64) -> Result<()> {
+        let started=std::time::Instant::now();
+        let result=self.update(origin,errors,now);
+        self.last_update_ns.0=started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        result
+    }
+    fn update(&mut self, origin: Frozen, errors: [f64; 4], now: u64) -> Result<()> {
         let Frozen {
             layout,
             lengths,
@@ -135,10 +155,12 @@ impl Joint {
         }
         let rows = Arc::make_mut(&mut self.factor);
         let scale = decay.sqrt();
+        if scale != 1. {
         for row in rows.values_mut() {
             for v in row {
                 *v *= scale;
             }
+        }
         }
         for i in 0..delta.len() {
             if delta[i] == 0. {

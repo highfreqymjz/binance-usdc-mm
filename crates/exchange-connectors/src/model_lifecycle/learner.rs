@@ -1648,6 +1648,7 @@ pub(super) struct ExecutionInputs {
     queue_removal: (u64, u64, u64, u64, u64),
     /// Post, Cancel, Amend and closed positive-duration order tracks.
     pub(super) commands: [u64; 4],
+    pub(super) channel_ready: bool,
     disposal_depth_revision: u64,
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
@@ -2776,6 +2777,7 @@ impl LearnerState {
                 execution.queue_removal.odds_score.to_bits(), execution.queue_removal.odds_information.to_bits(),
             ),
             commands: self.measurement_counts(),
+            channel_ready: execution.commands.has_channel(),
             disposal_depth_revision: self.exit_depth.revision(),
             depth_levels_revision: self.statistics.depth_levels.revision,
             best_level_evidence: [removal.removed_lots, removal.lot_seconds,
@@ -3836,7 +3838,6 @@ impl QuotePublisher {
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark,
                     funding,
-                    solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                     publication_reserve_ns,
                 };
                 let result = state.local_continuation_from_facts(
@@ -3871,9 +3872,9 @@ impl QuotePublisher {
                     // its own parameters, mandate, horizon and time apply.
                     let reusable = last_snapshot.filter(|previous| {
                         let prior = &previous.continuation;
-                        matches!(&fresh.approximation, mm_core::control::snapshot::ContinuationApproximation::ExactSettledFlat)
+                        fresh.maximum_gross_lots == 0
                             && previous.authorization_sha256 == authorization_sha256
-                            && matches!(&prior.approximation, mm_core::control::snapshot::ContinuationApproximation::ExactSettledFlat)
+                            && prior.maximum_gross_lots == 0
                             && prior.market_parameters_sha256 == fresh.market_parameters_sha256
                             && prior.operating_end_ns == fresh.operating_end_ns
                             && prior.valid_from_ns <= fresh.valid_from_ns

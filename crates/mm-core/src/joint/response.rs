@@ -502,6 +502,7 @@ fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(Conditio
 }
 
 pub(crate) struct ImpactCut {
+    pub(crate) excluded: Vec<bool>,
     pub moments:Vec<ConditionalImpact>,
     terms:Vec<(usize,usize,f64,f64)>,
     probabilities:Vec<Vec<f64>>,
@@ -512,12 +513,13 @@ impl ImpactCut {
     pub(crate) fn gradient(&self,classes:&[Vec<QuantityImpact>],features:&[f64],counts:&[f64])->Vec<f64>{
         let mut g=Vec::new();
         for (i,row) in classes.iter().enumerate(){
+            let exposure=if self.excluded[i] {0.} else {counts[i]};
             for (c,&p) in row.iter().zip(&self.probabilities[i]){
                 if c.jump_weight <= 0. {continue;}
-                let d=counts[i]*p*(c.jump_ticks-self.moments[i].jump_ticks);
+                let d=exposure*p*(c.jump_ticks-self.moments[i].jump_ticks);
                 g.push(d);
                 g.extend(features.iter().map(|x|d*x));
-                g.push(counts[i]*p);
+                g.push(exposure*p);
             }
         }
         g
@@ -579,13 +581,24 @@ impl PriceResponse {
         }
         // Normalize each row by its own effective independent timestamp mass.
         let eps=f64::EPSILON*(self.cluster_products.len()+8) as f64;
+        let mut excluded=vec![false;n];
         for (i,h) in concentration.iter_mut().enumerate(){
+            // Omit a single-cluster deep predictor from BOTH origin and live
+            // prices. Keep the observed second moment in market risk.
+            if i>=2 && *h>0. && (1.-*h).abs()<=eps {
+                excluded[i]=true;
+                moments[i].jump_ticks=0.;
+                moments[i].supported_mass=0.;
+                imbalance_slopes[i]=0.;
+                continue;
+            }
             if !(*h>0. && 1.-*h>eps) {return Err(format!("insufficient independent price clusters at row {i}"));}
             *h=(1.-*h).sqrt();
         }
         let mut terms=Vec::with_capacity(pairs.len());
         let mut scales=vec![0.;n];
         for (i,j,k,[ww,xw,wy,xy]) in pairs {
+            if excluded[i] || excluded[j] {continue;}
             let (x,y)=(moments[i].jump_ticks,moments[j].jump_ticks);
             let weight=k/(concentration[i]*concentration[j]);
             let value=weight*(xy-x*wy-y*xw+x*y*ww);
@@ -601,7 +614,7 @@ impl PriceResponse {
             if m.standard_error < -eps*scales[i] {return Err("negative row impact variance".into());}
             m.standard_error=m.standard_error.max(0.).sqrt();
         }
-        Ok(ImpactCut{moments,terms,probabilities,ordinary_probabilities,imbalance_slopes})
+        Ok(ImpactCut{excluded,moments,terms,probabilities,ordinary_probabilities,imbalance_slopes})
     }
     pub fn conditioned(&self, features: &[f64]) -> Result<Vec<ConditionalImpact>> {
         Ok(self.impact_cut(features)?.moments)

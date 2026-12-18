@@ -231,20 +231,39 @@ impl Information {
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClockSketch {
-    recent:imbl::Vector<f64>,
+    // Positive finite IEEE bits preserve numeric order exactly.
+    counts: imbl::OrdMap<u64, u64>,
     count:u64,
 }
 impl ClockSketch {
     pub(super) fn insert(&mut self,seconds:f64){
         if !seconds.is_finite() || seconds<=0. {return;}
         self.count=self.count.saturating_add(1);
-        self.recent.push_back(seconds);
+        let key = seconds.to_bits();
+        let n = self.counts.get(&key).copied().unwrap_or_default();
+        self.counts.insert(key, n.saturating_add(1));
     }
-    fn atoms(&self)->Vec<(f64,f64)>{
-        let mut values:Vec<_>=self.recent.iter().map(|&v|(v,1.)).collect();
-        values.sort_by(|a,b|a.0.total_cmp(&b.0));
-        values.dedup_by(|a,b|if a.0==b.0 {b.1+=a.1;true}else{false});
-        values
+    // Least stochastic upper envelope. Compare the two empirical CDFs
+    // on their common integer denominator, with no pseudo-observations.
+    fn envelope(&self, op: &Self) -> Vec<(f64, f64)> {
+        let mut channel = self.counts.iter().peekable();
+        let mut action = op.counts.iter().peekable();
+        let mut rows = Vec::new();
+        let (mut a, mut b, mut previous) = (0_u128, 0_u128, 0_u128);
+        while let Some(k) = [channel.peek().map(|x| *x.0), action.peek().map(|x| *x.0)]
+            .into_iter().flatten().min()
+        {
+            if let Some((_, &n)) = channel.next_if(|x| *x.0 == k) { a += u128::from(n); }
+            if let Some((_, &n)) = action.next_if(|x| *x.0 == k) { b += u128::from(n); }
+            let mass = if op.count == 0 { a } else {
+                (a * u128::from(op.count)).min(b * u128::from(self.count))
+            };
+            if mass > previous {
+                rows.push((f64::from_bits(k), (mass - previous) as f64));
+                previous = mass;
+            }
+        }
+        rows
     }
 }
 
@@ -261,7 +280,7 @@ impl OwnClock {
 }
 // ---------------------------------------------------------------- commands
 
-/// Measured operations. Account reads provide timeout diagnostics only.
+/// Measured operations. Socket reads measure transport separately throughout the session.
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CommandCalibration {
@@ -269,7 +288,7 @@ pub(super) struct CommandCalibration {
     /// shorter retained prefix needs a separate view in ExecutionStatistics.
     pub(super) consumed: CommandOutcomes,
     /// Successful reconciliation reads on the ordinary order socket.
-    channel_samples: u64,
+    channel: ClockSketch,
     /// Network deadline of the channel, in monotonic nanoseconds.
     request_timeout_ns: Option<u64>,
 
@@ -291,13 +310,24 @@ pub(super) fn crossing_refusal(rule: Option<&str>) -> bool {
 const OWN_ACTION_CENSORING: &str =
     "Exposure ends at confirmed command effect. Ambiguous fill timing stays unattributed.";
 impl CommandCalibration {
+    pub(super) fn has_channel(&self)->bool {
+        self.channel.count>0 && self.request_timeout_ns.is_some_and(|v|v>0)
+    }
+    pub(super) fn carry_channel(&mut self, old:&Self) {
+        self.channel=old.channel.clone();
+        self.request_timeout_ns=old.request_timeout_ns;
+    }
     pub(super) fn measured(&self)->[ClockSketch;3] {
         self.own.each_ref().map(|c|c.resolved.clone())
     }
     pub(super) fn restore_measured(&mut self, clocks:[ClockSketch;3])->Result<()> {
         for (own,clock) in self.own.iter_mut().zip(clocks) {
             let expected=clock.count;
-            if clock.recent.len() as u64 != expected || clock.recent.iter().any(|x|!x.is_finite() || *x<=0.) {
+            if clock.counts.values().try_fold(0_u64, |a, &b| a.checked_add(b)) != Some(expected)
+                || clock.counts.iter().any(|(&k,&n)| {
+                    let x = f64::from_bits(k);
+                    n == 0 || !x.is_finite() || x <= 0.
+                }) {
                 return Err("invalid operation measurement history".into());
             }
             own.resolved=clock;
@@ -319,7 +349,7 @@ impl CommandCalibration {
         self.request_timeout_ns = Some(*timeout_ns);
         let elapsed = receive_ns.saturating_sub(*sent_ns);
         if elapsed > 0 && elapsed <= *timeout_ns {
-            self.channel_samples = self.channel_samples.saturating_add(1);
+            self.channel.insert(elapsed as f64 / 1e9);
         }
     }
 
@@ -327,13 +357,12 @@ impl CommandCalibration {
         self.own[operation].timed
     }
 
-    fn source(&self, operation: usize) -> CommandLawSource {
-        if self.own_samples(operation) > 0 {
-            if !self.own[operation].resolved.recent.is_empty() {
-                return CommandLawSource::OperationMeasurement;
-            }
+    fn source(&self) -> CommandLawSource {
+        match self.request_timeout_ns {
+            Some(timeout_ns) if timeout_ns > 0 && self.channel.count > 0 =>
+                CommandLawSource::PlanningEnvelope { timeout_ns, channel_samples: self.channel.count },
+            _ => CommandLawSource::Missing,
         }
-        CommandLawSource::Missing
     }
 
     /// A sent, answered decision. Effective-time revisions do not mature another label.
@@ -401,10 +430,12 @@ impl CommandCalibration {
         let mut law = ConfirmationLatencyLaw::default();
         for operation in 0..3 {
             law.basis[operation] = CommandLawBasis {
-                source: self.source(operation),
+                source: self.source(),
                 own_samples: self.own_samples(operation),
             };
-            law.observed_seconds[operation] = self.own[operation].resolved.atoms();
+            if self.has_channel() {
+                law.planning_seconds[operation] = self.channel.envelope(&self.own[operation].resolved);
+            }
         }
         law.validate()?;
         Ok(law)
@@ -420,10 +451,7 @@ impl CommandCalibration {
 
             timed: std::array::from_fn(|operation| self.timed(operation)),
 
-            channel_samples: self.channel_samples,
-            delay_law: std::array::from_fn(|operation| CommandDelayLawStatus {
-                source: self.source(operation),
-            }),
+            planning_clock: self.source(),
         }
     }
 }
@@ -441,13 +469,7 @@ pub(super) struct CommandCalibrationStatus {
 
     timed: [u64; 3],
 
-    channel_samples: u64,
-    delay_law: [CommandDelayLawStatus; 3],
-}
-
-#[derive(Serialize)]
-struct CommandDelayLawStatus {
-    source: CommandLawSource,
+    planning_clock: CommandLawSource,
 }
 
 // ---------------------------------------------------------------- decision labels
@@ -2023,11 +2045,9 @@ pub(super) struct DecisionLabelStatus<'a> {
 #[test]
 fn channel_is_distinct_from_operation_measurements() {
     let mut c = CommandCalibration::default();
-    c.channel_samples=1;
     c.request_timeout_ns=Some(20);
-    assert_eq!(c.source(2),CommandLawSource::Missing);
-    assert_eq!(c.source(0),CommandLawSource::Missing);
+    assert_eq!(c.source(),CommandLawSource::Missing);
     c.own[0].resolved.insert(0.01);
-    assert_eq!(c.source(0),CommandLawSource::OperationMeasurement);
-    assert_eq!(c.source(2),CommandLawSource::Missing);
+    assert_eq!(c.own_samples(0), 1);
+    assert_eq!(c.source(),CommandLawSource::Missing);
 }

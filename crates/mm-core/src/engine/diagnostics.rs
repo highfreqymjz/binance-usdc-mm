@@ -65,6 +65,8 @@ impl super::State {
             "missing_operation_clocks":(["post","cancel","amend"].into_iter().enumerate()
                 .filter_map(|(op,name)| model.execution.confirmation_latency.as_ref()
                     .is_none_or(|law|law.clock(op).is_empty()).then_some(name)).collect::<Vec<_>>()),
+            "clock_sources":model.execution.confirmation_latency.as_ref().map(|law|law.basis),
+            "service_window_source":"public_forecast",
             "missing_residence_clock":model.service_seconds().is_none(),
             "operation_sample_counts":model.execution.confirmation_latency.as_ref().map(|law|law.basis.map(|b|b.own_samples)),
             "operation_sources":model.execution.confirmation_latency.as_ref().map(|law|law.basis.map(|b|b.source)),

@@ -10,7 +10,7 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 100;
+pub const MODEL_SCHEMA_VERSION: u32 = 101;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -969,7 +969,7 @@ impl DisposalDepthLaw {
 pub enum CommandLawSource {
     #[default]
     Missing,
-    OperationMeasurement,
+    PlanningEnvelope { timeout_ns: u64, channel_samples: u64 },
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -981,7 +981,7 @@ pub struct CommandLawBasis {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
-    pub observed_seconds: [Vec<(f64, f64)>; 3],
+    pub planning_seconds: [Vec<(f64, f64)>; 3],
     pub basis: [CommandLawBasis; 3],
 }
 
@@ -1061,7 +1061,7 @@ impl ScoreGain {
 impl ConfirmationLatencyLaw {
     pub(crate) fn clock(&self, op: usize) -> &[(f64, f64)] {
         match self.basis[op].source {
-            CommandLawSource::OperationMeasurement => &self.observed_seconds[op],
+            CommandLawSource::PlanningEnvelope { .. } => &self.planning_seconds[op],
             CommandLawSource::Missing => &[],
         }
     }
@@ -1071,7 +1071,7 @@ impl ConfirmationLatencyLaw {
         })
     }
     pub fn validate(&self) -> Result<()> {
-        for rows in &self.observed_seconds {
+        for rows in &self.planning_seconds {
             if rows.windows(2).any(|w| w[0].0 >= w[1].0)
                 || rows
                     .iter()
@@ -1082,10 +1082,11 @@ impl ConfirmationLatencyLaw {
         }
         for (op, b) in self.basis.iter().enumerate() {
             let valid = match b.source {
-                CommandLawSource::Missing => self.observed_seconds[op].is_empty() && b.own_samples == 0,
-                CommandLawSource::OperationMeasurement => {
-                    b.own_samples > 0 && !self.observed_seconds[op].is_empty()
-                        && self.observed_seconds[op].iter().map(|(_,w)|*w).sum::<f64>() == b.own_samples as f64
+                CommandLawSource::Missing => self.planning_seconds[op].is_empty(),
+                CommandLawSource::PlanningEnvelope { timeout_ns, channel_samples } => {
+                    timeout_ns > 0 && channel_samples > 0 && !self.planning_seconds[op].is_empty()
+                        && self.planning_seconds[op].iter().map(|(_,w)| *w).sum::<f64>()
+                            == (u128::from(channel_samples) * u128::from(b.own_samples.max(1))) as f64
                 }
             };
             if !valid {
@@ -1532,7 +1533,7 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
 
 impl Model {
     pub fn placement_evidence(&self) -> bool {
-        self.service_seconds().is_some() && self.execution
+        self.execution
             .confirmation_latency
             .as_ref()
             .is_some_and(|law| [0, 1].into_iter().all(|op| !law.clock(op).is_empty()))
@@ -1549,11 +1550,11 @@ impl Model {
 fn operation_samples_only_identify_the_measured_operation() {
     let mut law = ConfirmationLatencyLaw::default();
     assert!(law.clock(0).is_empty());
-    law.basis[0].source = CommandLawSource::OperationMeasurement;
+    law.basis[0].source = CommandLawSource::PlanningEnvelope { timeout_ns: 30_000_000, channel_samples: 1 };
     law.basis[0].own_samples = 1;
-    law.observed_seconds[0].push((0.021, 1.));
+    law.planning_seconds[0].push((0.021, 1.));
     law.validate().unwrap();
     assert_eq!(law.clock(0)[0].0, 0.021);
     assert!(law.clock(1).is_empty());
-    assert!(law.observed_seconds[1].is_empty());
+    assert!(law.planning_seconds[1].is_empty());
 }

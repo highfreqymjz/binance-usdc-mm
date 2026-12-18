@@ -37,7 +37,7 @@ struct Origin {
     jumps: Vec<f64>,
     errors: Vec<f64>,
     imbalance: f64,
-    last_imbalance: f64,
+    last_imbalance: Option<f64>,
     sensitivity: f64,
 }
 
@@ -115,17 +115,19 @@ impl CalibrationFactor {
 
     fn project(&self, fit: &Scores, forecast: f64) -> Result<[[f64; 2]; 2]> {
         let (w, b) = fit.proposal().ok_or("missing calibration proposal")?;
-        let gain = (fit.proposal_xy / fit.proposal_xx).min(1.);
+        let gain = if fit.proposal_xx > 0. {
+            (fit.proposal_xy / fit.proposal_xx).clamp(0.,1.)
+        } else { 0. };
         let mut cov = [[0.; 2]; 2];
         for &[one, x, y, xx, xy, pp, py] in &self.0 {
             let residual = y - w * x - b * one;
-            let dw = if fit.cov_xy > fit.var_x {
+            let dw = if fit.cov_xy < 0. || fit.cov_xy > fit.var_x {
                 0.
             } else {
                 (xy - w * xx - b * x - fit.x * residual) / (fit.var_x * fit.mass)
             };
             let db = residual / fit.mass - fit.x * dw;
-            let dg = if fit.proposal_xy > fit.proposal_xx {
+            let dg = if fit.proposal_xy <= 0. || fit.proposal_xy > fit.proposal_xx {
                 0.
             } else {
                 (py - gain * pp) / (fit.proposal_xx * fit.proposal_mass)
@@ -164,24 +166,33 @@ impl Scores {
         }
         let weight = (self.cov_xy / variance).clamp(0., 1.);
         let offset = self.y - weight * self.x;
-        (weight.is_finite() && weight > 0. && offset.is_finite()).then_some((weight, offset))
+        (weight.is_finite() && offset.is_finite()).then_some((weight, offset))
     }
 
     // Proposals learn independently before any production price exists.
     fn coefficients(&self) -> Option<(f64, f64)> {
         let (w, b) = self.proposal()?;
-        if !(self.proposal_mass > 0. && self.proposal_xx > 0. && self.proposal_xy > 0.) {
+        if !(self.proposal_mass > 0. && self.proposal_xy.is_finite()) {
             return None;
         }
+        if self.proposal_xx <= 0. || self.proposal_xy <= 0. { return None; }
         let gain = (self.proposal_xy / self.proposal_xx).min(1.);
         let weight = w * gain;
-        (weight > 0. && weight.is_finite()).then_some((weight, b * gain))
+        (weight.is_finite()).then_some((weight, b * gain))
+    }
+    // Only fall back to mid after a frozen proposal has matured.
+    fn pricing_coefficients(&self) -> Option<(f64, f64)> {
+        self.proposal()?;
+        if !(self.proposal_mass>0. && self.proposal_xy.is_finite()
+            && self.proposal_xx.is_finite() && self.proposal_xx>=0.) {return None;}
+        if self.proposal_xx==0. || self.proposal_xy<=0. {return Some((0.,0.));}
+        self.coefficients()
     }
     fn rank(&self, horizon: u64) -> Option<f64> {
-        self.objective(horizon).filter(|v| *v > 0.)
+        self.objective(horizon)
     }
     fn objective(&self, horizon: u64) -> Option<f64> {
-        self.coefficients()?;
+        self.pricing_coefficients()?;
         let n = self.validation_mass.powi(2) / self.validation_square;
         if !(n.is_finite() && n > 1. && self.var_y > 0. && self.mid_loss > 0. && self.qv > 0.) {
             return None;
@@ -203,25 +214,19 @@ impl Scores {
             return Some("no_raw_prediction_variation");
         }
         if self.proposal().is_none() {
-            return Some("nonpositive_or_invalid_slope");
+            return Some("invalid_slope");
         }
-        if !(self.proposal_mass > 0. && self.proposal_xx > 0.) {
+        if !(self.proposal_mass > 0.) {
             return Some("missing_proposal_variation");
         }
-        if self.coefficients().is_none() {
-            return Some("no_positive_forward_covariance");
+        if self.pricing_coefficients().is_none() {
+            return Some("invalid_forward_covariance");
         }
         if !self.joint.ready() {
             return Some("joint_effective_sample");
         }
         if self.objective(h).is_none() {
             return Some("paired_sample_or_variation");
-        }
-        if self.gain_mean <= 0. {
-            return Some("paired_loss_not_better_than_mid");
-        }
-        if self.rank(h).is_none() {
-            return Some("paired_gain_below_standard_error");
         }
         None
     }
@@ -241,7 +246,6 @@ impl Scores {
         let x = o.x;
         self.estimating_equations.insert(decay, x, y, o.proposal)?;
         let flow = o.errors.iter().sum::<f64>();
-        let liquidity = o.sensitivity * (o.last_imbalance - o.imbalance);
         // Normalized weighted Welford updates avoid subtracting nearly
         // equal raw moments when the fitted forecast varies by sub-ticks.
         let (dx, dy) = (x - self.x, y - self.y);
@@ -261,7 +265,8 @@ impl Scores {
         }
         self.validation_mass *= decay;
         self.validation_square *= decay * decay;
-        if let Some(change) = o.predicted_change {
+        if let (Some(change), Some(terminal)) = (o.predicted_change, o.last_imbalance) {
+            let liquidity = o.sensitivity * (terminal - o.imbalance);
             let v = [flow, liquidity, y - x - flow - liquidity, x - change];
             let frozen = o.frozen.ok_or("missing origin coordinates")?;
             self.joint.observe(frozen, v, o.end)?;
@@ -331,7 +336,7 @@ impl Scores {
     ) -> Result<()> {
         let parameter: f64 = parameter_parts.iter().sum();
         let (weight, bias) = self
-            .coefficients()
+            .pricing_coefficients()
             .ok_or("unidentified price calibration")?;
         let n = self.validation_mass.powi(2) / self.validation_square;
         let x = f.raw_contribution_ticks.iter().sum::<f64>();
@@ -483,9 +488,6 @@ impl Calibration {
                 .confirmation_latency
                 .as_ref()
                 .ok_or("no execution timing observations")?;
-            if model.service_seconds().is_none() {
-                return Err("missing measured order residence".into());
-            }
             if !ops.contains(&true) && clocks.clock(0).is_empty() {
                 return Err("no placement timing observations".into());
             }
@@ -507,23 +509,20 @@ impl Calibration {
                 }
                 let score = s.rank(h)?;
                 price_available = true;
+                // Prefer covering a missing side, then feasible amendments.
+                // A shorter horizon may still support retention.
+                let mut coverage = (false, 0usize);
                 if let Some((clocks, ops)) = execution {
-                    // Existing orders can be retained without amending.
-                    // Cancellation risk is priced separately at its actual lag.
-                    if !ops.iter().any(|&amend| {
-                        amend
-                            || clocks
-                                .clock(0)
-                                .last()
-                                .is_some_and(|&(t, _)| ((t * 1e9).ceil() as u64) < h)
-                    }) {
-                        return None;
-                    }
+                    let fits = |op| clocks.clock(op).first()
+                        .is_some_and(|&(t,_)| ((t*1e9).ceil() as u64)<h);
+                    coverage.0 = ops.contains(&false) && fits(0);
+                    if !coverage.0 && !ops.contains(&true) { return None; }
+                    if fits(2) { coverage.1 = ops.iter().filter(|&&a| a).count(); }
                 }
-                (score.is_finite() && score > 0.).then_some((h, s, score))
+                Some((h, s, coverage, score))
             })
-            .max_by(|a, b| a.2.total_cmp(&b.2))
-            .map(|(h, s, _)| (h, s))
+            .max_by(|a,b| a.2.cmp(&b.2).then_with(|| a.3.total_cmp(&b.3)))
+            .map(|(h,s,_,_)| (h,s))
             .ok_or_else(|| {
                 if price_available {
                     "entry latency exceeds every validated pricing horizon".into()
@@ -637,14 +636,14 @@ impl Calibration {
         knots.extend(self.refined_ns.iter().copied());
     }
 
-    pub(crate) fn observe(
+    pub(crate) fn observe<'a>(
         &mut self,
         model: &Model,
         now: u64,
         mid: f64,
         until: u64,
         features: &[f64],
-        memory: impl FnOnce() -> Result<Vec<Vec<f64>>>,
+        memory: impl FnOnce() -> Result<&'a [Vec<f64>]>,
     ) -> Result<()> {
         let basis = model.market_basis_sha256()?;
         if self.basis != basis {
@@ -737,16 +736,15 @@ impl Calibration {
                 if now <= o.end {
                     o.last = mid;
                     o.valid_until = until;
-                    o.last_imbalance = imbalance;
+                    o.last_imbalance = Some(imbalance);
                 }
                 if now < o.end {
                     self.pending.insert(h, o);
                     continue;
                 }
                 let score = self.scores[o.regime].entry(h).or_default();
-                if let Err(reason) = score.record(o) {
+                if score.record(o).is_err() {
                     *score = Scores::default();
-                    return Err(reason);
                 }
             }
             if h as f64 * 1e-9 <= response.maximum_seconds {
@@ -761,16 +759,16 @@ impl Calibration {
             return Err("invalid joint basis".into());
         }
         let memory = memory()?;
-        let (base, rates) = super::super::condition::intensities(law, &memory, features)?;
+        let (base, rates) = super::super::condition::intensities(law, memory, features)?;
         let regime = regime(&base, &rates);
         let op = response.operator(&law.parameters)?;
         let cut = response.impact_cut(features)?;
         let marks = &cut.moments;
-        op.numerical_check(&memory, &base, marks)?;
+        op.numerical_check(memory, &base, marks)?;
         let jumps: Vec<_> = marks.iter().map(|c| c.jump_ticks).collect();
 
         for h in due {
-            let counts = op.conditional_marks(&memory, &base, h)?;
+            let counts = op.conditional_marks(memory, &base, h)?;
             let mut errors = vec![0.; jumps.len()];
             let mut qv = 0.;
             let mut mix_sensitivity = 0.;
@@ -786,7 +784,7 @@ impl Calibration {
             let x = contribution.iter().sum::<f64>();
             let sensitivity =
                 mix_sensitivity + op.imbalance_sensitivity(&law.parameters, features, h, &jumps)?;
-            let coeff = self.scores[regime].get(&h).and_then(Scores::coefficients);
+            let coeff = self.scores[regime].get(&h).and_then(Scores::pricing_coefficients);
             let frozen = coeff
                 .map(|c| joint_covariance::Frozen::capture(model, c))
                 .transpose()?;
@@ -811,7 +809,7 @@ impl Calibration {
                     jumps: jumps.clone(),
                     errors,
                     imbalance,
-                    last_imbalance: imbalance,
+                    last_imbalance: Some(imbalance),
                     sensitivity,
                 },
             );
@@ -840,12 +838,15 @@ impl Calibration {
             .enumerate()
             .flat_map(|(regime, map)| {
                 map.iter().map(move |(&ns, s)| {
+                    let (dimension,pivots,bytes,full,update)=s.joint.resources();
                     serde_json::json!({"excitation_dominant":regime==1,"horizon_ns":ns,
+                "joint_dimension":dimension,"joint_pivots":pivots,"factor_capacity_bytes":bytes,
+                "full_factor_payload_bytes":full,"last_joint_update_ns":update,
                 "effective_windows":s.effective(),"effective_pairs":(s.validation_square>0.).then(||s.validation_mass.powi(2)/s.validation_square),
                 "blocker":s.blocker(ns),"raw_slope":(s.var_x>0.).then(||s.cov_xy/s.var_x),
                 "mid_variance":s.var_y,"raw_variance":s.var_x,"proposal_xy":s.proposal_xy,"proposal_xx":s.proposal_xx,
                 "paired_gain":s.gain_mean,"paired_gain_variance":s.gain_variance,
-                "joint_samples":s.joint.samples,"joint_ready":s.joint.ready(),"closed":s.windows,"proposal_mass":s.proposal_mass,"coefficients":s.coefficients(),"paired":s.validated,"gain_lower_ticks2_per_second":s.objective(ns)})
+                "joint_samples":s.joint.samples,"joint_ready":s.joint.ready(),"closed":s.windows,"proposal_mass":s.proposal_mass,"coefficients":s.pricing_coefficients(),"paired":s.validated,"gain_lower_ticks2_per_second":s.objective(ns)})
                 })
             })
             .collect();
@@ -882,7 +883,7 @@ impl Calibration {
             .unwrap_or(0)
     }
     // A newer ticker identifies a label, but not a fresh depth covariate.
-    // Leave the last measured imbalance unchanged. Never open an origin here.
+    // A ticker-only endpoint supports raw regression, not joint attribution.
     pub(crate) fn advance_labels(&mut self, now: u64, mid: f64, until: u64) {
         self.opened = None;
         self.pending.retain(|&h, o| {
@@ -891,13 +892,13 @@ impl Calibration {
             }
             if now <= o.end {
                 o.last = mid;
+                o.last_imbalance = None;
                 o.valid_until = until;
             }
             if now >= o.end {
                 let score = self.scores[o.regime].entry(h).or_default();
-                if let Err(reason) = score.record(o.clone()) {
+                if score.record(o.clone()).is_err() {
                     *score = Scores::default();
-                    self.last_failure = Some(reason);
                 }
                 return false;
             }

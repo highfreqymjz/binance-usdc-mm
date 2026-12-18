@@ -80,6 +80,7 @@ impl State {
                 .and_then(crate::control::reward::positive_wealth)
         }).transpose()?;
         let mut locked = [false;2];
+        let mut pending_clock = [None;2];
         let own = self.own_displayed_bounds()?;
         let certain = self.own_displayed_certain()?;
         let uncertain_touch=lower.as_ref().is_some_and(|other|
@@ -132,11 +133,20 @@ impl State {
                         .and_then(|order| i8::try_from(order.order.side).ok())),
                     Action::Reduce { .. } => return None,
                 };
-                if let Some(d) = side { locked[usize::from(d<0)] = true; }
+                if let Some(d) = side {
+                    let s=usize::from(d<0);
+                    let op=match &intent.command.action {
+                        Action::Post{..}=>0, Action::Cancel{..}=>1,
+                        Action::Amend{..}=>2, Action::Reduce{..}=>return None,
+                    };
+                    if locked[s] { return Some(Err("multiple pending commands on one side")); }
+                    locked[s]=true;
+                    pending_clock[s]=Some((op,now_ns.saturating_sub(intent.created_ns)));
+                }
                 Some(if matches!(side, Some(-1 | 1)) { Ok(key.id) }
                      else { Err("pending economic command has no Core order side") })
             }).collect::<std::result::Result<Vec<_>, _>>()?,
-            locked,
+            locked, pending_clock,
             reduction_outstanding: {
                 let mut ids: std::collections::BTreeSet<u64> = self.pending_commands()
                     .filter(|(_, intent)| matches!(intent.command.action, Action::Reduce { .. }))
@@ -287,7 +297,7 @@ impl State {
                 &inputs, control, &epochs, review_ns, started, check_solver_resources,
                 |plan, review_ns, work| {
                     self.check_live_plan(
-                        plan, now_ns, review_ns, model, &account.obligations, &risk, &maker, (&mut overlay, &mut certain), work,
+                        plan, now_ns, review_ns, model, &account.obligations, &risk, &maker, (&mut overlay, &mut certain), Some(work),
                     )
                 },
             )?

@@ -269,10 +269,10 @@ impl MarkBins {
     pub(super) fn select(
         &self,
         runs: &Runs,
-        per_second: f64,
+        per_second: Option<f64>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
-        if !per_second.is_finite() || per_second < 0. {
+        if per_second.is_some_and(|rate| !rate.is_finite() || rate < 0.) {
             return Err("invalid mark partition discount".into());
         }
         let records = runs
@@ -328,7 +328,8 @@ impl MarkBins {
             && through < now
             && trades.iter().any(|t| t.0 <= through)
         {
-            compare(&trades, through, now, per_second, &mut next, &cancelled)?
+            let rate = per_second.ok_or("missing learned mark partition discount")?;
+            compare(&trades, through, now, rate, &mut next, &cancelled)?
         } else if self.edges.is_empty() {
             usize::MAX
         } else {

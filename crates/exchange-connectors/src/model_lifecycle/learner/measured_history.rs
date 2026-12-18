@@ -11,6 +11,7 @@ impl LearnerState {
         self.execution
             .commands
             .restore_measured(old.execution.commands.measured())?;
+        self.execution.commands.carry_channel(&old.execution.commands);
         self.execution.closed_durations = old.execution.closed_durations.clone();
         self.execution.tracked_orders = old.execution.tracked_orders;
         Ok(())

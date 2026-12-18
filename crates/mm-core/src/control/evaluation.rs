@@ -218,7 +218,7 @@ impl Evaluation {
         self.previous = self.counts;
         self.last_ns = Some(now);
     }
-    pub(crate) fn observe(
+    pub(crate) fn observe<'a>(
         &mut self,
         model: &Model,
         epoch: u64,
@@ -226,7 +226,7 @@ impl Evaluation {
         mid: f64,
         until: u64,
         production: Option<(u64, u64, f64)>,
-        inputs: impl FnOnce() -> Result<(Vec<Vec<f64>>, Vec<f64>)>,
+        inputs: impl FnOnce() -> Result<(&'a [Vec<f64>], &'a [f64])>,
     ) {
         self.advance_labels(now, mid, until);
         let p = &model.market.parameters;
@@ -266,15 +266,15 @@ impl Evaluation {
         });
         let run = || -> Result<()> {
             let (memory, z) = inputs()?;
-            let live = p.baseline(&z)?;
+            let live = p.baseline(z)?;
             let op = r.operator(p)?;
-            let d = r.conditioned(&z)?;
-            op.numerical_check(&memory, &live, &d)?;
+            let d = r.conditioned(z)?;
+            op.numerical_check(memory, &live, &d)?;
             let baseline = (|| -> Result<_> {
-                let old = reference.law.baseline(&z)?;
+                let old = reference.law.baseline(z)?;
                 let fixed = reference.response.operator(&reference.law)?;
-                let frozen = reference.response.conditioned(&z)?;
-                fixed.numerical_check(&memory, &old, &frozen)?;
+                let frozen = reference.response.conditioned(z)?;
+                fixed.numerical_check(memory, &old, &frozen)?;
                 Ok((old, fixed, frozen))
             })();
             let mut issue = baseline.as_ref().err().cloned();
@@ -282,7 +282,7 @@ impl Evaluation {
                 let Some(end) = now.checked_add(t) else {
                     continue;
                 };
-                let (current, delta, qv) = match op.forecast_moments(&memory, &live, t, &d) {
+                let (current, delta, qv) = match op.forecast_moments(memory, &live, t, &d) {
                     Ok(v) if v.1.is_finite() && v.2.is_finite() => v,
                     Ok(_) => {
                         issue = Some("invalid forecast moments".into());
@@ -297,7 +297,7 @@ impl Evaluation {
                 if t as f64 * 1e-9 <= reference.response.maximum_seconds
                     && let Ok((old, fixed, frozen)) = &baseline
                 {
-                    match fixed.forecast_moments(&memory, old, t, frozen) {
+                    match fixed.forecast_moments(memory, old, t, frozen) {
                         Ok((_, x, v)) if x.is_finite() && v.is_finite() => shadow = Some((x, v)),
                         Ok(_) => issue = Some("invalid frozen forecast".into()),
                         Err(e) => issue = Some(e),

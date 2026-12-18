@@ -4,12 +4,6 @@ use crate::Result;
 mod calibration;
 mod joint_covariance;
 
-fn measured_service_ns(horizon: u64, measured: Option<f64>) -> Result<u64> {
-    let t=measured.filter(|t|t.is_finite() && *t>0.).ok_or("missing measured order residence")?;
-    if horizon==0 {return Err("empty service interval".into());}
-    Ok(horizon.min((t*1e9).ceil() as u64))
-}
-
 fn support_ns(seconds:f64)->Result<u64>{
     if !(seconds.is_finite() && seconds>0.) {return Err("invalid response support".into());}
     let mut ns=(seconds*1e9).floor() as u64;
@@ -101,7 +95,6 @@ pub struct Fair {
     pub entry_ns: [u64; 2],
     pub side_lag_ns: [u64; 2],
     pub ladder: Vec<LevelForecast>,
-    pub lag_ns: u64,
     pub horizon_ns: u64,
     pub mid: f64,
     pub raw: f64,
@@ -225,7 +218,7 @@ pub(crate) struct ServiceClock<'a> {
     memory: &'a [Vec<f64>],
     base: Vec<f64>,
     delays: [&'a [(f64, f64)]; 2],
-    pub(super) restart_ns: Option<u64>,
+    pub(super) restart_ns: [Option<u64>;2],
     counts: std::cell::RefCell<Integrals>,
 }
 impl<'a> ServiceClock<'a> {
@@ -267,537 +260,542 @@ impl<'a> ServiceClock<'a> {
             delays,
             // No current queue credit. Budget the in-flight operation,
             // a confirmed withdrawal and a new Post in sequence.
-            restart_ns: (|| {
+            restart_ns: [0,1].map(|s| {
                 let latest = |op:usize| {
-                    latency.clock(op).last().map(|v| (v.0*1e9).ceil() as u64)
+                    let lag=(latency.clock(op).last()?.0*1e9).ceil() as u64;
+                    Some(match latency.basis[op].source {
+                        super::model::CommandLawSource::PlanningEnvelope{timeout_ns,..}
+                            if op==1 => lag.max(timeout_ns),
+                        _ => lag,
+                    })
                 };
-                // The pending operation is not identified here. Omitting an
-                // unobserved operation would fabricate an upper delay bound.
-                let (post,cancel,amend)=(latest(0)?,latest(1)?,latest(2)?);
-                post.max(cancel).max(amend).checked_add(cancel)?.checked_add(post)
-            })(),
+                let post=latest(0)?;
+                let cancel=latest(1)?;
+                let Some((op,elapsed))=i.pending_clock[s] else {
+                    return cancel.checked_add(post);
+                };
+                // Past observed support, wait for reconciliation.
+                let remaining=latest(op)?.checked_sub(elapsed).filter(|t| *t>0)?;
+                remaining.checked_add(cancel)?.checked_add(post)
+            }),
             counts: std::cell::RefCell::new(integrals),
         })
     }
 }
 
-/// Mix the observed joint marks within each ordinary class, then apply
-/// the full ordinary distribution, including prints without aligned price labels.
-fn level_service(
-    model: &Model,
-    cut:&crate::joint::response::ImpactCut,
-    d: usize,
-    s: usize,
-) -> Result<(Option<(f64, f64, f64)>, Option<f64>)> {
-    let response = model.public_response.as_deref().map_err(Clone::clone)?;
-    let row = 2 * d + 1 - s;
-    let joint = response
-        .joint_classes
-        .get(row)
-        .ok_or("missing joint mark classes")?;
-    let classes = response.classes.get(row).ok_or("missing impact classes")?;
-    let Some(law) = model.execution.service.as_ref() else {
-        return Ok((None, None));
-    };
-    let all: f64 = joint.iter().map(|c| c.weight).sum();
-    let identified: f64 = joint
-        .iter()
-        .filter(|c| c.ordinary_lower_lots.is_some())
-        .map(|c| c.weight)
-        .sum();
-    if !(all.is_finite() && identified > 0.) {
-        return Ok((None, None));
-    }
-    if joint
-        .iter()
-        .any(|c| c.ordinary_lower_lots.is_none() || c.unresolved_quantity_weight > 0.)
-    {
-        return Ok((None, None));
-    }
-    let classified = identified / all;
-    let mut complete = true;
-    let probabilities=cut.ordinary_probabilities.get(row).filter(|p|p.len()==classes.len())
-        .ok_or("price and service class coordinates differ")?;
-    let mut total = 0.;
-    let mut ordinary = 0.;
-    let mut served = 0.;
-    let mut supported = 0.;
+// Only raw class totals are invariant across display scenarios. The
+// probabilities and every risk decision belong to the individual cut.
+#[derive(Default)]
+struct ServiceClass {
+    mass: f64,
+    exposure: f64,
+    volume: f64,
+    ordinary: f64,
+    allocated: f64,
+    covered: f64,
+}
 
-    let offset = if s == 0 { -(d as i64) } else { d as i64 };
-    for (class, &p) in classes.iter().zip(probabilities) {
-        let mut mass = 0.;
-        let mut volume = 0.;
-        let mut normal = 0.;
-        let mut allocated = 0.;
-        let mut covered = 0.;
-        let mut exposure = 0.;
-        for cell in joint
-            .iter()
-            .filter(|j| j.ordinary_lower_lots == Some(class.lower_lots))
-        {
-            // Unaligned and unresolved observations remain in exposure.
-            if cell.aligned_marks.is_empty() {
-                return Ok((None, None));
+struct LevelEvidence {
+    classes: Vec<ServiceClass>,
+    complete: bool,
+}
+
+pub(crate) struct Projection<'a> {
+    model: &'a Model,
+    service: std::collections::BTreeMap<usize, Option<LevelEvidence>>,
+}
+
+impl<'a> Projection<'a> {
+    pub(crate) fn new(model: &'a Model) -> Self {
+        Self { model, service: Default::default() }
+    }
+
+    fn collect_service(model: &Model, row: usize, d: usize, s: usize) -> Result<Option<LevelEvidence>> {
+        let response = model.public_response.as_deref().map_err(Clone::clone)?;
+        let joint = response
+            .joint_classes
+            .get(row)
+            .ok_or("missing joint mark classes")?;
+        let classes = response.classes.get(row).ok_or("missing impact classes")?;
+        let Some(law) = model.execution.service.as_ref() else {
+            return Ok(None);
+        };
+        let mut evidence = LevelEvidence {
+            classes: (0..classes.len()).map(|_| ServiceClass::default()).collect(),
+            complete: true,
+        };
+        let offset = if s == 0 { -(d as i64) } else { d as i64 };
+        for cell in joint {
+            let Some(lower) = cell.ordinary_lower_lots else { return Ok(None) };
+            if cell.unresolved_quantity_weight > 0. || cell.aligned_marks.is_empty() {
+                return Ok(None);
             }
-            exposure += cell.weight;
+            let Ok(index) = classes.binary_search_by_key(&lower, |class| class.lower_lots) else {
+                return Ok(None);
+            };
+            let totals = &mut evidence.classes[index];
+            totals.exposure += cell.weight;
             for (mark, w) in &cell.aligned_marks {
                 if mark.price_offset_ticks != offset {
                     return Err("misaligned service price level".into());
                 }
-                let Some(n) = mark.ordinary_lots else {
-                    return Ok((None, None));
-                };
-                mass += *w;
-                let v = *w * mark.total_lots as f64;
-
-                volume += v;
-                normal += *w * n as f64;
+                let Some(n) = mark.ordinary_lots else { return Ok(None) };
+                totals.mass += *w;
+                totals.volume += *w * mark.total_lots as f64;
+                totals.ordinary += *w * n as f64;
                 if n == 0 {
-                    covered += *w;
-                    continue;
-                }
-                if let Some(probability) = law.public_print(s, d as i64, n as u64) {
-                    allocated += *w * n as f64 * probability;
-                    covered += *w;
+                    totals.covered += *w;
+                } else if let Some(probability) = law.public_print(s, d as i64, n as u64) {
+                    totals.allocated += *w * n as f64 * probability;
+                    totals.covered += *w;
                 } else {
-                    complete = false;
+                    evidence.complete = false;
                 }
             }
         }
-        if !(mass > 0.) {
+        if evidence.classes.iter().any(|c| !(c.mass > 0. && c.exposure.is_finite() && c.exposure > 0.)) {
+            return Ok(None);
+        }
+        Ok(Some(evidence))
+    }
+
+    fn level_service(
+        &mut self,
+        cut: &crate::joint::response::ImpactCut,
+        d: usize,
+        s: usize,
+    ) -> Result<(Option<(f64, f64, f64)>, Option<f64>)> {
+        let row = 2 * d + 1 - s;
+        if cut.excluded[row] {return Ok((None,None));}
+        let cached = match self.service.entry(row) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => e.insert(Self::collect_service(self.model, row, d, s)?),
+        };
+        let Some(evidence) = cached.as_ref() else { return Ok((None, None)) };
+        let probabilities = cut.ordinary_probabilities.get(row)
+            .filter(|p| p.len() == evidence.classes.len())
+            .ok_or("price and service class coordinates differ")?;
+        let (mut total, mut ordinary, mut served, mut supported) = (0., 0., 0., 0.);
+        for (class, &p) in evidence.classes.iter().zip(probabilities) {
+            total += p * class.volume / class.mass;
+            ordinary += p * class.ordinary / class.mass;
+            served += p * class.allocated / class.mass;
+            supported += p * class.covered / class.exposure;
+        }
+        if !(total.is_finite() && total > 0.) {
             return Ok((None, None));
         }
-        total += p * volume / mass;
-        ordinary += p * normal / mass;
-        served += p * allocated / mass;
-        supported += p * covered / exposure;
-    }
-    if !(total.is_finite() && total > 0.) {
-        return Ok((None, None));
-    }
-    if !complete || supported <= 0. {
-        return Ok((None, Some((classified * supported).min(1.))));
-    }
-    if !(0.0..=1.0).contains(&(served / total)) || !(0.0..=1.0).contains(&(ordinary / total)) {
-        return Err("invalid conditional service moments".into());
-    }
-    Ok((
-        Some((
-            classified * served,
-            classified * ordinary,
-            classified * total,
-        )),
-        Some((classified * supported).min(1.)),
-    ))
-}
-
-pub(crate) fn project(i: &ControlInputs<'_>, model: &Model, c: &LocalContinuation) -> Result<(Fair, Integrals)> {
-    let mid = (i.touch.bid_ticks as f64 + i.touch.ask_ticks as f64) * 0.5;
-    let limit = c.operating_end_ns.saturating_sub(c.table_ns(i.now_ns)).min(
-        i.earliest_funding_ns
-            .saturating_sub(i.now_ns)
-            .saturating_sub(1),
-    );
-    let amend = [0, 1].map(|s| {
-        i.orders
-            .iter()
-            .any(|o| o.remaining_lots > 0 && usize::from(o.side < 0) == s)
-    });
-    let (mut f,integrals) = projection(
-        model,
-        mid,
-        &i.memory,
-        i.features.as_deref().ok_or("missing market features")?,
-        &i.calibration,
-        Some(amend),
-        limit,
-    )?;
-    for (d, level) in f.ladder.iter_mut().enumerate() {
-        for s in 0..2 {
-            level.public_depth[s] = if d == 0 {
-                i.displayed_touch[s]
-            } else {
-                i.external_ladder.get(d).and_then(|row| row[s])
-            }
-            .map(|v| v as f64);
-            let Some(depth) = i.external_ladder.get(d).and_then(|row| row[s]) else {
-                continue;
-            };
-            // A net fall can already include executions. Never subtract them twice.
-            let ahead = depth as f64 + level.lag_increase[s] - level.lag_decrease[s];
-            if !ahead.is_finite() || ahead < 0. {
-                continue;
-            }
-            level.projected_depth[s] = Some(ahead);
+        if !evidence.complete || supported <= 0. {
+            return Ok((None, Some(supported.min(1.))));
         }
-    }
-    Ok((f,integrals))
-}
-
-pub(crate) fn projection(
-    model: &Model,
-    mid: f64,
-    memory: &[Vec<f64>],
-    features: &[f64],
-    calibration: &Calibration,
-    amend: Option<[bool; 2]>,
-    limit: u64,
-) -> Result<(Fair, Integrals)> {
-    let law = &model.market;
-    if !law.adaptive_joint() {
-        return Err("missing adaptive joint Hawkes law".into());
-    }
-    let response = model.public_response.as_deref().map_err(Clone::clone)?;
-    if response.market_parameters_sha256 != law.parameters_sha256
-        || response.impacts.len() != law.parameters.channels.len() / 3
-    {
-        return Err("price response differs from Hawkes basis".into());
-    }
-    let (base, rates) = super::condition::intensities(law, memory, features)?;
-    let channels = [
-        law.channel_for_aggressor(-1)?,
-        law.channel_for_aggressor(1)?,
-    ];
-    let op = response.operator(&law.parameters)?;
-    let cut = response.impact_cut(features)?;
-    let conditional = &cut.moments;
-    op.numerical_check(memory, &base, conditional)?;
-    let mut timing = Vec::new();
-    let mut side_lag_ns = [0; 2];
-    let mut early = vec![0.; base.len()];
-    let mut lag_qv = 0_f64;
-
-    let upper = limit.min(support_ns(response.maximum_seconds)?);
-    // Economic clocks use the empirical law. Bounds on actual writes stay separate.
-    // Cancel exposure has its own measured distribution and hard lifetime.
-    let (horizon_ns, scores) = calibration.select(model, &base, &rates, upper,amend)?;
-    let mut integrals = std::collections::BTreeMap::new();
-    let mut integrate = |ns| -> Result<std::sync::Arc<[f64]>> {
-        if let std::collections::btree_map::Entry::Vacant(slot) = integrals.entry(ns) {
-            slot.insert(std::sync::Arc::<[f64]>::from(op.conditional_marks(memory, &base, ns)?));
+        if !(0.0..=1.0).contains(&(served / total)) || !(0.0..=1.0).contains(&(ordinary / total)) {
+            return Err("invalid conditional service moments".into());
         }
-        Ok(std::sync::Arc::clone(&integrals[&ns]))
-    };
-    let service_ns = if amend.is_some() {
-        measured_service_ns(horizon_ns, model.service_seconds())?
-    } else {
-        0
-    };
-    let public = if service_ns > 0 {
-        integrate(service_ns)?
-    } else {
-        vec![0.; base.len()].into()
-    };
-    let mut entry_ns = [0; 2];
-    let mut active = vec![0.; base.len()];
-    let mut entry_clock_supported = [false; 2];
-    if let Some(amend) = amend {
-        let latency = model
-            .execution
-            .confirmation_latency
-            .as_ref()
-            .ok_or("missing execution timing evidence")?;
-        let operations = amend.map(|v| if v { 2 } else { 0 });
-        for operation in 0..3 {
-            if operation != 1 && !operations.contains(&operation) {
-                continue;
-            }
-            let atoms = latency.clock(operation);
-            if operation != 1
-                && (atoms.is_empty()
-                    || atoms
-                        .iter()
-                        .any(|a| (a.0 * 1e9).ceil() as u64 >= horizon_ns))
-            {
-                continue;
-            }
-            let mut duration = 0.;
-            let mut flow = vec![0.; base.len()];
-            let mass = atoms.iter().map(|a| a.1).sum::<f64>();
-            if !mass.is_finite() || mass <= 0. {
-                return Err(format!("missing timing distribution for operation {operation}"));
-            }
-            let mut mean_ns = 0.;
-            let mut last_ns = 0;
-            let mut qv = 0.;
-            let mut shift = 0.;
-            let mut shift_variance = 0.;
-            let mut atom_mass = 0.;
-            let mut integrated = vec![0.; base.len()];
-            for &(seconds, w) in atoms {
-                let ns = (seconds * 1e9).ceil() as u64;
-                if ns == 0 || ns >= limit {
-                    return Err("command outside execution horizon".into());
-                }
-                let probability = w / mass;
-                let counts = integrate(ns)?;
-                if operation != 1 {
-                    let interval = service_ns.min(horizon_ns.saturating_sub(ns));
-                    duration += probability * interval as f64;
-                    let end = integrate(ns + interval)?;
-                    for j in 0..counts.len() {
-                        let n = end[j] - counts[j];
-                        if !n.is_finite() || n < 0. {
-                            return Err("invalid service integral".into());
-                        }
-                        flow[j] += probability * n;
-                    }
-                }
-                mean_ns += probability * ns as f64;
-                last_ns = last_ns.max(ns);
-                let mut change = 0.;
-                for (j, n) in counts.iter().copied().enumerate() {
-                    integrated[j] += probability * n;
-                    if let Some(row) = law.parameters.channels[j].kind.impact_index() {
-                        change += n * conditional[row].jump_ticks;
-                        qv += probability * n * conditional[row].second;
-                    }
-                }
-                if !probability.is_finite() || probability <= 0. {
-                    return Err("invalid latency probability".into());
-                }
-                let next = atom_mass + probability;
-                let delta = change - shift;
-                shift_variance += probability * atom_mass / next * delta * delta;
-                shift += probability / next * delta;
-                atom_mass = next;
-            }
-            if !shift_variance.is_finite() || !qv.is_finite() || !mean_ns.is_finite() {
-                return Err("nonfinite latency moments".into());
-            }
-            let mean_ns = mean_ns.ceil() as u64;
-            timing.push(Timing {
-                source: latency.basis[operation].source,
-                operation,
-                mean_ns,
-                last_ns,
-                shift_variance,
-                expected_qv: qv,
-            });
-            lag_qv = lag_qv.max(qv + shift_variance);
+        Ok((
+            Some((
+                served,
+                ordinary,
+                total,
+            )),
+            Some(supported.min(1.)),
+        ))
+    }
 
-            for side in 0..2 {
-                if operations[side] != operation {
+    pub(crate) fn project(&mut self, i: &ControlInputs<'_>, c: &LocalContinuation) -> Result<(Fair, Integrals)> {
+        let mid = (i.touch.bid_ticks as f64 + i.touch.ask_ticks as f64) * 0.5;
+        let limit = c.operating_end_ns.saturating_sub(c.table_ns(i.now_ns)).min(
+            i.earliest_funding_ns
+                .saturating_sub(i.now_ns)
+                .saturating_sub(1),
+        );
+        let amend = [0, 1].map(|s| {
+            i.orders
+                .iter()
+                .any(|o| o.remaining_lots > 0 && usize::from(o.side < 0) == s)
+        });
+        let (mut f,integrals) = self.projection(
+            mid,
+            &i.memory,
+            i.features.as_deref().ok_or("missing market features")?,
+            &i.calibration,
+            Some(amend),
+            limit,
+        )?;
+        for (d, level) in f.ladder.iter_mut().enumerate() {
+            for s in 0..2 {
+                level.public_depth[s] = if d == 0 {
+                    i.displayed_touch[s]
+                } else {
+                    i.external_ladder.get(d).and_then(|row| row[s])
+                }
+                .map(|v| v as f64);
+                let Some(depth) = i.external_ladder.get(d).and_then(|row| row[s]) else {
+                    continue;
+                };
+                // A net fall can already include executions. Never subtract them twice.
+                let ahead = depth as f64 + level.lag_increase[s] - level.lag_decrease[s];
+                if !ahead.is_finite() || ahead < 0. {
                     continue;
                 }
-                entry_clock_supported[side] = true;
-                entry_ns[side] = duration.ceil() as u64;
+                level.projected_depth[s] = Some(ahead);
+            }
+        }
+        Ok((f,integrals))
+    }
 
-                side_lag_ns[side] = mean_ns;
-                for (j, c) in law.parameters.channels.iter().enumerate() {
-                    let resting = match c.kind {
-                        crate::joint::hawkes::EventKind::NetDepth { bid, .. } => usize::from(!bid),
-                        kind => 1 - kind.trade_direction().ok_or("unmapped ladder channel")?,
+    pub(crate) fn projection(
+        &mut self,
+        mid: f64,
+        memory: &[Vec<f64>],
+        features: &[f64],
+        calibration: &Calibration,
+        amend: Option<[bool; 2]>,
+        limit: u64,
+    ) -> Result<(Fair, Integrals)> {
+        let model = self.model;
+        let law = &model.market;
+        if !law.adaptive_joint() {
+            return Err("missing adaptive joint Hawkes law".into());
+        }
+        let response = model.public_response.as_deref().map_err(Clone::clone)?;
+        if response.market_parameters_sha256 != law.parameters_sha256
+            || response.impacts.len() != law.parameters.channels.len() / 3
+        {
+            return Err("price response differs from Hawkes basis".into());
+        }
+        let (base, rates) = super::condition::intensities(law, memory, features)?;
+        let channels = [
+            law.channel_for_aggressor(-1)?,
+            law.channel_for_aggressor(1)?,
+        ];
+        let op = response.operator(&law.parameters)?;
+        let cut = response.impact_cut(features)?;
+        let conditional = &cut.moments;
+        op.numerical_check(memory, &base, conditional)?;
+        let mut timing = Vec::new();
+        let mut side_lag_ns = [0; 2];
+        let mut early = vec![0.; base.len()];
+        let mut lag_qv = 0_f64;
+
+        let upper = limit.min(support_ns(response.maximum_seconds)?);
+        // Economic clocks use the empirical law. Bounds on actual writes stay separate.
+        // Cancel exposure has its own measured distribution and hard lifetime.
+        let (horizon_ns, scores) = calibration.select(model, &base, &rates, upper,amend)?;
+        let mut integrals = std::collections::BTreeMap::new();
+        let mut integrate = |ns| -> Result<std::sync::Arc<[f64]>> {
+            if let std::collections::btree_map::Entry::Vacant(slot) = integrals.entry(ns) {
+                slot.insert(std::sync::Arc::<[f64]>::from(op.conditional_marks(memory, &base, ns)?));
+            }
+            Ok(std::sync::Arc::clone(&integrals[&ns]))
+        };
+        // Public flow has one support, independent of our order lifetime.
+        let service_ns = if amend.is_some() { horizon_ns } else { 0 };
+        let public = if service_ns > 0 {
+            integrate(service_ns)?
+        } else {
+            vec![0.; base.len()].into()
+        };
+        let mut entry_ns = [0; 2];
+        let mut active = vec![0.; base.len()];
+        let mut entry_clock_supported = [false; 2];
+        if let Some(amend) = amend {
+            let latency = model
+                .execution
+                .confirmation_latency
+                .as_ref()
+                .ok_or("missing execution timing evidence")?;
+            let operations = amend.map(|v| if v { 2 } else { 0 });
+            for operation in 0..3 {
+                if operation != 1 && !operations.contains(&operation) {
+                    continue;
+                }
+                let atoms = latency.clock(operation);
+                if operation != 1
+                    && !atoms.iter().any(|a| ((a.0 * 1e9).ceil() as u64) < horizon_ns)
+                {
+                    continue;
+                }
+                let mut duration = 0.;
+                let mut flow = vec![0.; base.len()];
+                let mass = atoms.iter().map(|a| a.1).sum::<f64>();
+                if !mass.is_finite() || mass <= 0. {
+                    return Err(format!("missing timing distribution for operation {operation}"));
+                }
+                let mut mean_ns = 0.;
+                let mut last_ns = 0;
+                let mut qv = 0.;
+                let mut shift = 0.;
+                let mut shift_variance = 0.;
+                let mut atom_mass = 0.;
+                let mut integrated = vec![0.; base.len()];
+                for &(seconds, w) in atoms {
+                    let ns = (seconds * 1e9).ceil() as u64;
+                    if ns == 0 || ns >= limit {
+                        return Err("command outside execution horizon".into());
+                    }
+                    let probability = w / mass;
+                    let counts = integrate(ns)?;
+                    if operation != 1 {
+                        let interval = horizon_ns.saturating_sub(ns);
+                        duration += probability * interval as f64;
+                        let end = integrate(ns + interval)?;
+                        for j in 0..counts.len() {
+                            let n = end[j] - counts[j];
+                            if !n.is_finite() || n < 0. {
+                                return Err("invalid service integral".into());
+                            }
+                            flow[j] += probability * n;
+                        }
+                    }
+                    mean_ns += probability * ns as f64;
+                    last_ns = last_ns.max(ns);
+                    let mut change = 0.;
+                    for (j, n) in counts.iter().copied().enumerate() {
+                        integrated[j] += probability * n;
+                        if let Some(row) = law.parameters.channels[j].kind.impact_index() {
+                            change += n * conditional[row].jump_ticks;
+                            qv += probability * n * conditional[row].second;
+                        }
+                    }
+                    if !probability.is_finite() || probability <= 0. {
+                        return Err("invalid latency probability".into());
+                    }
+                    let next = atom_mass + probability;
+                    let delta = change - shift;
+                    shift_variance += probability * atom_mass / next * delta * delta;
+                    shift += probability / next * delta;
+                    atom_mass = next;
+                }
+                if !shift_variance.is_finite() || !qv.is_finite() || !mean_ns.is_finite() {
+                    return Err("nonfinite latency moments".into());
+                }
+                let mean_ns = mean_ns.ceil() as u64;
+                timing.push(Timing {
+                    source: latency.basis[operation].source,
+                    operation,
+                    mean_ns,
+                    last_ns: match latency.basis[operation].source {
+                        super::model::CommandLawSource::PlanningEnvelope { timeout_ns, .. }
+                            if operation==1 => last_ns.max(timeout_ns),
+                        _ => last_ns,
+                    },
+                    shift_variance,
+                    expected_qv: qv,
+                });
+                lag_qv = lag_qv.max(qv + shift_variance);
+
+                for side in 0..2 {
+                    if operations[side] != operation {
+                        continue;
+                    }
+                    entry_clock_supported[side] = true;
+                    entry_ns[side] = duration.ceil() as u64;
+
+                    side_lag_ns[side] = mean_ns;
+                    for (j, c) in law.parameters.channels.iter().enumerate() {
+                        let resting = match c.kind {
+                            crate::joint::hawkes::EventKind::NetDepth { bid, .. } => usize::from(!bid),
+                            kind => 1 - kind.trade_direction().ok_or("unmapped ladder channel")?,
+                        };
+                        if resting == side {
+                            active[j] = flow[j];
+                            early[j] = integrated[j];
+                        }
+                    }
+                }
+            }
+        }
+        let total = integrate(horizon_ns)?;
+        if amend.is_none() {
+            active.copy_from_slice(&total);
+        }
+        let (parameter,mut gradients) =
+            op.parameter_variance(law, memory, features, &base, horizon_ns, &conditional)?;
+        let excitation_dominant = rates.iter().sum::<f64>() > 2. * base.iter().sum::<f64>();
+        let aggregate = |n: &[f64]| {
+            let mut sums = [0.; 2];
+            for (value, channel) in n.iter().zip(&law.parameters.channels) {
+                if let Some(j) = channel.kind.trade_direction() {
+                    sums[j] += value;
+                }
+            }
+            sums
+        };
+        let terminal = if amend.is_some() {
+            integrate(upper)?
+        } else {
+            std::sync::Arc::from([])
+        };
+        let mut ordinary_fraction = [None; 2];
+        let mut ladder = Vec::new();
+        for level in 0..law.parameters.channels.len() / 6 {
+            let mut row = LevelForecast {
+                trade_lots: [0.; 2],
+                lag_increase: [0.; 2],
+                lag_decrease: [0.; 2],
+                public_service: [None; 2],
+                public_depth: [None; 2],
+                service: [None; 2],
+                release: Default::default(),
+                entry_cost: [None; 2],
+                service_coverage: [None; 2],
+                projected_depth: [None; 2],
+            };
+            for j in level * 6..level * 6 + 6 {
+                let channel = &law.parameters.channels[j];
+                let lots = channel.marks.mean_lots()?;
+                if let Some(side) = channel.kind.trade_direction() {
+                    row.trade_lots[1 - side] = active[j] * lots;
+                } else if let crate::joint::hawkes::EventKind::NetDepth { bid, increase, .. } =
+                    channel.kind
+                {
+                    let target = if increase {
+                        &mut row.lag_increase
+                    } else {
+                        &mut row.lag_decrease
                     };
-                    if resting == side {
-                        active[j] = flow[j];
-                        early[j] = integrated[j];
+                    target[usize::from(!bid)] = early[j] * lots;
+                }
+            }
+            if amend.is_some() {
+                for s in 0..2 {
+                    let (fractions, coverage) = self.level_service(&cut, level, s)?;
+                    row.service_coverage[s] = coverage;
+
+                    if let Some((per_event, ordinary, total)) = fractions {
+                        let j = (level * 6..level * 6 + 6)
+                            .find(|&j| law.parameters.channels[j].kind.trade_direction() == Some(1 - s))
+                            .ok_or("missing trade direction")?;
+
+                        let volume = terminal[j] * per_event;
+                        if !volume.is_finite() || volume < 0. {
+                            return Err("invalid release volume".into());
+                        }
+                        row.release[s] = Some(Release {
+                            channel: j,
+                            lots_per_mark: per_event,
+                            through_ns: upper,
+                            lots: volume,
+                        });
+                        if entry_clock_supported[s] {
+                            row.entry_cost[s] = Some(early[j] * per_event);
+                            row.service[s] = Some(active[j] * per_event);
+                        }
+                        row.public_service[s] = Some(public[j] * per_event);
+                        if level == 0 {
+                            ordinary_fraction[s] = Some(ordinary / total);
+                        }
                     }
                 }
             }
+            ladder.push(row);
         }
-    }
-    let lag_ns = side_lag_ns[0].max(side_lag_ns[1]);
-    let total = integrate(horizon_ns)?;
-    if amend.is_none() {
-        active.copy_from_slice(&total);
-    }
-    let (parameter,mut gradients) =
-        op.parameter_variance(law, memory, features, &base, horizon_ns, &conditional)?;
-    let excitation_dominant = rates.iter().sum::<f64>() > 2. * base.iter().sum::<f64>();
-    let aggregate = |n: &[f64]| {
-        let mut sums = [0.; 2];
-        for (value, channel) in n.iter().zip(&law.parameters.channels) {
-            if let Some(j) = channel.kind.trade_direction() {
-                sums[j] += value;
-            }
+        // Contract each trade row with its own moments before reporting side totals.
+        let mut contribution = [0.; 2];
+        let mut second = [0.; 2];
+        let mut support = [0.; 2];
+        let mut ordinary_lots = [0.; 2];
+        let mut class_adjustment_ticks = [0.; 2];
+        let impact_counts: Vec<_> = law
+            .parameters
+            .channels
+            .iter()
+            .zip(total.iter())
+            .filter_map(|(c, n)| c.kind.impact_index().map(|_| *n))
+            .collect();
+        let (impact_diagonal, impact_cross, side_impact_se_ticks) =
+            cut.variance(&impact_counts)?;
+        let impact_se_ticks = (impact_diagonal + impact_cross).max(0.).sqrt();
+        let mut side_lag_qv = [0.; 2];
+        for (j, channel) in law.parameters.channels.iter().enumerate() {
+            let Some(row) = channel.kind.impact_index() else {
+                continue;
+            };
+            let c = conditional[row];
+            let k = row % 2;
+            contribution[k] += total[j] * c.jump_ticks;
+            second[k] += total[j] * c.second;
+            support[k] += total[j] * c.supported_mass;
+            ordinary_lots[1 - k] += active[j] * c.ordinary_lots;
+            class_adjustment_ticks[1 - k] +=
+                total[j] * (c.jump_ticks - response.impacts[row].jump_ticks);
+            side_lag_qv[1 - k] += early[j] * c.second;
         }
-        sums
-    };
-    let terminal = if amend.is_some() {
-        integrate(upper)?
-    } else {
-        std::sync::Arc::from([])
-    };
-    let mut ordinary_fraction = [None; 2];
-    let mut ladder = Vec::new();
-    for level in 0..law.parameters.channels.len() / 6 {
-        let mut row = LevelForecast {
-            trade_lots: [0.; 2],
-            lag_increase: [0.; 2],
-            lag_decrease: [0.; 2],
-            public_service: [None; 2],
-            public_depth: [None; 2],
-            service: [None; 2],
-            release: Default::default(),
-            entry_cost: [None; 2],
-            service_coverage: [None; 2],
-            projected_depth: [None; 2],
+        let raw = mid + contribution.iter().sum::<f64>();
+        let horizon_qv = second.iter().sum::<f64>();
+        let total = aggregate(&total);
+        if total.iter().any(|v| !v.is_finite() || *v <= 0.) {
+            return Err("missing predicted trade exposure".into());
+        }
+        let flow_lots = [0, 1].map(|s| ladder.iter().map(|row| row.trade_lots[s]).sum::<f64>());
+        if !raw.is_finite()
+            || class_adjustment_ticks.iter().any(|x| !x.is_finite())
+            || ladder.iter().any(|row| {
+                row.lag_increase
+                    .iter()
+                    .chain(&row.lag_decrease)
+                    .any(|x| !x.is_finite() || *x < 0.)
+            })
+            || !impact_se_ticks.powi(2).is_finite()
+            || ordinary_lots.iter().any(|n| !n.is_finite() || *n < 0.)
+            || raw <= 0.
+            || !lag_qv.is_finite()
+            || lag_qv < 0.
+            || !horizon_qv.is_finite()
+            || horizon_qv < 0.
+            || flow_lots.iter().any(|x| !x.is_finite() || *x < 0.)
+        {
+            return Err("invalid conditional price moments".into());
+        }
+        let mut f = Fair {
+            amend,
+            risk: PriceRisk::default(),
+            timing,
+            entry_clock_supported,
+            service_ns,
+            entry_ns,
+            side_lag_ns,
+            excitation_dominant,
+            ladder,
+            horizon_ns,
+            mid,
+            raw,
+            price: raw,
+            bias_ticks: 0.,
+            paired_windows: 0,
+            effective_windows: 0.,
+            weight: 1.,
+            uncertainty_ticks: impact_se_ticks,
+            impact_se_ticks,
+            mid_mse: 0.,
+            raw_mse: 0.,
+            price_mse: 0.,
+            raw_skill: 0.,
+            fair_skill: 0.,
+            volatility_scale: 1.,
+            unscaled_horizon_qv: horizon_qv,
+            class_support: channels.map(|j| support[j] / total[j]),
+            ordinary_lots,
+            error_rate: 0.,
+            lag_qv,
+            side_lag_qv,
+            side_impact_se_ticks,
+            downside_mse: [0.; 2],
+            horizon_qv,
+            intensity: channels.map(|j| aggregate(&rates)[j]),
+            baseline: channels.map(|j| aggregate(&base)[j]),
+            marks: channels.map(|j| total[j]),
+            jump_ticks: channels.map(|j| contribution[j] / total[j]),
+            raw_contribution_ticks: channels.map(|j| contribution[j]),
+            class_adjustment_ticks,
+            jump_second_moment: channels.map(|j| second[j] / total[j]),
+            flow_lots,
+            ordinary_fraction,
         };
-        for j in level * 6..level * 6 + 6 {
-            let channel = &law.parameters.channels[j];
-            let lots = channel.marks.mean_lots()?;
-            if let Some(side) = channel.kind.trade_direction() {
-                row.trade_lots[1 - side] = active[j] * lots;
-            } else if let crate::joint::hawkes::EventKind::NetDepth { bid, increase, .. } =
-                channel.kind
-            {
-                let target = if increase {
-                    &mut row.lag_increase
-                } else {
-                    &mut row.lag_decrease
-                };
-                target[usize::from(!bid)] = early[j] * lots;
-            }
-        }
-        if amend.is_some() {
-            for s in 0..2 {
-                let (fractions, coverage) = level_service(model, &cut, level, s)?;
-                row.service_coverage[s] = coverage;
-
-                if let Some((per_event, ordinary, total)) = fractions {
-                    let j = (level * 6..level * 6 + 6)
-                        .find(|&j| law.parameters.channels[j].kind.trade_direction() == Some(1 - s))
-                        .ok_or("missing trade direction")?;
-
-                    let volume = terminal[j] * per_event;
-                    if !volume.is_finite() || volume < 0. {
-                        return Err("invalid release volume".into());
-                    }
-                    row.release[s] = Some(Release {
-                        channel: j,
-                        lots_per_mark: per_event,
-                        through_ns: upper,
-                        lots: volume,
-                    });
-                    if entry_clock_supported[s] {
-                        row.entry_cost[s] = Some(early[j] * per_event);
-                        row.service[s] = Some(active[j] * per_event);
-                    }
-                    row.public_service[s] = Some(public[j] * per_event);
-                    if level == 0 {
-                        ordinary_fraction[s] = Some(ordinary / total);
-                    }
-                }
-            }
-        }
-        ladder.push(row);
+        gradients[4]=cut.gradient(&response.classes,features,&impact_counts);
+        scores.apply(&mut f, parameter,model,gradients)?;
+        f.risk.impact_diagonal = impact_diagonal;
+        f.risk.impact_cross = impact_cross;
+        Ok((f,integrals))
     }
-    // Contract each trade row with its own moments before reporting side totals.
-    let mut contribution = [0.; 2];
-    let mut second = [0.; 2];
-    let mut support = [0.; 2];
-    let mut ordinary_lots = [0.; 2];
-    let mut class_adjustment_ticks = [0.; 2];
-    let impact_counts: Vec<_> = law
-        .parameters
-        .channels
-        .iter()
-        .zip(total.iter())
-        .filter_map(|(c, n)| c.kind.impact_index().map(|_| *n))
-        .collect();
-    let (impact_diagonal, impact_cross, side_impact_se_ticks) =
-        cut.variance(&impact_counts)?;
-    let impact_se_ticks = (impact_diagonal + impact_cross).max(0.).sqrt();
-    let mut side_lag_qv = [0.; 2];
-    for (j, channel) in law.parameters.channels.iter().enumerate() {
-        let Some(row) = channel.kind.impact_index() else {
-            continue;
-        };
-        let c = conditional[row];
-        let k = row % 2;
-        contribution[k] += total[j] * c.jump_ticks;
-        second[k] += total[j] * c.second;
-        support[k] += total[j] * c.supported_mass;
-        ordinary_lots[1 - k] += active[j] * c.ordinary_lots;
-        class_adjustment_ticks[1 - k] +=
-            total[j] * (c.jump_ticks - response.impacts[row].jump_ticks);
-        side_lag_qv[1 - k] += early[j] * c.second;
-    }
-    let raw = mid + contribution.iter().sum::<f64>();
-    let horizon_qv = second.iter().sum::<f64>();
-    let total = aggregate(&total);
-    if total.iter().any(|v| !v.is_finite() || *v <= 0.) {
-        return Err("missing predicted trade exposure".into());
-    }
-    let flow_lots = [0, 1].map(|s| ladder.iter().map(|row| row.trade_lots[s]).sum::<f64>());
-    if !raw.is_finite()
-        || class_adjustment_ticks.iter().any(|x| !x.is_finite())
-        || ladder.iter().any(|row| {
-            row.lag_increase
-                .iter()
-                .chain(&row.lag_decrease)
-                .any(|x| !x.is_finite() || *x < 0.)
-        })
-        || !impact_se_ticks.powi(2).is_finite()
-        || ordinary_lots.iter().any(|n| !n.is_finite() || *n < 0.)
-        || raw <= 0.
-        || !lag_qv.is_finite()
-        || lag_qv < 0.
-        || !horizon_qv.is_finite()
-        || horizon_qv < 0.
-        || flow_lots.iter().any(|x| !x.is_finite() || *x < 0.)
-    {
-        return Err("invalid conditional price moments".into());
-    }
-    let mut f = Fair {
-        amend,
-        risk: PriceRisk::default(),
-        timing,
-        entry_clock_supported,
-        service_ns,
-        entry_ns,
-        side_lag_ns,
-        excitation_dominant,
-        ladder,
-        lag_ns,
-        horizon_ns,
-        mid,
-        raw,
-        price: raw,
-        bias_ticks: 0.,
-        paired_windows: 0,
-        effective_windows: 0.,
-        weight: 1.,
-        uncertainty_ticks: impact_se_ticks,
-        impact_se_ticks,
-        mid_mse: 0.,
-        raw_mse: 0.,
-        price_mse: 0.,
-        raw_skill: 0.,
-        fair_skill: 0.,
-        volatility_scale: 1.,
-        unscaled_horizon_qv: horizon_qv,
-        class_support: channels.map(|j| support[j] / total[j]),
-        ordinary_lots,
-        error_rate: 0.,
-        lag_qv,
-        side_lag_qv,
-        side_impact_se_ticks,
-        downside_mse: [0.; 2],
-        horizon_qv,
-        intensity: channels.map(|j| aggregate(&rates)[j]),
-        baseline: channels.map(|j| aggregate(&base)[j]),
-        marks: channels.map(|j| total[j]),
-        jump_ticks: channels.map(|j| contribution[j] / total[j]),
-        raw_contribution_ticks: channels.map(|j| contribution[j]),
-        class_adjustment_ticks,
-        jump_second_moment: channels.map(|j| second[j] / total[j]),
-        flow_lots,
-        ordinary_fraction,
-    };
-    gradients[4]=cut.gradient(&response.classes,features,&impact_counts);
-    scores.apply(&mut f, parameter,model,gradients)?;
-    f.risk.impact_diagonal = impact_diagonal;
-    f.risk.impact_cross = impact_cross;
-    Ok((f,integrals))
-}
-
-#[test]
-fn service_requires_observed_residence() {
-    assert!(measured_service_ns(200_000_000, None).is_err());
-    assert_eq!(measured_service_ns(100, Some(0.000000050)), Ok(50));
-    assert_eq!(measured_service_ns(100, Some(1.)), Ok(100));
-    assert!(measured_service_ns(0, Some(1.)).is_err());
-    assert!(measured_service_ns(100, Some(f64::NAN)).is_err());
 }

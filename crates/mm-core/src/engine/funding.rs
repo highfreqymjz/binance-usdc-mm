@@ -11,9 +11,7 @@ impl State {
         &self, control: &ControlSnapshot, now_ns: u64,
     ) -> Result<()> {
         let continuation = control.continuation.as_ref();
-        if matches!(&continuation.approximation,
-            crate::control::snapshot::ContinuationApproximation::ExactSettledFlat)
-        {
+        if continuation.maximum_gross_lots == 0 {
             return if continuation.inventory_boundary.funding.is_empty() {
                 Ok(())
             } else {
@@ -217,7 +215,7 @@ impl State {
         now_ns: u64,
     ) -> Result<()> {
         let boundary = &continuation.inventory_boundary;
-        if matches!(&continuation.approximation, crate::control::snapshot::ContinuationApproximation::ExactSettledFlat) {
+        if continuation.maximum_gross_lots == 0 {
             if !boundary.funding.is_empty() {
                 return Err("exact settled flat policy must have no Funding nodes".into());
             }

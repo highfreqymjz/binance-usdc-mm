@@ -7,7 +7,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Only the current binding may authorize new commands.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 151;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 152;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -63,49 +63,11 @@ pub struct HorizonFundingEvidence {
     pub after_disposal_earliest_ns: u64,
 }
 
-/// Components produced independently of the release solve. The core
-/// rechecks the Funding schedule and solves the release on them.
+/// Source evidence for the funded domain and the publication deadline.
 pub struct ContinuationInputs {
     pub publication_reserve_ns: u64,
     pub official_mark: Result<OfficialMarkRiskEvidence>,
     pub funding: Result<HorizonFundingEvidence>,
-    pub solver: ContinuationSolverSettings,
-}
-
-/// Numerical policy for the nonflat solve, independent of market evidence.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContinuationSolverSettings {
-    pub maximum_solver_work: usize,
-}
-
-impl ContinuationSolverSettings {
-    pub fn for_review() -> Result<Self> {
-        let settings = Self {
-            // The reference solve's resources are its publication deadline
-            // (wall time) and the host's memory admission. A scalar
-            // evaluation count derived from the publication size also
-            // charged candidate scans that size does not govern, so it is no
-            // separate limit.
-            maximum_solver_work: usize::MAX,
-        };
-        settings.validate()?;
-        Ok(settings)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        super::inventory::validate_solver_budget(self.maximum_solver_work)
-    }
-}
-
-/// Qualification of the reference process over its finite operating horizon.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum ContinuationApproximation {
-    ExactSettledFlat,
-    /// The one control publication solved at the source cut
-    /// (`LocalContinuation::released`).
-    Released,
 }
 
 /// Account risk and funding evidence bound to one cut.
@@ -117,9 +79,7 @@ pub struct LocalContinuation {
     pub operating_end_ns: u64,
     pub valid_from_ns: u64,
     pub valid_until_ns: u64,
-    pub maximum_remaining_seconds: f64,
     pub maximum_gross_lots: u32,
-    pub approximation: ContinuationApproximation,
     #[serde(deserialize_with = "Option::deserialize")]
     pub official_mark_risk: Option<OfficialMarkRiskEvidence>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -128,11 +88,6 @@ pub struct LocalContinuation {
     /// Market and calendar binding for the funded inventory domain.
     #[serde(deserialize_with = "Option::deserialize")]
     pub released: Option<super::publication::MarketBinding>,
-    /// Peak simultaneous solver reservations per delivered row. Includes
-    /// transient work, excludes independent resident state. Diagnostic
-    /// only, never a substitute for host admission or an RSS bound.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub solve_bytes_per_state: Option<f64>,
 }
 
 impl LocalContinuation {
@@ -143,7 +98,7 @@ impl LocalContinuation {
         self.released.as_ref().is_some_and(|table| table.rolling)
     }
 
-    /// The table time of a cut at `now_ns` (`MarketBinding::table_ns`).
+    /// Calendar origin of the remaining economic horizon.
     pub fn table_ns(&self, now_ns: u64) -> u64 {
         if self.rolling() { self.valid_from_ns.min(now_ns) } else { now_ns }
     }
@@ -177,43 +132,24 @@ impl LocalContinuation {
     /// Scheduling comparison. Publication validation still binds the full
     /// evidence, including its source, validity and committed WAL watermark.
     pub fn matches_solve_inputs(&self, fresh: &Self) -> bool {
-        let flat = |continuation: &Self| {
-            matches!(&continuation.approximation, ContinuationApproximation::ExactSettledFlat)
-        };
         let boundary = &self.inventory_boundary;
         let next_boundary = &fresh.inventory_boundary;
-        flat(self) == flat(fresh)
-            && self.market_parameters_sha256 == fresh.market_parameters_sha256
+        self.market_parameters_sha256 == fresh.market_parameters_sha256
             && self.operating_end_ns == fresh.operating_end_ns
             && self.maximum_gross_lots == fresh.maximum_gross_lots
             && self.funding_evidence.as_ref().map(|funding| funding.disposal_cutoff_ns)
                 == fresh.funding_evidence.as_ref().map(|funding| funding.disposal_cutoff_ns)
             && boundary.same_cash_boundary(next_boundary)
-            && boundary.maximum_solver_work == next_boundary.maximum_solver_work
-            && boundary.maximum_command_attempts == next_boundary.maximum_command_attempts
     }
 
 
     pub fn validate(&self) -> Result<()> {
-        self.validate_inputs()?;
-        match &self.approximation {
-            ContinuationApproximation::Released if self.released.is_some() => Ok(()),
-            ContinuationApproximation::Released => Err("Unknown: a nonflat continuation lacks its control publication".into()),
-            ContinuationApproximation::ExactSettledFlat if self.released.is_none() => Ok(()),
-            ContinuationApproximation::ExactSettledFlat => Err("the exact settled flat policy has no control publication".into()),
-        }
-    }
-
-    pub(crate) fn validate_inputs(&self) -> Result<()> {
-        if self.solve_bytes_per_state.is_some_and(|bytes| !(bytes.is_finite() && bytes > 0.0))
-            || self.solve_bytes_per_state.is_some() != self.released.is_some()
-        {
-            return Err("invalid measured solve bytes per state".into());
+        if self.released.is_some() != (self.maximum_gross_lots > 0) {
+            return Err("market binding does not match funded inventory domain".into());
         }
         if let Some(table) = &self.released {
             table.validate()?;
-            let earliest = Some(table.start_ns);
-            if table.operating_end_ns != self.operating_end_ns || earliest.is_none_or(|start| start > self.valid_from_ns) {
+            if table.operating_end_ns != self.operating_end_ns || table.start_ns > self.valid_from_ns {
                 return Err("market binding does not cover the continuation".into());
             }
         }
@@ -224,8 +160,7 @@ impl LocalContinuation {
             // one is read at its table time; its applicability is bounded
             // by the calendar below, not by T.
             || (!self.rolling() && self.valid_until_ns > self.operating_end_ns)
-            || !self.maximum_remaining_seconds.is_finite()
-            || self.maximum_remaining_seconds <= 0.0
+            || self.valid_from_ns >= self.operating_end_ns
         {
             return Err("invalid local continuation evidence".into());
         }
@@ -282,15 +217,6 @@ impl LocalContinuation {
                 }
             }
         }
-        match &self.approximation {
-            ContinuationApproximation::ExactSettledFlat if self.maximum_gross_lots != 0 => {
-                return Err("exact flat continuation has nonzero gross support".into());
-            }
-            ContinuationApproximation::Released if self.maximum_gross_lots == 0 => {
-                return Err("a control publication must use a nonzero gross domain".into());
-            }
-            _ => {}
-        }
         if [
             self.inventory_boundary.inventory_lattice.start(),
             self.inventory_boundary.inventory_lattice.end(),
@@ -308,8 +234,6 @@ impl LocalContinuation {
         if self.inventory_boundary.funding.iter().any(|cash| {
             cash.settlement_ns > self.operating_end_ns
                 || cash.earliest_ns < self.valid_until_ns
-                || self.operating_end_ns.saturating_sub(cash.earliest_ns) as f64 / 1e9
-                    > self.maximum_remaining_seconds
         })
         {
             return Err("Funding schedule exceeds continuation horizon".into());
@@ -319,7 +243,7 @@ impl LocalContinuation {
 
     pub(crate) fn covers_time(&self, now_ns: u64) -> bool {
         (self.valid_from_ns..self.valid_until_ns).contains(&now_ns)
-            && self.operating_end_ns.checked_sub(self.table_ns(now_ns)).is_some_and(|left| left as f64 / 1e9 <= self.maximum_remaining_seconds)
+            && self.table_ns(now_ns) < self.operating_end_ns
     }
 
 

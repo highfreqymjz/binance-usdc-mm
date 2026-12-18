@@ -1,6 +1,6 @@
 //! Side order is passive bid, ask. All prices and residuals are in ticks.
 use super::{
-    execution::OrderBelief, fair::Fair, select::ControlInputs, snapshot::LocalContinuation,
+    execution::OrderBelief, fair::Fair, select::ControlInputs,
 };
 use crate::{Result, joint::control::OrderKey};
 use serde::{Deserialize, Serialize};
@@ -79,7 +79,6 @@ struct FillBatch {
 struct Pending {
     key: OrderKey,
     start: u64,
-    after_ms: u64,
     bias: f64,
     sequence: u64,
     hit: Option<FillBatch>,
@@ -373,7 +372,6 @@ impl Feedback {
             let frozen = Pending {
                 key,
                 start: d.now_ns,
-                after_ms,
                 bias,
                 sequence,
                 hit: None,
@@ -406,6 +404,7 @@ impl Feedback {
         key: OrderKey,
         receipt: u64,
         ms: u64,
+        execution_bounds: Option<(u64, u64)>,
         price: f64,
         qty: i64,
         mid: Option<f64>,
@@ -422,8 +421,12 @@ impl Feedback {
             r.hit = Some(receipt);
         }
         let record = |o: &mut Pending| {
-            let (start, cut) = (o.start, o.after_ms);
-            if qty <= 0 || !price.is_finite() || ms <= cut || receipt <= start || receipt > o.end {
+            // The execution precedes receipt. A late receipt can still
+            // identify an in-window execution while the origin is open.
+            let (earliest, latest) = execution_bounds?;
+            let start = o.start;
+            if qty <= 0 || !price.is_finite() || earliest <= start
+                || earliest > receipt || latest.min(receipt) > o.end {
                 return None;
             }
             let first = if let Some(b) = o.hit.as_mut() {
@@ -586,7 +589,6 @@ pub(crate) fn distance(i: &ControlInputs<'_>, s: usize, price: i64) -> Option<us
 /// exposure, but do not count the order being replaced twice.
 fn capacity(
     i: &ControlInputs<'_>,
-    _c: &LocalContinuation,
     s: usize,
     held: i64,
     exit: Option<Exit>,
@@ -605,9 +607,41 @@ fn capacity(
     budget.saturating_add(other.saturating_neg().max(0))
 }
 
+// A canceled generation contributes no rank. Charge service consumed
+// during the outstanding command, cancellation and subsequent Post.
+fn rejoin(
+    i: &ControlInputs<'_>, f: &Fair, clock: &super::fair::ServiceClock<'_>, r: usize,
+) -> Option<Exit> {
+    if !i.entry[r] || !i.cancel_allowed { return None; }
+    let release = f.ladder.first()?.release[r].as_ref()?;
+    let delay = clock.restart_ns[r]?;
+    if delay >= release.through_ns { return None; }
+    let mut e = exit(f, r, 0, None, false)?;
+    e.ahead = e.ahead.max(i.touch.depth_lots[r] as f64)
+        + clock.count(release.channel, delay)? * release.lots_per_mark;
+    Some(e)
+}
+
+pub(crate) fn withdrawal_limit(
+    i: &ControlInputs<'_>, f: &Fair, clock: &super::fair::ServiceClock<'_>,
+    s: usize, held: i64, priced_seconds: Option<f64>,
+) -> i64 {
+    let r = 1 - s;
+    let replacement = priced_seconds.and_then(|seconds| {
+        let mut e = rejoin(i, f, clock, r)?;
+        // A slower release would invalidate the inventory premium already
+        // quoted. Only credit volume reachable within that priced time.
+        let release = f.ladder.first()?.release[r].as_ref()?;
+        let end = ((seconds * 1e9).floor() as u64).min(release.through_ns);
+        if end <= clock.restart_ns[r]? { return None; }
+        e.available = e.available.min(clock.count(release.channel, end)? * release.lots_per_mark);
+        Some(e)
+    });
+    capacity(i, s, held, replacement)
+}
+
 pub(crate) fn planned_limit(
     i: &ControlInputs<'_>,
-    c: &LocalContinuation,
     f: &Fair,
     s: usize,
     held: i64,
@@ -615,17 +649,14 @@ pub(crate) fn planned_limit(
     old: Option<&OrderBelief>,
 ) -> i64 {
     let reverse = 1 - s;
-    if i.locked[reverse]
+    if !f.entry_clock_supported[reverse] || i.locked[reverse]
         || old.is_some_and(|o| !o.resting || o.command_pending || o.awaiting_rank())
     {
-        return capacity(i, c, s, held, None);
-    }
-    if !f.entry_clock_supported[reverse] {
-        return capacity(i, c, s, held, None);
+        return capacity(i, s, held, None);
     }
     let service =
         distance(i, reverse, opposite_price).and_then(|d| exit(f, reverse, d, None, true));
-    capacity(i, c, s, held, service)
+    capacity(i, s, held, service)
 }
 
 #[derive(Clone, Copy)]
@@ -661,8 +692,12 @@ fn market_risk(
         return Err("invalid paired sizing losses".into());
     }
     let relative_loss = f.price_mse / f.mid_mse;
+    let cancel_risk_ns=match cancel.source {
+        super::model::CommandLawSource::PlanningEnvelope{..} => cancel.last_ns,
+        _ => cancel.mean_ns,
+    };
     let cancel_var =
-        (cancel.expected_qv + cancel.shift_variance).max(rate * cancel.mean_ns as f64 * 1e-9);
+        (cancel.expected_qv + cancel.shift_variance).max(rate * cancel_risk_ns as f64 * 1e-9);
     let mut timing_risk = [0.; 2];
     for s in 0..2 {
         if !entering || !f.entry_clock_supported[s] {
@@ -692,11 +727,11 @@ fn market_risk(
         let directional = (2. * f.side_lag_qv[s])
             .max(variance * f.side_lag_ns[s] as f64 * 1e-9)
             .sqrt();
-        // Replace the symmetric sampling component by the larger directional
-        // estimate. Do not add the same impact uncertainty to itself.
-        let shared = (f.uncertainty_ticks - f.weight * f.impact_se_ticks).max(0.);
-        let uncertainty =
-            (shared + 2. * f.weight * f.side_impact_se_ticks[s]).max(f.uncertainty_ticks);
+        // Both bounds cover impact. Never subtract a marginal deviation
+        // from a joint deviation to invent an independent residual.
+        let uncertainty = f.uncertainty_ticks.max(
+            2. * f.weight.abs() * f.side_impact_se_ticks[s],
+        );
         let entry_var = if entering {
             directional.powi(2).max(timing_risk[s])
         } else {
@@ -762,7 +797,6 @@ pub(crate) fn keep_risk(
 pub(crate) fn assess(
     clock: &super::fair::ServiceClock<'_>,
     i: &ControlInputs<'_>,
-    c: &LocalContinuation,
     f: &Fair,
     old: [Option<&OrderBelief>; 2],
     limits: [i64; 2],
@@ -771,7 +805,7 @@ pub(crate) fn assess(
 ) -> Result<(f64, [SideRisk; 2])> {
     let q = i.inventory_lots;
     let [low, high] = i.reachable_inventory_lots;
-    if low > q || high < q || f.horizon_ns <= f.lag_ns || !cash.is_finite() {
+    if low > q || high < q || !cash.is_finite() {
         return Err("invalid risk coordinates".into());
     }
     let gross = q.unsigned_abs() as f64 + high as f64 - low as f64;
@@ -786,19 +820,7 @@ pub(crate) fn assess(
         let restarting = i.locked[r] || old[r].is_some_and(|o| o.command_pending
             || !o.resting || o.awaiting_rank() || super::select::missing_queue(o));
         let reverse = match old[r] {
-            _ if restarting => (|| {
-                // After a locked or unranked generation, rejoin behind the
-                // entire observed book. No release from pending orders.
-                if !i.entry[r] || !i.cancel_allowed { return None; }
-                let row = f.ladder.first()?;
-                let release = row.release[r].as_ref()?;
-                let delay = clock.restart_ns?;
-                if delay >= release.through_ns {return None;}
-                let mut e = exit(f,r,0,None,false)?;
-                e.ahead = e.ahead.max(i.touch.depth_lots[r] as f64)
-                    + clock.count(release.channel,delay)? * release.lots_per_mark;
-                Some(e)
-            })(),
+            _ if restarting => rejoin(i, f, clock, r),
             Some(o) if !i.locked[r] && o.resting && !o.command_pending && !o.awaiting_rank() => {
                 distance(i, r, o.price_ticks).and_then(|d| exit(f, r, d, Some(o), false))
             }
@@ -865,7 +887,7 @@ pub(crate) fn assess(
             queue_seconds: queue_time,
             queue_ahead: reverse.map(|e| e.ahead),
             release_seconds: release,
-            exit_limit_lots: capacity(i, c, s, held, reverse.filter(|_| release.is_some())),
+            exit_limit_lots: capacity(i, s, held, reverse.filter(|_| release.is_some())),
             market_width,
             uncertainty_ticks: uncertainty,
             latency_ticks,
@@ -890,7 +912,7 @@ pub(crate) fn assess(
     if q != 0 && sides[usize::from(q < 0)].release_seconds.is_none() {
         for s in 0..2 {
             let held = old[s].map_or(0, |o| o.remaining_lots);
-            sides[s].exit_limit_lots = capacity(i, c, s, held, None);
+            sides[s].exit_limit_lots = capacity(i, s, held, None);
         }
     }
     if !center.is_finite()

@@ -83,19 +83,12 @@ impl State {
     }
 
     pub fn public_fair_at(&self, now:u64) -> Result<crate::control::fair::Fair> {
-        self.project_fair_at(now,None)
-    }
-
-    pub(super) fn project_fair_at(&self,now:u64,amend:Option<[bool;2]>)->Result<crate::control::fair::Fair>{
-        self.project_fair_until(now,amend,u64::MAX)
-    }
-    pub(super) fn project_fair_until(&self,now:u64,amend:Option<[bool;2]>,limit:u64)->Result<crate::control::fair::Fair>{
         let model=self.model.as_deref().filter(|_|self.model_unavailable.is_none()).ok_or("market model unavailable")?;
         let (mid,_)=self.public_mid(now)?;
         let m=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("market degraded")?;
         let memory=Self::decayed_memory(model,m,now)?;
-        crate::control::fair::projection(model,mid,&memory,m.features.as_deref().ok_or("missing market features")?,
-            &m.calibration,amend,limit).map(|(fair,_)|fair)
+        crate::control::fair::Projection::new(model).projection(mid,&memory,m.features.as_deref().ok_or("missing market features")?,
+            &m.calibration,None,u64::MAX).map(|(fair,_)|fair)
     }
 
     fn ahead_mid_label(&self, now: u64) -> Option<(f64, u64)> {
@@ -120,21 +113,25 @@ impl State {
     /// Run after transport health advances, even on trades without an L2 change.
     pub(super) fn observe_public_fair(&mut self) {
         let now=self.clock_ns;
-        let Some(m)=self.market.as_mut() else {return};
-        let mut evaluation=std::mem::take(&mut Arc::make_mut(m).evaluation);
-        let mut calibration=std::mem::take(&mut Arc::make_mut(m).calibration);
-        if let Some(model)=self.model.as_deref().filter(|_|self.model_unavailable.is_none())
-            && self.market.as_deref().is_some_and(|m|m.degraded.is_none())
-            && let Ok((mid,until))=self.public_mid(now)
+        let Some(m) = self.market.as_mut() else { return };
+        let market = Arc::make_mut(m);
+        let mut evaluation = std::mem::take(&mut market.evaluation);
+        let mut calibration = std::mem::take(&mut market.calibration);
+        if let (Some(model), Some(m)) = (self.model.as_deref(), self.market.as_deref())
+            && m.degraded.is_none()
+            && let Ok((mid, until)) = self.public_mid(now)
         {
-            let update=self.market.as_deref().ok_or_else(||"missing market".to_string()).and_then(|m| {
-                let features=m.features.as_deref().ok_or("missing market features")?;
-                calibration.observe(model,now,mid,until,features,||Self::decayed_memory(model,m,now))
-            });
-            if let Err(reason)=update {calibration.refuse(reason);}
-            evaluation.observe(model,self.model_epoch,now,mid,until,calibration.opened(now),||{
-                let m=self.market.as_deref().ok_or("market unavailable")?;
-                Ok((Self::decayed_memory(model,m,now)?,m.features.clone().ok_or("missing evaluation features")?))
+            // The two consumers share this exact cut. Neither forces a
+            // decay on events where both have only outstanding windows.
+            let decayed = std::cell::OnceCell::new();
+            let memory = || decayed.get_or_init(|| Self::decayed_memory(model, m, now))
+                .as_deref().map_err(Clone::clone);
+            let features = m.features.as_deref();
+            let update = features.ok_or_else(|| "missing market features".to_owned())
+                .and_then(|z| calibration.observe(model, now, mid, until, z, &memory));
+            if let Err(reason) = update { calibration.refuse(reason); }
+            evaluation.observe(model, self.model_epoch, now, mid, until, calibration.opened(now), || {
+                Ok((memory()?, features.ok_or("missing evaluation features")?))
             });
         } else if let Some((mid, until)) = self.ahead_mid_label(now) {
             calibration.advance_labels(now, mid, until);

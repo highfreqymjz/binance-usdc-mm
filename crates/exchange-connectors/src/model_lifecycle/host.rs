@@ -1166,7 +1166,8 @@ impl Driver {
                 None => Some("first"),
                 // A measured own command can identify a required clock
                 // even when a previous solve was waiting on public inputs.
-                Some(last) if dependencies.execution.commands != last.dependencies.execution.commands
+                Some(last) if (dependencies.execution.commands != last.dependencies.execution.commands
+                    || dependencies.execution.channel_ready != last.dependencies.execution.channel_ready)
                     && state.model.as_ref().is_some_and(|m| !m.placement_evidence()) =>
                     Some("placement_clock"),
                 Some(_) if awaiting && self.awaiting == Some(Awaits::MarketLaw) => None,

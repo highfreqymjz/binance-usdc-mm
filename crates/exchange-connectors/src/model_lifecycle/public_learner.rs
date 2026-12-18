@@ -383,7 +383,7 @@ pub(super) struct FitJob {
     cut: CoreWatermark,
     last_run_serial: Option<u64>,
     mark_bins: MarkBins,
-    mark_forgetting_per_second: f64,
+    mark_forgetting_per_second: Option<f64>,
     imbalance_levels: usize,
     /// The window's span: from its first record's receipt to its last
     /// before the cut (ns).
@@ -476,7 +476,7 @@ struct DepthLevelsReport {
     /// with the new count has been adopted (the window collecting for it:
     /// `window_records`, `window_aggressor_events`); None otherwise.
     collecting_since_change_seconds: Option<f64>,
-    leading: Option<(usize, f64, f64, f64)>,
+    leading: Option<(usize, f64, Option<f64>, f64)>,
     scoring: &'static str,
 }
 
@@ -1009,7 +1009,7 @@ impl PublicState {
             mark_bins: self.mark_bins.clone(),
             // The mark law's forgetting rate the online estimator learned,
             // the rate the bins' evidence ages at (0 before one exists).
-            mark_forgetting_per_second: self.mark_discount.unwrap_or(0.0),
+            mark_forgetting_per_second: self.mark_discount,
             imbalance_levels: self.gate.as_ref().map_or(self.depth_levels.in_force, crate::learning_window::Assembler::levels),
             window_ns,
             deadline: None,
@@ -1214,7 +1214,7 @@ impl PublicState {
                         .map(|changed| self.last_receive_ns.saturating_sub(changed) as f64 / 1e9),
                     // (count, gain, standard error, effective samples)
                     leading: self.depth_levels.gains.iter().max_by(|a, b| a.1.sum.total_cmp(&b.1.sum))
-                        .map(|(levels, gain)| (*levels, gain.sum, gain.standard_error().unwrap_or(0.0), gain.effective_samples())),
+                        .map(|(levels, gain)| (*levels, gain.sum, gain.standard_error(), gain.effective_samples())),
                     scoring: "paired online marked Hawkes likelihood with independent parameters and memory per depth",
                 },
                 official_mark: self.official_mark.status(),
@@ -1481,7 +1481,7 @@ fn fit(
     cut: CoreWatermark,
     last_run_serial: Option<u64>,
     mark_bins: &MarkBins,
-    mark_forgetting_per_second: f64,
+    mark_forgetting_per_second: Option<f64>,
     imbalance_levels: usize,
     deadline: Option<std::time::Instant>,
     cancelled: &std::sync::atomic::AtomicBool,

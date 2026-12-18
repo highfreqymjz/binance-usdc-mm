@@ -1,11 +1,6 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-/// Both live admission and send-time revalidation account for work.
-pub(crate) trait SolverWork {
-    fn charge(&mut self, amount: usize) -> Result<()>;
-}
-
 /// CPU time the calling thread has consumed (`CLOCK_THREAD_CPUTIME_ID`):
 /// what a stage of a solve needed, apart from the time it waited for the
 /// host or for the foreground (final design §7: CPU and steal measured
@@ -21,27 +16,17 @@ pub fn thread_cpu_ns() -> Option<u64> {
         .checked_add(u64::try_from(time.tv_nsec).ok()?)
 }
 
-impl SolverWork for usize {
-    fn charge(&mut self, amount: usize) -> Result<()> {
-        *self = self.checked_sub(amount).ok_or("inventory solver budget exhausted")?;
-        Ok(())
-    }
-}
-
-/// Shared work, deadline and memory limits for a single cut.
+/// Wall deadline and memory admission for a single cut.
 pub struct ResourceLimitedWork {
-    remaining: usize,
     deadline: std::time::Instant,
     check: fn(usize) -> Result<()>,
-    /// Admissions stay reserved for the entire solve.
-    peak_bytes: u64,
 }
 
 impl ResourceLimitedWork {
-    pub fn new(maximum: usize, check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
+    pub fn new(check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self {
-            remaining: maximum, deadline, check, peak_bytes: 0,
+            deadline, check,
         })
     }
 
@@ -49,24 +34,18 @@ impl ResourceLimitedWork {
         std::time::Instant::now() >= self.deadline
     }
 
-    pub fn peak_bytes(&self) -> u64 { self.peak_bytes }
-
     pub(crate) fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
         if let Err(reason) = (self.check)(additional_bytes) {
             return Err(format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"));
         }
-        let bytes = u64::try_from(additional_bytes).unwrap_or(u64::MAX);
-        self.peak_bytes = self.peak_bytes.saturating_add(bytes);
         Ok(())
     }
-}
 
-impl SolverWork for ResourceLimitedWork {
-    fn charge(&mut self, amount: usize) -> Result<()> {
+    pub(crate) fn check_deadline(&self) -> Result<()> {
         if self.expired() {
             return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
         }
-        self.remaining.charge(amount)
+        Ok(())
     }
 }
 
@@ -87,14 +66,6 @@ pub fn tree_bytes<K, V>(len: usize) -> u64 {
 }
 
 
-/// Validate the solver budget settings.
-pub fn validate_solver_budget(maximum_work: usize) -> Result<()> {
-    if maximum_work == 0 {
-        return Err("invalid inventory solver budget".into());
-    }
-    Ok(())
-}
-
 /// A settlement window with a frozen reference jump at its latest endpoint.
 /// `cash` is the signed evidence's settlement cash per inventory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -113,10 +84,6 @@ pub struct InventoryFunding {
 pub struct InventoryBoundary {
     /// Funded signed inventory domain in lots. Terminal values live in the conditional exit evidence.
     pub inventory_lattice: std::ops::RangeInclusive<i64>,
-    pub maximum_solver_work: usize,
-    /// Upper bound on place, amend, cancel and reduce requests through T,
-    /// derived from fixed-window request caps and the time-accounting envelope.
-    pub maximum_command_attempts: u128,
     /// Complete certified Funding schedule for this operating horizon.
     pub funding: Vec<InventoryFunding>,
 }
@@ -141,7 +108,6 @@ impl InventoryBoundary {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        validate_solver_budget(self.maximum_solver_work)?;
         if self.inventory_lattice.is_empty() {
             return Err("empty inventory boundary".into());
         }

@@ -22,6 +22,7 @@ pub struct ControlInputs<'a> {
     pub(crate) lattice: [i64; 2],
     pub(crate) entry: [bool; 2],
     pub(crate) locked: [bool; 2],
+    pub(crate) pending_clock: [Option<(usize,u64)>;2],
     pub(crate) next_order_id: u64,
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.
@@ -469,7 +470,7 @@ pub(crate) fn continuous_decision(
     check_solver_resources: fn(usize) -> Result<()>,
     // The engine's send-boundary checks of a plan at the review deadline,
     // charged to the decision's work.
-    mut quote_legal: impl FnMut(&Plan, u64, &mut dyn super::inventory::SolverWork) -> Result<()>,
+    mut quote_legal: impl FnMut(&Plan, u64, &super::inventory::ResourceLimitedWork) -> Result<()>,
 ) -> Result<Decision> {
     let room_ns = latest_review_ns
         .checked_sub(inputs.now_ns)
@@ -486,8 +487,7 @@ pub(crate) fn continuous_decision(
     if budget_ns == 0 {
         return Err("Unknown: no event-thread decision budget remains".into());
     }
-    let mut work = super::inventory::ResourceLimitedWork::new(
-        control.continuation.inventory_boundary.maximum_solver_work,
+    let work = super::inventory::ResourceLimitedWork::new(
         check_solver_resources,
         started,
         std::time::Duration::from_nanos(room_ns.min(budget_ns)),
@@ -557,15 +557,14 @@ pub(crate) fn continuous_decision(
         if support != [0, 0] || inputs.reduction_outstanding {
             return Err("Unknown: unresolved delivery or position".into());
         }
-        use super::inventory::SolverWork;
-        work.charge(1)?;
-        let target = current_target(inputs, model, continuation, || work.charge(1))?;
+        work.check_deadline()?;
+        let target = current_target(inputs, model, continuation, || work.check_deadline())?;
         let target = decision.target.insert(Box::new(target)).as_mut();
         let mut admit = |t: &super::quote::Target| -> Result<(DesiredState, Plan)> {
             let (desired, plan) = reconcile(inputs, t)?;
             check_reachable(&desired)?;
             if !plan.commands.is_empty() {
-                quote_legal(&plan, review_ns, &mut work)?;
+                quote_legal(&plan, review_ns, &work)?;
             }
             Ok((desired, plan))
         };
@@ -657,8 +656,9 @@ pub(crate) fn current_target(
     continuation: &super::snapshot::LocalContinuation,
     mut charge: impl FnMut() -> Result<()>,
 ) -> Result<super::quote::Target> {
-    let evaluate = |cut: &ControlInputs<'_>| {
-        let fair = super::fair::project(cut, model, continuation)?;
+    let mut projection = super::fair::Projection::new(model);
+    let mut evaluate = |cut: &ControlInputs<'_>| {
+        let fair = projection.project(cut, continuation)?;
         super::quote::target(cut, continuation, model, fair)
     };
     let target = if let Some(set) = &inputs.displays {
