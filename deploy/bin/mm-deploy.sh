@@ -6,17 +6,20 @@
 #   bash mm-deploy.sh status  HOST
 #   bash mm-deploy.sh stop    HOST
 #   bash mm-deploy.sh upgrade-watchdog HOST
+#   bash mm-deploy.sh retire  HOST
 #
 # install prepares the host once. Only start builds and launches the Trader.
 # upgrade-watchdog puts a new release under a watchdog that holds an
 # unfinished takeover; it never hands back and never starts the Trader.
+# retire sets a stopped instance aside whose account ends in a certified flat
+# stop. The next start initializes a new account. Nothing is deleted.
 #
 # Every operation except status runs to its end on HOST even if this
 # connection drops: its output is also appended to /var/log/mm-deploy-mm.log
 # there. After a dropped connection run status, then the same operation again.
 set -euo pipefail
 usage() {
-  sed -n '4,8p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
+  sed -n '4,9p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
   exit 64
 }
 (( $# == 2 )) || usage
@@ -422,7 +425,10 @@ check_env() {
 
 do_start() {
   if [[ ! -f $dir/config.json ]]; then
-    [[ ! -L $dir && ! -L $dir/config.json ]] && unit_never_started "$real" && unit_never_started "$watchdog" ||
+    # No instance directory at all is a new instance, whatever ran before
+    # under these unit names: retire moved the former one aside whole.
+    [[ ! -L $dir && ! -L $dir/config.json ]] &&
+      { [[ ! -e $dir ]] || { unit_never_started "$real" && unit_never_started "$watchdog"; }; } ||
       { echo "missing config on an existing instance" >&2; exit 78; }
     install -d -o mm -g mm -m 0750 "$dir"
     as_mm python3 -I "$bin/mm-mkconfig.py" \
@@ -505,6 +511,27 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
     [[ -f $report ]] && python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print({k: r.get(k) for k in ("clean_shutdown","position","halted")})' "$report" >&2
     exit 1
   fi
+}
+
+do_retire() {
+  local unit active retired
+  [[ -d $dir && ! -L $dir && -f $dir/config.json && ! -L $dir/config.json ]] ||
+    { echo "no initialized instance" >&2; exit 78; }
+  for unit in "$real" "$watchdog"; do
+    active=$(systemctl show --property=ActiveState --value "$unit")
+    [[ $active == inactive ]] || { echo "$unit is $active; run stop first" >&2; exit 3; }
+  done
+  [[ -f $dir/core.wal && ! -L $dir/core.wal && ! -e $dir/emergency/core.wal && ! -e $dir/handback.pending ]] ||
+    { echo "finish stop before retiring" >&2; exit 3; }
+  # The account itself must end in a certified stop: flat, no order, no
+  # unresolved command. A report file or an operator's belief is not that.
+  handback_verify "$dir/core.wal" --require-clean-stop >/dev/null ||
+    { echo "the account does not end in a certified flat stop; instance retained" >&2; exit 3; }
+  retired=/var/lib/mm/retired-$instance-$(date -u +%Y%m%dT%H%M%SZ)
+  [[ ! -e $retired && ! -L $retired ]] || exit 78
+  mv -T -- "$dir" "$retired"
+  sync -f -- /var/lib/mm
+  echo "retired to $retired; the next start initializes a new account"
 }
 
 clear_learning() {
@@ -638,6 +665,9 @@ case $1 in
   stop) do_stop; clear_learning ;;
   install) install_first ;;
   status) do_status ;;
+  retire)
+    check_env
+    do_retire ;;
   upgrade-watchdog)
     check_env
     [[ $(as_mm printenv ENVIRONMENT) == live && $(as_mm printenv VENUE) == binance ]] || exit 78
@@ -705,7 +735,7 @@ case $operation in stop|start|upgrade-watchdog)
 esac
 
 case $operation in
-  status|stop|install)
+  status|stop|install|retire)
     server "$operation" ;;
   start|upgrade-watchdog)
     platform=$(ssh -o BatchMode=yes "$host" 'set -eu
