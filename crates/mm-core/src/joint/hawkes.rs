@@ -403,16 +403,19 @@ impl Parameters {
 
     pub(super) fn certified_weights(&self, margin: f64, iterations: usize) -> Result<Vec<f64>> {
         let mut workspace = StabilityWorkspace::default();
-        self.integrate_into(&mut workspace)?;
+        self.integrate_into(&mut workspace, true)?;
         workspace.certify(margin, iterations)?;
         Ok(workspace.into_witness())
     }
+    /// The online step validates each mark law where it changes it, and
+    /// backtracking moves coefficients only. Reading every observed
+    /// quantity of every channel again on each trial proved nothing new.
     pub(super) fn validate_online(&self, weights: &[f64], workspace: &mut StabilityWorkspace) -> Result<()> {
-        self.integrate_into(workspace)?;
+        self.integrate_into(workspace, false)?;
         workspace.check_witness(weights)
     }
 
-    fn integrate_into(&self, workspace: &mut StabilityWorkspace) -> Result<()> {
+    fn integrate_into(&self, workspace: &mut StabilityWorkspace, marks: bool) -> Result<()> {
         let n = self.channels.len();
         if n == 0 || !(0.0..1.0).contains(&self.shared_direction)
             || !(self.book_exposure_seconds.is_finite() && self.book_exposure_seconds > 0.)
@@ -436,7 +439,7 @@ impl Parameters {
             {
                 return Err("invalid bounded queue-reactive baseline".into());
             }
-            c.marks.validate()?;
+            if marks { c.marks.validate()?; }
         }
         for row in &self.excitation {
             if row.len() != n

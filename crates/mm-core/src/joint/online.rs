@@ -1109,8 +1109,18 @@ impl ProjectedNaturalGradient {
 }
 
 /// Copy the mark law `source` into the storage of `target`.
+/// Between two steps only the channels which received marks differ. An
+/// ordered comparison allocates nothing, a map copy allocates every node.
 fn copy_marks(target: &mut MarkLaw, source: &MarkLaw) {
-    target.clone_from(source);
+    let MarkLaw { bins, tail_start, tail_probability, tail_offset, fit_events, quantities } = source;
+    target.bins.clone_from(bins);
+    target.tail_start = *tail_start;
+    target.tail_probability = *tail_probability;
+    target.tail_offset = *tail_offset;
+    target.fit_events = *fit_events;
+    if target.quantities != *quantities {
+        target.quantities.clone_from(quantities);
+    }
 }
 
 /// Copy the law `source` into the storage of `target`.
