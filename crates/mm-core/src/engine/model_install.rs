@@ -134,7 +134,7 @@ impl State {
             )?;
             market.trades = initial.trades;
             market.last_trade_receive_ns = initial.last_trade_receive_ns;
-            self.catch_up(&mut market, model, memory_cut, now_ns)?;
+            self.catch_up(&mut market, &model, memory_cut, now_ns)?;
             formed_ns = model.market.prehistory_cut.as_ref()
                 .filter(|bound| bound.formed_from_ns <= initial.formed_ns)
                 .map_or(initial.formed_ns, |bound| bound.formed_from_ns);
@@ -154,7 +154,7 @@ impl State {
                 &model.market.parameters,
                 model.model_time(bound.formed_from_ns)?,
             )?;
-            self.catch_up(&mut market, model, memory_cut, now_ns)?;
+            self.catch_up(&mut market, &model, memory_cut, now_ns)?;
             formed_ns = bound.formed_from_ns;
             market.omitted_prehistory_from_ns = Some(bound.formed_from_ns);
         }
