@@ -35,18 +35,6 @@ impl Driver {
             .then_some(pending.command.id)
     }
 
-    /// A Maker command no Attempt was recorded for, which the venue gate
-    /// refuses at `now`: Attempt checks it at a later clock than the
-    /// scheduler that selected it, and a ticker received in between can put
-    /// the quote at or through the opposite touch.
-    pub(super) fn quote_refused(state: &mm_core::engine::State, command_id: u64, now: u64) -> bool {
-        use mm_core::joint::control::Action;
-        state.commands.get(&command_id).is_some_and(|intent|
-            intent.status == mm_core::engine::CommandStatus::Prepared
-                && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
-                && state.quote_gate(&intent.command.action, now).is_err())
-    }
-
     pub(super) fn withdraw_command(
         &self, engine: &mut Engine, command_id: u64, now: u64,
     ) -> Result<()> {
@@ -96,14 +84,17 @@ impl Driver {
                 && self.clock.now_ns().ok()? < peer.expires_ns)
                 .then_some(peer.command.id)
         })();
-        let mut dispatch = crate::execution::AsyncDispatch::start(
+        let Some(mut dispatch) = crate::execution::AsyncDispatch::start(
             engine, session.binding(), command_id, &self.client, &self.credentials, options,
             &self.clock, self.config.authority.clone(), self.watchdog.clone(),
             self.dispatch_paused, self.waker.clone(),
             // A safety-priority cancel can still be an economic order.cancel.
             // The durable intent alone selects the wire and its request pool.
             self.command_io.as_ref(), sibling,
-        )?;
+        )? else {
+            self.withdraw_command(engine, command_id, self.clock.now_ns()?)?;
+            return Ok(());
+        };
         dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
         self.hold.bind(&dispatch);
         self.dispatch = Some(dispatch);
@@ -114,22 +105,15 @@ impl Driver {
                 &self.clock,self.config.authority.clone(),self.watchdog.clone(),
                 true,self.waker.clone(),self.command_io.as_ref(),None);
             match result {
-                Ok(mut peer)=>{
+                Ok(Some(mut peer))=>{
                     peer.bind_decision_ingress(session.take_command_receive_ns(next));
                     self.staged_leg=Some(peer);
                 }
                 Err(reason) if reason==crate::execution::WRITE_NOT_COVERED || budget_refused(&reason)=>{}
-                // The first leg is already admitted. A sibling the venue
-                // gate now refuses was never written: withdraw it and let
-                // the first leg go alone (Tokyo 2026-12-17 02:40 UTC: the
-                // touch moved under the second leg of a pair while an
-                // account refresh held both back, and this stopped the
-                // Trader).
-                Err(reason)=>{
-                    let now=self.clock.now_ns()?;
-                    if !Self::quote_refused(engine.state(),next,now) { return Err(reason); }
-                    self.withdraw_command(engine,next,now)?;
-                }
+                // The admitted first leg still goes through durable
+                // revalidation. Never abandon it as an unsent sibling.
+                Ok(None) => self.withdraw_command(engine, next, self.clock.now_ns()?)?,
+                Err(reason) => return Err(reason),
             }
         }
         Ok(())

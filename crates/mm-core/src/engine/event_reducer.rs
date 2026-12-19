@@ -27,6 +27,10 @@ impl State {
     }
 
     pub(super) fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
+        self.reduce_event(event, joint_frame, &mut false)
+    }
+
+    pub(super) fn reduce_event(&mut self, event: &Event, joint_frame: bool, withdraw: &mut bool) -> Result<()> {
         self.invalidate_decision_inputs();
         if !matches!(event, Event::BeginSession | Event::AuthorizeHandback { .. }) {
             self.service_stop = None;
@@ -1211,10 +1215,15 @@ impl State {
                     .get(command_id)
                     .ok_or("unknown command")?;
                 if intent.command.id != *command_id || intent.status != CommandStatus::Prepared
-                    || *now_ns >= intent.expires_ns
                     || intent.rule_version != self.config.contract.identity.rules_version
                 {
                     return Err("stale or already attempted intent".into());
+                }
+                let unsent = intent.attempted_ns.is_none() && intent.sent_ns.is_none();
+                if !unsent { return Err("prepared intent already attempted".into()); }
+                if *now_ns >= intent.expires_ns {
+                    *withdraw = matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. });
+                    return Err("intent expired before attempt".into());
                 }
                 match &intent.command.action {
                     Action::Cancel { .. } => self.check_cancel_intent(intent, *now_ns)?,
@@ -1224,7 +1233,12 @@ impl State {
                             .ok_or("reduce quantity overflow")?;
                         self.check_reduce(*command_id, *side, quantity)?;
                     }
-                    Action::Post { .. } | Action::Amend { .. } => self.check_maker_send(intent, *now_ns)?,
+                    Action::Post { .. } | Action::Amend { .. } => {
+                        if let Err(failure) = self.maker_admission(intent, *now_ns) {
+                            *withdraw = matches!(&failure, margin::MakerAdmission::Withdraw(_));
+                            return Err(failure.reason());
+                        }
+                    }
                 }
                 self.safety.tick(*now_ns / 1_000_000)?;
                 if matches!(
@@ -1488,13 +1502,19 @@ impl State {
                     self.safety.renewal = None;
                 }
             }
-            Event::ServiceIdentity { source_commit, source_clean, approved_config_sha256 } => {
+            Event::ServiceIdentity { allocation_floor, source_commit, source_clean, approved_config_sha256 } => {
                 let hex = |text: &str, length: usize| {
                     text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                 };
                 if !(hex(source_commit, 40) || hex(source_commit, 64)) || !hex(approved_config_sha256, 64) {
                     return Err("service identity needs a hex source commit and configuration SHA-256".into());
                 }
+                // Reduce uses its command ID on the wire. Rotate both frontiers
+                // atomically without changing any outstanding order identity.
+                let floor = self.identity_watermarks.command
+                    .max(self.identity_watermarks.order).max(*allocation_floor);
+                self.identity_watermarks.command = floor;
+                self.identity_watermarks.order = floor;
                 self.service_identity = Some(ServiceIdentity {
                     sequence: self.sequence.checked_add(1).ok_or("identity sequence overflow")?,
                     source_commit: source_commit.clone(),

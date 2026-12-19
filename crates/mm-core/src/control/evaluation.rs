@@ -10,8 +10,6 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metrics {
     pub windows: u64,
-    pub fair_windows: u64,
-    pub paired_mid_mse: Option<f64>,
     pub interrupted: u64,
     pub mid_mse: f64,
     pub raw_mse: f64,
@@ -24,8 +22,6 @@ pub struct Metrics {
     pub adaptive_raw_skill: Option<f64>,
     /// Mean realized change minus the prediction, as in calibration.
     pub bias_ticks: Option<f64>,
-    pub alpha: Option<f64>,
-    pub beta: Option<f64>,
     pub count_actual_minus_forecast: [f64; 2],
     pub count_mse: [f64; 2],
     pub variance_mse: f64,
@@ -36,10 +32,6 @@ pub struct Metrics {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Series {
     m: Metrics,
-    x: f64,
-    y: f64,
-    xx: f64,
-    xy: f64,
     open: Option<Window>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,20 +75,6 @@ impl Series {
         let update = |mean: &mut f64, v: f64| *mean += (v - *mean) / n;
         {
             let x = o.predicted_change;
-            m.fair_windows = m.fair_windows.saturating_add(1);
-            let paired = m.fair_windows as f64;
-            let update = |mean: &mut f64, v: f64| *mean += (v - *mean) / paired;
-            update(m.paired_mid_mse.get_or_insert(0.), y * y);
-            let dx = x - self.x;
-            update(&mut self.x, x);
-            update(&mut self.y, y);
-            self.xx += dx * (x - self.x);
-            self.xy += dx * (y - self.y);
-            if self.xx > 0. {
-                let b = self.xy / self.xx;
-                m.beta = Some(b);
-                m.alpha = Some(self.y - b * self.x);
-            }
             let loss = (x - y).powi(2);
             update(m.bias_ticks.get_or_insert(0.), y - x);
             update(m.fair_mse.get_or_insert(0.), loss);
@@ -122,10 +100,7 @@ impl Series {
             update(&mut m.count_mse[j], error * error);
         }
         let skill = |a: f64, b: f64| (b > 0.).then(|| 1. - a / b);
-        m.fair_skill = m
-            .fair_mse
-            .zip(m.paired_mid_mse)
-            .and_then(|(loss, mid)| skill(loss, mid));
+        m.fair_skill = m.fair_mse.and_then(|loss| skill(loss, m.mid_mse));
         m.raw_skill = skill(m.raw_mse, m.mid_mse);
         m.adaptive_raw_skill = m
             .paired_raw_mse
@@ -205,7 +180,7 @@ impl Evaluation {
     }
     pub(crate) fn retain_horizons(&mut self, active: &[u64]) {
         self.production.retain(|_, rows| {
-            rows.retain(|h, _| active.binary_search(h).is_ok());
+            rows.retain(|h, series| series.open.is_some() || active.binary_search(h).is_ok());
             !rows.is_empty()
         });
     }

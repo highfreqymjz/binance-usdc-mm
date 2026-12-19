@@ -159,6 +159,19 @@ fn matched_receipt(
         }
     };
     let managed = state.orders.get(&id).ok_or("missing managed order")?;
+    // An order lookup can return a historical namesake even when its
+    // price and quantity happen to match. Compare like exchange clocks.
+    if source == ReceiptSource::OrderState
+        && matches!(&intent.command.action, Action::Post { .. } | Action::Reduce { .. })
+    {
+        let request = state.requests.budget.reservations.get(&format!("core/{command_id}"))
+            .filter(|r| Some(r.serial) == intent.request_serial)
+            .ok_or("placement lacks its original server-time reservation")?;
+        if order.placed_ms.is_none_or(|ms| ms < request.interval.lower_ms
+            || ms > request.interval.upper_ms.saturating_add(crate::rest::BINANCE_RECV_WINDOW_MS)) {
+            return Err("order creation outside the placement interval".into());
+        }
+    }
     if order.client_id.as_deref() != Some(&binding.client_id(id)?)
         || order.symbol != binding.contract.identity.instrument
         || order.side != managed.order.side

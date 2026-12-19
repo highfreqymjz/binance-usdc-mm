@@ -230,7 +230,7 @@ impl State {
             .collect()
     }
 
-    pub(super) fn command_order_id(command: &Command) -> u64 {
+    pub fn command_order_id(command: &Command) -> u64 {
         match &command.action {
             Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => key.id,
             Action::Reduce { .. } => command.id,

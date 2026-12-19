@@ -289,7 +289,7 @@ impl State {
             // before Attempt. Attempt and socket admission still recheck it.
             self.check_maker_send(intent, now_ns)
         } else {
-            self.check_maker_commitment(intent, now_ns)?;
+            self.check_maker_commitment(intent, now_ns).map_err(margin::MakerAdmission::reason)?;
             self.continuation_account(now_ns).map(|_| ())
         }
     }
@@ -314,15 +314,25 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<&Model> {
-        self.check_prepared_working_cut(intent)?;
+    pub(super) fn check_maker_commitment(&self, intent: &Intent, now_ns: u64)
+        -> std::result::Result<&Model, margin::MakerAdmission>
+    {
+        use margin::MakerAdmission::Withdraw;
+        if intent.decision_certificate.is_none() || intent.prepared_working_cut.is_none() {
+            return Err("maker missing prepared certificate or cut".into());
+        }
+        self.check_prepared_working_cut(intent).map_err(Withdraw)?;
+        if self.model.is_none() { return Err(Withdraw("no installed model".into())); }
         let (certificate, model, deadline) = self.maker_review(intent)?;
-        if now_ns < intent.created_ns || now_ns >= deadline {
-            return Err("Maker attempt is outside its originating feedback review".into());
+        if now_ns < intent.created_ns { return Err("maker clock regression".into()); }
+        if now_ns >= deadline {
+            return Err(Withdraw("Maker attempt is outside its originating feedback review".into()));
         }
         self.check_model_contract(model)?;
-        if certificate.model_sha256 != model.sha256()?
-            || certificate.expires_ns < intent.expires_ns
+        if certificate.model_sha256 != model.sha256()? {
+            return Err(Withdraw("maker model superseded".into()));
+        }
+        if certificate.expires_ns < intent.expires_ns
         {
             return Err(
                 "risk intent belongs to another model or exceeds its certified review"
@@ -333,9 +343,9 @@ impl State {
             return Err("missing operating authorization".into());
         }
         // Revalidate the publication of the command's economic evidence.
-        let (control, _) = self.publication_inputs(now_ns, false)?;
+        let (control, _) = self.publication_inputs(now_ns, false).map_err(Withdraw)?;
         if control.sha256()? != certificate.basis_sha256 {
-            return Err("operating intent was decided under another control snapshot".into());
+            return Err(Withdraw("operating intent was decided under another control snapshot".into()));
         }
         Ok(model)
     }

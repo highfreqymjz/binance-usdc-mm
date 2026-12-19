@@ -1,15 +1,15 @@
-//! Fixed-clock markouts are diagnostic. Only the separately paired,
+//! Decision-horizon markouts are diagnostic. Only the separately paired,
 //! same-horizon excess error is read by the side risk controller.
 use super::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SideQuality {
+    pub last_end_ns: u64,
     pub fills: u64,
     pub quantity_atoms: f64,
     pub mean_markout_ticks: f64,
     pub mean_mid_move_ticks: f64,
-    pub fair_quantity_atoms: f64,
     pub mean_fair_edge_ticks: Option<f64>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -25,6 +25,7 @@ pub struct Quality {
     pub hold_p95_ns_upper: Option<u64>,
     pub unmatched_maker_reports: u64,
     pub maker_by_horizon_ns: BTreeMap<u64, [SideQuality; 2]>,
+    pub retired_markout_horizons: u64,
     pub censored_endpoints: u64,
     pub pending_endpoints: usize,
     pub covered_seconds: f64,
@@ -43,7 +44,7 @@ struct FillOrigin {
     price: f64,
     qty: f64,
     mid: f64,
-    fair: Option<f64>,
+    fair: f64,
     horizon: u64,
 }
 #[derive(Clone, Default, Debug)]
@@ -72,7 +73,7 @@ impl Realized {
         self.report.pending_endpoints = 0;
         self.last = None;
     }
-    fn mark(&mut self, now: u64, cut: Option<(f64, u64)>) {
+    fn mark(&mut self, now: u64, cut: Option<(f64, u64)>, capacity: usize) {
         let Some((mid, until)) = cut else {
             self.censor();
             return;
@@ -99,11 +100,21 @@ impl Realized {
                 }
                 let terminal = if end == now { mid } else { previous };
                 for r in rows {
-                    let s = &mut self
-                        .report
-                        .maker_by_horizon_ns
-                        .entry(r.horizon)
-                        .or_default()[r.side];
+                    if capacity == 0 {
+                        self.report.censored_endpoints = self.report.censored_endpoints.saturating_add(1);
+                        continue;
+                    }
+                    let cohorts = &mut self.report.maker_by_horizon_ns;
+                    if !cohorts.contains_key(&r.horizon) && cohorts.len() >= capacity
+                        && let Some((&old, _)) = cohorts.iter()
+                            .min_by_key(|(_, sides)| sides[0].last_end_ns.max(sides[1].last_end_ns))
+                    {
+                        cohorts.remove(&old);
+                        self.report.retired_markout_horizons =
+                            self.report.retired_markout_horizons.saturating_add(1);
+                    }
+                    let s = &mut cohorts.entry(r.horizon).or_default()[r.side];
+                    s.last_end_ns = end;
                     let sign = if r.side == 0 { 1. } else { -1. };
                     s.fills = s.fills.saturating_add(1);
                     s.quantity_atoms += r.qty;
@@ -112,11 +123,8 @@ impl Realized {
                         w * (sign * (terminal - r.price) - s.mean_markout_ticks);
                     s.mean_mid_move_ticks +=
                         w * (sign * (terminal - r.mid) - s.mean_mid_move_ticks);
-                    if let Some(f) = r.fair {
-                        s.fair_quantity_atoms += r.qty;
-                        let avg = s.mean_fair_edge_ticks.get_or_insert(0.);
-                        *avg += r.qty / s.fair_quantity_atoms * (sign * (f - r.price) - *avg);
-                    }
+                    let avg = s.mean_fair_edge_ticks.get_or_insert(0.);
+                    *avg += w * (sign * (r.fair - r.price) - *avg);
                 }
             }
             if now >= expires {
@@ -192,7 +200,8 @@ impl State {
     pub(super) fn observe_quality(&mut self, before: Option<(Ledger, u64, Option<f64>, bool)>) {
         let now = self.clock_ns;
         let cut = self.public_mid(now).ok().or_else(|| self.ahead_mid_label(now));
-        self.realized.mark(now, cut);
+        let budget = self.calibration_index_budget_bytes() as usize;
+        self.realized.mark(now, cut, budget / std::mem::size_of::<(u64, [SideQuality; 2])>());
         let basis = self
             .model
             .as_ref()
@@ -200,7 +209,7 @@ impl State {
         let tick = self.config.contract.units().tick;
         if let Some((ledger, origin, pre_mid, realtime)) = before {
             let lot = self.config.contract.units().lot;
-            let cap = self.calibration_index_budget_bytes() as usize
+            let cap = budget
                 / std::mem::size_of::<FillOrigin>();
             let identified = |t: &crate::ledger::Trade| {
                 t.maker == Some(true)
@@ -247,7 +256,7 @@ impl State {
                     self.realized.lots[side] += t.quantity as f64 / lot as f64;
                 }
                 let report = &mut self.realized.report;
-                let fair = if let Some((forecast, wait)) = matched {
+                let (fair, horizon) = if let Some((forecast, wait, horizon)) = matched {
                     report.matched_reports = report.matched_reports.saturating_add(1);
                     if let Some(ns) = wait {
                         report.matched_windows = report.matched_windows.saturating_add(1);
@@ -257,12 +266,12 @@ impl State {
                                 None => ns as f64,
                             });
                     }
-                    Some(forecast)
+                    (forecast, horizon)
                 } else {
                     report.unmatched_maker_reports = report.unmatched_maker_reports.saturating_add(1);
-                    None
+                    continue;
                 };
-                for horizon in [100_000_000, 1_000_000_000] {
+                {
                     let Some(((mid, _), end)) = cut.zip(now.checked_add(horizon))
                         .filter(|_| report.pending_endpoints < cap)
                     else {

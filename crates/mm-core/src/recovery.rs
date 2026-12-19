@@ -217,14 +217,21 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
             Pending::Amend { .. } | Pending::Cancel => prepared_target_price(state, fact.id),
             _ => None,
         };
-        if order.generation != fact.generation
-            || order.order.side != fact.side
-            || prepared_price.unwrap_or(state.venue_order_price(fact.id)?) != fact.price_atoms
-            || order.order.total != fact.total
-            || order.order.filled != fact.filled
-            || order.order.terminal != fact.terminal
-        {
-            issues.push(format!("order_difference:{}", fact.id));
+        let local_price = match prepared_price {
+            Some(price) => price,
+            None => state.venue_order_price(fact.id)?,
+        };
+        for (field, differs) in [
+            ("generation", order.generation != fact.generation),
+            ("side", order.order.side != fact.side),
+            ("price", local_price != fact.price_atoms),
+            ("total", order.order.total != fact.total),
+            ("filled", order.order.filled != fact.filled),
+            ("terminal", order.order.terminal != fact.terminal),
+        ] {
+            if differs {
+                issues.push(format!("order_difference:{}:{field}", fact.id));
+            }
         }
         if order.order.pending != Pending::None && prepared_price.is_none() {
             issues.push(format!("command_uncertainty:{}", fact.id));
@@ -248,8 +255,17 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
             issues.push(format!("missing_known_order:{id}"));
         }
     }
-    for (id, _) in state.outstanding_attempts() {
-        issues.push(format!("unresolved_command:{id}"));
+    for (id, intent) in state.outstanding_attempts() {
+        let order_id = State::command_order_id(&intent.command);
+        let action = match &intent.command.action {
+            Action::Post { .. } => "post",
+            Action::Amend { .. } => "amend",
+            Action::Cancel { .. } => "cancel",
+            Action::Reduce { .. } => "reduce",
+        };
+        issues.push(format!("unresolved_command:{id}:{action}:order={order_id}:sent_record={}:receipt={}",
+            intent.sent_ns.is_some(), intent.receipt.is_some()));
+
     }
     issues.sort();
     issues.dedup();

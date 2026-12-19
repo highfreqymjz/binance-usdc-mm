@@ -1,5 +1,24 @@
 use super::*;
 
+pub(super) enum MakerAdmission {
+    Withdraw(String),
+    Fault(String),
+}
+
+impl From<String> for MakerAdmission {
+    fn from(reason: String) -> Self { Self::Fault(reason) }
+}
+
+impl From<&str> for MakerAdmission {
+    fn from(reason: &str) -> Self { Self::Fault(reason.into()) }
+}
+
+impl MakerAdmission {
+    pub(super) fn reason(self) -> String {
+        match self { Self::Withdraw(reason) | Self::Fault(reason) => reason }
+    }
+}
+
 impl State {
     pub fn confirmed_order_margin(&self, amount: i128) -> Option<ConfirmedOrderMargin> {
         if amount <= 0 || self.active_orders().len() > 2 { return None; }
@@ -152,6 +171,13 @@ impl State {
     }
 
     pub(super) fn check_maker_send(&self, intent: &Intent, now_ns: u64) -> Result<()> {
+        self.maker_admission(intent, now_ns).map_err(MakerAdmission::reason)
+    }
+
+    pub(super) fn maker_admission(&self, intent: &Intent, now_ns: u64)
+        -> std::result::Result<(), MakerAdmission>
+    {
+        let refused = MakerAdmission::Withdraw;
         let model = self.check_maker_commitment(intent, now_ns)?;
         let (side, ticks, lots) = match &intent.command.action {
             Action::Post {
@@ -185,10 +211,11 @@ impl State {
             .and_then(|c| c.pricing.as_ref())
             .ok_or("missing maker pricing certificate")?;
         if !pricing.check_planned[s] || pricing.amend[s] != matches!(intent.command.action, Action::Amend { .. })
-            || self.maker_valid_until_ns[s]
-                .is_none_or(|end| now_ns >= end)
         {
-            return Err("expired or mismatched maker operation".into());
+            return Err("mismatched maker operation".into());
+        }
+        if self.maker_valid_until_ns[s].is_none_or(|end| now_ns >= end) {
+            return Err(refused("expired maker operation".into()));
         }
         // Reconstruct only the unsent local mutations on a private view.
         // The authoritative state below still funds every live liability.
@@ -202,7 +229,7 @@ impl State {
             }
             if !matches!(local.status,CommandStatus::Prepared|CommandStatus::Attempted)
                 || local.decision_certificate!=intent.decision_certificate {
-                return Err("maker preparation changed".into());
+                return Err(refused("maker preparation changed".into()));
             }
             let order=view.orders.get_mut(&Self::command_order_id(&local.command))
                 .ok_or("missing prepared generation")?;
@@ -216,24 +243,24 @@ impl State {
         view.invalidate_decision_inputs();
         view.execution_inputs=None;
         view.refresh_execution(false)?;
-        let account=view.control_account_cut(now_ns)?;
+        let account=view.control_account_cut(now_ns).map_err(refused)?;
         let market=view.market.as_deref().ok_or("missing current market")?;
         let control=view.control.as_ref().ok_or("missing active control")?;
-        let (inputs,_)=view.control_inputs_for_model(model,market,now_ns,&account,None)?;
+        let (inputs,_)=view.control_inputs_for_model(model,market,now_ns,&account,None).map_err(refused)?;
         if inputs.reduction_outstanding || inputs.unallocated.as_ref().map_err(Clone::clone)?!=&[0,0] {
-            return Err("unsettled exposure before maker dispatch".into());
+            return Err(refused("unsettled exposure before maker dispatch".into()));
         }
         let cases = pricing.external_cases.unwrap_or(0);
         if inputs.displays.as_ref().is_some_and(|set| set.count > cases) {
-            return Err("expanded external support at dispatch".into());
+            return Err(refused("expanded external support at dispatch".into()));
         }
         let hard = Self::economic_review_deadline(control, inputs.funding_review_limit_ns);
         let target = crate::control::select::current_target(
             &inputs, model, &control.continuation, hard, || Ok(()),
-        )?;
+        ).map_err(&refused)?;
         let cancel = target.fair.timing.iter().find(|t| t.operation==1).ok_or("missing cancel timing")?;
         if hard.saturating_sub(now_ns) <= pricing.cancel_ns.max(cancel.last_ns) {
-            return Err("withdrawal exceeds remaining authorization".into());
+            return Err(refused("withdrawal exceeds remaining authorization".into()));
         }
         if ticks!=pricing.planned_prices[s] || lots<=0 {
             return Err("maker price or quantity changed".into());
@@ -243,34 +270,34 @@ impl State {
         match target.sides[s] {
             crate::control::quote::Side::Quote{price,lots:allowed}
                 if ticks==price && lots<=allowed => {}
-            _=> return Err("maker outside current joint target".into()),
+            _=> return Err(refused("maker outside current joint target".into())),
         }
         model
             .market
             .prehistory_cut_at(self.model_since_ns, now_ns)?;
-        self.check_risk_feeds(now_ns)?;
+        self.check_risk_feeds(now_ns).map_err(refused)?;
         // Time can advance without a ledger event. Recheck every deadline,
         // order generation and execution condition, even on a funding hit.
         let quote = |funded: &BTreeMap<u64, OwnDisplay>| {
-            self.check_model_available()?;
+            self.check_model_available().map_err(refused)?;
             self.quote_gate_for_model(
                 &intent.command.action,
                 &self.maker_market(now_ns),
                 model,
                 Some(Obligations::of(funded)),
-            )
+            ).map_err(&refused)
         };
         if let Some(funded) = self.maker_funding.verified() {
-            self.basis_at(now_ns)?;
+            self.basis_at(now_ns).map_err(refused)?;
             self.check_booked_scope(self.reachable_inventory_from(Obligations::of(funded))?)?;
-            self.check_order_capacity(now_ns, self.active_orders().len().max(funded.len()))?;
-            self.current_rate_authority(now_ns)?;
+            self.check_order_capacity(now_ns, self.active_orders().len().max(funded.len())).map_err(refused)?;
+            self.current_rate_authority(now_ns).map_err(refused)?;
             return quote(funded);
         }
         let funded = self.fund_maker_obligations(now_ns)?;
         // Attempt changes request usage, never the installed limits or
         // reserve policy. Actual quota is charged by begin_command_attempt.
-        self.authority_rate_gate(now_ns)?;
+        self.authority_rate_gate(now_ns).map_err(refused)?;
         quote(&funded)?;
         if let Some(cache) = &self.maker_funding.0 {
             let _ = cache.set(Arc::new(funded));

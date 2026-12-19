@@ -442,7 +442,11 @@ pub(crate) fn run_claimed(
     // Record source and configuration before this run decides or books anything.
     let approved_hash = config.approved_config_sha256.as_ref()
         .ok_or("the service runs only a configuration loaded by its approved SHA-256")?;
+    // Never restart the wire identity sequence at one on a fresh ledger.
+    // Capture the epoch in the event; replay never consults a host clock.
+    let allocation_floor = crate::rest::system_wall_ns()?;
     engine.apply(Event::ServiceIdentity {
+        allocation_floor,
         source_commit: crate::SOURCE_COMMIT.to_owned(),
         source_clean: crate::SOURCE_CLEAN,
         approved_config_sha256: approved_hash.clone(),

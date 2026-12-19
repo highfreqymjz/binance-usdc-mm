@@ -128,6 +128,7 @@ impl State {
             let memory = || decayed.get_or_init(|| Self::decayed_memory(model, m, now))
                 .as_deref().map_err(Clone::clone);
             let features = m.features.as_deref();
+            calibration.advance_labels(now, mid, until, features.and_then(|z| z.get(1)).copied());
             let update = features.ok_or_else(|| "missing market features".to_owned())
                 .and_then(|z| calibration.observe(model, now, mid, until, z, &memory));
             if let Err(reason) = update { calibration.refuse(reason); }
@@ -135,11 +136,10 @@ impl State {
                 Ok((memory()?, features.ok_or("missing evaluation features")?))
             });
         } else if let Some((mid, until)) = self.ahead_mid_label(now) {
-            calibration.advance_labels(now, mid, until);
+            calibration.advance_labels(now, mid, until, None);
             evaluation.advance_labels(now, mid, until);
         } else {calibration.interrupt(); evaluation.interrupt();}
         if previous.as_slice() != calibration.horizons() {
-            self.realized.feedback.retain_horizons(calibration.horizons());
             evaluation.retain_horizons(calibration.horizons());
         }
         if let Some(m)=self.market.as_mut() {

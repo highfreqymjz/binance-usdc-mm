@@ -752,7 +752,7 @@ impl AsyncDispatch {
         waker: Option<crate::wake::Waker>,
         commands: Option<&std::sync::Arc<crate::network::command::CommandIo>>,
         sibling: Option<(u64, crate::network::command::Handoff)>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         if client.venue != binding.venue || client.environment != binding.environment {
             return Err("transport environment mismatch".into());
         }
@@ -831,7 +831,10 @@ impl AsyncDispatch {
             return Err(WRITE_NOT_COVERED.into());
         }
         let durable_attempt = if increasing || cancel {
-            Some(engine.stage_command_attempt(id, before, options.accounting_time)?)
+            let Some(sequence) = engine.stage_command_attempt(id, before, options.accounting_time)? else {
+                return Ok(None);
+            };
+            Some(sequence)
         } else {
             engine.take_command(id, before, options.accounting_time)?;
             None
@@ -1022,7 +1025,7 @@ impl AsyncDispatch {
         };
         // A write permitted from its admission goes now.
         dispatch.send_permitted();
-        Ok(dispatch)
+        Ok(Some(dispatch))
     }
 
     /// The local times of this write so far (`SendTrace`).

@@ -41,6 +41,16 @@ pub fn history_since(policy: &Policy, state: &mm_core::engine::State, end_ms: u6
     let since = reconciled_through(state).map_or(policy.inception_ms, |through| {
         through.saturating_sub(OVERLAP_MS).max(policy.inception_ms)
     });
+    // A later history watermark cannot certify an older unresolved Post.
+    // Bind the rewind to the reservation of the actual attempt.
+    let since = state.outstanding_attempts().filter_map(|(command, intent)| {
+        if !matches!(intent.command.action, mm_core::joint::control::Action::Post { .. }) {
+            return None;
+        }
+        state.requests.budget.reservations.get(&format!("core/{command}"))
+            .filter(|r| Some(r.serial) == intent.request_serial)
+            .map(|r| r.interval.lower_ms.max(policy.inception_ms))
+    }).fold(since, u64::min);
     if since >= end_ms {
         return Err("recovery boundary does not follow reconciled watermark".into());
     }
@@ -376,6 +386,9 @@ pub struct Recovery {
     /// Managed orders whose individual lookup in this cycle the venue
     /// answered with "no such order" (`service::ORDER_ABSENT`).
     absent_orders: Vec<u64>,
+    // Old terminal returned only by a point lookup. No matching order in
+    // either the history window or the active snapshot (lookup_candidates).
+    historical_names: BTreeMap<u64, String>,
     /// The symbol's open conditional (algo) orders were read this cycle.
     algo_orders_read: bool,
     /// The account's maintenance brackets were read and matched this cycle.
@@ -485,6 +498,7 @@ impl Recovery {
             after: vec![],
             lookup_answers: vec![],
             absent_orders: vec![],
+            historical_names: BTreeMap::new(),
             algo_orders_read: false,
             brackets_hash: None,
             pagers: vec![],
@@ -647,7 +661,7 @@ impl Recovery {
                 // Reject ambiguous ownership before recording any executions
                 // or settling attempts. A later snapshot rejection is too late.
                 let mut clients = BTreeMap::new();
-                let mut managed_ids = BTreeSet::new();
+                let mut managed_ids = BTreeMap::new();
                 let mut own = Vec::new();
                 let mut external = Vec::new();
                 for order in orders {
@@ -659,7 +673,7 @@ impl Recovery {
                         return Err("exchange order ID has multiple history records".into());
                     }
                     if let Ok(id) = binding.order_id(client) {
-                        if !managed_ids.insert(id) {
+                        if managed_ids.insert(id, own.len()).is_some() {
                             return Err("managed client ID names multiple exchange orders".into());
                         }
                         own.push(order);
@@ -756,25 +770,23 @@ impl Recovery {
                 let pending: Vec<_> = engine
                     .state()
                     .outstanding_attempts()
-                    .map(|(id, _)| id)
+                    .map(|(id, intent)| (id, mm_core::engine::State::command_order_id(&intent.command)))
                     .collect();
                 let mut timed_amendments = BTreeSet::new();
-                for id in pending {
-                    for order in &orders {
-                        // A command can be attempted while the recovery reads
-                        // are in flight. Commit time does not date those reads.
-                        if let Ok(receipt) =
-                            crate::reconcile::receipt(binding, engine.state(), id, order, self.started_ns)
+                for (id, order_id) in pending {
+                    // A command id need not be its target order id. Reconcile
+                    // only the unique managed history row for this order.
+                    let Some(&index) = managed_ids.get(&order_id) else { continue };
+                    if let Ok(receipt) = crate::reconcile::receipt(
+                        binding, engine.state(), id, &orders[index], self.started_ns,
+                    ) {
+                        if receipt.placed_ms.is_some()
+                            && matches!(&engine.state().commands[&id].command.action,
+                                mm_core::joint::control::Action::Amend { .. })
                         {
-                            if receipt.placed_ms.is_some()
-                                && let mm_core::joint::control::Action::Amend { key, .. } =
-                                    &engine.state().commands[&id].command.action
-                            {
-                                timed_amendments.insert(binding.client_id(key.id)?);
-                            }
-                            engine.apply(Event::Receipt(receipt))?;
-                            break;
+                            timed_amendments.insert(binding.client_id(order_id)?);
                         }
+                        engine.apply(Event::Receipt(receipt))?;
                     }
                 }
                 // The cumulative amount was needed before the amendment's
@@ -815,6 +827,28 @@ impl Recovery {
                 for order_id in std::mem::take(&mut self.absent_orders) {
                     for receipt in unplaced_after_window(engine.state(), order_id, self.started_ns) {
                         engine.apply(Event::Receipt(receipt))?;
+                    }
+                }
+                // Point lookup returning an old namesake is NOT a not-found
+                // response. Require independent coverage for the entire
+                // acceptance window and no unassigned execution in this cut.
+                if !self.incomplete.contains("orders") && !self.incomplete.contains("fills")
+                    && fills.iter().all(|f| f.client_id.is_some())
+                    && let Some(start) = self.history_start_ms
+                {
+                    for (id, evidence) in std::mem::take(&mut self.historical_names) {
+                        let Some(interval) = post_interval(engine.state(), id) else { continue };
+                        if start > interval.lower_ms
+                            || interval.upper_ms.checked_add(crate::rest::BINANCE_RECV_WINDOW_MS)
+                                .is_none_or(|end| end >= self.end_ms)
+                            || managed_ids.contains_key(&id)
+                        { continue; }
+                        let client = binding.client_id(id)?;
+                        if fills.iter().any(|f| f.client_id.as_ref() == Some(&client)) { continue; }
+                        for mut receipt in unplaced_after_window(engine.state(), id, self.started_ns) {
+                            receipt.evidence = format!("not-sent:historical namesake {evidence}; no order or execution in complete history {start}..{}", self.end_ms);
+                            engine.apply(Event::Receipt(receipt))?;
+                        }
                     }
                 }
                 close_venue_terminated(binding, engine, &orders)?;
@@ -1269,6 +1303,17 @@ impl Recovery {
                         return Err("individual lookup conflicts with exchange order history".into());
                     }
                     self.hashes.push(order.evidence_hash.clone());
+                    let id = binding.order_id(client_id)?;
+                    if let Some(interval) = post_interval(engine.state(), id)
+                        && order.terminal
+                        && order.placed_ms.zip(order.updated_ms)
+                            .is_some_and(|(at, end)| at <= end && end < interval.lower_ms)
+                    {
+                        // The old execution belongs to a different incarnation.
+                        // It can neither fill nor acknowledge this Post.
+                        self.historical_names.insert(id, order.evidence_hash);
+                        continue;
+                    }
                     self.orders.push(order);
                 }
                 self.lookup_answers.clear();
@@ -1957,6 +2002,15 @@ fn close_venue_terminated(
         engine.apply(close)?;
     }
     Ok(())
+}
+
+// Only the reservation bound to this exact Attempt supplies exchange
+// time. Local receipt nanoseconds are not exchange timestamps.
+fn post_interval(state: &mm_core::engine::State, id: u64) -> Option<mm_core::request_budget::TimeRange> {
+    let (command, intent) = state.outstanding_attempts().find(|(_, i)|
+        matches!(&i.command.action, mm_core::joint::control::Action::Post { key, .. } if key.id == id))?;
+    let reservation = state.requests.budget.reservations.get(&format!("core/{command}"))?;
+    (intent.request_serial == Some(reservation.serial)).then_some(reservation.interval)
 }
 
 /// Refusals for the placements of `order_id` that were never placed.

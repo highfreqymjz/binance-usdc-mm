@@ -304,28 +304,6 @@ pub(crate) fn target(
         .min(super::risk::priced_lots(&risk, s, before[s], prices[s], &fair));
 
     }
-    // A missing or retained opposite target creates no hypothetical
-    // replacement obligation. Current reachable liabilities remain charged.
-    let replacing = [0, 1].map(|s| {
-        eligibility[s] == Eligibility::Ready
-            && (old[s].is_none() || i.contract.capabilities.amend_loses_priority)
-            && minimum_lots[s].is_some_and(|m| size[s] >= m)
-    });
-    for s in 0..2 {
-        let r = 1 - s;
-        if !replacing[r] || eligibility[s] == Eligibility::Pending {
-            continue;
-        }
-        let limit = super::risk::planned_limit(i, &fair, s, held[s], prices[r], old[r]);
-        risk[s].exit_limit_lots = risk[s].exit_limit_lots.min(limit);
-        if eligibility[s] == Eligibility::Ready {
-            size[s] = size[s].min(limit);
-        } else if held[s] > limit {
-            eligibility[s] = Eligibility::ReverseLimited;
-            sides[s] = Side::Withdraw;
-            size[s] = 0;
-        }
-    }
     // A known excessive resting obligation must not survive a failed
     // repricing or missing new entry evidence. Pending commands stay locked.
     for s in 0..2 {
@@ -446,36 +424,57 @@ pub(crate) fn target(
             }
         };
     }
-    // With no resting peer, assess() already charged joining at the
-    // back of the external queue. A missing target loses no priority.
-    // Withdrawing an actual peer invalidates its measured exit rank.
-    for _ in 0..2 {
-        for s in 0..2 {
-            let r = 1 - s;
-            if old[r].is_none() || eligibility[s] == Eligibility::Pending
-                || matches!(eligibility[r], Eligibility::Pending | Eligibility::QueueLost)
-                || matches!(sides[r], Side::Quote { .. })
-                || (sides[r] == Side::Hold && eligibility[r] == Eligibility::RetainPriority)
-            {
-                continue;
-            }
-            let limit = super::risk::withdrawal_limit(
-                i, &fair, &clock, s, held[s], risk[s].release_seconds,
-            );
-            risk[s].exit_limit_lots = risk[s].exit_limit_lots.min(limit);
-            if size[s] <= limit {
-                continue;
-            }
-            if let Side::Quote { price, .. } = sides[s]
-                && minimum_lots[s].is_some_and(|m| limit >= m)
-            {
-                sides[s] = Side::Quote { price, lots: limit };
-                size[s] = limit;
-            } else {
-                sides[s] = Side::Withdraw;
-                size[s] = 0;
-                eligibility[s] = Eligibility::ReverseLimited;
-            }
+    // Both legs see the same immutable pre-projection actions. If a
+    // peer disappears, recompute the surviving limit from the original
+    // size, never from a provisional reduction at a discarded level.
+    let original = sides;
+    let limit_for = |s: usize, peer: Side| {
+        let r = 1 - s;
+        let base = risk[s].exit_limit_lots;
+        if size[s] == 0 || eligibility[s] == Eligibility::Pending
+            || matches!(peer, Side::Hold)
+            || (peer == Side::Withdraw && (old[r].is_none()
+                || eligibility[r] == Eligibility::QueueLost))
+        {
+            return base;
+        }
+        let (terms, price) = match original[s] {
+            Side::Quote { price, .. } => (&risk, price),
+            Side::Hold => match old[s] {
+                Some(o) => (&keep, o.price_ticks),
+                None => return base,
+            },
+            Side::Withdraw => return base,
+        };
+        super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, peer)
+    };
+    let mut limits = [0, 1].map(|s| limit_for(s, original[1-s]));
+    let blocked = [0, 1].map(|s| match original[s] {
+        Side::Quote { .. } => minimum_lots[s].is_none_or(|m| limits[s] < m),
+        Side::Hold => eligibility[s] == Eligibility::RetainPriority && limits[s] < held[s],
+        Side::Withdraw => false,
+    });
+    if blocked.contains(&true) {
+        let removed = if blocked[1-preferred] { 1-preferred } else { preferred };
+        let survivor = 1 - removed;
+        if original[removed] != Side::Withdraw {
+            limits[survivor] = limit_for(survivor, Side::Withdraw);
+        }
+    }
+    for s in 0..2 {
+        if eligibility[s] == Eligibility::Pending { continue; }
+        risk[s].exit_limit_lots = limits[s];
+        if size[s] <= limits[s] { continue; }
+        if let Side::Quote { price, .. } = original[s]
+            && minimum_lots[s].is_some_and(|min| limits[s] >= min)
+        {
+            size[s] = limits[s];
+            sides[s] = Side::Quote { price, lots: size[s] };
+        } else {
+            sides[s] = Side::Withdraw;
+            size[s] = 0;
+            eligibility[s] = Eligibility::ReverseLimited;
+            priority_checks[s] = None;
         }
     }
     for s in 0..2 {

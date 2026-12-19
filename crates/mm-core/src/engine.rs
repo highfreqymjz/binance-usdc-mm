@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 277;
+pub const STATE_VERSION: u32 = 278;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -1269,6 +1269,7 @@ pub enum EventOf<C, M, D, R, F> {
     /// built from, whether that tree was clean, and the SHA-256 of the
     /// approved configuration file it loaded. Committed once at each start.
     ServiceIdentity {
+        allocation_floor: u64,
         source_commit: String,
         source_clean: bool,
         approved_config_sha256: String,
@@ -2772,8 +2773,17 @@ impl Engine {
     /// encoded whole here.
     fn commit_payload(
         &mut self,
+        event: Event,
+        values: &[&str],
+        digests: &[String],
+    ) -> Result<u64> {
+        self.commit_with_admission(event, values, &mut false, digests)
+    }
+    fn commit_with_admission(
+        &mut self,
         mut event: Event,
         values: &[&str],
+        withdraw: &mut bool,
         // The SHA-256 of each embedded value, or none.
         digests: &[String],
     ) -> Result<u64> {
@@ -2848,7 +2858,7 @@ impl Engine {
             next.maker_funding.0 = self.state.maker_funding.0.clone();
         }
         lap(1);
-        next.apply_committed(&event)?;
+        next.apply_committed(&event, withdraw)?;
         // A withdrawal can validate the old obligations before mutating
         // them. Enable its fresh cache only after all nested events finish.
         // Derivation may replace the market even for a bookkeeping event.
@@ -3015,15 +3025,21 @@ impl Engine {
         command_id: u64,
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
-    ) -> Result<u64> {
+    ) -> Result<Option<u64>> {
         self.check_wal_risk_headroom()?;
-        let sequence = self.commit_payload(Event::Attempt {
+        // Only a refusal in the Attempt reducer can leave a withdrawable
+        // Prepared intent. No journal or transport failure sets this flag.
+        let mut withdraw = false;
+        let sequence = match self.commit_with_admission(Event::Attempt {
             command_id,
             now_ns,
             accounting_time,
-        }, &[], &[])?;
+        }, &[], &mut withdraw, &[]) {
+            Err(_) if withdraw => return Ok(None),
+            result => result?,
+        };
         self.taken_commands = self.taken_commands.saturating_add(1);
-        Ok(sequence)
+        Ok(Some(sequence))
     }
     pub fn command_attempt_durable(&mut self, sequence: u64) -> Result<bool> {
         self.journal.sequence_durable(sequence)

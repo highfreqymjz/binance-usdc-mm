@@ -5,7 +5,7 @@ impl State {
     /// transitions, with every fact and nested event it carries, then the
     /// state derived from the committed facts, once (final design §6.1
     /// `core.update_once`, §7: 事件解码/事实只处理一次).
-    pub(super) fn apply_committed(&mut self, event: &Event) -> Result<()> {
+    pub(super) fn apply_committed(&mut self, event: &Event, withdraw: &mut bool) -> Result<()> {
         self.settled_native_terminals.clear();
         if let Event::CalibrationIndexBudget { bytes_per_index } = event {
             if *bytes_per_index > Self::MAX_CALIBRATION_INDEX_BYTES {
@@ -52,7 +52,7 @@ impl State {
             _=>None,
         };
         let before=self.ledger.position;
-        self.apply_inner(event)?;
+        self.reduce_inner(event, withdraw)?;
         if matches!(event,Event::ClockDiscontinuity {..}) {
             self.maker_valid_until_ns=[None;2];
             self.holding=Default::default();
@@ -95,6 +95,9 @@ impl State {
     /// events of the same record enter here or at `apply_scoped`; neither
     /// derives state (`derive_committed`).
     pub(super) fn apply_inner(&mut self, event: &Event) -> Result<()> {
+        self.reduce_inner(event, &mut false)
+    }
+    fn reduce_inner(&mut self, event: &Event, withdraw: &mut bool) -> Result<()> {
         let (cash_rows, trade_rows) = match event {
             Event::Cash { .. } => (1, 0),
             Event::Fill { .. } => (0, 1),
@@ -126,7 +129,7 @@ impl State {
             (received >= sent && sent >= intent.created_ns && received > intent.created_ns)
                 .then(|| (id, received - intent.created_ns))
         })).flatten();
-        self.apply_scoped(event, false)?;
+        self.reduce_event(event, false, withdraw)?;
         if let Some((id, delay)) = protection
             && let Some(intent) = self.commands.get(&id)
             && matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected)

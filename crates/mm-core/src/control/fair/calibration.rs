@@ -33,7 +33,7 @@ struct Origin {
     errors: Vec<f64>,
     imbalance: f64,
     last_imbalance: Option<f64>,
-    sensitivity: f64,
+    sensitivity: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -95,9 +95,9 @@ impl Scores {
         }
         // Price labels do not depend on a simultaneous depth update.
         self.joint_mass *= decay;
-        if let Some(terminal) = o.last_imbalance {
+        if let (Some(terminal), Some(sensitivity)) = (o.last_imbalance, o.sensitivity) {
             let flow = o.errors.iter().sum::<f64>();
-            let liquidity = o.sensitivity * (terminal - o.imbalance);
+            let liquidity = sensitivity * (terminal - o.imbalance);
             let v = [flow, liquidity, e - flow - liquidity];
             let previous = self.joint_mass;
             self.joint_mass += 1.;
@@ -356,26 +356,11 @@ impl Calibration {
         self.support_ns = support;
         self.public_ns = scales;
         let horizons = self.public_ns.clone();
-        self.pending.retain(|h, _| horizons.contains(h));
         for scores in &mut self.scores {
-            scores.retain(|h, _| horizons.contains(h));
+            scores.retain(|h, score| horizons.contains(h) || score.last_end == now);
         }
         for h in horizons {
-            if let Some(mut o) = self.pending.remove(&h)
-                && o.valid_until > now.min(o.end)
-            {
-                if now <= o.end {
-                    o.last = mid;
-                    o.valid_until = until;
-                    o.last_imbalance = Some(imbalance);
-                }
-                if now < o.end {
-                    self.pending.insert(h, o);
-                    continue;
-                }
-                let score = self.scores[o.regime].entry(h).or_default();
-                if let Err(error) = score.record(&o) { self.window_failure = Some((h, error)); }
-            }
+            if self.pending.contains_key(&h) { continue; }
             if h as f64 * 1e-9 <= response.maximum_seconds {
                 due.push(h);
             }
@@ -412,11 +397,10 @@ impl Calibration {
                 }
             }
             let x = contribution.iter().sum::<f64>();
-            let slope = match op.imbalance_sensitivity(&law.parameters, features, h, &jumps) {
-                Ok(slope) => slope,
-                Err(error) => { self.window_failure = Some((h, error)); continue; }
+            let sensitivity = match op.imbalance_sensitivity(&law.parameters, features, h, &jumps) {
+                Ok(slope) => Some(mix_sensitivity + slope),
+                Err(error) => { self.window_failure = Some((h, error)); None }
             };
-            let sensitivity = mix_sensitivity + slope;
             self.pending.insert(
                 h,
                 Origin {
@@ -447,7 +431,7 @@ impl Calibration {
     }
 
     pub(crate) fn refuse(&mut self, reason: String) {
-        self.interrupt();
+        self.opened = None;
         self.last_failure = Some(reason);
     }
     pub(crate) fn diagnostics(&self) -> serde_json::Value {
@@ -489,7 +473,7 @@ impl Calibration {
     }
     // A newer ticker identifies a label, but not a fresh depth covariate.
     // A ticker-only endpoint supports loss evaluation, not joint attribution.
-    pub(crate) fn advance_labels(&mut self, now: u64, mid: f64, until: u64) {
+    pub(crate) fn advance_labels(&mut self, now: u64, mid: f64, until: u64, imbalance: Option<f64>) {
         self.opened = None;
         self.pending.retain(|&h, o| {
             if o.valid_until <= now.min(o.end) {
@@ -497,7 +481,7 @@ impl Calibration {
             }
             if now <= o.end {
                 o.last = mid;
-                o.last_imbalance = None;
+                o.last_imbalance = imbalance;
                 o.valid_until = until;
             }
             if now >= o.end {
