@@ -480,7 +480,8 @@ pub(crate) fn target(
     for s in 0..2 {
         if eligibility[s] == Eligibility::RetainPriority {
             let exit_limit_lots = risk[s].exit_limit_lots;
-            risk[s] = super::risk::SideRisk { exit_limit_lots, ..keep[s] };
+            risk[s] = keep[s];
+            risk[s].exit_limit_lots = exit_limit_lots;
         }
     }
     Ok((Target {
