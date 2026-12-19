@@ -481,6 +481,8 @@ pub struct SendTrace {
     pub permit_sample_ns: Option<u64>,
     /// Attempt → durable watermark, for a write that waits for it.
     pub durable_wait_ns: Option<u64>,
+    /// Journal publication only, excludes admission, projection and encoding.
+    pub publish_ns: Option<u64>,
     /// The socket handoff; None when nothing was sent.
     pub send_ns: Option<u64>,
     /// The response read; None without a response.
@@ -731,6 +733,7 @@ pub struct AsyncDispatch {
     cancel: bool,
     attempt_ns: u64,
     durable_wait_ns: Option<u64>,
+    publish_ns: Option<u64>,
     response_ns: Option<u64>,
 }
 pub(crate) enum Admission {
@@ -844,18 +847,18 @@ impl AsyncDispatch {
         if cancel && !engine.state().safety_sendable(id, before) {
             return Err(WRITE_NOT_COVERED.into());
         }
-        let durable_attempt = if increasing || cancel {
+        let (durable_attempt, publish_ns) = if increasing || cancel {
             use mm_core::engine::AttemptAdmission;
             match engine.stage_command_attempt(id, paired.as_ref().map(|x| x.0), before, options.accounting_time)? {
                 AttemptAdmission::Withdraw(invalid) => return Ok(Admission::Withdraw(invalid)),
-                AttemptAdmission::Durable { sequence, paired: admitted } => {
+                AttemptAdmission::Durable { sequence, paired: admitted, publish_ns } => {
                     if !admitted { paired = None; }
-                    Some(sequence)
+                    (Some(sequence), publish_ns)
                 }
             }
         } else {
             engine.take_command(id, before, options.accounting_time)?;
-            None
+            (None, None)
         };
         // stage_command_attempt returns only after synchronous publication.
         // Both independent request serials share this observed watermark.
@@ -1050,6 +1053,7 @@ impl AsyncDispatch {
                 cancel,
                 attempt_ns: before,
                 durable_wait_ns,
+                publish_ns,
                 response_ns: None,
             };
             // A write permitted from its admission goes now.
@@ -1073,6 +1077,7 @@ impl AsyncDispatch {
             decision_ingress_ns: self.decision_ingress_ns,
             attempt_ns: self.attempt_ns,
             durable_wait_ns: self.durable_wait_ns,
+            publish_ns: self.publish_ns,
             send_ns: (send_ns != 0).then_some(send_ns),
             response_ns: self.response_ns,
             ws: self.ws,

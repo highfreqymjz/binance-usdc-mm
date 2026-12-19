@@ -12,45 +12,46 @@ impl State {
         self.support_gate(model, &market)?;
         // Waiting commands already appear in execution_obligations.
         let pending = self.execution_obligations()?;
-        self.quote_gate_for_model(action, &market, model, Obligations::of(&pending))
+        self.quote_gate(action, &market, Obligations::of(&pending))
     }
 
     /// Waiting and dispatch both bind the entire funded remainder.
-    pub(super) fn quote_gate_for_model(
-        &self, action: &Action, market: &MakerMarket, model: &Model,
+    pub(super) fn quote_gate(
+        &self, action: &Action, market: &MakerMarket,
         obligations: Obligations<'_>,
     ) -> Result<()> {
         self.check_quote_quantity(action)?;
         // Standalone admission checked support above. Dispatch checked it
         // on the reconstructed pre-wire view, with the real account intact.
         market.freshness.as_ref().map_err(Clone::clone)?;
-        let (side, ticks, post) = match action {
-            Action::Post { key, side, price, .. } => (i64::from(*side), *price, Some(key)),
+        let (side, ticks) = match action {
+            Action::Post { side, price, .. } => (i64::from(*side), *price),
             Action::Amend { key, price, .. } => {
                 let order = self.orders.get(&key.id).ok_or("unknown amend order")?;
-                (order.order.side, *price, None)
+                (order.order.side, *price)
             }
             Action::Cancel { .. } | Action::Reduce { .. } => return Ok(()),
         };
         let price = ticks.checked_mul(self.config.contract.units().tick).ok_or("quote price overflow")?;
-        self.check_quote_leg((side, price, post), market, model, obligations)
+        self.check_quote_leg((side, price), market, obligations)
     }
 
     fn check_quote_leg(
-        &self, (side, price, post): (i64, i64, Option<&OrderKey>),
-        market: &MakerMarket, model: &Model, obligations: Obligations<'_>,
+        &self, (side, price): (i64, i64),
+        market: &MakerMarket, obligations: Obligations<'_>,
     ) -> Result<()> {
         if !self.config.mandate.allows_side(side) {
             return Err("risk mandate does not authorize quoting this side".into());
         }
+        // Validate the historical observation's units without assuming
+        // that its size is still available at the current price.
         if crate::control::execution::covered_depth_lots(
-                &self.book, i8::try_from(side).map_err(|_| "invalid order side")?, price, self.config.contract.units().lot,
-            ).is_none()
-        {
-            return Err("Unknown: FIFO entry lacks covered depth".into());
+            &self.book, i8::try_from(side).map_err(|_| "invalid order side")?,
+            price, self.config.contract.units().lot,
+        ).is_none() {
+            return Err("Unknown: invalid covered depth level".into());
         }
-        let post = post.filter(|_| model.queue_filter_budget.is_some_and(|budget| budget.states >= 4));
-        self.passive_quote_eligibility_from(side, price, market, obligations, post)?;
+        Self::passive_quote_eligibility_from(side, price, market, obligations)?;
         Self::price_band_gate(side, price, market)
     }
     pub(super) fn current_rate_authority(&self, now_ns: u64) -> Result<&crate::input::AuthorityObservation> {
@@ -207,37 +208,18 @@ impl State {
     }
 
     fn passive_quote_eligibility_from(
-        &self,
         side: i64,
         price: i64,
         market: &MakerMarket,
         obligations: Obligations<'_>,
-        post: Option<&OrderKey>,
     ) -> Result<()> {
         if obligations.iter().any(|(_, order)| order.side != side
             && order.prices.iter().any(|own| if side > 0 { price >= own } else { price <= own }))
         { return Err("quote crosses a reachable opposite own order".into()); }
         // support_gate already proved book validity and freshness.
         let &([bid, ask], scope) = market.touch.as_ref().map_err(Clone::clone)?;
-        let index = usize::from(side < 0);
-        if (side > 0 && price >= ask) || (side < 0 && price <= bid) {
-            return Err("maker price crosses the visible book".into());
-        }
-        if !self.book.coverage.as_ref().is_some_and(|c| (c.bid_floor..=c.ask_ceiling).contains(&price))
-        {
-            return Err("Unknown: Maker price outside observed depth coverage".into());
-        }
-        // Before preparation the native observation can seed the new
-        // generation. At Attempt and handoff prove that the very same
-        // exchange-time and size were actually recorded for this order.
-        let fresh_touch = price == [bid,ask][index]
-            && post.zip(scope.post_anchor(index)).is_some_and(|(key,anchor)| {
-                !self.orders.contains_key(&key.id) || self.execution.orders.get(key)
-                    .and_then(|o| o.queue_entry.as_ref())
-                    .is_some_and(|entry| entry.post_anchor == Some(anchor))
-            });
-        if !fresh_touch && !scope.permits(index, price, [bid, ask]) {
-            return Err(format!("Unknown: Maker price lacks queue evidence ({})", scope.reason()).into());
+        if !scope.permits(usize::from(side < 0), price, [bid, ask]) {
+            return Err(format!("Unknown: Maker price outside passive support ({})", scope.reason()).into());
         }
         Ok(())
     }
@@ -380,7 +362,7 @@ impl State {
             // Activation checked the exchange grid and quantity. The reserved
             // order price can exceed the actual target of a downward amend.
             let price = amend.map_or(order.price, |(new, _)| new);
-            quotes[index] = Some((order.order.side, price, post));
+            quotes[index] = Some((order.order.side, price));
             let display = Self::display_of(&order, amend)?.ok_or("an activated order holds no obligation")?;
             overlay.push((id, display));
         }
@@ -389,7 +371,7 @@ impl State {
         if let Some(work) = review { work.check_deadline()?; }
         self.support_gate(model, market)?;
         for quote in quotes.into_iter().flatten() {
-            self.check_quote_leg(quote, market, model, obligations)?;
+            self.check_quote_leg(quote, market, obligations)?;
         }
         self.check_risk_at(risk, now, obligations, active).map(|_| ())
     }

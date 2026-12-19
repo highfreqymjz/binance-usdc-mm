@@ -513,6 +513,8 @@ impl<'a> Projection<'a> {
             // Equal clock laws occur during cold start. Evaluate the adjoint
             // once per distinct supported RMS exposure, never per atom.
             let mut sensitivities = std::collections::BTreeMap::new();
+            let mut impact_by_clock = std::collections::BTreeMap::new();
+            let mut exposure = vec![0.; conditional.len()];
             for operation in 0..3 {
                 if operation != 1 && !operations.contains(&operation) {
                     continue;
@@ -536,13 +538,40 @@ impl<'a> Projection<'a> {
                 let mut shift = 0.;
                 let mut shift_variance = 0.;
                 let mut atom_mass = 0.;
+                let mut impact_variance = [0_f64; 2];
                 let mut integrated = vec![0.; base.len()];
                 for &(seconds, w) in atoms {
                     let ns = (seconds * 1e9).ceil() as u64;
                     // Beyond support the event cannot contribute service.
                     // Keep its full latency in timing risk and authorization.
                     let probability = w / mass;
-                    let counts = integrate(ns.min(upper))?;
+                    let supported = ns.min(upper);
+                    let counts = integrate(supported)?;
+                    mean_ns += probability * ns as f64;
+                    second_ns += probability * (supported as f64).powi(2);
+                    last_ns = last_ns.max(ns);
+                    let mut change = 0.;
+                    for (j, n) in counts.iter().copied().enumerate() {
+                        integrated[j] += probability * n;
+                        if let Some(row) = law.parameters.channels[j].kind.impact_index() {
+                            exposure[row] = n;
+                            change += n * conditional[row].jump_ticks;
+                            qv += probability * n * conditional[row].second;
+                        }
+                    }
+                    // Integrate conditional variances, not the variance of
+                    // averaged counts. Retain both the joint shock and the
+                    // corresponding aggressor shock without duplicating it.
+                    let variance = match impact_by_clock.entry(supported) {
+                        std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            let (diag, cross, side) = cut.variance(&exposure)?;
+                            *e.insert(side.map(|sigma| (diag + cross).max(sigma * sigma)))
+                        }
+                    };
+                    for s in 0..2 {
+                        impact_variance[s] += probability * variance[s];
+                    }
                     if operation != 1 && ns < horizon_ns {
                         duration += probability * (horizon_ns - ns) as f64;
                         for j in 0..counts.len() {
@@ -551,17 +580,6 @@ impl<'a> Projection<'a> {
                                 return Err("invalid service integral".into());
                             }
                             flow[j] += probability * n;
-                        }
-                    }
-                    mean_ns += probability * ns as f64;
-                    second_ns += probability * (ns as f64).powi(2);
-                    last_ns = last_ns.max(ns);
-                    let mut change = 0.;
-                    for (j, n) in counts.iter().copied().enumerate() {
-                        integrated[j] += probability * n;
-                        if let Some(row) = law.parameters.channels[j].kind.impact_index() {
-                            change += n * conditional[row].jump_ticks;
-                            qv += probability * n * conditional[row].second;
                         }
                     }
                     if !probability.is_finite() || probability <= 0. {
@@ -581,23 +599,20 @@ impl<'a> Projection<'a> {
                 // Re-evaluate the nonlinear propagation at that clock. Timing
                 // risk still charges the entire measured lag beyond support.
                 let sensitivity_ns = (second_ns.sqrt().ceil() as u64).min(upper);
-                let uncertainty_ticks = *match sensitivities.entry(sensitivity_ns) {
+                let parameters = *match sensitivities.entry(sensitivity_ns) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
-                        let counts = integrate(sensitivity_ns)?;
-                        let weights: Vec<_> = law.parameters.channels.iter().zip(counts.iter())
-                            .filter_map(|(c,n)| c.kind.impact_index().map(|_| *n)).collect();
-                        let (diag, cross, side) = cut.variance(&weights)?;
                         let (mut parts, unresolved) = op.parameter_variance(
                             law, memory, features, &base, sensitivity_ns, conditional)?;
-                        // Preserve sensitivity in weakly identified directions
-                        // in the execution envelope, without reporting it as data.
+                        // The observed and damping terms partition one metric.
                         parts[0] += unresolved;
-                        let parameters = parts.into_iter().map(f64::sqrt).sum::<f64>();
-                        let impact = (diag + cross).max(0.).sqrt();
-                        e.insert(side.map(|sigma| parameters + impact.max(2.*sigma)))
+                        e.insert(parts.into_iter().map(f64::sqrt).sum::<f64>())
                     }
                 };
+                let uncertainty_ticks = impact_variance.map(|v| parameters + v.sqrt());
+                if uncertainty_ticks.iter().any(|u| !u.is_finite()) {
+                    return Err("nonfinite execution uncertainty".into());
+                }
                 timing.push(Timing {
                     sensitivity_ns,
                     uncertainty_ticks,

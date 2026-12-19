@@ -36,6 +36,9 @@ pub struct Quality {
     pub reverse_resting_fraction: Option<f64>,
     pub mean_abs_inventory_lots: Option<f64>,
     pub completed_holds: u64,
+    pub holds_to_flat: u64,
+    pub holds_through_zero: u64,
+    pub reversed_into_atoms: u128,
     pub hold_p50_ns_upper: Option<u64>,
     pub hold_p99_ns_upper: Option<u64>,
     pub trading_wealth_18: Option<i128>,
@@ -182,6 +185,12 @@ impl Realized {
                 let n = self.durations.entry(bin).or_default();
                 *n = n.saturating_add(1);
                 self.report.completed_holds = self.report.completed_holds.saturating_add(1);
+                if after == 0 {
+                    self.report.holds_to_flat += 1;
+                } else {
+                    self.report.holds_through_zero += 1;
+                    self.report.reversed_into_atoms += u128::from(after.unsigned_abs());
+                }
             }
             self.started = (after != 0).then_some(to);
         }

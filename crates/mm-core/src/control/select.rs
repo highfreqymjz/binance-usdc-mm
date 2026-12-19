@@ -195,7 +195,6 @@ pub(super) fn invalid_queue(o: &OrderBelief) -> bool {
         && o.resting
         && !o.reduce_only
         && !o.command_pending
-        && !o.awaiting_rank()
         && o.queue_ahead.as_ref().is_some_and(|q| q.validate().is_err())
 }
 

@@ -1530,62 +1530,88 @@ pub(crate) fn run_claimed(
                 session.account_update_pending() || state.health.as_ref()
                     .is_none_or(|health| health.expired(state.clock_ns))
             };
-            let awaiting_account = serving && account_blocked(engine.state(), &session);
-            let tick = driver
-                .as_mut()
-                .map(|d| d.tick_with_ingress(&mut engine, &mut session, no_backlog))
-                .and_then(|tick| match tick {
-                    // Refused by the request budget before anything was
-                    // recorded or sent: the next turn tries again. Stopping
-                    // here took the Live service down on a busy second.
-                    Err(reason) if crate::driver::budget_refused(&reason) => {
-                        runlog.emit(Log::new(Category::Gate, Reason::DriverStepDeferred).detail(&reason));
-                        None
+            // Only a completed writer or a restored account can re-enter.
+            // Admission itself ends the loop, so it cannot spin on a
+            // blocked command or send a chain of new plans without ingress.
+            let mut driver_started = ticking;
+            let tick = loop {
+                let awaiting_account = serving && account_blocked(engine.state(), &session);
+                let tick = driver
+                    .as_mut()
+                    .map(|d| d.tick_with_ingress(&mut engine, &mut session, no_backlog))
+                    .and_then(|tick| match tick {
+                        // Refused by the request budget before anything was
+                        // recorded or sent: the next turn tries again. Stopping
+                        // here took the Live service down on a busy second.
+                        Err(reason) if crate::driver::budget_refused(&reason) => {
+                            runlog.emit(Log::new(Category::Gate, Reason::DriverStepDeferred).detail(&reason));
+                            None
+                        }
+                        other => Some(other),
+                    });
+                if tick.is_some() {
+                    latency.record_since(Stage::DriverTick, driver_started);
+                }
+                // The driver has consumed this turn's facts. Release durable
+                // writes before serializing the preparation trace or starting
+                // another review. On a driver error no new write can leave.
+                if !matches!(&tick, Some(Err(_))) && let Some(driver) = &mut driver {
+                    driver.finish_mutation_turn(&mut engine, &session)?;
+                }
+                if let Some((cut, due, notes)) = pending_notes.take() {
+                    record_decisions(&runlog, notes.into_iter(), &cut, &mut operating, &mut latency, due);
+                }
+                // A command completion can immediately unblock the next send.
+                if let Some(Ok(Some(outcome))) = &tick {
+                    crate::runlog::note_dispatch(&runlog, outcome, engine.state());
+                    service_waker.wake();
+                }
+                if let Some(driver) = &mut driver {
+                    for margin in driver.take_lease_margins() {
+                        latency.record(Stage::LeaseMargin, margin);
                     }
-                    other => Some(other),
-                });
-            if tick.is_some() {
-                latency.record_since(Stage::DriverTick, ticking);
-            }
-            // The driver has consumed this turn's facts. Release durable
-            // writes before serializing the preparation trace or starting
-            // another review. On a driver error no new write can leave.
-            if !matches!(&tick, Some(Err(_))) && let Some(driver) = &mut driver {
-                driver.finish_mutation_turn(&mut engine, &session)?;
-            }
-            if let Some((cut, due, notes)) = pending_notes {
-                record_decisions(&runlog, notes.into_iter(), &cut, &mut operating, &mut latency, due);
-            }
+                }
+                if let Some(trace) = driver.as_mut().and_then(crate::driver::Driver::take_send_trace) {
+                    operating.note_send(&trace, engine.state(), &mut latency);
+                }
+                // The ordinary review preceded this answer. Apply the new
+                // order/position cut to the same scheduler now. An outstanding
+                // prepared sibling, protection or reconciliation keeps priority.
+                // A restored account deserves the same immediate review as an
+                // order answer. tick_model rederives feed health and next_work
+                // still owns all priorities. Never submit a second review if
+                // both transitions occurred in one turn.
+                let restored = awaiting_account && matches!(&tick, Some(Ok(_)))
+                    && !account_blocked(engine.state(), &session);
+                if !serving || !(restored || matches!(&tick, Some(Ok(Some(_))))) {
+                    break tick;
+                }
+                let at = engine.state().clock_ns;
+                session.tick_model(&mut engine, at)?;
+                let prepared = engine.state().pending_commands().any(|(_, intent)|
+                    intent.status == mm_core::engine::CommandStatus::Prepared);
+                // An answer or newly reconciled account can unblock a sibling
+                // or produce a fresh plan. Do not park or serialize diagnostics
+                // before its first scheduling opportunity. Yield immediately
+                // to newer ingress; the next drain owns that newer cut.
+                let peer = matches!(&tick, Some(Ok(Some(_))))
+                    && driver.as_ref().is_some_and(|d| d.mutation_inflight());
+                if !(prepared || peer) || !no_backlog
+                    || inflight.iter().any(|stamp| stamp.load(Ordering::SeqCst) != 0)
+                    || ingress.queued()
+                {
+                    emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
+                    if prepared { service_waker.wake(); }
+                    break tick;
+                }
+                let notes = session.take_decision_notes().collect::<Vec<_>>();
+                pending_notes = Some((engine.shared_state(), session.decision_due_since().is_some(), notes));
+                if let Some(driver) = &mut driver { driver.begin_mutation_turn(); }
+                driver_started = Instant::now();
+            };
             // The turn's full-chain marks (§12.3), receive → each stage.
             for (mark, ns) in crate::stage_marks::finish() {
                 latency.record(Stage::of_mark(mark), ns);
-            }
-            // A command completion can immediately unblock the next send.
-            if let Some(Ok(Some(outcome))) = &tick {
-                crate::runlog::note_dispatch(&runlog, outcome, engine.state());
-                service_waker.wake();
-            }
-            if let Some(driver) = &mut driver {
-                for margin in driver.take_lease_margins() {
-                    latency.record(Stage::LeaseMargin, margin);
-                }
-            }
-            if let Some(trace) = driver.as_mut().and_then(crate::driver::Driver::take_send_trace) {
-                operating.note_send(&trace, engine.state(), &mut latency);
-            }
-            // The ordinary review preceded this answer. Apply the new
-            // order/position cut to the same scheduler now. An outstanding
-            // prepared sibling, protection or reconciliation keeps priority.
-            // A restored account deserves the same immediate review as an
-            // order answer. tick_model rederives feed health and next_work
-            // still owns all priorities. Never submit a second review if
-            // both transitions occurred in one turn.
-            let restored = awaiting_account && matches!(&tick, Some(Ok(_)))
-                && !account_blocked(engine.state(), &session);
-            if serving && (restored || matches!(&tick, Some(Ok(Some(_))))) {
-                let at = engine.state().clock_ns;
-                session.tick_model(&mut engine, at)?;
-                emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
             }
             if let Some(Err(reason)) = tick {
                 runlog.emit(

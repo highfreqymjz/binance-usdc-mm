@@ -2537,7 +2537,7 @@ impl Follower {
 /// A single publication covers exactly the admitted identities. An
 /// inadmissible companion remains Prepared for its own scheduler review.
 pub enum AttemptAdmission {
-    Durable { sequence: u64, paired: bool },
+    Durable { sequence: u64, paired: bool, publish_ns: Option<u64> },
     Withdraw(u64),
 }
 
@@ -2962,7 +2962,11 @@ impl Engine {
         // charged request before transport. A crash before that cut leaves
         // the original venue orders intact, including any proposed cancels.
         // Standalone protection, SafeExit, Attempt and receipts stay durable.
-        let local_decision = matches!(&event, Event::Decision { .. });
+        // Sent changes only the local handoff clock. The preceding durable
+        // Attempt already charges the entire request and is never retried:
+        // BeginSession turns it into Unknown even without this stamp.
+        // Include the stamp in the next durable cut (including any receipt).
+        let local_only = matches!(&event, Event::Decision { .. } | Event::Sent { .. });
         // Preserve every attempt before dispatch. Read completions can
         // travel with the next durable account snapshot: on crash the
         // saved attempt remains charged and restart marks it Unknown.
@@ -2991,7 +2995,7 @@ impl Engine {
         // Expired request retirement releases no live counter and
         // creates no order. Recovery from the preceding account cut
         // merely retains already expired entries until the next sweep.
-        let transient = local_decision || read_completion || transport_only
+        let transient = local_only || read_completion || transport_only
             || matches!(&event, Event::RetireRequests { .. })
             || class == Class::Routine || matches!(&event,
             Event::InstallModel {..} | Event::SwitchModel {..} | Event::InstallControl {..}
@@ -3004,7 +3008,7 @@ impl Engine {
             || self.state.safety.emergency_reason != next.safety.emergency_reason
             || self.state.reduce_halts != next.reduce_halts
             || self.state.protective_cancel_ttl_ns != next.protective_cancel_ttl_ns
-            || (!local_decision && (!self.state.orders.ptr_eq(&next.orders)
+            || (!local_only && (!self.state.orders.ptr_eq(&next.orders)
                 || !self.state.commands.ptr_eq(&next.commands)))
             || self.state.service_stop.is_some();
         let proof = if next.handback_sequence.is_some() { self.handback.as_ref() } else { None };
@@ -3091,7 +3095,7 @@ impl Engine {
         let paired = peer.is_some_and(|id| self.state.commands.get(&id)
             .is_some_and(|i| i.status == CommandStatus::Attempted));
         self.taken_commands = self.taken_commands.saturating_add(1 + u64::from(paired));
-        Ok(AttemptAdmission::Durable { sequence, paired })
+        Ok(AttemptAdmission::Durable { sequence, paired, publish_ns: self.journal.last_publish_ns() })
     }
     /// Call `hold` before any record that is not an observation
     /// (`observation_only`: public market evidence, derived feed health, read-only

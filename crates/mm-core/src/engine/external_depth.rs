@@ -4,10 +4,13 @@ impl State {
     /// Ordinary decisions require snapshot coverage and a gap-free native
     /// depth source. A connected socket alone does not prove either.
     pub fn has_current_depth_coverage(&self) -> bool {
-        self.book.invalid.is_none()
-            && self.book.coverage.is_some()
+        self.current_coverage().is_some()
+    }
+
+    pub(super) fn current_coverage(&self) -> Option<&crate::facts::Coverage> {
+        self.book.coverage.as_ref().filter(|_| self.book.invalid.is_none()
             && self.public_sources.get(crate::input::PublicStream::DepthDelta.source())
-                .is_some_and(|cursor| !cursor.identified_gap())
+                .is_some_and(|cursor| !cursor.identified_gap()))
     }
 
     pub(super) fn matching_sides(&self, ticker: &crate::facts::Ticker) -> [bool; 2] {

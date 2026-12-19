@@ -727,9 +727,10 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     sums: Vec<Vec<[f64; SUMS]>>,
     /// Sparse counts indexed by total and ordinary quantity class.
     joint_sums: Vec<Vec<JointTradeSum>>,
-    /// Symmetric upper triangle of exchange-time cluster products.
+    /// Symmetric upper triangle of exchange-time cluster products divided
+    /// by the two classes' attributed masses. Common forgetting cancels.
     /// Each key is (trade ladder row, ordinary size category).
-    cluster_products: Vec<([(usize,usize);2],[f64;4])>,
+    normalized_cluster_products: Vec<([(usize,usize);2],[f64;4])>,
     /// Receipt clock the sums were last discounted to.
     discounted_ns: Option<u64>,
     /// Last fitted rate, including an explicitly learned zero.
@@ -1220,10 +1221,6 @@ impl TradeImpacts {
             for trade in &mut self.open {
                 trade.joint_weight *= decay;
             }
-            for (_, sums) in &mut self.cluster_products {
-                for x in sums { *x *= decay*decay; }
-            }
-            self.cluster_products.retain(|(_,s)|s[0]>0.);
             for class in self.joint_sums.iter_mut().flatten() {
                 for value in &mut class.sums {
                     *value *= decay;
@@ -1236,18 +1233,28 @@ impl TradeImpacts {
                 }
                 class.unresolved_quantity_weight *= decay;
             }
+            let mut forgotten = false;
             for sum in self.sums.iter_mut().flatten() {
+                let had_jump = sum[JUMP_WEIGHT] > 0.;
                 for (index, value) in sum.iter_mut().enumerate() {
                     *value *= if matches!(index, WEIGHT_SQUARED | JUMP_WEIGHT_SQUARED) { decay * decay } else { decay };
                 }
                 // A weight whose square has left the normal range of binary64
                 // no longer has an effective count: the category's trades are
                 // forgotten together rather than kept with Σw > 0, Σw² = 0.
-                if (sum[WEIGHT] > 0.0 && sum[WEIGHT_SQUARED] < f64::MIN_POSITIVE)
+                if (had_jump && sum[JUMP_WEIGHT] == 0.)
+                    || (sum[WEIGHT] > 0.0 && sum[WEIGHT_SQUARED] < f64::MIN_POSITIVE)
                     || (sum[JUMP_WEIGHT] > 0.0 && sum[JUMP_WEIGHT_SQUARED] < f64::MIN_POSITIVE)
                 {
                     *sum = [0.0; SUMS];
+                    forgotten = true;
                 }
+            }
+            if forgotten {
+                let sums = &self.sums;
+                self.normalized_cluster_products.retain(|(keys, _)| {
+                    keys.iter().all(|&(row,c)| sums[row][c][JUMP_WEIGHT] > 0.)
+                });
             }
             for scores in &mut self.class_scores {
                 scores.iter_mut().for_each(|value| *value *= decay);
@@ -1573,6 +1580,7 @@ impl TradeImpacts {
                 let Some((jump, changed)) = changes[index] else { continue };
                 let Some(category) = trade.category else { continue };
                 let weight = trade.joint_weight;
+                if weight <= 0. { continue; }
                 let sum = self.sum(trade.row, category);
                 // Score the forecast this J had before it enters the mean.
                 let mut next = *sum;
@@ -1588,20 +1596,42 @@ impl TradeImpacts {
                     next[SHARED] += weight;
                 }
                 if next.iter().all(|value| value.is_finite()) {
+                    let entry = cluster.entry((trade.row, category))
+                        .or_insert([sum[JUMP_WEIGHT], 0., 0.]);
                     *sum = next;
-                    let entry=cluster.entry((trade.row,category)).or_insert([0.;2]);
-                    entry[0]+=weight;
-                    entry[1]+=weight*jump;
+                    entry[1] += weight;
+                    entry[2] += weight * jump;
                 }
             }
-            for (&a,&[w,x]) in &cluster {
-                for (&b,&[v,y]) in cluster.range(a..) {
+            if cluster.is_empty() { continue; }
+            // For class a, r_a = W_old / (W_old + w_node).
+            // The normalized Gram update is D_r G D_r + z zᵀ, where
+            // z_a = (w_node, sum(w J)_node) / (W_old + w_node).
+            // No further multiplication on quiet ticks. This preserves the
+            // single-node identity exactly even for very old sparse rows.
+            for [old, w, x] in cluster.values_mut() {
+                let total = *old + *w;
+                *old /= total;
+                *w /= total;
+                *x /= total;
+            }
+            self.normalized_cluster_products.retain_mut(|(keys, products)| {
+                for key in keys {
+                    if let Some([ratio, _, _]) = cluster.get(key) {
+                        for value in products.iter_mut() { *value *= *ratio; }
+                    }
+                }
+                products[0] > 0.
+            });
+            for (&a, &[_, w, x]) in &cluster {
+                for (&b, &[_, v, y]) in cluster.range(a..) {
+                    if w*v == 0. { continue; }
                     let key=[a,b];
-                    let i=match self.cluster_products.binary_search_by_key(&key, |pair|pair.0) {
+                    let i=match self.normalized_cluster_products.binary_search_by_key(&key, |pair|pair.0) {
                         Ok(i)=>i,
-                        Err(i)=>{self.cluster_products.insert(i,(key,[0.;4]));i}
+                        Err(i)=>{self.normalized_cluster_products.insert(i,(key,[0.;4]));i}
                     };
-                    for (dst,val) in self.cluster_products[i].1.iter_mut().zip([w*v,x*v,w*y,x*y]) {
+                    for (dst,val) in self.normalized_cluster_products[i].1.iter_mut().zip([w*v,x*v,w*y,x*y]) {
                         *dst+=val;
                     }
                 }
@@ -1797,7 +1827,7 @@ impl TradeImpacts {
             joint_classes.push(self.joint_impact(row, &law.marks)?);
         }
         mm_core::joint::response::PriceResponse::new(
-            market.parameters_sha256.clone(), impacts, classes, joint_classes, self.cluster_products.clone(), maximum_seconds, self.forgetting_rate.ok_or("missing response discount fit")?,
+            market.parameters_sha256.clone(), impacts, classes, joint_classes, self.normalized_cluster_products.clone(), maximum_seconds, self.forgetting_rate.ok_or("missing response discount fit")?,
         )
     }
 }

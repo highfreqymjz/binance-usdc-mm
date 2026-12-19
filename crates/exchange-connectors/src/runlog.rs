@@ -75,9 +75,11 @@ pub enum Category {
     Operating,
 }
 /// Whether a record outlives the debug window (the summary class).
-fn retained(category: Category, _reason: Reason) -> bool {
+fn retained(category: Category, reason: Reason) -> bool {
     match category {
         Category::Wal => true,
+        Category::Command => matches!(reason, Reason::CommandWithdrawnBeforeAttempt
+            | Reason::CommandRevokedAfterAttempt | Reason::CommandUnknown | Reason::CommandRejected),
         Category::Process
         | Category::Trip
         | Category::Emergency

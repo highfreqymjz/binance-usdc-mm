@@ -595,6 +595,9 @@ impl Journal {
     pub(crate) fn fsyncs(&self) -> u64 {
         self.syncs
     }
+    pub(crate) fn last_publish_ns(&self) -> Option<u64> {
+        self.latencies.last().copied()
+    }
     pub(crate) fn take_fsync_ns(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.latencies)
     }

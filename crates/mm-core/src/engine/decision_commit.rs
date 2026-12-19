@@ -98,25 +98,25 @@ impl State {
             }
             if matches!(record.decision.choice,Choice::Quote{..}) {
                 let original = record.decision.target.as_ref().ok_or("missing quote target")?;
+                // Match dispatch: an unsigned vacancy cannot compete for
+                // capital on revalidation. An incumbent still requires its
+                // own renewal and retains its full reachable liability.
+                use crate::control::quote::Side;
+                let bound = [0,1].map(|s| original.deferred[s].is_none()
+                    && (matches!(original.sides[s], Side::Quote { .. })
+                        || inputs.orders.iter().any(|o|
+                            o.remaining_lots > 0 && usize::from(o.side < 0) == s)));
                 for s in 0..2 {
-                    if original.deferred[s].is_some() { inputs.entry[s] = false; }
+                    inputs.entry[s] &= bound[s];
                 }
                 let next = crate::control::select::current_target(&inputs,&model,&control.continuation,original.price_ticks)?;
                 point_identified = !next.fair.partial_depth
                     && original.fair.excitation_dominant == next.fair.excitation_dominant;
-                // Only a signed action or an incumbent renewal binds the side.
-                // A vacant, untouched peer cannot invalidate the other action.
-                let changed = (0..2).any(|s| {
-                    use crate::control::quote::Side;
-                    if original.deferred[s].is_some() { return false; }
-                    let incumbent = inputs.orders.iter().any(|o|
-                        o.remaining_lots > 0 && usize::from(o.side < 0) == s);
-                    if !incumbent && !matches!(original.sides[s], Side::Quote { .. }) {
-                        return false;
-                    }
+                let changed = (0..2).any(|s| bound[s] && (
                     !next.sides[s].covers(original.sides[s])
-                        || original.eligibility[s] != next.eligibility[s]
-                });
+                    || (original.eligibility[s] == crate::control::quote::Eligibility::RetainPriority
+                        && original.eligibility[s] != next.eligibility[s])
+                ));
                 point_identified &= original.fair.horizon_ns == next.fair.horizon_ns;
                 if changed {
                     return Err("deferred quote target changed".into());

@@ -435,7 +435,8 @@ pub struct PriceResponse {
     /// Per channel, the conditional joint law of full Hawkes quantity and
     /// identified ordinary service quantity. Absence is never an empty law.
     pub joint_classes: Vec<Vec<JointQuantityImpact>>,
-    pub cluster_products: Vec<([(usize,usize);2],[f64;4])>,
+    /// Same-timestamp Gram blocks normalized by both class jump masses.
+    pub normalized_cluster_products: Vec<([(usize,usize);2],[f64;4])>,
     /// Maximum duration covered by the conditional response operator, in seconds.
     pub maximum_seconds: f64,
     pub forgetting_per_second: f64,
@@ -565,9 +566,9 @@ impl PriceResponse {
             for (c,&p) in row.iter().zip(&probs) {
                 if p == 0. {continue;}
                 let key=(i,c.category);
-                self.cluster_products.binary_search_by_key(&[key,key],|pair|pair.0)
+                self.normalized_cluster_products.binary_search_by_key(&[key,key],|pair|pair.0)
                     .map_err(|_|"missing price cluster")?;
-                influence.insert(key,p/c.jump_weight);
+                influence.insert(key,p);
             }
             moments.push(moment);
         }
@@ -575,14 +576,14 @@ impl PriceResponse {
         let n = moments.len();
         let mut concentration = vec![0.;n];
         let mut pairs = Vec::new();
-        for ([a,b],[ww,xw,wy,xy]) in &self.cluster_products {
+        for ([a,b],[ww,xw,wy,xy]) in &self.normalized_cluster_products {
             let (Some(&p),Some(&q))=(influence.get(a),influence.get(b)) else {continue};
             let factor = p*q*if a==b {1.} else {2.};
             if a.0==b.0 {concentration[a.0]+=factor*ww;}
             pairs.push((a.0,b.0,factor,[*ww,*xw,*wy,*xy]));
         }
         // Normalize each row by its own effective independent timestamp mass.
-        let eps=f64::EPSILON*(self.cluster_products.len()+8) as f64;
+        let eps=f64::EPSILON*(self.normalized_cluster_products.len()+8) as f64;
         let mut excluded=vec![false;n];
         for (i,h) in concentration.iter_mut().enumerate(){
             if self.impacts[i].is_none() || self.classes[i].is_empty() {
@@ -598,7 +599,7 @@ impl PriceResponse {
                 imbalance_slopes[i]=0.;
                 continue;
             }
-            if !(*h>0. && 1.-*h>eps) {return Err(format!("insufficient independent price clusters at row {i}"));}
+            if !(*h>0. && 1.-*h>eps) {return Err(format!("invalid concentration for independent price clusters at row {i}: {h}"));}
             *h=(1.-*h).sqrt();
         }
         let mut terms=Vec::with_capacity(pairs.len());
@@ -630,10 +631,10 @@ impl PriceResponse {
 impl PriceResponse {
     pub fn new(
         market_parameters_sha256: String, impacts: Vec<Option<EventImpact>>, classes: Vec<Vec<QuantityImpact>>,
-        joint_classes: Vec<Vec<JointQuantityImpact>>, cluster_products:Vec<([(usize,usize);2],[f64;4])>, maximum_seconds: f64, forgetting_per_second: f64,
+        joint_classes: Vec<Vec<JointQuantityImpact>>, normalized_cluster_products:Vec<([(usize,usize);2],[f64;4])>, maximum_seconds: f64, forgetting_per_second: f64,
     ) -> Result<Self> {
         let response = Self {
-            market_parameters_sha256, impacts, classes, joint_classes, cluster_products, maximum_seconds, forgetting_per_second, prospective: Vec::new(),
+            market_parameters_sha256, impacts, classes, joint_classes, normalized_cluster_products, maximum_seconds, forgetting_per_second, prospective: Vec::new(),
             operator: CachedOperator::default(),
         };
         response.validate()?;
@@ -684,8 +685,8 @@ impl PriceResponse {
             };
             return fail(&format!("channel {channel} {what}"));
         }
-        if self.cluster_products.windows(2).any(|p|p[0].0>=p[1].0)
-            || self.cluster_products.iter().any(|([a,b],v)|a>b || b.0>=self.impacts.len()
+        if self.normalized_cluster_products.windows(2).any(|p|p[0].0>=p[1].0)
+            || self.normalized_cluster_products.iter().any(|([a,b],v)|a>b || b.0>=self.impacts.len()
                 || v[0]<=0. || v.iter().any(|x|!x.is_finite())) {
             return fail("invalid joint impact covariance evidence");
         }
@@ -1441,7 +1442,7 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
         classes: vec![sample.to_vec(), sample.to_vec(), vec![class(0,1.,1.,6.)]],
         joint_classes: vec![], maximum_seconds: 1., forgetting_per_second: 0.,
         prospective: vec![], operator: CachedOperator::default(),
-        cluster_products: vec![
+        normalized_cluster_products: vec![
             ([(0,1),(0,1)], [1.,2.,2.,4.]),
             ([(0,1),(2,0)], [1.,2.,6.,12.]),
             ([(0,2),(0,2)], [1.,4.,4.,16.]),
@@ -1458,7 +1459,7 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     published.classes[2] = sample[..1].to_vec();
     published.classes.push(Vec::new());
     published.joint_classes = vec![Vec::new(); 4];
-    published.cluster_products.retain(|([_, b], _)| b.0 < 2);
+    published.normalized_cluster_products.retain(|([_, b], _)| b.0 < 2);
     published.validate().unwrap();
     let cut = published.impact_cut(&[1.]).unwrap();
     assert_eq!(cut.moments.len(), 4);
@@ -1499,12 +1500,13 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     // A second independent deep observation makes its own error estimable.
     r.classes[2][0].jump_weight=2.;
     r.classes[2][0].weight=2.;
-    r.cluster_products.last_mut().unwrap().1=[2.,12.,12.,72.];
+    r.normalized_cluster_products.last_mut().unwrap().1=[0.5,3.,3.,18.];
+    r.normalized_cluster_products[1].1=[0.5,1.,3.,6.];
     let cut=r.impact_cut(&[1.]).unwrap();
     assert_eq!(cut.moments[2].jump_ticks,6.);
     assert_eq!(cut.moments[2].standard_error,0.);
     let (diag,cross,side)=cut.variance(&[0.,1.,0.]).unwrap();
     assert!((diag+cross-1.).abs()<1e-12 && (side[0]-1.).abs()<1e-12);
-    r.cluster_products.retain(|(key,_)| key[0] != (2,0));
+    r.normalized_cluster_products.retain(|(key,_)| key[0] != (2,0));
     assert!(r.impact_cut(&[1.]).is_err());
 }

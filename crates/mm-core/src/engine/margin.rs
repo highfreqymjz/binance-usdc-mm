@@ -175,10 +175,13 @@ impl State {
     }
 
     pub(super) fn check_maker_send(&self, intent: &Intent, now_ns: u64) -> Result<()> {
-        self.maker_admission(intent, now_ns).map_err(MakerAdmission::reason)
+        self.maker_admission(intent, now_ns, &mut None).map_err(MakerAdmission::reason)
     }
 
-    pub(super) fn maker_admission(&self, intent: &Intent, now_ns: u64)
+    pub(super) fn maker_admission(
+        &self, intent: &Intent, now_ns: u64,
+        paired_target: &mut Option<(u64, u64, [crate::control::quote::Side; 2])>,
+    )
         -> std::result::Result<(), MakerAdmission>
     {
         let refused = MakerAdmission::Withdraw;
@@ -221,62 +224,73 @@ impl State {
         if self.maker_valid_until_ns[s].is_none_or(|end| now_ns >= end) {
             return Err(refused("expired maker operation".into()));
         }
-        // Reconstruct only the unsent local mutations on a private view.
-        // The authoritative state below still funds every live liability.
-        let mut view=self.clone();
-        let peer=intent.prepared_working_cut.as_ref().and_then(|cut|cut.peer);
-        for id in [Some(intent.command.id),peer].into_iter().flatten() {
-            let local=view.commands.get_mut(&id).ok_or("missing dispatch peer")?;
-            if local.sent_ns.is_some() || local.status==CommandStatus::Confirmed {
-                if id==intent.command.id {return Err("maker already handed off".into());}
-                continue;
+        // One immutable economic cut per Attempt. A peer can consume the
+        // projection only inside this reducer, with reciprocal working cuts
+        // and the same certificate. The request debit is still sequential.
+        let peer = intent.prepared_working_cut.as_ref().and_then(|cut| cut.peer);
+        let sides = if let Some((head, id, sides)) = paired_target.take()
+            && id == intent.command.id && peer == Some(head)
+        {
+            sides
+        } else {
+            // Reconstruct only the unsent local mutations on a private view.
+            // The authoritative state below still funds every live liability.
+            let mut view=self.clone();
+            for id in [Some(intent.command.id),peer].into_iter().flatten() {
+                let local=view.commands.get_mut(&id).ok_or("missing dispatch peer")?;
+                if local.sent_ns.is_some() || local.status==CommandStatus::Confirmed {
+                    if id==intent.command.id {return Err("maker already handed off".into());}
+                    continue;
+                }
+                if !matches!(local.status,CommandStatus::Prepared|CommandStatus::Attempted)
+                    || local.decision_certificate!=intent.decision_certificate {
+                    return Err(refused("maker preparation changed".into()));
+                }
+                let order=view.orders.get_mut(&Self::command_order_id(&local.command))
+                    .ok_or("missing prepared generation")?;
+                order.order.reject_command()?;
+                if let Some(price)=local.previous_price {order.price=price;}
+                local.status=CommandStatus::Abandoned;
             }
-            if !matches!(local.status,CommandStatus::Prepared|CommandStatus::Attempted)
-                || local.decision_certificate!=intent.decision_certificate {
-                return Err(refused("maker preparation changed".into()));
+            view.pending_command_index.take();
+            view.order_indexes.take();
+            view.own_displayed.take();
+            view.invalidate_decision_inputs();
+            view.execution_inputs=None;
+            view.refresh_execution(false)?;
+            // The private rollback also changes external depth attribution.
+            view.refresh_market().map_err(refused)?;
+            let account=view.control_account_cut(now_ns).map_err(refused)?;
+            let market=view.market.as_deref().ok_or("missing current market")?;
+            let control=view.control.as_ref().ok_or("missing active control")?;
+            let (mut inputs,_)=view.control_inputs_for_model(model,market,now_ns,&account,None).map_err(refused)?;
+            if inputs.reduction_outstanding || inputs.unallocated.as_ref().map_err(Clone::clone)?!=&[0,0] {
+                return Err(refused("unsettled exposure before maker dispatch".into()));
             }
-            let order=view.orders.get_mut(&Self::command_order_id(&local.command))
-                .ok_or("missing prepared generation")?;
-            order.order.reject_command()?;
-            if let Some(price)=local.previous_price {order.price=price;}
-            local.status=CommandStatus::Abandoned;
-        }
-        view.pending_command_index.take();
-        view.order_indexes.take();
-        view.own_displayed.take();
-        view.invalidate_decision_inputs();
-        view.execution_inputs=None;
-        view.refresh_execution(false)?;
-        // The private rollback also changes external depth attribution.
-        view.refresh_market().map_err(refused)?;
-        let account=view.control_account_cut(now_ns).map_err(refused)?;
-        let market=view.market.as_deref().ok_or("missing current market")?;
-        let control=view.control.as_ref().ok_or("missing active control")?;
-        let (mut inputs,_)=view.control_inputs_for_model(model,market,now_ns,&account,None).map_err(refused)?;
-        if inputs.reduction_outstanding || inputs.unallocated.as_ref().map_err(Clone::clone)?!=&[0,0] {
-            return Err(refused("unsettled exposure before maker dispatch".into()));
-        }
-        let hard = Self::economic_review_deadline(control, inputs.funding_review_limit_ns);
-        // Never invent an unsigned new peer during dispatch. Its future
-        // exit service is independent of its present permission to enter.
-        let r = 1 - s;
-        if !pricing.check_planned[r] && !inputs.orders.iter().any(|o|
-            o.remaining_lots > 0 && usize::from(o.side < 0) == r) {
-            inputs.entry[r] = false;
-        }
-        let target = crate::control::select::current_target(
-            &inputs, model, &control.continuation, pricing.planned_prices,
-        ).map_err(&refused)?;
-        let cancel = target.fair.timing.iter().find(|t| t.operation==1).ok_or("missing cancel timing")?;
-        if hard.saturating_sub(now_ns) <= pricing.cancel_ns.max(cancel.last_ns) {
-            return Err(refused("withdrawal exceeds remaining authorization".into()));
-        }
+            let hard = Self::economic_review_deadline(control, inputs.funding_review_limit_ns);
+            // Never invent an unsigned new peer during dispatch. Its future
+            // exit service is independent of its present permission to enter.
+            let r = 1 - s;
+            if !pricing.check_planned[r] && !inputs.orders.iter().any(|o|
+                o.remaining_lots > 0 && usize::from(o.side < 0) == r) {
+                inputs.entry[r] = false;
+            }
+            let target = crate::control::select::current_target(
+                &inputs, model, &control.continuation, pricing.planned_prices,
+            ).map_err(&refused)?;
+            let cancel = target.fair.timing.iter().find(|t| t.operation==1).ok_or("missing cancel timing")?;
+            if hard.saturating_sub(now_ns) <= pricing.cancel_ns.max(cancel.last_ns) {
+                return Err(refused("withdrawal exceeds remaining authorization".into()));
+            }
+            *paired_target = peer.map(|id| (intent.command.id, id, target.sides));
+            target.sides
+        };
         if ticks!=pricing.planned_prices[s] || lots<=0 {
             return Err("maker price or quantity changed".into());
         }
         // A more passive price also changes the service row. Never validate
         // quantity at a different price or accept an unavailable opposite exit.
-        if !target.sides[s].covers(crate::control::quote::Side::Quote { price: ticks, lots }) {
+        if !sides[s].covers(crate::control::quote::Side::Quote { price: ticks, lots }) {
             return Err(refused("maker outside current joint target".into()));
         }
         model
@@ -287,10 +301,9 @@ impl State {
         // order generation and execution condition, even on a funding hit.
         let quote = |funded: &BTreeMap<u64, OwnDisplay>| {
             self.check_model_available().map_err(refused)?;
-            self.quote_gate_for_model(
+            self.quote_gate(
                 &intent.command.action,
                 &self.maker_market(now_ns),
-                model,
                 Obligations::of(funded),
             ).map_err(&refused)
         };

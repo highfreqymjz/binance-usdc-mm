@@ -33,6 +33,16 @@ impl OperatingMetrics {
         let Some(record) = &note.record else {
             self.each(|totals| totals.decisions_refused += 1);
             let cause = note.refusal.as_deref().map_or(Gap::DecisionUnknown, unknown_gap);
+            let reason = match note.refusal.as_deref() {
+                Some("deferred quote target changed") => "target_changed",
+                Some("economic decision exceeds its review deadline") => "review_elapsed",
+                Some("maker no longer has time to withdraw") => "withdrawal_deadline",
+                Some("economic plan does not match the committed desired state") => "plan_changed",
+                Some("unidentified external ticker price") => "external_price",
+                Some(reason) if reason.contains("outside passive support") => "passive_support",
+                _ => GAP_NAMES[cause as usize],
+            };
+            *self.window.refused_decision_counts.entry(reason).or_default() += 1;
             self.valuation = Some(Valuation { review_ns: note.now_ns, causes: [bit(cause); 2] });
             return;
         };
@@ -150,6 +160,10 @@ impl OperatingMetrics {
                     "decision_sequence":intent.and_then(|i|i.decision_sequence),
                     "durable_observed_ns":trace.durable_wait_ns.and_then(|dt|trace.attempt_ns.checked_add(dt)),
                     "permit_sample_ns": trace.permit_sample_ns,
+                    "wal_publish_ns": trace.publish_ns,
+                    "not_sent": receipt.and_then(|r| r.evidence.strip_prefix("not-sent:"))
+                        .map(crate::runlog::redact),
+                    "rejection_rule": receipt.and_then(|r| r.rejection_rule.as_deref()),
                     "durable_wait_ns": trace.durable_wait_ns, "send_ns": trace.send_ns,
                     "response_ns": trace.response_ns, "ws": trace.ws,
                     "placed_ms": receipt.and_then(|r| r.placed_ms),

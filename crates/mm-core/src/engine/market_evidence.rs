@@ -7,7 +7,7 @@ use crate::input::PublicStream;
 #[derive(Clone, Copy, Debug)]
 pub struct DepthEvidence {
     reason: &'static str,
-    usable: bool,
+    coverage: Option<[i64; 2]>,
     book_matches: bool,
     touch: [bool; 2],
     pending: [bool; 2],
@@ -19,7 +19,7 @@ pub struct DepthEvidence {
 
 impl DepthEvidence {
     pub fn reason(self) -> &'static str { self.reason }
-    pub fn usable(self) -> bool { self.usable }
+    pub fn usable(self) -> bool { self.coverage.is_some() }
     pub fn book_matches(self) -> bool { self.book_matches }
     pub fn touch(self) -> [bool; 2] { self.touch }
     pub fn ladder(self, s: usize) -> bool { self.book_matches && self.pending.get(s) == Some(&false) }
@@ -27,25 +27,22 @@ impl DepthEvidence {
     pub(crate) fn post_anchor(self, s: usize) -> Option<PostAnchor> { self.post_anchor[s] }
     pub fn full(self) -> bool { self.book_matches && self.pending == [false; 2] }
     pub fn class(self) -> usize {
-        if !self.usable { return 0; }
+        if !self.usable() { return 0; }
         1 + usize::from(!self.book_matches) + 2 * usize::from(self.pending != [false; 2])
     }
+    /// Price support, not rank evidence. A native BBO newer than L2
+    /// establishes a passive boundary even when this level changed. Never
+    /// use that fact to fill missing ladder quantities or infer priority.
     pub(crate) fn permits(self, side: usize, price: i64, top: [i64; 2]) -> bool {
-        if !self.usable || side > 1 || price <= 0 || top[0] <= 0 || top[1] <= top[0] {
-            return false;
-        }
-        if (side == 0 && price >= top[1]) || (side == 1 && price <= top[0]) {
-            return false;
-        }
-        // A print ahead of the depth stream invalidates its own side.
-        // A newer ticker sequence, in contrast, invalidates both ladders.
-        self.ladder(side)
-            || (self.touch[side] && price == top[side])
+        let Some([floor, ceiling]) = self.coverage else { return false };
+        side < 2 && self.sweep_touch[side] && price > 0
+            && (floor..=ceiling).contains(&price) && top[0] > 0 && top[1] > top[0]
+            && if side == 0 { price < top[1] } else { price > top[0] }
     }
 
     fn resolve(
         (depth_id, depth_ms): (u64, u64), (id, top_ms): (u64, u64),
-        service: [Option<u64>; 2], same: [bool; 2],
+        service: [Option<u64>; 2], same: [bool; 2], coverage: [i64; 2],
     ) -> Result<Self, &'static str> {
         let ahead = id > depth_id;
         if ahead && top_ms < depth_ms { return Err("Unknown: depth ticker time regression"); }
@@ -63,7 +60,7 @@ impl DepthEvidence {
         // They never establish the historical rank or levels behind that price.
         let sweep_touch = std::array::from_fn(|s| touch[s]
             || (ahead && service[s].is_none_or(|ms| ms < top_ms)));
-        Ok(Self { reason, usable: true, book_matches: !ahead, touch, pending, sweep_touch, post_anchor: [None;2] })
+        Ok(Self { reason, coverage: Some(coverage), book_matches: !ahead, touch, pending, sweep_touch, post_anchor: [None;2] })
     }
 }
 
@@ -74,7 +71,7 @@ impl State {
 
     pub(super) fn depth_evidence_at(&self, now: u64, ticker: Option<&crate::facts::Ticker>) -> DepthEvidence {
         self.checked_depth_evidence(now, ticker).unwrap_or_else(|reason| DepthEvidence {
-            reason, usable: false, book_matches: false, touch: [false; 2], pending: [false; 2], sweep_touch: [false; 2], post_anchor: [None;2],
+            reason, coverage: None, book_matches: false, touch: [false; 2], pending: [false; 2], sweep_touch: [false; 2], post_anchor: [None;2],
         })
     }
 
@@ -88,7 +85,8 @@ impl State {
         let top_ms = top.last.as_ref().and_then(|o| o.transaction_ms)
             .ok_or("Unknown: depth ticker time absent")?;
         let id = top.native_sequence.ok_or("Unknown: depth ticker sequence absent")?;
-        if !self.has_current_depth_coverage() { return Err("Unknown: depth coverage incomplete"); }
+        let coverage = self.current_coverage()
+            .ok_or("Unknown: depth coverage incomplete")?;
         if self.depth_transport_until_ns(now).is_none() { return Err("Unknown: depth transport unavailable"); }
         if top.identified_gap() { return Err("Unknown: depth ticker gap"); }
         if top.epoch != depth.epoch { return Err("Unknown: depth epoch mismatch"); }
@@ -109,7 +107,7 @@ impl State {
             _ => return Err("Unknown: depth print continuity missing"),
         }
         let mut proof = DepthEvidence::resolve((self.book.sequence, depth_ms), (id, top_ms),
-            self.service_through_ms, self.matching_sides(ticker))?;
+            self.service_through_ms, self.matching_sides(ticker), [coverage.bid_floor, coverage.ask_ceiling])?;
         let lot = self.config.contract.units().lot;
         if id > self.book.sequence && top_ms > depth_ms && lot > 0
             && self.execution.depth_ms == Some(depth_ms)
@@ -146,7 +144,7 @@ impl State {
 #[cfg(test)]
 #[test]
 fn rank_requires_matching_side_and_unserved_cut() {
-    let resolve = DepthEvidence::resolve;
+    let resolve = |a,b,c,d| DepthEvidence::resolve(a,b,c,d,[9,14]);
     let both = [true; 2];
     assert!(resolve((8, 20), (7, 19), [None, Some(20)], both).unwrap().full());
     assert!(resolve((8, 20), (9, 19), [None; 2], both).is_err());
@@ -156,7 +154,9 @@ fn rank_requires_matching_side_and_unserved_cut() {
     assert!(!partial.permits(1, 10, [10, 13]));
     assert!(partial.permits(0, 10, [10, 13]));
     assert!(!partial.permits(1, 13, [10, 13]));
-    assert!(!partial.permits(0, 9, [10, 13]));
+    assert!(partial.permits(0, 9, [10, 13]));
+    assert!(!partial.permits(0, 8, [10, 13]));
+    assert!(!partial.ladder(0));
     assert!(!partial.permits(1, 12, [10, 13]));
     let full = resolve((8,20),(8,20),[None;2],both).unwrap();
     assert!(full.permits(0,11,[10,13]) && full.permits(1,12,[10,13]));
@@ -167,10 +167,12 @@ fn rank_requires_matching_side_and_unserved_cut() {
 #[cfg(test)]
 #[test]
 fn liquidation_capacity_is_side_specific_and_does_not_prove_rank() {
-    let d = DepthEvidence::resolve((8,20),(8,20),[Some(21),None],[true;2]).unwrap();
+    let d = DepthEvidence::resolve((8,20),(8,20),[Some(21),None],[true;2],[9,14]).unwrap();
     assert!(!d.ladder(0) && d.ladder(1));
-    let d = DepthEvidence::resolve((8,20),(9,22),[Some(21),Some(22)],[false;2]).unwrap();
+    let d = DepthEvidence::resolve((8,20),(9,22),[Some(21),Some(22)],[false;2],[9,14]).unwrap();
     assert!(d.sweep_touch(0) && !d.sweep_touch(1));
     assert!(!d.ladder(0) && !d.ladder(1));
-    assert!(!d.permits(0,10,[10,13]));
+    assert!(d.permits(0,10,[10,13]));
+    assert!(!d.permits(1,13,[10,13]));
+    assert!(!d.touch()[0]);
 }

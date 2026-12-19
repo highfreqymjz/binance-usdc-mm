@@ -80,6 +80,7 @@ struct FillBatch {
 #[derive(Debug, Clone)]
 struct Pending {
     key: OrderKey,
+    attempted_ns: Option<u64>,
     start: u64,
     bias: Option<f64>,
     origin_mid: f64,
@@ -244,6 +245,28 @@ impl Feedback {
                 if t.maker.is_none() || t.execution_ms.is_none() || t.managed_order_generation.is_none() {
                     o.unresolved.push(t.id);
                 }
+            }
+        }
+    }
+
+    // A generation-specific fill cannot predate the durable command's
+    // admission. This is a causal bound, never proof of send or execution.
+    pub(crate) fn attempt(&mut self, action: &crate::joint::control::Action,
+        sequence: Option<u64>, at: u64) {
+        use crate::joint::control::Action;
+        let Some(sequence) = sequence else { return };
+        let key = match action {
+            Action::Post { key, .. } => *key,
+            Action::Amend { key, new_generation, .. } =>
+                OrderKey { id: key.id, generation: *new_generation },
+            _ => return,
+        };
+        for pool in &mut self.pending {
+            if let Some((_, window)) = pool.range_mut((key, 0)..=(key, at)).next_back()
+                && window.sequence == sequence
+            {
+                window.attempted_ns = Some(at);
+                break;
             }
         }
     }
@@ -472,9 +495,6 @@ impl Feedback {
         let (Some(t), Some(desired)) = (d.target.as_deref(), d.desired_state.as_ref()) else {
             return;
         };
-        if t.fair.partial_depth {
-            return;
-        }
         let f = &t.fair;
         let Some(end) = d.now_ns.checked_add(f.horizon_ns) else {
             return;
@@ -525,6 +545,7 @@ impl Feedback {
             let bias = t.risk[s].selection.exposure_bias_ticks;
             let frozen = Pending {
                 key,
+                attempted_ns: None,
                 start: d.now_ns,
                 bias,
                 origin_mid: f.mid,
@@ -598,9 +619,15 @@ impl Feedback {
                 o.ambiguous = true;
                 return Err(FillMiss::MissingClock);
             };
+            let earliest = o.attempted_ns.map_or(earliest, |at| earliest.max(at));
+            let latest = latest.min(receipt);
+            if earliest > latest {
+                o.ambiguous = true;
+                return Err(FillMiss::AmbiguousExecution);
+            }
             if latest <= start || earliest > o.end { return Err(FillMiss::OutsideWindow); }
             if qty <= 0 || !price.is_finite() || earliest <= start
-                || earliest > receipt || latest.min(receipt) > o.end {
+                || latest > o.end {
                 o.ambiguous = true;
                 return Err(FillMiss::AmbiguousExecution);
             }
@@ -829,7 +856,7 @@ fn exposure_integral(curve: Option<Exit>, horizon: f64, held: Option<f64>, lo: f
 fn rejoin(
     i: &ControlInputs<'_>, f: &Fair, clock: &super::fair::ServiceClock<'_>, r: usize,
 ) -> Option<Exit> {
-    if !i.exit_supported[r] || !i.cancel_allowed { return None; }
+    if !i.exit_supported[r] || !i.cancel_allowed || !i.depth.sweep_touch(r) { return None; }
     let release = f.ladder.first()?.release[r].as_ref()?;
     let delay = clock.restart_ns[r]?;
     if delay >= release.through_ns { return None; }
@@ -990,7 +1017,7 @@ fn coefficient(row: &SideRisk, fair: &Fair) -> f64 {
     row.curvature * (row.calibrated_variance * 1e9 / fair.horizon_ns as f64).max(fair.error_rate)
 }
 
-pub(super) fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair) -> f64 {
+fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair) -> f64 {
     let cost = |j: usize, lo: i64, hi: i64| {
         if lo == hi { return 0.; }
         let row = &risk[j];
@@ -1000,6 +1027,19 @@ pub(super) fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fai
     let closing = x.saturating_neg().max(0);
     let filled = x.saturating_add(n);
     cost(s, x.max(0), filled.max(0)) - cost(1-s, filled.saturating_neg().max(0), closing)
+}
+
+// A compulsory cross-zero block must pay for its opening tail by itself.
+// For a pure unwind the released inventory cost still improves the price.
+pub(super) fn reservation_cost(
+    risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair,
+) -> f64 {
+    if x < 0 && x + n > 0 {
+        let opening = x + n;
+        block_cost(risk, s, 0, opening, f) / opening as f64
+    } else {
+        block_cost(risk, s, x, n, f) / n as f64
+    }
 }
 
 pub(super) fn edge(risk: &[SideRisk; 2], s: usize, x: i64, price: i64, n: i64, f: &Fair) -> f64 {
@@ -1022,6 +1062,19 @@ pub(super) fn priced_lots(
     let z = if b == 0. { 0. } else if k == 0. { f64::INFINITY } else {
         inverse_time(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9, row.holding_seconds, b.abs()/k)
     };
+    if x < 0 {
+        let close = x.saturating_neg();
+        if b > 0. && cap > close {
+            // The close prefix is increasing. Optimize only the incremental
+            // opening surplus, without cancellation against a large credit.
+            let tail = integer_block(z, (minimum - close).max(1), cap - close,
+                |n| b * n as f64 - block_cost(risk, s, 0, n, f));
+            return if close + tail >= minimum { close + tail } else { 0 };
+        }
+        // A nonpositive edge cannot finance new inventory, even when
+        // rounding up to the venue minimum would leave the block positive.
+        if minimum > close { return 0; }
+    }
     let optimum = z.copysign(b) - x as f64;
     integer_block(optimum, minimum, cap, |n| edge(risk, s, x, price, n, f))
 }
@@ -1065,7 +1118,9 @@ pub(crate) fn assess(
             _ if restarting => rejoin(i, f, clock, r),
             Some(o) if o.queue_ahead.as_ref().is_none_or(|q| q.validate().is_err()) => None,
             Some(o) => {
-                distance(i, r, o.price_ticks).and_then(|d| exit(f, r, d, Some(o), false))
+                distance(i, r, o.price_ticks)
+                    .filter(|&d| i.depth.ladder(r) || (d == 0 && i.depth.touch()[r]))
+                    .and_then(|d| exit(f, r, d, Some(o), false))
             }
             None if i.exit_supported[r] && f.entry_clock_supported[r] => exit(f, r, 0, None, true),
             _ => None,

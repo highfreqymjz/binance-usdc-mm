@@ -932,6 +932,8 @@ impl Driver {
             clock.now_ns()
         })? {
             use crate::runlog::{Category, Event, Reason};
+            // An inline WS refusal has no network completion to wake us.
+            if let Some(waker) = &self.waker { waker.wake(); }
             self.runlog.emit(Event::new(Category::Command, Reason::CommandRevokedAfterAttempt)
                 .command(task.command_id())
                 .state_sequence(engine.state().sequence)
@@ -1025,6 +1027,23 @@ impl Driver {
             .map(|(id, _)| id)
     }
 
+    fn expire_unsent(&self, engine: &mut Engine, now: u64) -> Result<()> {
+        use crate::runlog::{Category, Event, Reason};
+        use mm_core::engine::CommandStatus;
+        let expired = engine.state().pending_commands().filter_map(|(id, i)| {
+            (matches!(i.status, CommandStatus::Waiting | CommandStatus::Prepared)
+                && now >= i.expires_ns).then_some((id, i.expires_ns))
+        }).collect::<Vec<_>>();
+        let sequence = engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: now })?;
+        for (id, deadline) in expired {
+            self.runlog.emit(Event::new(Category::Command, Reason::CommandWithdrawnBeforeAttempt)
+                .command(id).wal_seq(sequence).state_sequence(engine.state().sequence)
+                .value("expired_by_ns", now - deadline).detail("expired before Attempt"));
+        }
+        if let Some(waker) = &self.waker { waker.wake(); }
+        Ok(())
+    }
+
     fn safe_exit(
         &mut self,
         engine: &mut Engine,
@@ -1052,7 +1071,7 @@ impl Driver {
                 mm_core::engine::CommandStatus::Waiting | mm_core::engine::CommandStatus::Prepared
             ) && now >= intent.expires_ns
         }) {
-            engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: now })?;
+            self.expire_unsent(engine, now)?;
             return Ok(true);
         }
         self.plan_exit(engine, now)

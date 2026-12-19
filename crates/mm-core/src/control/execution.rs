@@ -125,14 +125,6 @@ impl OrderBelief {
     /// The last complete track is held privately until the removal
     /// integral is finished. Keep the generation open in the learner.
     pub fn removal_pending(&self) -> bool { self.deferred.is_some() }
-
-    /// Only an intact entry or a complete no-service depth record can
-    /// wait under the conservative rank envelope.
-    pub(super) fn awaiting_rank(&self) -> bool {
-        self.resting && self.remaining_lots > 0 && !self.reduce_only
-            && ((self.queue_entering && self.queue_entry.is_some()) || self.deferred.is_some())
-            && self.queue_track.is_none() && self.queue_ahead.is_none()
-    }
 }
 
 /// Maximum private execution endpoints per active generation. A native
@@ -3138,22 +3130,14 @@ fn equal_time_and_delayed_prints_never_borrow_the_closing_book() {
 #[test]
 fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
     let mut work = FilterWork::of(Some(super::model::QueueFilterBudget { states: 1024, work: 4096 }));
-    let mut order = OrderBelief {
-        order_id: 1, generation: 1, side: 1, price_ticks: 100, remaining_lots: 1,
-        queue_ahead_lots: None, same_level_ahead_lots: None, conditioned_effect_ms: Some(15),
-        queue_ahead: None, queue_track: None, deferred: None, amend_entry: None, queue_entering: true,
-        queue_entry: QueueEntry::begin(Some(10), Some((1, 9)), false, Some(2), 0, Some(1.0), &work),
-        filter_loss: FilterLoss::default(), filter_refusals: RuntimeCount(0), filter_evaluations: RuntimeCount(0),
-        filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
-    };
-    assert!(order.awaiting_rank());
-    assert!(matches!(order.queue_entry.as_ref().unwrap().rest(15, 1, Some((1, 9)), &mut work).unwrap(), QueueRest::Waiting));
-    QueueEntry::follow(&mut order.queue_entry, Some(20), false, Some(3), 0, Some(1.0), &work);
-    let entry = order.queue_entry.as_ref().unwrap();
+    let mut track = QueueEntry::begin(Some(10), Some((1, 9)), false, Some(2), 0, Some(1.0), &work);
+    assert!(matches!(track.as_ref().unwrap().rest(15, 1, Some((1, 9)), &mut work).unwrap(), QueueRest::Waiting));
+    QueueEntry::follow(&mut track, Some(20), false, Some(3), 0, Some(1.0), &work);
+    let entry = track.as_ref().unwrap();
     assert!(matches!(entry.rest(15, 1, Some((1, 20)), &mut work).unwrap(), QueueRest::Waiting));
     assert!(matches!(entry.rest(15, 1, Some((1, 21)), &mut work).unwrap(), QueueRest::Placed(_)));
-    QueueEntry::follow(&mut order.queue_entry, Some(21), true, None, 0, Some(1.0), &work);
-    assert!(!order.awaiting_rank());
+    QueueEntry::follow(&mut track, Some(21), true, None, 0, Some(1.0), &work);
+    assert!(track.is_none());
 }
 
 #[test]

@@ -82,7 +82,7 @@ fn priority(
     price: i64,
     o: &super::execution::OrderBelief,
 ) -> Option<Priority> {
-    if !i.contract.capabilities.amend_loses_priority {
+    if !i.contract.capabilities.amend_loses_priority || !i.depth.ladder(s) {
         return None;
     }
     let level = |p| f.ladder.get(super::risk::distance(i, s, p)?);
@@ -285,7 +285,7 @@ pub(crate) fn target(
         let sign = [1., -1.][s];
         let reference = passive[s].max(1).checked_mul(tick).ok_or("block price overflow")?;
         let m = i.contract.minimum_post_lots(reference)?;
-        let cost = super::risk::block_cost(&risk, s, before[s], m, &fair) / m as f64;
+        let cost = super::risk::reservation_cost(&risk, s, before[s], m, &fair);
         let row = &mut risk[s];
         row.inventory_width = cost - sign * (fair.price - center);
         row.half_width = row.market_width + row.inventory_width + row.selection.premium_ticks;
@@ -368,8 +368,7 @@ pub(crate) fn target(
             eligibility[s] = Eligibility::EntryUnavailable;
             continue;
         }
-        let anchored = old[s].is_none() && price == top[s] && i.depth.post_anchor(s).is_some();
-        if !anchored && !i.depth.permits(s, price, top) {
+        if !i.depth.permits(s, price, top) {
             eligibility[s] = Eligibility::DepthUnavailable;
             continue;
         }

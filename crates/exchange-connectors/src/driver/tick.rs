@@ -189,7 +189,12 @@ impl Driver {
                 if let Some(peer)=&self.dispatch {
                     // No successful first handoff. Retire its paused peer
                     // through the ordinary not-sent receipt path.
-                    peer.cancel_unsent();
+                    if peer.cancel_unsent() {
+                        use crate::runlog::{Category, Event, Reason};
+                        self.runlog.emit(Event::new(Category::Command, Reason::CommandRevokedAfterAttempt)
+                            .command(peer.command_id()).state_sequence(engine.state().sequence)
+                            .detail("paired writer ended before handoff"));
+                    }
                     self.hold.bind(peer);
                 }
                 return Ok(Some(outcome));
@@ -614,7 +619,7 @@ impl Driver {
                 Ok(None)
             }
             mm_core::engine::Work::ExpireUnsent { at_ns } => {
-                engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: at_ns })?;
+                self.expire_unsent(engine, at_ns)?;
                 Ok(None)
             }
             mm_core::engine::Work::Withdraw { command_id } => {

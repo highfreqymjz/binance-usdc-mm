@@ -64,15 +64,21 @@ fn wallet_money(text: &str, scale: u8) -> Result<(i128, i128)> {
     Ok((atoms, i128::from(residual != 0)))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderDelta {
+    Confirmed,
+    AwaitingFees,
+}
+
 /// A corroborating ORDER delta is not a health grant. Reject partial or
 /// unrelated balances/positions rather than treating omitted rows as zero.
-pub(crate) fn corroborates_fill(
+pub(crate) fn check_order_delta(
     binding: &Binding,
     state: &mm_core::engine::State,
     update: &crate::private::AccountUpdate,
-) -> Result<bool> {
+) -> Result<OrderDelta> {
     let c = &binding.contract;
-    let (Some([b]), Some([p])) = (update.balances.as_deref(), update.positions.as_deref()) else { return Ok(false) };
+    let (Some([b]), Some([p])) = (update.balances.as_deref(), update.positions.as_deref()) else { return Err("incomplete or multiple wallet/position rows".into()) };
     fn money(text: &Option<String>) -> Result<&str> {
         text.as_deref().ok_or_else(|| "missing account money field".into())
     }
@@ -80,21 +86,27 @@ pub(crate) fn corroborates_fill(
         || p.symbol.as_deref() != Some(c.identity.instrument.as_str())
         || p.position_side.as_deref() != Some("BOTH") || p.margin_type.as_deref() != Some("isolated")
         || mm_core::nearest_atoms(money(&b.change)?, 18)? != 0
-        || state.health.is_some() || !state.position_confirmed || state.ledger.missing_fees() != 0
-    { return Ok(false); }
+    { return Err("unexpected ORDER scope or balance change".into()); }
+    if state.health.is_some() { return Err("no invalidated account basis".into()); }
+    if !state.position_confirmed { return Err("position unconfirmed".into()); }
     let quantity = mm_core::atoms(p.amount.as_deref().ok_or("missing exact decimal")?, c.units().quantity_decimals)?;
-    if quantity != state.ledger.position { return Ok(false); }
+    if quantity != state.ledger.position { return Err("position mismatch".into()); }
     let (wallet, wt) = wallet_money(money(&b.wallet)?, c.money_decimals)?;
     let (entry, et) = entry_notional(binding, quantity, || Ok(money(&p.entry_price)?.to_owned()))?;
-    Ok(wallet >= 0 && wallet.checked_sub(entry).zip(wt.checked_add(et)).is_some_and(|(cash, tolerance)| {
-        mm_core::recovery::equivalent_cash_agrees(state, c.money_decimals, cash, tolerance)
-    }))
+    if wallet < 0 { return Err("negative wallet".into()); }
+    let cash = wallet.checked_sub(entry).ok_or("ORDER cash overflow")?;
+    let tolerance = wt.checked_add(et).ok_or("ORDER precision overflow")?;
+    if state.ledger.missing_fees() != 0 { return Ok(OrderDelta::AwaitingFees); }
+    if !mm_core::recovery::equivalent_cash_agrees(state, c.money_decimals, cash, tolerance) {
+        return Err("equivalent cash mismatch".into());
+    }
+    Ok(OrderDelta::Confirmed)
 }
 /// Match a delayed ORDER delta against both authoritative responses.
 /// Never infer free margin, mark or frozen orders from a wallet delta.
 pub(crate) fn matches_observation(binding: &Binding, state: &mm_core::engine::State,
     update: &crate::private::AccountUpdate, observed: &Observation) -> Result<bool> {
-    if !corroborates_fill(binding,state,update)? { return Ok(false); }
+    if check_order_delta(binding,state,update) != Ok(OrderDelta::Confirmed) { return Ok(false); }
     let (Some([balance]),Some([position])) = (update.balances.as_deref(),update.positions.as_deref())
         else { return Ok(false) };
     let c = &binding.contract;

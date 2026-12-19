@@ -124,7 +124,7 @@ impl State {
                     let exact = lower.as_ref().is_none_or(|other| other.depth_lots[side] == touch.depth_lots[side]);
                     return (d == 0 && exact && scope.sweep_touch(side)).then_some(touch.depth_lots[side]);
                 }
-                if lower.as_ref().is_some_and(|t| [t.bid_ticks,t.ask_ticks][side]
+                if !scope.ladder(side) || lower.as_ref().is_some_and(|t| [t.bid_ticks,t.ask_ticks][side]
                     != [touch.bid_ticks,touch.ask_ticks][side]) { return None; }
                 let sign: i8 = if side == 0 { 1 } else { -1 };
                 let price = if side == 0 { touch.bid_ticks.checked_sub(d as i64)? }

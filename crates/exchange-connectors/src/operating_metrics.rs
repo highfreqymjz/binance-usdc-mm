@@ -363,6 +363,7 @@ struct Totals {
     decisions_protective_cancel: u64,
     decisions_unknown: u64,
     unknown_decision_counts: BTreeMap<&'static str,u64>,
+    refused_decision_counts: BTreeMap<&'static str,u64>,
 
     decisions_refused: u64,
     decisions_superseded: u64,

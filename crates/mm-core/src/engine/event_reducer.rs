@@ -1235,6 +1235,7 @@ impl State {
                 // atomic debit succeeds it can be left Prepared without
                 // changing either its command or the first reservation.
                 self.safety.tick(*now_ns / 1_000_000)?;
+                let mut paired_target = None;
                 for (leg, command_id) in std::iter::once(command_id).chain(peer.iter()).enumerate() {
                     let intent = self
                         .commands
@@ -1260,7 +1261,7 @@ impl State {
                             self.check_reduce(*command_id, *side, quantity)?;
                         }
                         Action::Post { .. } | Action::Amend { .. } => {
-                            if let Err(failure) = self.maker_admission(intent, *now_ns) {
+                            if let Err(failure) = self.maker_admission(intent, *now_ns, &mut paired_target) {
                                 if leg == 1 && matches!(&failure, margin::MakerAdmission::Withdraw(_)) {
                                     break;
                                 }
@@ -1286,6 +1287,7 @@ impl State {
                     let command = self.commands.get_mut(command_id).ok_or("missing command")?;
                     command.status = CommandStatus::Attempted;
                     command.attempted_ns = Some(*now_ns);
+                    self.realized.feedback.attempt(&command.command.action, command.decision_sequence, *now_ns);
                     command.request_serial = Some(serial);
                     let order_id = Self::command_order_id(&command.command);
                     self.refresh_own_displayed(order_id);

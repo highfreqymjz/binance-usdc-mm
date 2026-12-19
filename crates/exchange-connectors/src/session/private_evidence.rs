@@ -259,10 +259,10 @@ impl Session {
         let foreign_contract_event = evidence.foreign;
         // An ORDER delta carries no ledger fact. Check the booked position,
         // fee and equivalent cash before publishing this frame's health.
+        use crate::binance_account::{check_order_delta, OrderDelta};
         let paired_account = event == Some("ACCOUNT_UPDATE")
             && evidence.account.as_ref().is_some_and(|account| {
-                crate::binance_account::corroborates_fill(&self.binding, engine.state(), account)
-                    .unwrap_or(false)
+                check_order_delta(&self.binding, engine.state(), account) == Ok(OrderDelta::Confirmed)
             });
         // A fill reaches us as TRADE_LITE (no fee), ORDER_TRADE_UPDATE (fee)
         // and an order-caused ACCOUNT_UPDATE, in any order and with venue
@@ -430,15 +430,24 @@ impl Session {
             self.paired_delta = delta.filter(|cut| result.is_ok() && cut.current(state))
                 .and_then(|cut| evidence.account.clone().map(|a| (sequence,cut,a)));
             if own_fill_frame && let Some((cursor,ms,packet)) = self.deferred_account.take() {
-                let corroborated = crate::binance_account::corroborates_fill(&self.binding, engine.state(), &packet)
-                    .unwrap_or(false);
-                if corroborated && let Some(cut) = self.own_execution.filter(|cut| Some(cut.transaction_ms) == ms) {
+                let proof = check_order_delta(&self.binding, state, &packet);
+                if proof == Ok(OrderDelta::Confirmed) && let Some(cut) = self.own_execution.filter(|cut| Some(cut.transaction_ms) == ms) {
                     self.paired_delta = Some((cursor,cut,packet));
                     self.own_execution = None;
-                } else if !corroborated && !fee_booked {
-                    self.deferred_account = Some((cursor,ms,packet));
-                } else if !corroborated {
-                    eprintln!("account refresh required: held ACCOUNT_UPDATE does not match the booked fill");
+                } else if proof != Ok(OrderDelta::Confirmed) {
+                    // A fee-bearing report can settle just one of several
+                    // already booked TRADE_LITEs. No refreshed authority or
+                    // new risk while the matching packet is held.
+                    if result.is_ok() && !requires_account_refresh
+                        && (!fee_booked || (proof == Ok(OrderDelta::AwaitingFees)
+                            && state.halted.is_empty() && state.position_confirmed
+                            && ms.is_some() && ms == evidence.transaction_ms))
+                    {
+                        self.deferred_account = Some((cursor,ms,packet));
+                        return result;
+                    }
+                    let reason = proof.err().unwrap_or_else(|| "unresolved fee lineage".into());
+                    eprintln!("account refresh required: held ACCOUNT_UPDATE: {reason}");
                     engine.apply(Event::Trip {
                         reason: "account_refresh_required".into(),
                     })?;
