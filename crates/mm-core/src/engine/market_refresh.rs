@@ -41,28 +41,37 @@ impl State {
         Ok(())
     }
     /// Public price coordinates do not need a margin mark or an account.
-    pub(super) fn public_cut_until(&self,now:u64)->Result<u64>{
+    fn public_cut(&self, now: u64) -> Result<(f64, u64, &crate::facts::Ticker, super::market_evidence::DepthEvidence)> {
         self.check_model_available()?;
         let depth_until = self.current_depth_until_ns(now).ok_or("external depth expired")?;
-        let ticker = self.current_book_ticker(now)?.ok_or("public BBO expired")?;
+        let ticker = self.economic_bbo_at(now)?.ok_or("public BBO expired")?;
         let ttl = self.config.safety_policy.health_ttl_ms.checked_mul(1_000_000)
             .ok_or("public health TTL overflow")?;
         let until = depth_until.min(ticker.receive_ns.saturating_add(ttl));
         if self.has_depth_gap() {
             return Err("public depth stream gap".into());
         }
-        let evidence=self.depth_evidence(now);
-        if !evidence.book_matches() {
-            return Err(evidence.reason().into());
-        }
-        Ok(until)
-    }
-    pub(super) fn public_mid(&self,now:u64)->Result<(f64,u64)>{
-        let until=self.public_cut_until(now)?;
+        let evidence = self.depth_evidence_at(now, Some(ticker));
+        if !evidence.usable() { return Err(evidence.reason().into()); }
         let own = self.own_displayed_index()?;
-        let coverage = self.book.coverage.as_ref().ok_or("no public coverage")?;
         let units = self.config.contract.units();
         if units.tick <= 0 || units.lot <= 0 { return Err("invalid market units".into()); }
+        if !evidence.book_matches() {
+            // A newer ticker identifies price if external liquidity survives
+            // even maximal own display. It says nothing about deeper ranks.
+            for (s, (side, price, qty)) in [(1,ticker.bid,ticker.bid_quantity),
+                (-1,ticker.ask,ticker.ask_quantity)].into_iter().enumerate()
+            {
+                if !evidence.sweep_touch(s) { return Err(evidence.reason().into()); }
+                let upper = own.totals.get(&(side,price)).copied().unwrap_or(0);
+                if i128::from(qty) - upper < i128::from(units.lot) {
+                    return Err("ambiguous external ticker mid".into());
+                }
+            }
+            let mid = (ticker.bid as f64 + ticker.ask as f64) / (2. * units.tick as f64);
+            return Ok((mid, until, ticker, evidence));
+        }
+        let coverage = self.book.coverage.as_ref().ok_or("no public coverage")?;
         let bounds = |display: &BTreeMap<(i64,i64),i128>| -> Result<(i64,i64)> {
             let available = |side, p, q:i64| i128::from(q) - display.get(&(side,p)).copied().unwrap_or(0)
                 >= i128::from(units.lot);
@@ -79,35 +88,20 @@ impl State {
         if own.totals != own.certain && bounds(&own.certain)? != pair {
             return Err("ambiguous external mid".into());
         }
-        Ok(((pair.0 as f64+pair.1 as f64)*0.5,until))
+        Ok(((pair.0 as f64+pair.1 as f64)*0.5,until,ticker,evidence))
+    }
+
+    pub(super) fn public_mid(&self, now: u64) -> Result<(f64, u64)> {
+        self.public_cut(now).map(|(mid, until, _, _)| (mid, until))
     }
 
     pub fn public_fair_at(&self, now:u64) -> Result<crate::control::fair::Fair> {
         let model=self.model.as_deref().filter(|_|self.model_unavailable.is_none()).ok_or("market model unavailable")?;
-        let (mid,_)=self.public_mid(now)?;
+        let (mid,_,ticker,scope)=self.public_cut(now)?;
         let m=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("market degraded")?;
         let memory=Self::decayed_memory(model,m,now)?;
-        crate::control::fair::Projection::new(model).projection(mid,&memory,m.features.as_deref().ok_or("missing market features")?,
+        crate::control::fair::Projection::new(model).projection(mid,&memory,self.cut_features(model,m,Some(ticker),scope)?.as_deref().ok_or("missing market features")?,
             &m.calibration,None,u64::MAX).map(|(fair,_)|fair)
-    }
-
-    pub(super) fn ahead_mid_label(&self, now: u64) -> Option<(f64, u64)> {
-        self.check_model_available().ok()?;
-        let evidence = self.depth_evidence(now);
-        if self.has_depth_gap() || !evidence.usable() || evidence.book_matches()
-            || !evidence.sweep_touch(0) || !evidence.sweep_touch(1) { return None; }
-        let t = self.current_book_ticker(now).ok()??;
-        let u = self.config.contract.units();
-        let own = self.own_displayed_index().ok()?;
-        for (side,price,quantity) in [(1,t.bid,t.bid_quantity),(-1,t.ask,t.ask_quantity)] {
-            let displayed = own.totals.get(&(side,price)).copied().unwrap_or(0);
-            if u.tick <= 0 || price % u.tick != 0 || i128::from(quantity)-displayed < i128::from(u.lot) {
-                return None;
-            }
-        }
-        let ttl = self.config.safety_policy.health_ttl_ms.checked_mul(1_000_000)?;
-        let until = self.current_depth_until_ns(now)?.min(t.receive_ns.checked_add(ttl)?);
-        (until > now).then_some(((t.bid as f64 + t.ask as f64) / (2. * u.tick as f64), until))
     }
 
     /// Run after transport health advances, even on trades without an L2 change.
@@ -120,24 +114,22 @@ impl State {
         let previous = calibration.horizons().to_vec();
         if let (Some(model), Some(m)) = (self.model.as_deref(), self.market.as_deref())
             && m.degraded.is_none()
-            && let Ok((mid, until)) = self.public_mid(now)
+            && let Ok((mid, until, ticker, scope)) = self.public_cut(now)
         {
             // The two consumers share this exact cut. Neither forces a
             // decay on events where both have only outstanding windows.
             let decayed = std::cell::OnceCell::new();
             let memory = || decayed.get_or_init(|| Self::decayed_memory(model, m, now))
                 .as_deref().map_err(Clone::clone);
-            let features = m.features.as_deref();
+            let observed = self.cut_features(model, m, Some(ticker), scope);
+            let features = observed.as_ref().ok().and_then(|v| v.as_deref());
             calibration.advance_labels(now, mid, until, features.and_then(|z| z.get(1)).copied());
-            let update = features.ok_or_else(|| "missing market features".to_owned())
+            let update = observed.as_ref().map_err(Clone::clone).and_then(|v| v.as_deref().ok_or_else(|| "missing market features".to_owned()))
                 .and_then(|z| calibration.observe(model, now, mid, until, z, &memory));
             if let Err(reason) = update { calibration.refuse(reason); }
             evaluation.observe(model, self.model_epoch, now, mid, until, calibration.opened(now), || {
                 Ok((memory()?, features.ok_or("missing evaluation features")?))
             });
-        } else if let Some((mid, until)) = self.ahead_mid_label(now) {
-            calibration.advance_labels(now, mid, until, None);
-            evaluation.advance_labels(now, mid, until);
         } else {calibration.interrupt(); evaluation.interrupt();}
         if previous.as_slice() != calibration.horizons() {
             evaluation.retain_horizons(calibration.horizons());
@@ -300,14 +292,10 @@ impl State {
         Ok(())
     }
 
-    /// A candidate's two legs share one book overlay and observation time.
-    pub(super) fn support_gate(&self, model: &Model, market: &MakerMarket, obligations: Option<Obligations<'_>>) -> Result<()> {
+    pub(super) fn support_gate(&self, model: &Model, market: &MakerMarket) -> Result<()> {
         market.freshness.as_ref().map_err(Clone::clone)?;
-        // Both bounds of the own part of the book (§4.3): the market is in
-        // the support only if it is whichever way the unconfirmed own
-        // orders show (with a prepared plan's orders over the index).
-        let (overlay, certain) = obligations.map_or((&[][..], &[][..]), |obligations| (obligations.overlay, obligations.certain));
-        let (upper, lower) = self.external_touch_bounds(overlay, certain)?;
+        let (_, scope) = market.touch.as_ref().map_err(Clone::clone)?;
+        let (upper, lower) = self.pricing_touch(*scope)?;
         self.check_touch_support(model, &upper, lower.as_ref()).map_err(String::from)
     }
 

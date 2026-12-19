@@ -5,6 +5,9 @@ impl State {
     /// the pending quantity and its previous price. Restore both before
     /// refreshing the public display and retiring the peer link.
     fn abandon_unsent(&mut self, id: u64, reason: Option<String>, missing_order: &'static str) -> Result<()> {
+        // Only a still-bound pair may shed a local leg. Never rebase a
+        // changed account, execution generation or model on withdrawal.
+        let survivor = self.independent_peer(id);
         let intent = self.commands.get_mut(&id).ok_or("missing unsent command")?;
         let target = match intent.status {
             CommandStatus::Waiting => None,
@@ -19,10 +22,28 @@ impl State {
             }
             _ => return Err("only an unsent command can be withdrawn".into()),
         };
+        if let Some(sequence) = intent.decision_sequence {
+            let proposed = match &intent.command.action {
+                Action::Post { key, .. } => Some(*key),
+                Action::Amend { key, new_generation, .. } => Some(crate::joint::control::OrderKey {
+                    id: key.id, generation: *new_generation,
+                }),
+                Action::Cancel { .. } | Action::Reduce { .. } => None,
+            };
+            if let Some(key) = proposed {
+                self.realized.feedback.abandon_entry(key, sequence);
+            }
+        }
         intent.status = CommandStatus::Abandoned;
         if reason.is_some() { intent.resolved_evidence = reason; }
         if let Some(target) = target { self.refresh_order_indexes(target); }
         self.remove_pending_command(id);
+        if let Some(peer) = survivor {
+            self.refresh_execution(false)?;
+            let cut = self.prepared_working_cut(peer, None)?;
+            self.commands.get_mut(&peer).ok_or("missing surviving command")?
+                .prepared_working_cut = Some(cut);
+        }
         Ok(())
     }
 
@@ -740,7 +761,7 @@ impl State {
                     }
                 } else {
                     let mut marks = Vec::new();
-                    let next=self.external_touch_bounds(&[],&[]).ok();
+                    let next=self.external_touch_bounds().ok();
                     if let Some(ms)=self.execution.depth_ms{
                         let top=next.as_ref().map(|(a,b)|[
                             b.as_ref().is_none_or(|v|v.bid_ticks==a.bid_ticks).then_some(a.bid_ticks),
@@ -1262,6 +1283,8 @@ impl State {
                 command.status = CommandStatus::Attempted;
                 command.attempted_ns = Some(*now_ns);
                 command.request_serial = Some(serial);
+                let order_id = Self::command_order_id(&command.command);
+                self.refresh_own_displayed(order_id);
             }
             Event::Sent { command_id, sent_ns } => {
                 let intent = self.commands.get_mut(command_id).ok_or("sent command unknown")?;

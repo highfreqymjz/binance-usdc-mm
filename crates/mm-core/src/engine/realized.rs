@@ -199,7 +199,7 @@ impl State {
     }
     pub(super) fn observe_quality(&mut self, before: Option<(Ledger, u64, Option<f64>, bool)>) {
         let now = self.clock_ns;
-        let cut = self.public_mid(now).ok().or_else(|| self.ahead_mid_label(now));
+        let cut = self.public_mid(now).ok();
         let budget = self.calibration_index_budget_bytes() as usize;
         self.realized.mark(now, cut, budget / std::mem::size_of::<(u64, [SideQuality; 2])>());
         let basis = self
@@ -272,8 +272,10 @@ impl State {
                     continue;
                 };
                 {
-                    let Some(((mid, _), end)) = cut.zip(now.checked_add(horizon))
-                        .filter(|_| report.pending_endpoints < cap)
+                    // Measure from private receipt, not reducer scheduling.
+                    // Never let queue delay push a missed endpoint forward.
+                    let Some((mid, end)) = pre_mid.zip(origin.checked_add(horizon))
+                        .filter(|&(_, end)| cut.is_some() && end > now && report.pending_endpoints < cap)
                     else {
                         report.censored_endpoints = report.censored_endpoints.saturating_add(1);
                         continue;

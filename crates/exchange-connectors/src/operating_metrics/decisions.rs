@@ -11,6 +11,8 @@ impl OperatingMetrics {
             if note.applied_at_ns.is_some() && !note.superseded && let Some(record) = &note.record {
                 totals.decisions_applied += 1;
                 totals.committed_commands += record.plan.commands.len() as u64;
+                totals.post_prepared += record.plan.commands.iter()
+                    .filter(|c| matches!(&c.action, Action::Post { .. })).count() as u64;
             }
         });
         if note.elapsed_ns > 0 {
@@ -19,8 +21,6 @@ impl OperatingMetrics {
         if let Some(elapsed_ns) = note.cut_to_proposal_ns {
             latency.record(Stage::DecisionCutToProposal, elapsed_ns);
         }
-        // A positive B stands until the next note says otherwise; a
-        // superseded search leaves the applied one in force.
         if note.blocked {
             self.each(|totals| totals.decisions_blocked += 1);
             return;
@@ -85,14 +85,15 @@ impl OperatingMetrics {
         // Keep the decision refusal distinct from elapsed depth outage time.
         if let Choice::Unknown(reason)=&record.decision.choice {
             let key=match reason.as_str() {
-                r if r.contains("missing measured order residence")=>"residence",
+                r if r.contains("missing market features")=>"market_features",
+                r if r.contains("depth behind ticker")=>"depth_behind_ticker",
+                r if r.contains("independent price clusters")=>"impact_clusters",
                 r if r.contains("no placement timing")=>"post_clock",
                 r if r.contains("no cancellation timing")=>"cancel_clock",
                 r if r.contains("no execution timing")=>"execution_clock",
                 r if r.contains("entry latency exceeds")=>"entry_horizon",
                 r if r.contains("no identified forward Fair Value")=>"fair_horizon",
                 r if r.contains("Fair Value")=>"fair_calibration",
-                r if r.contains("independent price clusters")=>"impact_clusters",
                 other=>GAP_NAMES[unknown_gap(other) as usize],
             };
             *self.window.unknown_decision_counts.entry(key).or_default()+=1;
@@ -102,7 +103,21 @@ impl OperatingMetrics {
                 review_ns: record.review_ns,
                 causes: [bit(unknown_gap(reason)); 2],
             }),
-            Choice::Quote { .. } | Choice::Cancel { .. } => None,
+            Choice::Quote { .. } => record.decision.target.as_ref().map(|target| {
+                use mm_core::control::quote::Eligibility::*;
+                // Metrics store Ask first. Target stores Bid first.
+                let causes = [1, 0].map(|i| match target.eligibility[i] {
+                    Ready | RetainPriority => 0,
+                    Pending | CancelBeforeRepost => bit(Gap::PendingEntry),
+                    ExternalUncertain | EntryUnavailable | TimingUnavailable | QueueLost => bit(Gap::ConditionMissing),
+                    DepthUnavailable => bit(Gap::DepthMissing),
+                    ServiceUnavailable => bit(Gap::NoService),
+                    ReverseLimited => bit(Gap::ReverseLimited),
+                    BelowMinimum => bit(Gap::BelowMinimum),
+                });
+                Valuation { review_ns: record.review_ns, causes }
+            }),
+            Choice::Cancel { .. } => None,
         };
     }
 

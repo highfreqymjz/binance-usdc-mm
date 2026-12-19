@@ -127,12 +127,10 @@ impl State {
             }
             Action::Cancel { key } => {
                 *self.orders.get_mut(&key.id).ok_or("unknown cancel order")? = order;
-                // The lower bound of the own book drops a cancelled order.
-                self.refresh_own_displayed(key.id);
             }
             Action::Reduce { .. } => {
                 self.orders.insert(intent.command.id, order);
-                self.refresh_order_indexes(intent.command.id);
+                self.refresh_order_membership(intent.command.id);
             }
         }
         Ok(())
@@ -153,8 +151,8 @@ impl State {
         };
         let previous_order = self.orders.insert(order_id, order);
         self.refresh_order_membership(order_id);
-        // Risk reads tentative obligations directly. Commit the display cache
-        // only after admission so it needs no rollback.
+        // Risk reads tentative obligations directly. Local reservations
+        // leave venue visibility unchanged until durable Attempt.
         if let Err(reason) = self.check_risk(now) {
             if let Some(previous) = previous_order {
                 self.orders.insert(order_id, previous);
@@ -168,7 +166,6 @@ impl State {
             self.refresh_order_membership(order_id);
             return Err(reason);
         }
-        self.refresh_own_displayed(order_id);
         Ok(())
     }
     /// A reduce-only order may only shrink confirmed inventory. It opposes

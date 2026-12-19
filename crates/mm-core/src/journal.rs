@@ -417,9 +417,13 @@ impl Journal {
             header[..8].copy_from_slice(MAGIC);
             // A delta image may equal the requested logical body while its
             // physical payload still starts with a different checkpoint.
-            file.write_all_at(&body, 48).map_err(err)?;
-            written += body.len() as u64;
-            extents = 1;
+            if !prior.as_ref().is_some_and(|image|
+                image.base == image.end && image.body == body)
+            {
+                file.write_all_at(&body, 48).map_err(err)?;
+                written += body.len() as u64;
+                extents = 1;
+            }
             let checksum: [u8;32] = Sha256::new().chain_update(header).chain_update(&body).finalize().into();
             (Sha256::digest(&body).into(), body.len(), body.len(), checksum, 80 + body.len() as u64)
         };

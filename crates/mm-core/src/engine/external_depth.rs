@@ -37,80 +37,81 @@ impl State {
     /// `OwnDisplayedIndex`).
     pub fn external_touch(&self) -> Result<Touch> {
         let own = self.own_displayed_index()?;
-        self.project_touch::<OwnDisplay>(&own.totals, &own.orders, &[])
-    }
-
-    /// Replace only orders affected by this candidate. The upper projection
-    /// includes every executable price. The lower projection allows None
-    /// for unconfirmed posts, cancels and price-changing amendments.
-    fn project_touch<T: Copy + Into<Option<OwnDisplay>>>(
-        &self, totals: &BTreeMap<(i64, i64), i128>,
-        orders: &imbl::OrdMap<u64, OwnDisplay>, overlay: &[(u64, T)],
-    ) -> Result<Touch> {
         let units = self.config.contract.units();
-        let mark = self.official_mark.as_ref().ok_or("official mark evidence missing")?;
-        Touch::of_book_with(&self.book, |side, price| {
-            let at = |display: OwnDisplay| {
-                if display.side == side && display.prices.iter().any(|p| p == price) {
-                    display.size
-                } else {
-                    0
-                }
-            };
-            let mut own = totals.get(&(side, price)).copied().unwrap_or(0);
-            for &(id, next) in overlay {
-                own -= orders.get(&id).copied().map_or(0, at);
-                own += next.into().map_or(0, at);
-            }
-            own
-        }, mark, units.tick, units.lot)
+        Touch::of_book(&self.book, &own.totals,
+            self.official_mark.as_ref().ok_or("official mark evidence missing")?,
+            units.tick, units.lot)
     }
 
-    /// A prepared overlay can separate the bounds even on an empty book
-    /// of own orders. Only share the touch for identical displayed totals.
-    pub(super) fn external_touch_bounds(
-        &self, overlay: &[(u64, OwnDisplay)], certain: &[(u64, Option<OwnDisplay>)],
-    ) -> Result<(Touch, Option<Touch>)> {
+    /// Only possible venue displays belong in the external book.
+    /// The funding and self-cross gates keep their separate plan overlay.
+    pub(super) fn external_touch_bounds(&self) -> Result<(Touch, Option<Touch>)> {
         let index = self.own_displayed_index()?;
-        let upper = self.project_touch(&index.totals, &index.orders, overlay)?;
-        if overlay.is_empty() && certain.is_empty() && index.totals == index.certain {
-            return Ok((upper, None));
-        }
-        let lower = self.project_touch(&index.certain, &index.certain_orders, certain)?;
+        let upper = self.external_touch()?;
+        if index.totals == index.certain { return Ok((upper, None)); }
+        let units = self.config.contract.units();
+        let lower = Touch::of_book(&self.book, &index.certain,
+            self.official_mark.as_ref().ok_or("official mark evidence missing")?,
+            units.tick, units.lot)?;
         Ok((upper, Some(lower)))
     }
 
-    pub(super) fn cut_features(
-        &self, model: &Model, market: &MarketState,
+    pub(super) fn pricing_touch(&self, scope: DepthEvidence) -> Result<(Touch, Option<Touch>)> {
+        if !scope.usable() || scope.book_matches() { return self.external_touch_bounds(); }
+        let top = self.last_ticker.as_ref().ok_or("missing native touch")?;
+        let lots = self.ticker_lots(top)?.ok_or("ambiguous external ticker depth")?;
+        let mark = self.official_mark.as_ref().ok_or("official mark evidence missing")?;
+        let touch = Touch::from_top(top.bid, top.ask, lots, mark, self.config.contract.units().tick)?;
+        Ok((touch, None))
+    }
+
+    /// Native L1 can replace a stale price and size, never a FIFO rank.
+    pub(super) fn ticker_lots(&self, t: &crate::facts::Ticker) -> Result<Option<[i64; 2]>> {
+        let own = self.own_displayed_index()?;
+        let lot = i128::from(self.config.contract.units().lot);
+        if lot <= 0 { return Err("invalid lot".into()); }
+        let mut pair = [0; 2];
+        for (s, (side, price, qty)) in [(1,t.bid,t.bid_quantity), (-1,t.ask,t.ask_quantity)]
+            .into_iter().enumerate()
+        {
+            let key = (side, price);
+            let upper = own.totals.get(&key).copied().unwrap_or(0);
+            let external = i128::from(qty) - upper;
+            if upper != own.certain.get(&key).copied().unwrap_or(0)
+                || upper % lot != 0 || external % lot != 0 || external < lot
+            {
+                return Ok(None);
+            }
+            pair[s] = i64::try_from(external / lot).map_err(|_| "ticker size overflow")?;
+        }
+        Ok(Some(pair))
+    }
+
+    pub(super) fn cut_features<'a>(
+        &self, model: &Model, market: &'a MarketState,
         economic_bbo: Option<&crate::facts::Ticker>, scope: DepthEvidence,
-    ) -> Result<Option<Vec<f64>>> {
-        // Each feature runs on its own observation clock. A multi-level
-        // imbalance stays at its measured L2 cut. It cannot supply any
-        // current rank, executable size or exit coverage.
-        let features = if scope.book_matches() {
-            market.features.clone()
-        } else {
-            let own = self.own_displayed_index()?;
-            model.market.features.iter().enumerate().map(|(i, feature)| match feature {
-                crate::control::model::MarketFeature::Intercept => Some(1.0),
-                crate::control::model::MarketFeature::DepthImbalance { levels: 1 } => {
-                    let ticker = economic_bbo?;
-                    let external = |side, price, quantity: i64| {
-                        let key = (side, price);
-                        let upper = own.totals.get(&key).copied().unwrap_or(0);
-                        let lower = own.certain.get(&key).copied().unwrap_or(0);
-                        let lots = i128::from(quantity) - upper;
-                        (upper == lower && lots > 0).then_some(lots)
-                    };
-                    let bid = external(1, ticker.bid, ticker.bid_quantity)?;
-                    let ask = external(-1, ticker.ask, ticker.ask_quantity)?;
-                    Some((bid - ask) as f64 / (bid + ask) as f64)
-                }
-                crate::control::model::MarketFeature::DepthImbalance { levels }
-                    if *levels > 1 && scope.usable() => market.features.as_ref()?.get(i).copied(),
-                _ => None,
-            }).collect::<Option<Vec<_>>>()
-        };
-        Ok(features)
+    ) -> Result<Option<std::borrow::Cow<'a, [f64]>>> {
+        if scope.book_matches() {
+            return Ok(market.features.as_deref().map(std::borrow::Cow::Borrowed));
+        }
+        if !scope.usable() { return Ok(None); }
+        let Some(t) = economic_bbo else { return Ok(None) };
+        let Some(pair) = self.ticker_lots(t)? else { return Ok(None) };
+        Ok(Self::ticker_features(model, market, pair).map(std::borrow::Cow::Owned))
+    }
+
+    pub(super) fn ticker_features(
+        model: &Model, market: &MarketState, pair: [i64; 2],
+    ) -> Option<Vec<f64>> {
+        use crate::control::model::MarketFeature;
+        let [bid, ask] = pair.map(|q| q as f64);
+        model.market.features.iter().enumerate().map(|(i, feature)| match feature {
+            MarketFeature::Intercept => Some(1.),
+            MarketFeature::DepthImbalance { levels: 1 } => Some((bid - ask) / (bid + ask)),
+            // Measured L2 covariate only. Never reuse this as executable depth.
+            MarketFeature::DepthImbalance { levels } if *levels > 1 =>
+                market.features.as_ref()?.get(i).copied(),
+            _ => None,
+        }).collect()
     }
 }

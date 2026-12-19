@@ -322,10 +322,6 @@ impl AccountMargin {
         }
     }
 
-    /// Free margin after the protected equity and reserved losses.
-    pub(crate) fn free(&self) -> i128 {
-        self.free_margin
-    }
     pub(crate) fn reserve_loss(&mut self, loss: i128) -> Result<()> {
         self.equity = self
             .equity
@@ -554,17 +550,17 @@ pub struct MakerPricing {
     check_planned:[bool;2],
     cancel_ns:u64,
 }
-// Latest permissible start of withdrawal. A forecast expires on its own
-// clock. Reserve the measured cancel tail against the hard deadline once.
-fn maker_cutoff(origin: u64, horizon: u64, hard: u64, cancel: u64) -> u64 {
-    origin.saturating_add(horizon).min(hard.saturating_sub(cancel))
+// A forecast schedules repricing. Only evidence/authorization expiry
+// (with the measured withdrawal reserve) forces a resting order off-book.
+fn maker_cutoff(review: u64, hard: u64, cancel: u64) -> u64 {
+    review.min(hard.saturating_sub(cancel))
 }
 
 #[test]
-fn cancel_reserve_is_not_subtracted_from_the_prediction() {
-    assert_eq!(maker_cutoff(100, 30, 400, 150), 130);
-    assert_eq!(maker_cutoff(100, 30, 270, 150), 120);
-    assert!(maker_cutoff(100, 30, 240, 150) <= 100);
+fn maker_lease_respects_both_authority_and_market_evidence() {
+    assert_eq!(maker_cutoff(200, 400, 150), 200);
+    assert_eq!(maker_cutoff(200, 270, 150), 120);
+    assert_eq!(maker_cutoff(200, 140, 150), 0);
 }
 
 impl MakerPricing {
@@ -1444,16 +1440,12 @@ impl OwnPrices {
 struct Obligations<'a> {
     base: &'a BTreeMap<u64, OwnDisplay>,
     overlay: &'a [(u64, OwnDisplay)],
-    /// What of each order in `overlay` certainly shows on the book once the
-    /// plan is prepared (the lower bound of `OwnDisplayedIndex`;
-    /// `State::certain_display`): nothing of a post, an amended order by
-    /// its amendment.
-    certain: &'a [(u64, Option<OwnDisplay>)],
+
 }
 
 impl<'a> Obligations<'a> {
     fn of(base: &'a BTreeMap<u64, OwnDisplay>) -> Self {
-        Self { base, overlay: &[], certain: &[] }
+        Self { base, overlay: &[] }
     }
 
     fn iter(self) -> impl Iterator<Item = (u64, &'a OwnDisplay)> {

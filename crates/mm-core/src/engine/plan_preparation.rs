@@ -72,8 +72,7 @@ impl State {
         let risk = self.check_model_available()
             .and_then(|_| self.plan_risk_cut(now, account.depth, account.funded_account.map(|(health, _, _)| health)));
         let mut overlay = Vec::new();
-        let mut certain = Vec::new();
-        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, &self.maker_market(now), (&mut overlay, &mut certain), None)
+        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, &self.maker_market(now), &mut overlay, None)
     }
     pub(super) fn venue_order_limit(&self, now: u64) -> usize {
         self.authority_sources.get("/fapi/v1/exchangeInfo")
@@ -150,7 +149,12 @@ impl State {
                 command.id,
                 Intent {
                     origin,decision_sequence,
-                    protection_reason: if origin == CommandOrigin::Protective { self.protection_reason.clone() } else { None },
+                    protection_reason: match origin {
+                        CommandOrigin::Protective if self.protective_cancel_ttl_ns.is_none() =>
+                            Some("maker_review_expired".into()),
+                        CommandOrigin::Protective => self.protection_reason.clone(),
+                        _ => None,
+                    },
                     decision_certificate: None,
                     command: command.clone(),
                     status: CommandStatus::Waiting,

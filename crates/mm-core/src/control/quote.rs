@@ -9,6 +9,30 @@ pub enum Side {
     Withdraw,
     Quote { price: i64, lots: i64 },
 }
+
+impl Side {
+    /// A larger allowance at the same price never increases an already
+    /// signed order. Withdraw and Hold have distinct execution semantics.
+    pub(crate) fn covers(self, original: Self) -> bool {
+        match (self, original) {
+            (Self::Quote { price, lots }, Self::Quote { price: p, lots: n }) =>
+                price == p && n > 0 && n <= lots,
+            (Self::Hold, Self::Hold) | (Self::Withdraw, Self::Withdraw) => true,
+            _ => false,
+        }
+    }
+}
+
+#[test]
+fn revalidation_never_reprices_or_enlarges_the_signed_order() {
+    let order = Side::Quote { price: 500, lots: 12 };
+    assert!(Side::Quote { price: 500, lots: 13 }.covers(order));
+    assert!(!Side::Quote { price: 500, lots: 11 }.covers(order));
+    assert!(!Side::Quote { price: 501, lots: 12 }.covers(order));
+    assert!(!Side::Hold.covers(order));
+    assert!(!Side::Withdraw.covers(Side::Hold));
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScenarioRisk {
@@ -80,7 +104,7 @@ pub(crate) fn display_lots(flow: f64, depth: f64, factor: f64, minimum: i64) -> 
         return 0;
     }
     // Nearest legal display to expected service. Ties conserve capacity.
-    let target = flow * factor;
+    let target = flow.min(depth) * factor;
     if target <= minimum as f64 / 2. {
         return 0;
     }
@@ -124,6 +148,7 @@ fn passive_prices(raw: [i64;2], external: [i64;2], visible: [i64;2]) -> [i64;2] 
 
 #[test]
 fn passive_projection_does_not_improve_or_pull_deeper_quotes_inward() {
+    assert_eq!(passive_prices([101,101],[100,103],[100,103]), [100,103]);
     assert_eq!(passive_prices([101,102],[100,103],[100,103]), [100,103]);
     assert_eq!(passive_prices([99,105],[100,103],[100,103]), [99,105]);
     assert_eq!(passive_prices([101,102],[99,104],[100,103]), [99,104]);
@@ -187,7 +212,7 @@ pub(crate) fn target(
     // Project onto the passive external ladder before pricing service or inventory.
     let bid = (center - risk[0].half_width).floor();
     let ask = (center + risk[1].half_width).ceil();
-    if !(bid >= 1. && ask > bid && ask < (1_u64 << 53) as f64) {
+    if !(bid >= 1. && ask >= bid && ask < (1_u64 << 53) as f64) {
         return Err("quote grid out of range".into());
     }
     let mut prices = passive_prices([bid as i64,ask as i64],
@@ -202,10 +227,13 @@ pub(crate) fn target(
         prices[0] = prices[0].min(limit[0]);
         prices[1] = prices[1].max(limit[1]);
     }
+    if prices[0] >= prices[1] {
+        return Err("crossed passive quotes".into());
+    }
     let keep = if old.iter().any(Option::is_some) {
         super::risk::keep_risk(i, &fair, &risk)
     } else { risk };
-    let can_keep = |s: usize, limit: i64| {
+    let can_keep = [0usize, 1].map(|s| {
         let Some(o) = old[s] else { return false };
         let boundary = center - [1., -1.][s] * keep[s].half_width;
         let safe = (o.price_ticks as f64 - boundary) * [1., -1.][s] <= 0.
@@ -214,23 +242,18 @@ pub(crate) fn target(
             .price_ticks
             .checked_mul(tick)
             .is_some_and(|p| i.depth.permits(s, p, top));
-        let supported = super::risk::distance(i, s, o.price_ticks)
-            .and_then(|d| {
-                let row = fair.ladder.get(d)?;
-                o.queue_ahead_lots.as_ref()?;
-                let clear = clock.display_service(row, s, false, exposure_ns)?;
-                Some((clear, i.external_ladder.get(d)?[s]? as f64))
-            })
-            .is_some_and(|(flow, depth)| {
-                o.price_ticks
-                    .checked_mul(tick)
-                    .and_then(|p| i.contract.minimum_post_lots(p).ok())
-                    .is_some_and(|min| {
-                        held[s] <= display_lots(flow, depth, keep[s].size_factor * [1. - x, 1. + x][s], min)
-                    })
-            });
-        safe && covered && supported && held[s] <= limit
-    };
+        // A partial remainder already has a slot. New-order minimums
+        // and expected future flow are not cancellation criteria. Reprice
+        // the entire remainder and verify actual depth and rank instead.
+        let supported = o.queue_ahead_lots.is_some()
+            && super::risk::distance(i, s, o.price_ticks)
+                .and_then(|d| i.external_ladder.get(d)?[s])
+                .is_some_and(|depth| {
+                    let factor = keep[s].size_factor * [1. - x, 1. + x][s];
+                    held[s] as f64 <= (depth as f64 * factor).floor()
+                });
+        safe && covered && supported && held[s] <= risk[s].exit_limit_lots
+    });
     let mut priority_checks = [None; 2];
     let mut minimum_lots = [None; 2];
     let mut size = held;
@@ -256,7 +279,7 @@ pub(crate) fn target(
             continue;
         }
         if old[s].is_some_and(|o| o.price_ticks == prices[s])
-            && can_keep(s, risk[s].exit_limit_lots)
+            && can_keep[s]
         {
             eligibility[s] = Eligibility::RetainPriority;
             continue;
@@ -283,7 +306,7 @@ pub(crate) fn target(
             .and_then(|d| fair.ladder.get(d))
             .and_then(|row| {
                 let depth = row.projected_depth[s]?;
-                Some((clock.display_service(row, s, true, exposure_ns)?, depth))
+                Some((clock.display_service(row, s, exposure_ns)?, depth))
             });
         let Some((service, projected_depth)) = evidence else {
             eligibility[s] = Eligibility::ServiceUnavailable;
@@ -314,7 +337,7 @@ pub(crate) fn target(
             eligibility[s],
             Eligibility::Ready | Eligibility::Pending | Eligibility::RetainPriority
         ) && held[s] > 0
-            && !can_keep(s, risk[s].exit_limit_lots)
+            && !can_keep[s]
         {
             size[s] = 0;
             sides[s] = Side::Withdraw;
@@ -387,7 +410,14 @@ pub(crate) fn target(
         let price = prices[s];
         let min = minimum_lots[s].ok_or("ready side lacks order minimum")?;
 
-        if held[s] <= size[s] && size[s] >= min && can_keep(s, risk[s].exit_limit_lots) {
+        // A new price can fail its own minimum after joint projection.
+        // An independently safe existing generation still owns its slot.
+        if size[s] < min && can_keep[s] {
+            size[s] = held[s];
+            eligibility[s] = Eligibility::RetainPriority;
+            continue;
+        }
+        if can_keep[s] {
             priority_checks[s] = old[s].and_then(|o| {
                 priority(
                     &clock,
@@ -401,8 +431,9 @@ pub(crate) fn target(
         }
         sides[s] = if priority_checks[s].is_some_and(|p| match p.measured_wait_ratios {
             Some([a, b]) => {
-                p.keep_seconds.min(fair.horizon_ns as f64 * 1e-9) * a
-                    <= p.replace_seconds.min(fair.horizon_ns as f64 * 1e-9) * b
+                // Feedback observes restricted waits through this horizon.
+                let horizon = fair.horizon_ns as f64 * 1e-9;
+                p.keep_seconds.min(horizon) * a <= p.replace_seconds.min(horizon) * b
             }
             None => p.keep_seconds <= p.replace_seconds,
         }) {

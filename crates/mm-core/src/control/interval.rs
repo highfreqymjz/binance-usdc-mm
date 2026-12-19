@@ -123,22 +123,6 @@ impl Interval {
         )
     }
 
-    /// Enclose a + p*x with one correctly rounded operation per endpoint.
-    /// Probability weights select the extreme endpoints by sign. Preserve
-    /// exact zeros (including cash-neutral cycles) and reject overflow.
-    #[inline]
-    pub(super) fn weighted(self, p: Self, x: Self) -> Result<Self> {
-        self.validate()?;
-        p.validate()?;
-        x.validate()?;
-        if p.lower < 0.0 { return self.add(p.mul(x)?); }
-        if p == Self::point(1.) { return self.add(x); }
-        if x == Self::point(0.) || p.upper == 0. { return Ok(self); }
-        let lo = if x.lower < 0. { p.upper } else { p.lower };
-        let hi = if x.upper < 0. { p.lower } else { p.upper };
-        Self::rounded(x.lower.mul_add(lo, self.lower), x.upper.mul_add(hi, self.upper))
-    }
-
     pub(super) fn square(self) -> Result<Self> {
         self.validate()?;
         let minimum = if self.contains(0.0) { 0.0 } else { self.lower.abs().min(self.upper.abs()) };

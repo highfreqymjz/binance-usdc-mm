@@ -1404,7 +1404,17 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
             ([(2,0),(2,0)], [1.,6.,6.,36.]),
         ],
     };
-    assert!(r.impact_cut(&[1.]).is_err());
+    // One deep cluster supplies risk but cannot identify a directional
+    // contribution. It must not suppress either estimable touch row.
+    let partial = r.impact_cut(&[1.]).unwrap();
+    assert_eq!(partial.moments[0].jump_ticks, 3.);
+    assert_eq!(partial.moments[1].jump_ticks, 3.);
+    assert_eq!(partial.moments[2].supported_mass, 0.);
+    assert_eq!(partial.moments[2].jump_ticks, 0.);
+    assert_eq!(partial.moments[2].second, 36.);
+    let mut no_touch = r.clone();
+    no_touch.classes[0].truncate(2);
+    assert!(matches!(no_touch.impact_cut(&[1.]), Err(e) if e.contains("independent price clusters at row 0")));
     // A second independent deep observation makes its own error estimable.
     r.classes[2][0].jump_weight=2.;
     r.classes[2][0].weight=2.;

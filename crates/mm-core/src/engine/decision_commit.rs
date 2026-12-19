@@ -102,7 +102,7 @@ impl State {
                     return Err("expanded external support".into());
                 }
                 let next = crate::control::select::current_target(&inputs,&model,&control.continuation,economic_until,|| Ok(()))?;
-                if original.fair.horizon_ns!=next.fair.horizon_ns || (original.external_bounds.is_none() && original.fair.excitation_dominant!=next.fair.excitation_dominant) || (0..2).any(|s| original.deferred[s].is_none() && (original.sides[s] != next.sides[s]
+                if original.fair.horizon_ns!=next.fair.horizon_ns || (original.external_bounds.is_none() && original.fair.excitation_dominant!=next.fair.excitation_dominant) || (0..2).any(|s| original.deferred[s].is_none() && (!next.sides[s].covers(original.sides[s])
                     || original.eligibility[s] != next.eligibility[s])) {
                     return Err("deferred quote target changed".into());
                 }
@@ -152,7 +152,10 @@ impl State {
                 let deadline = record.review_ns;
                 let maker_deadline=if certificate.risk_increasing {
                     let proof=certificate.pricing.as_ref().ok_or("missing pricing evidence")?;
-                    let end=super::maker_cutoff(evaluated_ns,proof.horizon_ns,economic_until,proof.cancel_ns).min(deadline);
+                    // New writes cannot spend an expired forecast. An accepted
+                    // generation is independently reviewed without losing FIFO.
+                    let end = super::maker_cutoff(deadline,economic_until,proof.cancel_ns)
+                        .min(evaluated_ns.saturating_add(proof.horizon_ns));
                     if end<=now_ns {return Err("maker no longer has time to withdraw".into());}
                     Some(end)
                 } else {None};
@@ -214,8 +217,9 @@ impl State {
         {
             use crate::control::quote::{Eligibility,Side};
             let cancel=t.fair.timing.iter().find(|t| t.operation==1).ok_or("missing withdrawal evidence")?;
-            let deadline=super::maker_cutoff(evaluated_ns,t.fair.horizon_ns,economic_until,cancel.last_ns).min(record.review_ns);
-            if deadline>now_ns && t.external_bounds.is_none()
+            let deadline=super::maker_cutoff(record.review_ns,economic_until,cancel.last_ns);
+            let current_forecast = now_ns < evaluated_ns.saturating_add(t.fair.horizon_ns);
+            if deadline>now_ns && current_forecast && t.external_bounds.is_none()
                 && let (Ok(basis),Ok(response),Some(ms),Ok(view))=(model.market_basis_sha256(),
                     model.public_response.as_deref(),self.execution.depth_ms,self.public_mid(now_ns)) {
                 let live=self.live_quality_keys();
@@ -225,7 +229,7 @@ impl State {
                     view.1,response.forgetting_per_second,budget);
             }
             for s in 0..2 {
-                if deadline>now_ns && t.deferred[s].is_none() && (matches!(t.sides[s], Side::Quote{..})
+                if deadline>now_ns && current_forecast && t.deferred[s].is_none() && (matches!(t.sides[s], Side::Quote{..})
                     || matches!(t.eligibility[s], Eligibility::RetainPriority)) {
                     self.maker_valid_until_ns[s]=Some(deadline);
                 }

@@ -203,29 +203,55 @@ pub(crate) struct ServiceClock<'a> {
     memory: &'a [Vec<f64>],
     base: Vec<f64>,
     delays: [&'a [(f64, f64)]; 2],
-    cancellation: &'a [(f64, f64)],
-    review_ns: u64,
     pub(super) restart_ns: [Option<u64>;2],
     counts: std::cell::RefCell<Integrals>,
 }
+// Conditional on successful withdrawal. An in-flight Cancel already
+// consumes the withdrawal leg. This clock never releases account liability.
+fn restart_delay(pending: Option<(usize, u64)>, latest: impl Fn(usize) -> Option<u64>) -> Option<u64> {
+    let post = latest(0)?;
+    let Some((op, elapsed)) = pending else {
+        return latest(1)?.checked_add(post);
+    };
+    let remaining = latest(op)?.checked_sub(elapsed).filter(|t| *t > 0)?;
+    let withdrawn = if op == 1 { remaining } else { remaining.checked_add(latest(1)?)? };
+    withdrawn.checked_add(post)
+}
+
+#[test]
+fn restart_counts_each_withdrawal_once() {
+    let delay = |pending| restart_delay(pending, |op| Some([3, 7, 5][op]));
+    assert_eq!(delay(None), Some(10));
+    assert_eq!(delay(Some((1, 2))), Some(8));
+    assert_eq!(delay(Some((2, 2))), Some(13));
+    assert_eq!(delay(Some((0, 2))), Some(11));
+    assert_eq!(delay(Some((1, 7))), None);
+}
+
 impl<'a> ServiceClock<'a> {
-    // A non-renewed order may trade through the first review and
-    // cancellation. Do not credit any service beyond model support.
+    // Display targets are flow budgets, not predicted private fills. Use
+    // the supported service clock, independent of the next price review.
     pub(super) fn display_service(&self, row: &LevelForecast, side: usize,
-        planned: bool, through: u64) -> Option<f64>
+        through: u64) -> Option<f64>
     {
         let release = row.release[side].as_ref()?;
-        let end = through.min(release.through_ns);
-        let channel = release.channel;
-        let mut served = 0.;
-        for &(seconds, mass) in self.cancellation {
-            let lag = (seconds * 1e9).ceil() as u64;
-            served += mass * self.count(channel, end.min(self.review_ns.saturating_add(lag)))?;
+        if through >= release.through_ns {
+            return row.exit_volume(side, true);
         }
-        // Size against flow at the level. Rank changes the wait, not the
-        // display budget. This is not an estimate of private fills.
-        let cost = if planned { row.entry_cost[side]? } else { 0. };
-        Some((served * release.lots_per_mark - cost).max(0.))
+        // Clip each measured entry lag before averaging. A late entry
+        // consumes the whole window, never another observation's flow.
+        let atoms = self.delays[side];
+        let total = self.count(release.channel, through)?;
+        let mut mass = 0.;
+        let mut flow = 0.;
+        for &(seconds, w) in atoms {
+            let lag = (seconds * 1e9).ceil() as u64;
+            if lag < through {
+                flow += w * (total - self.count(release.channel, lag)?).max(0.);
+            }
+            mass += w;
+        }
+        (mass > 0.).then(|| flow / mass * release.lots_per_mark)
     }
 
     pub(super) fn into_integrals(self) -> Integrals { self.counts.into_inner() }
@@ -266,8 +292,6 @@ impl<'a> ServiceClock<'a> {
             memory: &i.memory,
             base,
             delays,
-            cancellation: latency.clock(1),
-            review_ns: f.horizon_ns,
             // No current queue credit. Budget the in-flight operation,
             // a confirmed withdrawal and a new Post in sequence.
             restart_ns: [0,1].map(|s| {
@@ -279,14 +303,7 @@ impl<'a> ServiceClock<'a> {
                         _ => lag,
                     })
                 };
-                let post=latest(0)?;
-                let cancel=latest(1)?;
-                let Some((op,elapsed))=i.pending_clock[s] else {
-                    return cancel.checked_add(post);
-                };
-                // Past observed support, wait for reconciliation.
-                let remaining=latest(op)?.checked_sub(elapsed).filter(|t| *t>0)?;
-                remaining.checked_add(cancel)?.checked_add(post)
+                restart_delay(i.pending_clock[s], latest)
             }),
             counts: std::cell::RefCell::new(integrals),
         })

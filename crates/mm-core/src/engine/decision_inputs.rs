@@ -34,9 +34,6 @@ impl State {
             .ok_or("Unknown: canonical depth outside current coverage or transport freshness")?;
         let (mark, mark_until) = self.live_mark(now_ns)
             .ok_or("Unknown: canonical Mark outside source or receive freshness")?;
-        let (touch, lower) = self.external_touch_bounds(&[], &[])?;
-        self.check_touch_support(model, &touch, lower.as_ref())
-            .map_err(|_| "market outside the model support")?;
         // A background cut and the Trader may have different excitations
         // at the same nanosecond. Read only this cut's immutable memory.
         let memory = match checked_memory {
@@ -74,7 +71,6 @@ impl State {
         let next_command_id = self.next_command_id()?;
         let economic_bbo = self.economic_bbo_at(now_ns)?;
         let scope = self.depth_evidence_at(now_ns, economic_bbo);
-        let features = self.cut_features(model, market, economic_bbo, scope)?;
         let economic_wealth = account.funded_account.as_ref().map(|_| {
             self.economic_equity_at_account(economic_bbo)
                 .and_then(crate::control::reward::positive_wealth)
@@ -83,11 +79,29 @@ impl State {
         let mut pending_clock = [None;2];
         let own = self.own_displayed_bounds()?;
         let certain = self.own_displayed_certain()?;
+        let (touch, lower) = self.pricing_touch(scope)?;
         let uncertain_touch=lower.as_ref().is_some_and(|other|
             (other.bid_ticks,other.ask_ticks)!=(touch.bid_ticks,touch.ask_ticks));
         if uncertain_touch && !scope.book_matches(){return Err("uncertain external prices require a matched book".into())}
+        // Re-anchor pricing to the newer native touch. A historical L2
+        // quantity cannot be shifted to a different price or seed a rank.
+        let newer = scope.usable() && !scope.book_matches();
+        let (displayed_touch, features) = if newer {
+            let top = economic_bbo.ok_or("missing native touch")?;
+            let displayed = [top.bid_quantity, top.ask_quantity].map(|q| Some(q / units.lot));
+            (displayed, Self::ticker_features(model, market, touch.depth_lots))
+        } else {
+            let displayed = [0,1].map(|s| crate::control::execution::covered_depth_lots(
+                &self.book,if s==0 {1}else{-1},[touch.bid_ticks,touch.ask_ticks][s].checked_mul(units.tick)?,units.lot));
+            (displayed, scope.book_matches().then(|| market.features.clone()).flatten())
+        };
+        self.check_touch_support(model, &touch, lower.as_ref())
+            .map_err(|_| "market outside the model support")?;
         let external_ladder = (0..model.market.parameters.channels.len()/6).map(|d| {
             [0,1].map(|side| {
+                if newer {
+                    return (d == 0 && scope.sweep_touch(side)).then_some(touch.depth_lots[side]);
+                }
                 let sign: i8 = if side == 0 { 1 } else { -1 };
                 let price = if side == 0 { touch.bid_ticks.checked_sub(d as i64)? }
                     else { touch.ask_ticks.checked_add(d as i64)? }.checked_mul(units.tick)?;
@@ -107,9 +121,14 @@ impl State {
             }
             self.execution.entry_support(model.queue_filter_budget, self.service_through_ms[s])
         });
+        let mut market_until = depth_until.min(mark_until);
+        if let Some(top) = economic_bbo {
+            let ttl = self.config.safety_policy.health_ttl_ms.checked_mul(1_000_000)
+                .ok_or("public health TTL overflow")?;
+            market_until = market_until.min(top.receive_ns.saturating_add(ttl));
+        }
         Ok((ControlInputs {
-            displayed_touch:[0,1].map(|s|crate::control::execution::covered_depth_lots(
-                &self.book,if s==0 {1}else{-1},[touch.bid_ticks,touch.ask_ticks][s].checked_mul(units.tick)?,units.lot)),
+            displayed_touch,
             external_ladder,
             calibration: market.calibration.clone(),
             joint_extra_lots, holding_by_side:[1,-1].map(|q|self.holding.seconds(q,self.ledger.position,now_ns)),
@@ -198,7 +217,7 @@ impl State {
             earliest_funding_ns,
             funding_review_limit_ns,
             next_command_id,
-        }, depth_until.min(mark_until)))
+        }, market_until))
     }
     /// Incremental opening-margin ceiling for one signed side. Reducing
     /// orders consume no new capital until their fills cross through flat;
@@ -298,12 +317,11 @@ impl State {
                 band: inputs.contract.price_band.as_ref().map(|b| b.quote_bounds(inputs.official_mark)),
             };
             let mut overlay = Vec::new();
-            let mut certain = Vec::new();
             crate::control::select::continuous_decision(model,
                 &inputs, control, &epochs, review_ns, economic_until_ns, started, check_solver_resources,
                 |plan, review_ns, work| {
                     self.check_live_plan(
-                        plan, now_ns, review_ns, model, &account.obligations, &risk, &maker, (&mut overlay, &mut certain), Some(work),
+                        plan, now_ns, review_ns, model, &account.obligations, &risk, &maker, &mut overlay, Some(work),
                     )
                 },
             )?
@@ -336,11 +354,14 @@ impl State {
             && matches!(decision.choice,Choice::Quote{..}) {
             let cancel=target.fair.timing.iter().find(|t|t.operation==1)
                 .ok_or("quote without measured cancellation time")?;
-            let expiry=super::maker_cutoff(now_ns,target.fair.horizon_ns,economic_until_ns,cancel.last_ns).min(review_ns);
+            let expiry=super::maker_cutoff(review_ns,economic_until_ns,cancel.last_ns);
             if expiry<=now_ns && certificate.as_ref().is_some_and(|c|c.risk_increasing) {
                 return Err("insufficient review time for measured withdrawal".into());
             }
-            reevaluate_ns=reevaluate_ns.min(expiry.max(now_ns.saturating_add(1)));
+            // Reprice at the prediction boundary even when the last independently
+            // certified resting exposure remains legal beyond this window.
+            let forecast_end = now_ns.saturating_add(target.fair.horizon_ns);
+            reevaluate_ns = reevaluate_ns.min(expiry.min(forecast_end).max(now_ns.saturating_add(1)));
         }
         Ok(DecisionRecord {
             reevaluate_ns,

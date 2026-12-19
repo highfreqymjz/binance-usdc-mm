@@ -62,6 +62,29 @@ impl State {
     }
 
 
+    /// The only permitted delta is rollback of the unsent peer. This
+    /// detaches the working fingerprint, never renews the authorization.
+    /// The surviving maker must still pass current_target and funding.
+    pub(super) fn independent_peer(&self, id: u64) -> Option<u64> {
+        let local = self.commands.get(&id)?;
+        let peer = local.prepared_working_cut.as_ref()?.peer?;
+        let other = self.commands.get(&peer)?;
+        if local.status != CommandStatus::Prepared || local.attempted_ns.is_some()
+            || local.sent_ns.is_some() || other.sent_ns.is_some()
+            || !matches!(other.status, CommandStatus::Prepared | CommandStatus::Attempted)
+            || other.prepared_working_cut.as_ref()?.peer != Some(id)
+            || !other.is_ordinary() || !local.is_ordinary()
+            || local.decision_certificate.is_none()
+            || other.decision_certificate != local.decision_certificate
+            || other.decision_sequence != local.decision_sequence
+            || Self::command_order_id(&local.command) == Self::command_order_id(&other.command)
+        {
+            return None;
+        }
+        self.check_prepared_working_cut(other).ok()?;
+        Some(peer)
+    }
+
     pub(super) fn prepared_working_cut(&self, command_id: u64, peer: Option<u64>) -> Result<PreparedCut> {
         // Normalize only the acceptance of the exact unfilled sibling Post.
         // Its price, size, identity and funded liability stay in the cut.

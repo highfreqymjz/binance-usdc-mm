@@ -729,8 +729,8 @@ impl DecisionLabel {
     }
 
     fn covers_generation(&self, key: &mm_core::joint::control::OrderKey) -> bool {
-        (self.order_id == key.id
-            && (self.generation == Some(key.generation) || self.amend_generation == Some(key.generation)))
+        self.order_id == key.id
+            && (self.generation == Some(key.generation) || self.amend_generation == Some(key.generation))
     }
 
     fn delivery(&self, state: &State, through_ns: u64) -> Delivery {

@@ -349,11 +349,6 @@ pub struct Touch {
     pub ask_ticks: i64,
     /// Displayed lots at the best bid (0) and best ask (1) excluding own.
     pub depth_lots: [i64; 2],
-    /// Ticks from the touch to the next displayed level on each side; the
-    /// coverage edge when no further level is displayed.
-    pub next_gap_ticks: [i64; 2],
-    /// Displayed lots at that next level, excluding own.
-    pub next_depth_lots: [i64; 2],
     /// The Official Mark in ticks at the venue's own precision: an
     /// enclosure of the exact decimal, the M of every M − p valuation edge.
     pub mark_ticks: super::interval::Interval,
@@ -376,26 +371,6 @@ impl Touch {
         tick: i64,
         lot: i64,
     ) -> Result<Self> {
-        Self::of_book_with(
-            book,
-            |side, price| own_displayed.get(&(side, price)).copied().unwrap_or(0),
-            mark,
-            tick,
-            lot,
-        )
-    }
-
-    /// `of_book` with the own displayed quantity at (side, price atoms)
-    /// read through `own` (the Core's index with a prepared plan's orders
-    /// over it, `State::external_touch_with`).
-    pub(crate) fn of_book_with(
-        book: &Book,
-        own: impl Fn(i64, i64) -> i128,
-        mark: &crate::facts::OfficialMark,
-        tick: i64,
-        lot: i64,
-    ) -> Result<Self> {
-        use super::interval::Interval;
         if book.invalid.is_some() {
             return Err("canonical book invalid".into());
         }
@@ -403,14 +378,9 @@ impl Touch {
             .coverage
             .as_ref()
             .ok_or("canonical book lacks coverage")?;
-        if tick <= 0 || lot <= 0 || !mark.valid() {
-            return Err("invalid units or mark".into());
-        }
-        let (mark_numerator, mark_denominator) = mark.exact_ticks(tick)?;
-        let mark_ticks = Interval::from_integer(mark_numerator)
-            .div_positive(Interval::from_integer(mark_denominator))?;
+        if lot <= 0 { return Err("invalid lot".into()); }
         let external = |side: i64, price: i64, quantity: i64| -> i64 {
-            ((i128::from(quantity) - own(side, price)).max(0) / i128::from(lot)) as i64
+            ((i128::from(quantity) - own_displayed.get(&(side, price)).copied().unwrap_or(0)).max(0) / i128::from(lot)) as i64
         };
         // The touch excluding own quantity: the best level with external depth.
         let mut bids = book
@@ -428,28 +398,24 @@ impl Touch {
             .filter(|(_, q)| *q > 0);
         let (bid, bid_depth) = bids.next().ok_or("no external bid within coverage")?;
         let (ask, ask_depth) = asks.next().ok_or("no external ask within coverage")?;
-        let bid_next = bids.next();
-        let ask_next = asks.next();
-        // At a coverage edge the missing level sits one tick beyond
-        // the boundary. Form the distance without overflowing price atoms.
-        let gap = |distance: i128| -> Result<i64> {
-            i64::try_from((distance / i128::from(tick)).max(1))
-                .map_err(|_| "external gap exceeds tick range".into())
-        };
-        let bid_edge = bid_next.map_or(i128::from(coverage.bid_floor) - i128::from(tick), |x| i128::from(x.0));
-        let ask_edge = ask_next.map_or(i128::from(coverage.ask_ceiling) + i128::from(tick), |x| i128::from(x.0));
+        Self::from_top(bid, ask, [bid_depth, ask_depth], mark, tick)
+    }
+
+    pub(crate) fn from_top(
+        bid: i64, ask: i64, depth_lots: [i64;2], mark: &crate::facts::OfficialMark, tick: i64,
+    ) -> Result<Self> {
+        use super::interval::Interval;
+        if tick <= 0 || !mark.valid() { return Err("invalid tick or mark".into()); }
+        let (mark_numerator, mark_denominator) = mark.exact_ticks(tick)?;
+        let mark_ticks = Interval::from_integer(mark_numerator)
+            .div_positive(Interval::from_integer(mark_denominator))?;
         if bid % tick != 0 || ask % tick != 0 || bid >= ask {
             return Err("crossed or off-tick external touch".into());
         }
         Ok(Self {
             bid_ticks: bid / tick,
             ask_ticks: ask / tick,
-            depth_lots: [bid_depth, ask_depth],
-            next_gap_ticks: [
-                gap(i128::from(bid) - bid_edge)?,
-                gap(ask_edge - i128::from(ask))?,
-            ],
-            next_depth_lots: [bid_next.map_or(0, |x| x.1), ask_next.map_or(0, |x| x.1)],
+            depth_lots,
             mark_ticks,
             mark_floor_ticks: mark.floor_ticks(tick)?,
             margin_mark_atoms: mark.margin_atoms()?,

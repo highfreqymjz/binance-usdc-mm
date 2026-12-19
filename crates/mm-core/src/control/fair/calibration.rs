@@ -204,9 +204,8 @@ impl Calibration {
         if self.basis != model.market_basis_sha256()? {
             return Err("Fair Value basis warming".into());
         }
-        if let Some(reason) = &self.last_failure {
-            return Err(format!("Fair Value observation unavailable: {reason}"));
-        }
+        // last_failure describes an earlier observation, not this cut.
+        // Projection already verified the current features, model and support.
         // Public ranking has no private dependencies. An execution request
         // intersects the ranked horizons with the available entry clocks.
         let execution = if let Some(ops) = operations {
@@ -263,7 +262,8 @@ impl Calibration {
                         *reasons.entry(reason).or_insert(0usize) += 1;
                     }
                     format!(
-                        "no identified forward Fair Value horizon in regime {regime}: {reasons:?}"
+                        "no identified forward Fair Value horizon in regime {regime}: {reasons:?}, last observation: {:?}",
+                        self.last_failure
                     )
                 }
             })

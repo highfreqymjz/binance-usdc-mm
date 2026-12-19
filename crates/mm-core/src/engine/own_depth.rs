@@ -91,7 +91,18 @@ impl State {
         }
     }
 
-    /// Both bounds must refer to the same pending amendment.
+    fn before_attempt(managed: &ManagedOrder, previous_price: Option<i64>) -> Result<Option<OwnDisplay>> {
+        let mut prior = managed.clone();
+        prior.order.reject_command()?;
+        if matches!(managed.order.pending, Pending::Amend { .. }) {
+            prior.price = previous_price.ok_or("reserved amend lacks prior price")?;
+        }
+        Self::display_of(&prior, None)
+    }
+
+    /// Visibility changes at durable Attempt. Until then a reservation
+    /// affects execution_obligations only. Project the last venue generation
+    /// using the same inverse as an unsent withdrawal, retaining actual fills.
     pub(super) fn display_bounds_for_order(
         &self,
         id: u64,
@@ -99,6 +110,23 @@ impl State {
     ) -> Result<(Option<OwnDisplay>, Option<OwnDisplay>)> {
         if managed.order.terminal {
             return Ok((None, None));
+        }
+        if !matches!(managed.order.pending, Pending::None)
+            && let Some((_, local)) = self.pending_commands_for_order(id).find(|(_, intent)| {
+                matches!(intent.status, CommandStatus::Prepared | CommandStatus::Waiting)
+                    && intent.attempted_ns.is_none() && intent.sent_ns.is_none()
+                    && match (&managed.order.pending, &intent.command.action) {
+                        (Pending::Place, Action::Post { key, .. })
+                        | (Pending::Cancel, Action::Cancel { key })
+                        | (Pending::Amend { .. }, Action::Amend { key, .. }) =>
+                            key.generation == managed.generation,
+                        (Pending::Place, Action::Reduce { .. }) => managed.reduce_only,
+                        _ => false,
+                    }
+            })
+        {
+            let visible = Self::before_attempt(managed, local.previous_price)?;
+            return Ok((visible, visible));
         }
         let amend = self.pending_amend_prices(id, managed)?.map(|(_, new, old)| (new, old));
         let upper = Self::display_of(managed, amend)?;
@@ -138,4 +166,25 @@ impl State {
         }
         Ok(amend)
     }
+}
+
+#[test]
+fn local_reservation_preserves_venue_generation_and_fill_balance() {
+    let mut managed = ManagedOrder {
+        order: Order::new(1, 20).unwrap(), price: 100, generation: 0, reduce_only: false,
+    };
+    assert!(State::before_attempt(&managed, None).unwrap().is_none());
+    assert_eq!(managed.order.remaining_bound(), 20);
+    managed.order.pending = Pending::None;
+    managed.order.filled = 7;
+    managed.order.begin(Pending::Cancel).unwrap();
+    let cancel = State::before_attempt(&managed, None).unwrap().unwrap();
+    assert_eq!(cancel.size, 13);
+    managed.order.reject_command().unwrap();
+    managed.order.begin(Pending::Amend { new_total: 30 }).unwrap();
+    managed.price = 105;
+    let amend = State::before_attempt(&managed, Some(100)).unwrap().unwrap();
+    assert_eq!(amend.size, 13);
+    assert_eq!(amend.prices.iter().collect::<Vec<_>>(), vec![100]);
+    assert_eq!(managed.order.remaining_bound(), 23);
 }

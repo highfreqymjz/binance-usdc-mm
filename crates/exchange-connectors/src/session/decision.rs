@@ -117,9 +117,24 @@ impl Session {
             // past its cut's review (the per-source validity of the facts it
             // read); it can no longer bind, so drop it and value the current
             // cut instead.
-            match worker.poll()? {
-                Some(finished) if finished.evaluated.as_ref().is_ok_and(|record| now_ns >= record.value().review_ns) =>
-                {
+            // Coalesce intervening publications into one fresh worker cut.
+            // Never journal an old model's plan under a new certificate.
+            let finished = worker.poll()?;
+            let obsolete = finished.as_ref().and_then(|job| job.evaluated.as_ref().ok())
+                .and_then(|record| {
+                    let r = record.value();
+                    if now_ns >= r.review_ns {
+                        Some("Unknown: decision cut expired before application")
+                    } else if engine.state().market.as_ref().is_some_and(|m|
+                        m.model_sha256 != r.decision.model_sha256)
+                    {
+                        Some("Unknown: decision model superseded before application")
+                    } else {
+                        None
+                    }
+                });
+            match (finished, obsolete) {
+                (Some(finished), Some(reason)) => {
                     self.decision_notes.borrow_mut().push(DecisionNote {
                         evaluated_hawkes: finished.evaluated_hawkes,
                         sequence,
@@ -128,7 +143,7 @@ impl Session {
                         trigger: None,
                         elapsed_ns: finished.elapsed_ns,
                         record: None,
-                        refusal: Some("Unknown: decision cut expired before application".into()),
+                        refusal: Some(reason.into()),
                         superseded: true,
                         cut_ns: finished.cut_ns,
                         cut_to_proposal_ns: finished.cut_to_proposal_ns,
@@ -141,8 +156,8 @@ impl Session {
                     self.submit_cut(worker, engine, now_ns, ingress_receive_ns, due_ns)?;
                     None
                 }
-                Some(finished) => Some(finished),
-                None => {
+                (Some(finished), None) => Some(finished),
+                (None, _) => {
                     if worker.submitted_ns.is_none() {
                         self.submit_cut(worker, engine, now_ns, ingress_receive_ns, due_ns)?;
                     }

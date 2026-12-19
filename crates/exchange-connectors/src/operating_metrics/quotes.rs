@@ -124,7 +124,7 @@ impl OperatingMetrics {
                 if track.refill.is_none() {
                     let since_ns = track.booked_fill.filter(|&(id,t)| filled && Some(id) == ended && t <= now_ns)
                         .map_or(now_ns, |(_,t)| t);
-                    track.refill = Some(Refill { after_fill: filled, since_ns, valued: false, sent: false });
+                    track.refill = Some(Refill { after_fill: filled, since_ns, sent: false });
                 }
                 let totals = [&mut self.window.sides[side], &mut self.run.sides[side]];
                 for totals in totals {

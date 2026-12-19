@@ -8,7 +8,9 @@ impl State {
         self.check_model_available()?;
         self.authority_rate_gate(now_ns)?;
         let model = self.model.as_deref().ok_or("OutOfDomain: no model declares a support")?;
-        self.quote_gate_for_model(action, &self.maker_market(now_ns), model, None)
+        let market = self.maker_market(now_ns);
+        self.support_gate(model, &market)?;
+        self.quote_gate_for_model(action, &market, model, None)
     }
 
     /// A standalone gate has no candidate activation to establish quantity.
@@ -17,13 +19,9 @@ impl State {
         obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
         self.check_quote_quantity(action)?;
-        // Only real orders use this gate. Candidate overlays always build
-        // their own upper and lower touches in check_live_plan.
-        if self.maker_funding.verified().is_some() {
-            market.freshness.as_ref().map_err(Clone::clone)?;
-        } else {
-            self.support_gate(model, market, obligations)?;
-        }
+        // Standalone admission checked support above. Dispatch checked it
+        // on the reconstructed pre-wire view, with the real account intact.
+        market.freshness.as_ref().map_err(Clone::clone)?;
         let (side, ticks, post) = match action {
             Action::Post { key, side, price, .. } => (i64::from(*side), *price, Some(key)),
             Action::Amend { key, price, .. } => {
@@ -358,7 +356,7 @@ impl State {
     pub(super) fn check_live_plan(
         &self, plan: &Plan, now: u64, expires_ns: u64, model: &Model,
         base: &BTreeMap<u64, OwnDisplay>, risk: &Result<RiskCut>, market: &MakerMarket,
-        (overlay, certain): (&mut Vec<(u64, OwnDisplay)>, &mut Vec<(u64, Option<OwnDisplay>)>),
+        overlay: &mut Vec<(u64, OwnDisplay)>,
         review: Option<&crate::control::inventory::ResourceLimitedWork>,
     ) -> Result<()> {
         if plan.commands.is_empty() {
@@ -367,7 +365,6 @@ impl State {
         if let Some(work) = review { work.check_deadline()?; }
         let makers = self.validate_plan_prefix(plan, now, expires_ns)?;
         overlay.clear();
-        certain.clear();
         let mut active = self.active_orders().len();
         // Missing venue evidence must not look like a zero order limit.
         // A pure cancellation remains independent of maker evidence.
@@ -391,8 +388,7 @@ impl State {
             // A third action must duplicate a side and fails before indexing.
             Self::claim_economic_side(&mut sides, order.order.side)?;
             if matches!(command.action, Action::Cancel { .. }) {
-                // Cancellation drops certainty, never the outstanding liability.
-                certain.push((id, None));
+                // An unsent cancellation changes neither display nor liability.
                 continue;
             }
             active += usize::from(post.is_some());
@@ -402,12 +398,11 @@ impl State {
             quotes[index] = Some((order.order.side, price, post));
             let display = Self::display_of(&order, amend)?.ok_or("an activated order holds no obligation")?;
             overlay.push((id, display));
-            certain.push((id, Self::certain_display(&order, amend)?));
         }
         let Some(risk) = risk else { return Ok(()) };
-        let obligations = Obligations { base, overlay, certain };
+        let obligations = Obligations { base, overlay };
         if let Some(work) = review { work.check_deadline()?; }
-        self.support_gate(model, market, Some(obligations))?;
+        self.support_gate(model, market)?;
         for quote in quotes.into_iter().flatten() {
             self.check_quote_leg(quote, market, model, Some(obligations))?;
         }

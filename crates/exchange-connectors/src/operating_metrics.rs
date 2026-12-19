@@ -121,66 +121,29 @@ gap_fields! {
     /// No applied decision stands for the current orders and no review is
     /// due: the engine has scheduled nothing to decide. Not a compute gap.
     NoReviewDue => "no_review_due",
-    /// Funding or input evidence can exclude a subset of prices.
-    FundingRefused => "funding_refused",
     DepthMissing => "depth_missing",
-    PathMissing => "path_missing",
     NoService => "no_service",
-    SearchUncovered => "search_uncovered",
     ConditionalDeadline => "conditional_deadline",
     QueueBudget => "queue_budget",
     SolverBudget => "solver_budget",
     /// The last decision ended in another Unknown, was refused, or reported no scan.
     DecisionUnknown => "decision_unknown",
     PendingEntry => "pending_entry",
-    /// The last decision generated a post of this side and left it out (not
-    /// legal, not admitted, or its inputs failed), or chose a candidate
-    /// that prepared no command.
-    CandidateRefused => "candidate_refused",
-    /// Every post price of this side in reach had no legal quantity (the
-    /// inventory room is below the venue minimum) and none was valued.
-    NoLegalQuantity => "no_legal_quantity",
-    /// The last decision generated no post price of this side.
-    NoCandidate => "no_candidate",
-    /// The last decision valued a post of this side whose B sign its
-    /// numerical error leaves open (Â + ε > 0 ≥ Â − ε, or an empirical
-    /// error), and kept the baseline (`LiveStatus::numerical_unresolved_posts`,
-    /// final design §6 数值未分辨). Before `EvaluatedNoAction`: a side
-    /// whose valued posts include an unresolved one was not shown to have
-    /// no positive B.
-    NumericallyUnresolved => "numerically_unresolved",
-    /// The last decision valued this side's post prices, or excluded them
-    /// by the proven upper bound, and kept the baseline: no positive B.
-    EvaluatedNoAction => "evaluated_no_action",
-    /// A retained omission of a post of this side has no applicable law or
-    /// value (`OmissionCode::UnvaluedModel` on a `Candidate` whose joint
-    /// legs post this side). Last in precedence: a side that also had
-    /// valued posts without a positive B is primarily `EvaluatedNoAction`,
-    /// and this stays concurrent. The decision retains at most four
-    /// omissions, so this is a lower bound.
+    BelowMinimum => "below_minimum",
+    ReverseLimited => "reverse_limited",
     ConditionMissing => "condition_missing",
 }
-/// The no-quote reasons of the final design §6 that a structured cause
-/// gives today, plus the empty time no structured cause names: 无正 B、真实
-/// 非法、条件缺失、V 不适用、数值未分辨、计算预算、未决责任、保护. Each side's
-/// primary gap time is summed into the class of its cause (`gap_class`);
-/// with the unattributed time they partition `{side}_empty_ns`. 数值未分辨
-/// is per side from `LiveStatus::numerical_unresolved_posts`;
-/// `model_unidentified` describes the whole decision and is counted per
-/// decision only (its per-side part is the retained `UnvaluedModel`
-/// omissions, `ConditionMissing`). A cause read only from free text (an
-/// Unknown decision, a refused or missing candidate) is unattributed rather
-/// than guessed.
+/// Empty time partitioned by the applied target's side and the live gates.
 const GAP_CLASS_COUNT: usize = 9;
 const GAP_CLASS_FIELDS: [[&str; GAP_CLASS_COUNT]; 2] = [
     [
-        "ask_gap_class_no_positive_b_ns", "ask_gap_class_illegal_ns", "ask_gap_class_condition_missing_ns",
-        "ask_gap_class_value_not_applicable_ns", "ask_gap_class_numerically_unresolved_ns", "ask_gap_class_compute_budget_ns",
+        "ask_gap_class_below_minimum_ns", "ask_gap_class_illegal_ns", "ask_gap_class_condition_missing_ns",
+        "ask_gap_class_value_not_applicable_ns", "ask_gap_class_reverse_limited_ns", "ask_gap_class_compute_budget_ns",
         "ask_gap_class_pending_obligation_ns", "ask_gap_class_protection_ns", "ask_gap_class_unattributed_ns",
     ],
     [
-        "bid_gap_class_no_positive_b_ns", "bid_gap_class_illegal_ns", "bid_gap_class_condition_missing_ns",
-        "bid_gap_class_value_not_applicable_ns", "bid_gap_class_numerically_unresolved_ns", "bid_gap_class_compute_budget_ns",
+        "bid_gap_class_below_minimum_ns", "bid_gap_class_illegal_ns", "bid_gap_class_condition_missing_ns",
+        "bid_gap_class_value_not_applicable_ns", "bid_gap_class_reverse_limited_ns", "bid_gap_class_compute_budget_ns",
         "bid_gap_class_pending_obligation_ns", "bid_gap_class_protection_ns", "bid_gap_class_unattributed_ns",
     ],
 ];
@@ -188,11 +151,11 @@ const GAP_CLASS_FIELDS: [[&str; GAP_CLASS_COUNT]; 2] = [
 const GAP_UNATTRIBUTED: usize = 8;
 /// The §6 class of a gap cause, by index into `GAP_CLASS_FIELDS`.
 fn gap_class(gap: usize) -> usize {
-    const NO_POSITIVE_B: usize = 0;
+    const BELOW_MINIMUM: usize = 0;
     const ILLEGAL: usize = 1;
     const CONDITION_MISSING: usize = 2;
     const VALUE_NOT_APPLICABLE: usize = 3;
-    const NUMERICALLY_UNRESOLVED: usize = 4;
+    const REVERSE_LIMITED: usize = 4;
     const COMPUTE_BUDGET: usize = 5;
     const PENDING_OBLIGATION: usize = 6;
     const PROTECTION: usize = 7;
@@ -204,7 +167,6 @@ fn gap_class(gap: usize) -> usize {
         classes[Gap::SideNotAuthorized as usize] = ILLEGAL;
         classes[Gap::PeriodNotOpen as usize] = ILLEGAL;
         classes[Gap::RequestCooldown as usize] = ILLEGAL;
-        classes[Gap::NoLegalQuantity as usize] = ILLEGAL;
         // A fact or the model the valuation needs is missing, read from the
         // state.
         classes[Gap::FeedGap as usize] = CONDITION_MISSING;
@@ -217,21 +179,14 @@ fn gap_class(gap: usize) -> usize {
         classes[Gap::ConditionalDeadline as usize] = COMPUTE_BUDGET;
         classes[Gap::QueueBudget as usize] = COMPUTE_BUDGET;
         classes[Gap::SolverBudget as usize] = COMPUTE_BUDGET;
-        classes[Gap::FundingRefused as usize] = ILLEGAL;
         classes[Gap::DepthMissing as usize] = CONDITION_MISSING;
-        classes[Gap::PathMissing as usize] = CONDITION_MISSING;
         classes[Gap::NoService as usize] = CONDITION_MISSING;
-        classes[Gap::SearchUncovered as usize] = CONDITION_MISSING;
         classes[Gap::CommandInFlight as usize] = PENDING_OBLIGATION;
         classes[Gap::PendingEntry as usize] = PENDING_OBLIGATION;
         classes[Gap::Halted as usize] = PROTECTION;
         classes[Gap::Deadman as usize] = PROTECTION;
-        classes[Gap::NumericallyUnresolved as usize] = NUMERICALLY_UNRESOLVED;
-        classes[Gap::EvaluatedNoAction as usize] = NO_POSITIVE_B;
-        // Unattributed: `NoReviewDue` (the engine scheduled nothing to
-        // decide); `DecisionUnknown`, `CandidateRefused` and `NoCandidate`,
-        // whose reasons are free text or lost with the omissions beyond the
-        // retained ones.
+        classes[Gap::ReverseLimited as usize] = REVERSE_LIMITED;
+        classes[Gap::BelowMinimum as usize] = BELOW_MINIMUM;
         classes
     };
     CLASSES.get(gap).copied().unwrap_or(GAP_UNATTRIBUTED)
@@ -257,7 +212,6 @@ fn unknown_gap(reason: &str) -> Gap {
         r if r.contains("unresolved command") || r.contains("pending generation")
             || r.contains("pending command") || r.contains("unresolved delivery") => Gap::CommandInFlight,
         r if r.contains("depth") => Gap::DepthMissing,
-        r if r.starts_with("Unknown: path ") => Gap::PathMissing,
         _ => Gap::DecisionUnknown,
     }
 }
@@ -353,6 +307,7 @@ struct Totals {
     proposals_ready: u64,
     decisions_applied: u64,
     committed_commands: u64,
+    post_prepared: u64,
     attempts_finished: [u64; 5],
     handoffs: [u64; 5],
     responses: [u64; 5],
@@ -672,6 +627,7 @@ impl Totals {
         }
         put("proposals_ready", self.proposals_ready.into());
         put("decisions_applied", self.decisions_applied.into());
+        put("post_prepared", self.post_prepared.into());
         put("committed_commands", self.committed_commands.into());
         for (i, [attempt, sent, response]) in [
             ["post_attempt_finished", "post_sent", "post_response"],
@@ -964,7 +920,6 @@ struct Lot {
 struct Refill {
     after_fill: bool,
     since_ns: u64,
-    valued: bool,
     sent: bool,
 }
 #[derive(Clone, Copy, Default)]

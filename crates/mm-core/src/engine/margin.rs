@@ -243,6 +243,8 @@ impl State {
         view.invalidate_decision_inputs();
         view.execution_inputs=None;
         view.refresh_execution(false)?;
+        // The private rollback also changes external depth attribution.
+        view.refresh_market().map_err(refused)?;
         let account=view.control_account_cut(now_ns).map_err(refused)?;
         let market=view.market.as_deref().ok_or("missing current market")?;
         let control=view.control.as_ref().ok_or("missing active control")?;
@@ -267,10 +269,8 @@ impl State {
         }
         // A more passive price also changes the service row. Never validate
         // quantity at a different price or accept an unavailable opposite exit.
-        match target.sides[s] {
-            crate::control::quote::Side::Quote{price,lots:allowed}
-                if ticks==price && lots<=allowed => {}
-            _=> return Err(refused("maker outside current joint target".into())),
+        if !target.sides[s].covers(crate::control::quote::Side::Quote { price: ticks, lots }) {
+            return Err(refused("maker outside current joint target".into()));
         }
         model
             .market

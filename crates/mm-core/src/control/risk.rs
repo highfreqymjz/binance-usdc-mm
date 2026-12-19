@@ -11,13 +11,14 @@ pub(crate) struct Feedback {
     cohort_capacity: usize,
     basis: String,
     samples: Arc<BTreeMap<(bool, u64), [Estimate; 2]>>,
-    pending: [BTreeMap<OrderKey, Pending>; 2],
-    renewals: [BTreeMap<OrderKey, Pending>; 2],
+    pending: [BTreeMap<(OrderKey, u64), Pending>; 2],
+    renewals: [BTreeMap<(OrderKey, u64), Pending>; 2],
     renewal_samples: Arc<BTreeMap<(bool, u64), [Estimate; 2]>>,
     races: [Option<Race>; 2],
 }
 #[derive(Debug, Clone)]
 struct Race {
+    sequence: u64,
     key: OrderKey,
     start: u64,
     end: u64,
@@ -238,11 +239,29 @@ impl Feedback {
         }
     }
 
+    // No venue exposure was possible for this proposed generation.
+    // Never erase a previous generation or a renewal of its actual order.
+    pub(crate) fn abandon_entry(&mut self, key: OrderKey, sequence: u64) {
+        for s in 0..2 {
+            let row = self.pending[s].range((key, 0)..=(key, u64::MAX))
+                .find(|(_, o)| o.sequence == sequence && !o.exposed && o.hit.is_none())
+                .map(|(index, _)| *index);
+            if let Some(index) = row { self.pending[s].remove(&index); }
+            if self.races[s].as_ref().is_some_and(|r|
+                r.key == key && r.replace == 1 && r.sequence == sequence && r.hit.is_none())
+            {
+                self.races[s] = None;
+            }
+        }
+    }
+
     pub(crate) fn acknowledge(&mut self, live: [Option<OrderKey>; 2], now: u64) {
         for (s, key) in live.into_iter().enumerate() {
             let Some(key) = key else { continue };
             for pool in [&mut self.pending[s], &mut self.renewals[s]] {
-                if let Some(o) = pool.get_mut(&key) && o.start <= now && now < o.end {
+                if let Some((_, o)) = pool.range_mut((key, 0)..=(key, now)).next_back()
+                    && now < o.end
+                {
                     o.exposed = true;
                 }
             }
@@ -311,7 +330,7 @@ impl Feedback {
                         o.until = until;
                     }
                     if now >= o.end && o.settled && o.unresolved.is_empty() {
-                        mature.push((o.end, o.key));
+                        mature.push((o.end, (o.key, o.start)));
                     }
                     true
                 });
@@ -461,9 +480,10 @@ impl Feedback {
             }
             // Use disjoint (start,end] intervals for each actual generation.
             // Private settlement may trail the public endpoint.
-            if self.pending[s].get(&key).is_some_and(|o| o.end > d.now_ns)
-                || self.renewals[s].get(&key).is_some_and(|o| o.end > d.now_ns)
-            { continue; }
+            if [&self.pending[s], &self.renewals[s]].into_iter().any(|pool| {
+                pool.range((key, 0)..=(key, u64::MAX)).next_back()
+                    .is_some_and(|(_, o)| o.end > d.now_ns)
+            }) { continue; }
             if let Some(p) = t.priority[s]
                 && self.races[s].is_none()
             {
@@ -473,6 +493,7 @@ impl Feedback {
                     p.replace_seconds
                 };
                 self.races[s] = Some(Race {
+                    sequence,
                     key,
                     start: d.now_ns,
                     end,
@@ -517,17 +538,18 @@ impl Feedback {
             // Keep zero-fill controls until the same settlement boundary
             // as fills. Repeated reviews cannot continually move their end.
             let pool = if retained { &mut self.renewals } else { &mut self.pending };
-            if pool[s].contains_key(&key) { continue; }
+            // The same generation can survive multiple disjoint renewals.
+            // Delayed settlement must not block observing its next interval.
             // Censor the oldest unresolved observation under index pressure.
             // Never turn a missing private proof into a zero-fill sample.
             let cap = budget / (8 * std::mem::size_of::<Pending>());
             if cap == 0 { continue; }
             if pool[s].len() >= cap
-                && let Some(old) = pool[s].values().min_by_key(|o| o.start).map(|o| o.key)
+                && let Some(old) = pool[s].values().min_by_key(|o| o.start).map(|o| (o.key, o.start))
             {
                 pool[s].remove(&old);
             }
-            pool[s].insert(key, frozen);
+            pool[s].insert((key, frozen.start), frozen);
         }
     }
     pub(crate) fn fill(
@@ -598,8 +620,15 @@ impl Feedback {
             };
             Some((o.expected, first, o.horizon))
         };
-        let renewal = self.renewals[s].get_mut(&key).and_then(record);
-        self.pending[s].get_mut(&key).and_then(record).or(renewal)
+        // Visit all possible origins, including both sides of a clock
+        // uncertainty interval. Only a wholly contained fill can match.
+        let mut matched = None;
+        for pool in [&mut self.pending[s], &mut self.renewals[s]] {
+            for (_, o) in pool.range_mut((key, 0)..=(key, receipt)) {
+                if let Some(hit) = record(o) { matched = Some(hit); }
+            }
+        }
+        matched
     }
     pub(crate) fn wait_ratios(&self, s: usize, f: &Fair) -> Option<[f64; 2]> {
         let waits = &self.samples.get(&(f.excitation_dominant, f.horizon_ns))?[s].waits;
@@ -732,6 +761,14 @@ impl Exit {
             + end * (hi-b) * (hi+b) * 0.5
     }
 
+    // Workload in lots². Bound exposed y by y(A+y) <= V². Use the
+    // rationalized root even when A >> V. This limits participation,
+    // not the probability of completing a FIFO exit.
+    fn workload_limit(self) -> f64 {
+        let half = self.ahead * 0.5;
+        self.available * (self.available / (half.hypot(self.available) + half))
+    }
+
     fn rate(self) -> f64 {
         self.available * 1e9 / (self.through_ns - self.delay_ns) as f64
     }
@@ -770,9 +807,8 @@ fn capacity(
     let [low, high] = i.reachable_inventory_lots;
     let other = if s == 0 { high } else { low.saturating_neg() }.saturating_sub(held);
     let budget = exit.map_or(0, |e| {
-        // Flow capacity limits participation. FIFO ahead is inventory
-        // waiting time, not a competing inventory obligation.
-        let room = (e.available - other.max(0) as f64).max(0.);
+        let supported = e.workload_limit();
+        let room = (supported - other.max(0) as f64).max(0.);
         room.floor() as i64
     });
     budget.saturating_add(other.saturating_neg().max(0))
@@ -895,7 +931,7 @@ fn market_risk(
             forecast_variance + selection.variance_weight * selection.excess(forecast_variance);
         let exposure_variance = calibrated_variance.max(entry_var).max(cancel_var);
 
-        let scale = (reference.powi(2) + uncertainty.powi(2) + exposure_variance).sqrt();
+        let scale = reference.hypot(uncertainty.max(exposure_variance.sqrt()));
         MarketRisk {
             selection,
             variance,
@@ -925,8 +961,7 @@ pub(crate) fn keep_risk(
         let latency_ticks = base.cancel_ticks;
         let market_width = base.uncertainty_ticks
             .max(latency_ticks).max((2. * f.downside_mse[s]).sqrt());
-        let size_risk_ticks = (reference.powi(2) + base.uncertainty_ticks.powi(2)
-            + calibrated_variance.max(latency_ticks.powi(2))).sqrt();
+        let size_risk_ticks = reference.hypot(base.uncertainty_ticks.max(calibrated_variance.sqrt()).max(latency_ticks));
         SideRisk {
             selection, market_width, latency_ticks, calibrated_variance, size_risk_ticks,
             half_width: market_width + base.inventory_width + selection.premium_ticks,
@@ -1108,4 +1143,18 @@ pub(crate) fn assess(
         return Err("nonfinite side risk".into());
     }
     Ok((center, sides))
+}
+
+
+#[test]
+fn congested_exit_keeps_the_unserved_workload_in_capacity() {
+    let empty = Exit { ahead: 0., available: 1400., delay_ns: 0, through_ns: 25_000_000_000 };
+    let busy = Exit { ahead: 15514., ..empty };
+    let slower = Exit { ahead: 31028., ..empty };
+    assert_eq!(empty.workload_limit(), empty.available);
+    assert_eq!(busy.duration(busy.ahead), slower.duration(slower.ahead));
+    let lots = busy.workload_limit().floor();
+    assert!(slower.workload_limit() < lots && lots > 0.);
+    assert!(lots * (busy.ahead + lots) <= busy.available.powi(2));
+    assert!((lots + 1.) * (busy.ahead + lots + 1.) > busy.available.powi(2));
 }
