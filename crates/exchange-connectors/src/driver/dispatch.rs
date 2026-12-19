@@ -11,7 +11,7 @@ fn prepared_pair(
         else if b.id == command_id { (b, a) } else { return None };
     let head = state.commands.get(&first.id)?;
     let peer = state.commands.get(&next.id)?;
-    (peer.command == *next
+    (head.command == *first && peer.command == *next
         && head.decision_certificate == record.certificate
         && peer.decision_certificate == record.certificate
         && peer.status == mm_core::engine::CommandStatus::Prepared
@@ -20,7 +20,7 @@ fn prepared_pair(
 }
 
 impl Driver {
-    /// A peer staged after an fsync needs its own accounting window.
+    /// Sample the current accounting window for an admission transaction.
     pub(super) fn command_sample(
         &self, state: &mm_core::engine::State, policy: &mm_core::input::AccountingTimePolicy,
         maker: bool,
@@ -47,8 +47,8 @@ impl Driver {
     ) -> Option<u64> {
         use mm_core::engine::CommandStatus;
         if !first.awaiting_ws_answer() { return None; }
-        let (sent, issued, pending) = prepared_pair(state, first.command_id())?;
-        (issued.decision_certificate.is_some() && &issued.command == sent
+        let (_, issued, pending) = prepared_pair(state, first.command_id())?;
+        (issued.decision_certificate.is_some()
             && issued.status == CommandStatus::Attempted && issued.sent_ns.is_some()
             && now < pending.expires_ns && now < issued.expires_ns)
             .then_some(pending.command.id)
@@ -103,41 +103,21 @@ impl Driver {
                 && self.clock.now_ns().ok()? < peer.expires_ns)
                 .then_some(peer.command.id)
         })();
-        let Some(mut dispatch) = crate::execution::AsyncDispatch::start(
+        use crate::execution::{Admission, AsyncDispatch};
+        match AsyncDispatch::start(
             engine, session.binding(), command_id, &self.client, &self.credentials, options,
             &self.clock, self.config.authority.clone(), self.watchdog.clone(),
-            self.dispatch_paused, self.waker.clone(),
-            // A safety-priority cancel can still be an economic order.cancel.
-            // The durable intent alone selects the wire and its request pool.
-            self.command_io.as_ref(), sibling,
-        )? else {
-            self.withdraw_command(engine, command_id, self.clock.now_ns()?)?;
-            return Ok(());
-        };
-        dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
-        self.hold.bind(&dispatch);
-        self.dispatch = Some(dispatch);
-        if let Some(next) = group {
-            let state = engine.state();
-            let Some(intent) = state.commands.get(&next) else { return Err("prepared peer lost".into()) };
-            let Some((timestamp,time)) = self.command_sample(
-                state, &self.accounting_policy(state)?, matches!(intent.command.action, mm_core::joint::control::Action::Post{..}|mm_core::joint::control::Action::Amend{..}),
-            )? else { return Ok(()) };
-            let options=self.config.dispatch_options(&self.authority,self.term,self.maximum_bytes,time,timestamp)?;
-            let result=crate::execution::AsyncDispatch::start(
-                engine,session.binding(),next,&self.client,&self.credentials,options,
-                &self.clock,self.config.authority.clone(),self.watchdog.clone(),
-                true,self.waker.clone(),self.command_io.as_ref(),None);
-            match result {
-                Ok(Some(mut peer))=>{
-                    peer.bind_decision_ingress(session.take_command_receive_ns(next));
-                    self.staged_leg=Some(peer);
+            self.dispatch_paused, self.waker.clone(), self.command_io.as_ref(), sibling, group,
+        )? {
+            Admission::Withdraw(id) => self.withdraw_command(engine, id, self.clock.now_ns()?)?,
+            Admission::Staged(mut first, mut second) => {
+                first.bind_decision_ingress(session.take_command_receive_ns(command_id));
+                if let Some(peer) = &mut second {
+                    peer.bind_decision_ingress(session.take_command_receive_ns(peer.command_id()));
                 }
-                Err(reason) if reason==crate::execution::WRITE_NOT_COVERED || budget_refused(&reason)=>{}
-                // The admitted first leg still goes through durable
-                // revalidation. Never abandon it as an unsent sibling.
-                Ok(None) => self.withdraw_command(engine, next, self.clock.now_ns()?)?,
-                Err(reason) => return Err(reason),
+                self.hold.bind(&first);
+                self.dispatch = Some(first);
+                self.staged_leg = second;
             }
         }
         Ok(())

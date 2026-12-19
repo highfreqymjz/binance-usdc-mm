@@ -26,6 +26,7 @@ pub struct PriceRisk {
     pub parameter: f64,
     /// Online weights and excitation, mark law, multiplicity, joint batch shape.
     pub parameter_parts: [f64; 4],
+    pub unresolved_sensitivity_ticks: f64,
     pub impact: f64,
     pub impact_diagonal: f64,
     pub impact_cross: f64,
@@ -46,6 +47,8 @@ pub struct Timing {
     pub last_ns: u64,
     pub shift_variance: f64,
     pub expected_qv: f64,
+    pub sensitivity_ns: u64,
+    pub uncertainty_ticks: [f64; 2],
 }
 
 use serde::{Deserialize, Serialize};
@@ -417,7 +420,11 @@ impl<'a> Projection<'a> {
         )?;
         if let Some([lo,hi]) = i.mid_bounds {
             f.partial_depth = true;
-            f.uncertainty_ticks += (hi-lo)*0.5;
+            let radius = (hi-lo)*0.5;
+            f.uncertainty_ticks += radius;
+            for clock in &mut f.timing {
+                for u in &mut clock.uncertainty_ticks { *u += radius; }
+            }
         }
         for (d, level) in f.ladder.iter_mut().enumerate() {
             for s in 0..2 {
@@ -503,6 +510,9 @@ impl<'a> Projection<'a> {
                 .as_ref()
                 .ok_or("missing execution timing evidence")?;
             let operations = amend.map(|v| if v { 2 } else { 0 });
+            // Equal clock laws occur during cold start. Evaluate the adjoint
+            // once per distinct supported RMS exposure, never per atom.
+            let mut sensitivities = std::collections::BTreeMap::new();
             for operation in 0..3 {
                 if operation != 1 && !operations.contains(&operation) {
                     continue;
@@ -520,6 +530,7 @@ impl<'a> Projection<'a> {
                     return Err(format!("missing timing distribution for operation {operation}"));
                 }
                 let mut mean_ns = 0.;
+                let mut second_ns = 0.;
                 let mut last_ns = 0;
                 let mut qv = 0.;
                 let mut shift = 0.;
@@ -543,6 +554,7 @@ impl<'a> Projection<'a> {
                         }
                     }
                     mean_ns += probability * ns as f64;
+                    second_ns += probability * (ns as f64).powi(2);
                     last_ns = last_ns.max(ns);
                     let mut change = 0.;
                     for (j, n) in counts.iter().copied().enumerate() {
@@ -565,7 +577,30 @@ impl<'a> Projection<'a> {
                     return Err("nonfinite latency moments".into());
                 }
                 let mean_ns = mean_ns.ceil() as u64;
+                // RMS matches E[(aT)^2] for a locally linear price sensitivity.
+                // Re-evaluate the nonlinear propagation at that clock. Timing
+                // risk still charges the entire measured lag beyond support.
+                let sensitivity_ns = (second_ns.sqrt().ceil() as u64).min(upper);
+                let uncertainty_ticks = *match sensitivities.entry(sensitivity_ns) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let counts = integrate(sensitivity_ns)?;
+                        let weights: Vec<_> = law.parameters.channels.iter().zip(counts.iter())
+                            .filter_map(|(c,n)| c.kind.impact_index().map(|_| *n)).collect();
+                        let (diag, cross, side) = cut.variance(&weights)?;
+                        let (mut parts, unresolved) = op.parameter_variance(
+                            law, memory, features, &base, sensitivity_ns, conditional)?;
+                        // Preserve sensitivity in weakly identified directions
+                        // in the execution envelope, without reporting it as data.
+                        parts[0] += unresolved;
+                        let parameters = parts.into_iter().map(f64::sqrt).sum::<f64>();
+                        let impact = (diag + cross).max(0.).sqrt();
+                        e.insert(side.map(|sigma| parameters + impact.max(2.*sigma)))
+                    }
+                };
                 timing.push(Timing {
+                    sensitivity_ns,
+                    uncertainty_ticks,
                     source: latency.basis[operation].source,
                     operation,
                     mean_ns,
@@ -604,7 +639,7 @@ impl<'a> Projection<'a> {
         if amend.is_none() {
             active.copy_from_slice(&total);
         }
-        let parameter =
+        let (parameter, unresolved) =
             op.parameter_variance(law, memory, features, &base, horizon_ns, &conditional)?;
         let excitation_dominant = rates.iter().sum::<f64>() > 2. * base.iter().sum::<f64>();
         let aggregate = |n: &[f64]| {
@@ -788,6 +823,7 @@ impl<'a> Projection<'a> {
             ordinary_fraction,
         };
         scores.apply(&mut f, parameter)?;
+        f.risk.unresolved_sensitivity_ticks = unresolved.sqrt();
         f.risk.impact_diagonal = impact_diagonal;
         f.risk.impact_cross = impact_cross;
         Ok((f, Integrals { operator: op, base, counts: integrals }))

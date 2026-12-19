@@ -48,10 +48,10 @@ impl State {
     }
 
     pub(super) fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
-        self.reduce_event(event, joint_frame, &mut false)
+        self.reduce_event(event, joint_frame, &mut None)
     }
 
-    pub(super) fn reduce_event(&mut self, event: &Event, joint_frame: bool, withdraw: &mut bool) -> Result<()> {
+    pub(super) fn reduce_event(&mut self, event: &Event, joint_frame: bool, withdraw: &mut Option<u64>) -> Result<()> {
         self.invalidate_decision_inputs();
         if !matches!(event, Event::BeginSession | Event::AuthorizeHandback { .. }) {
             self.service_stop = None;
@@ -1226,65 +1226,70 @@ impl State {
                 self.activate_ready(*now_ns)?;
             }
             Event::Attempt {
-                command_id,
+                command_id, peer,
                 now_ns,
                 accounting_time,
             } => {
                 self.clock(*now_ns)?;
-                let intent = self
-                    .commands
-                    .get(command_id)
-                    .ok_or("unknown command")?;
-                if intent.command.id != *command_id || intent.status != CommandStatus::Prepared
-                    || intent.rule_version != self.config.contract.identity.rules_version
-                {
-                    return Err("stale or already attempted intent".into());
-                }
-                let unsent = intent.attempted_ns.is_none() && intent.sent_ns.is_none();
-                if !unsent { return Err("prepared intent already attempted".into()); }
-                if *now_ns >= intent.expires_ns {
-                    *withdraw = matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. });
-                    return Err("intent expired before attempt".into());
-                }
-                match &intent.command.action {
-                    Action::Cancel { .. } => self.check_cancel_intent(intent, *now_ns)?,
-                    Action::Reduce { side, lots, .. } => {
-                        let quantity = lots
-                            .checked_mul(self.config.contract.units().lot)
-                            .ok_or("reduce quantity overflow")?;
-                        self.check_reduce(*command_id, *side, quantity)?;
+                // The second reservation sees the first debit. Until its own
+                // atomic debit succeeds it can be left Prepared without
+                // changing either its command or the first reservation.
+                self.safety.tick(*now_ns / 1_000_000)?;
+                for (leg, command_id) in std::iter::once(command_id).chain(peer.iter()).enumerate() {
+                    let intent = self
+                        .commands
+                        .get(command_id)
+                        .ok_or("unknown command")?;
+                    if intent.command.id != *command_id || intent.status != CommandStatus::Prepared
+                        || intent.rule_version != self.config.contract.identity.rules_version
+                    {
+                        return Err("stale or already attempted intent".into());
                     }
-                    Action::Post { .. } | Action::Amend { .. } => {
-                        if let Err(failure) = self.maker_admission(intent, *now_ns) {
-                            *withdraw = matches!(&failure, margin::MakerAdmission::Withdraw(_));
-                            return Err(failure.reason());
+                    let unsent = intent.attempted_ns.is_none() && intent.sent_ns.is_none();
+                    if !unsent { return Err("prepared intent already attempted".into()); }
+                    if *now_ns >= intent.expires_ns {
+                        *withdraw = matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. }).then_some(*command_id);
+                        return Err("intent expired before attempt".into());
+                    }
+                    match &intent.command.action {
+                        Action::Cancel { .. } => self.check_cancel_intent(intent, *now_ns)?,
+                        Action::Reduce { side, lots, .. } => {
+                            let quantity = lots
+                                .checked_mul(self.config.contract.units().lot)
+                                .ok_or("reduce quantity overflow")?;
+                            self.check_reduce(*command_id, *side, quantity)?;
+                        }
+                        Action::Post { .. } | Action::Amend { .. } => {
+                            if let Err(failure) = self.maker_admission(intent, *now_ns) {
+                                if leg == 1 && matches!(&failure, margin::MakerAdmission::Withdraw(_)) {
+                                    break;
+                                }
+                                *withdraw = matches!(&failure, margin::MakerAdmission::Withdraw(_)).then_some(*command_id);
+                                return Err(failure.reason());
+                            }
                         }
                     }
+                    if matches!(
+                        intent.command.action,
+                        Action::Post { .. } | Action::Amend { .. }
+                    ) && (!self
+                        .safety
+                        .healthy(self.config.contract.identity.rules_version)
+                        || !self.safety.armed())
+                    {
+                        return Err("independent health/deadman gate is not armed".into());
+                    }
+                    let (kind, purpose) = intent.cost_kind();
+                    let Some(serial) = self.requests.admit_leg(
+                        *command_id, kind, *accounting_time, purpose, leg == 1,
+                    )? else { break };
+                    let command = self.commands.get_mut(command_id).ok_or("missing command")?;
+                    command.status = CommandStatus::Attempted;
+                    command.attempted_ns = Some(*now_ns);
+                    command.request_serial = Some(serial);
+                    let order_id = Self::command_order_id(&command.command);
+                    self.refresh_own_displayed(order_id);
                 }
-                self.safety.tick(*now_ns / 1_000_000)?;
-                if matches!(
-                    intent.command.action,
-                    Action::Post { .. } | Action::Amend { .. }
-                ) && (!self
-                    .safety
-                    .healthy(self.config.contract.identity.rules_version)
-                    || !self.safety.armed())
-                {
-                    return Err("independent health/deadman gate is not armed".into());
-                }
-                let (kind, purpose) = intent.cost_kind();
-                let serial = self.requests.begin_command_attempt(
-                    *command_id,
-                    kind,
-                    *accounting_time,
-                    purpose,
-                )?;
-                let command = self.commands.get_mut(command_id).ok_or("missing command")?;
-                command.status = CommandStatus::Attempted;
-                command.attempted_ns = Some(*now_ns);
-                command.request_serial = Some(serial);
-                let order_id = Self::command_order_id(&command.command);
-                self.refresh_own_displayed(order_id);
             }
             Event::Sent { command_id, sent_ns } => {
                 let intent = self.commands.get_mut(command_id).ok_or("sent command unknown")?;

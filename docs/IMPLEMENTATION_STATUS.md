@@ -1,5 +1,13 @@
 # 实施状态
 
+## 2026-12-19　85a3ece9 停机后本地修订
+
+正式停机已撤单、平仓和核账，position=0、failures=0、clean_shutdown=true，core_sequence=1853948。Trader 与 Watchdog 均已退出。以下改动未部署，实盘资格 NotVerified。
+
+- 资金投影复用最终责任计算，区分纯减仓和跨零段。定价、操作暴露和库存时钟分别计量。具体公式见[唯一设计](FINAL_SYSTEM_DESIGN.md)。
+- 同计划两条可交付命令独立准入、共享一次耐久提交。按命令核对创建、应用、首次 Attempt、耐久水位、Send 和响应，分开列出同批第二条未准入、未发送与未知结果。复验交易所硬约束、额度和故障恢复。
+- 模型发布合并、原单留队、窗口端点及空簿归因发生变化。复核以同一实例的稳定在簿、同时最优、成交、分方向库存段、未匹配原因和净财富为准。不要把停机平仓计为策略自然释放。
+
 ## 2026-12-19　8ec37690 停机后的本地改动
 
 正式停机报告 flat and reconciled，clean_shutdown=true、position=0、failures=0，账户序号 1774776。两个进程 inactive，未留接管责任。新实现未部署，生产资格 NotVerified。报价数学和执行时序以[最终设计](FINAL_SYSTEM_DESIGN.md)为准。

@@ -32,7 +32,8 @@ impl OperatingMetrics {
         }
         let Some(record) = &note.record else {
             self.each(|totals| totals.decisions_refused += 1);
-            self.valuation = Some(Valuation { review_ns: u64::MAX, causes: [bit(Gap::DecisionUnknown); 2] });
+            let cause = note.refusal.as_deref().map_or(Gap::DecisionUnknown, unknown_gap);
+            self.valuation = Some(Valuation { review_ns: note.now_ns, causes: [bit(cause); 2] });
             return;
         };
         if !matches!(record.decision.choice, Choice::Unknown(_)) {
@@ -119,6 +120,7 @@ impl OperatingMetrics {
                 use mm_core::control::quote::Eligibility::*;
                 // Metrics store Ask first. Target stores Bid first.
                 let causes = [1, 0].map(|i| match target.eligibility[i] {
+                    _ if target.deferred[i].is_some() => bit(Gap::PendingEntry),
                     Ready | RetainPriority => 0,
                     Pending | CancelBeforeRepost => bit(Gap::PendingEntry),
                     EntryUnavailable | TimingUnavailable | QueueLost => bit(Gap::ConditionMissing),

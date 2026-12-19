@@ -82,13 +82,7 @@ fn priority(
     price: i64,
     o: &super::execution::OrderBelief,
 ) -> Option<Priority> {
-    if !i.contract.capabilities.amend_loses_priority
-        || (if s == 0 {
-            o.price_ticks >= price
-        } else {
-            o.price_ticks <= price
-        })
-    {
+    if !i.contract.capabilities.amend_loses_priority {
         return None;
     }
     let level = |p| f.ladder.get(super::risk::distance(i, s, p)?);
@@ -132,32 +126,59 @@ fn allocate(free: i64, demand: [i64;2], minimum: [i64;2], release: [i64;2], firs
     amount
 }
 
-fn funded_additions(
-    [q,low,high]: [i64;3], gross_room: i64, principal: i64, add: [i64;2],
-    minimum: [i64;2], release: [i64;2], preferred: usize,
-) -> [i64;2] {
-    let mut need = allocate(gross_room.min(principal), add, minimum, release, preferred);
-    // The account reserves the held principal once for a pure unwind.
-    // Never extend this exemption across zero or to a mixed portfolio.
-    if (q > 0 && high == q && low >= 0) || (q < 0 && low == q && high <= 0) {
-        let closing_room = release[preferred].min(gross_room);
-        if need[1-preferred] == 0 && closing_room >= minimum[preferred] {
-            need[preferred] = need[preferred].max(closing_room);
+// Project a fixed pair of prices, never search individual prices or scan
+// lot pairs. Keep the closing segment ahead of every exposure increase.
+// For fixed active legs, grow both discretionary tails on one integer ray.
+fn project_capital(
+    demand: [i64; 2], minimum: [i64; 2], closing: [i64; 2], first: usize,
+    fits: impl Fn([i64; 2]) -> Result<bool>,
+) -> Result<[i64; 2]> {
+    if fits(demand)? { return Ok(demand); }
+    // The full request was just rejected on this exact account cut.
+    let smaller_fits = |point| -> Result<bool> { Ok(point != demand && fits(point)?) };
+    let grow = |base: [i64; 2], end: [i64; 2]| -> Result<[i64; 2]> {
+        if base == end || smaller_fits(end)? { return Ok(end); }
+        let delta = [0,1].map(|s| end[s] - base[s]);
+        let span = delta[0].max(delta[1]);
+        let point = |step: i64| [0,1].map(|s| base[s] +
+            (i128::from(delta[s]) * i128::from(step) / i128::from(span)) as i64);
+        let (mut lo, mut hi) = (0, span);
+        while hi - lo > 1 {
+            let mid = lo + (hi-lo)/2;
+            if fits(point(mid))? { lo = mid; } else { hi = mid; }
         }
+        Ok(point(lo))
+    };
+    let mut base = [0; 2];
+    let mut end = [0; 2];
+    for s in [first, 1-first] {
+        if demand[s] == 0 { continue; }
+        let mut block = base;
+        block[s] = minimum[s];
+        if !smaller_fits(block)? { continue; }
+        let mut close = block;
+        close[s] = demand[s].min(closing[s]).max(minimum[s]);
+        base = grow(block, close)?;
+        end[s] = demand[s];
     }
-    need
+    grow(base, end)
 }
 
 #[test]
-fn funded_unwind_cannot_spend_held_principal_across_zero() {
-    let long = |low, high, room| funded_additions(
-        [19,low,high], room, 0, [40,40], [10,10], [0,low.max(0)], 1);
-    assert_eq!(long(19,19,40), [0,19]);
-    assert_eq!(long(19,19,13), [0,13]);
-    assert_eq!(long(9,19,40), [0,0]);
-    assert_eq!(long(19,20,40), [0,0]);
-    assert_eq!(long(-1,19,40), [0,0]);
-    assert_eq!(funded_additions([-19,-19,-19],40,0,[40,40],[10,10],[19,0],0),[19,0]);
+fn mixed_capital_preserves_release_without_funding_a_flip() {
+    // Short 82, a larger bid can flip to long. A mixed book reserves both
+    // gross and counterquote principal while a pure unwind only needs 82.
+    let limit = |budget| project_capital([176,50], [10,10], [82,0], 0, |[bid,ask]| {
+        let reserve = if ask == 0 && bid <= 82 { 82 } else {
+            (82+bid+ask).max(2*(82+ask).max(bid-82))
+        };
+        Ok(reserve <= budget)
+    }).unwrap();
+    assert_eq!(limit(82), [82,0]);
+    assert_eq!(limit(184), [84,10]);
+    assert_eq!(limit(308), [176,50]);
+    assert!(project_capital([176,50], [10,10], [82,0], 0,
+        |_| Err("missing risk cut".into())).is_err());
 }
 
 #[test]
@@ -323,10 +344,13 @@ pub(crate) fn target(
             eligibility[s] = Eligibility::RiskLimited;
             continue;
         }
-        // Repairing a vacant peer must not depend on a discretionary
-        // amendment. A retained order still goes through peer_limit below.
-        if can_keep[s] && (old[1-s].is_none()
-            || old[s].is_some_and(|o| o.price_ticks == prices[s]))
+        // The other slot's vacancy says nothing about this order's
+        // priority. Evaluate improvements against the measured queue.
+        if can_keep[s] && old[s].is_some_and(|o| if s == 0 {
+            o.price_ticks >= prices[s]
+        } else {
+            o.price_ticks <= prices[s]
+        })
         {
             eligibility[s] = Eligibility::RetainPriority;
             continue;
@@ -406,7 +430,7 @@ pub(crate) fn target(
         let value = [0, 1].map(|s| super::risk::edge(&risk, s, before[s], prices[s], minimum[s] + held[s], &fair));
         usize::from(value[1] > value[0] || (value[1] == value[0] && i.next_order_id % 2 == 1))
     };
-    let need = funded_additions([q,low,high], gross_room, i.joint_extra_lots, add, minimum, release, preferred);
+    let need = allocate(gross_room, add, minimum, release, preferred);
     for s in 0..2 {
         if eligibility[s] != Eligibility::Ready {
             continue;
@@ -461,6 +485,32 @@ pub(crate) fn target(
                 lots: size[s],
             }
         };
+    }
+    let demand = sides.map(|side| match side {
+        Side::Quote { lots, .. } => lots,
+        _ => 0,
+    });
+    if demand != [0,0] {
+        let floor = [0,1].map(|s| if demand[s] == 0 { 0 }
+            else { minimum_lots[s].expect("quoted minimum") });
+        let funded = project_capital(demand, floor, closing, preferred,
+            i.funding.capacity(i.now_ns, i.next_order_id, prices,
+                old.map(|o| o.map(|o| o.order_id)))?)?;
+        for s in 0..2 {
+            if funded[s] == demand[s] { continue; }
+            if can_keep[s] && funded[s] <= held[s] {
+                eligibility[s] = Eligibility::RetainPriority;
+                sides[s] = Side::Hold;
+                size[s] = held[s];
+            } else if funded[s] == 0 {
+                eligibility[s] = Eligibility::RiskLimited;
+                sides[s] = Side::Withdraw;
+                size[s] = 0;
+            } else {
+                sides[s] = Side::Quote { price: prices[s], lots: funded[s] };
+                size[s] = funded[s];
+            }
+        }
     }
     // Both legs see the same immutable pre-projection actions. If a
     // peer disappears, recompute the surviving limit from the original
@@ -566,8 +616,9 @@ impl Holding {
         }
         self.opened = (after != 0).then_some(now);
     }
-    /// Conditional remaining time given survival through the current age.
-    /// Restored lots with unknown age never acquire a fabricated opening.
+    /// Exposure budget in seconds. Completed episodes identify the
+    /// conditional remaining duration. A still-open episode contributes
+    /// its measured age as a floor, never as a completed duration.
     pub(crate) fn seconds(&self, q: i64, position: i64, now: u64) -> Option<f64> {
         if q == 0 {
             return None;
@@ -586,6 +637,23 @@ impl Holding {
             total += (duration - age) as f64 * n as f64;
             weight += n as f64;
         }
-        (weight > 0.).then(|| total / weight * 1e-9)
+        let elapsed = age as f64 * 1e-9;
+        if weight > 0. {
+            Some((total / weight * 1e-9).max(elapsed))
+        } else {
+            (age > 0).then_some(elapsed)
+        }
     }
+}
+
+#[test]
+fn live_holding_floor_does_not_complete_a_censored_episode() {
+    let mut h = Holding::default();
+    assert_eq!(h.seconds(-1, -3, 7), None);
+    h.record(0, -3, 1);
+    h.record(-3, -2, 1_000_000_001);
+    assert_eq!(h.seconds(-1, -2, 2_000_000_001), Some(2.));
+    assert_eq!(h.seconds(1, -2, 2_000_000_001), None);
+    h.record(-2, 0, 3_000_000_001);
+    assert_eq!(h.seconds(-1, 0, 3_000_000_001), Some(3.));
 }

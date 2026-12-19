@@ -955,6 +955,28 @@ fn row_times(x: &[f64], matrix: &[f64], n: usize, out: &mut [f64]) {
     }
 }
 
+// Online information has the form RᵀR = Id + Σ w score scoreᵀ.
+// Split the response to observed score perturbations from the solver
+// metric. The latter measures unresolved sensitivity, not sampling error.
+fn score_risk(r: &[f64], z: &mut [f64]) -> Result<(f64, f64)> {
+    let n = z.len();
+    if (0..n).any(|j| r[j*n+j] <= 0.) {
+        return Err("singular Hawkes information".into());
+    }
+    let metric = super::online::ProjectedNaturalGradient::solve(r, z)?;
+    let unresolved = z.iter().map(|x| x*x).sum::<f64>();
+    if !metric.is_finite() || !unresolved.is_finite() {
+        return Err("nonfinite Hawkes score sensitivity".into());
+    }
+    Ok(((metric-unresolved).max(0.), unresolved))
+}
+
+#[test]
+fn damping_is_not_a_score_observation() {
+    assert_eq!(score_risk(&[1.], &mut [2.]).unwrap(), (0., 4.));
+    assert_eq!(score_risk(&[2.], &mut [4.]).unwrap(), (3., 1.));
+}
+
 impl ResponseOperator {
     /// First-order exposure to the observed imbalance through the complete
     /// baseline-to-trade propagator. Keep the origin's marks frozen.
@@ -981,7 +1003,7 @@ impl ResponseOperator {
     /// includes all descendants, not only the first excitation.
     pub(crate) fn parameter_variance(&self, law: &crate::control::model::MarketLaw,
         memory: &[Vec<f64>], features: &[f64], base: &[f64], ns: u64,
-        impacts: &[ConditionalImpact]) -> Result<[f64;4]> {
+        impacts: &[ConditionalImpact]) -> Result<([f64;4], f64)> {
         let n = self.rates[0].len();
         let m = n + 1;
         let h = self.beta.len() * self.rates.len();
@@ -1053,6 +1075,7 @@ impl ResponseOperator {
         let channels=self.rates.len();
         let mut shape=vec![0.;2*channels+self.beta.len()];
         let mut variance=0.;
+        let mut unresolved=0.;
         let mut marks=0.;
         let mut packet_grad=0.;
         for (i,r) in law.information.iter().enumerate() {
@@ -1084,13 +1107,9 @@ impl ResponseOperator {
                 }
                 z.push(self.multiplicity*derivative);
             }
-            // I=R'R. Solve R' z = gradient without constructing an inverse.
-            for j in 0..dim {
-                let d=r[j*dim+j];
-                if !(d>0.) { return Err("singular Hawkes information".into()); }
-                z[j]=(z[j]-(0..j).map(|k|r[k*dim+j]*z[k]).sum::<f64>())/d;
-                variance+=z[j].powi(2);
-            }
+            let (observed, damping) = score_risk(r, &mut z)?;
+            variance += observed;
+            unresolved += damping;
         }
         let packets=law.parameters.packet_totals()?.0 as f64;
         if packets<=1. {return Err("insufficient packet observations".into());}
@@ -1103,7 +1122,7 @@ impl ResponseOperator {
             x*shape.iter().zip(row).map(|(y,c)|y*c).sum::<f64>()).sum::<f64>();
         let parts=[variance,marks,packet,fixed];
         if parts.iter().any(|v|!v.is_finite() || *v<0.) {return Err("invalid Hawkes uncertainty".into());}
-        Ok(parts)
+        Ok((parts, unresolved))
     }
 
     pub fn numerical_check(&self, memory: &[Vec<f64>], base: &[f64], impacts: &[ConditionalImpact]) -> Result<()> {

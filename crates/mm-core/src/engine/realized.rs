@@ -24,6 +24,8 @@ pub struct Quality {
     pub maker_lots_per_resting_second: [Option<f64>; 2],
     pub hold_p95_ns_upper: Option<u64>,
     pub unmatched_maker_reports: u64,
+    pub(crate) unmatched_by_reason: BTreeMap<crate::control::risk::FillMiss, u64>,
+    pub late_matched_maker_reports: u64,
     pub maker_by_horizon_ns: BTreeMap<u64, [SideQuality; 2]>,
     pub retired_markout_horizons: u64,
     pub censored_endpoints: u64,
@@ -74,64 +76,62 @@ impl Realized {
         self.last = None;
     }
     fn mark(&mut self, now: u64, cut: Option<(f64, u64)>, capacity: usize) {
-        let Some((mid, until)) = cut else {
+        // A markout needs its two endpoints, not a gap-free path.
+        // Invalidate the previous mark on a gap without erasing future ends.
+        if self.last.is_some_and(|(last, _, _)| now < last) {
             self.censor();
-            return;
-        };
-        if let Some((last, expires, previous)) = self.last {
-            if now < last {
-                self.censor();
-            }
-            while self
-                .pending
-                .first_key_value()
-                .is_some_and(|(&end, _)| end <= now)
-            {
-                let Some((end, rows)) = self.pending.pop_first() else {
-                    break;
-                };
-                self.report.pending_endpoints -= rows.len();
-                if end >= expires {
-                    self.report.censored_endpoints = self
-                        .report
-                        .censored_endpoints
-                        .saturating_add(rows.len() as u64);
+        }
+        while self
+            .pending
+            .first_key_value()
+            .is_some_and(|(&end, _)| end <= now)
+        {
+            let Some((end, rows)) = self.pending.pop_first() else {
+                break;
+            };
+            self.report.pending_endpoints -= rows.len();
+            let terminal = if end == now {
+                cut.filter(|&(_, until)| end < until).map(|(mid, _)| mid)
+            } else {
+                self.last.filter(|&(at, until, _)| at <= end && end < until)
+                    .map(|(_, _, mid)| mid)
+            };
+            let Some(terminal) = terminal else {
+                self.report.censored_endpoints = self
+                    .report
+                    .censored_endpoints
+                    .saturating_add(rows.len() as u64);
+                continue;
+            };
+            for r in rows {
+                if capacity == 0 {
+                    self.report.censored_endpoints = self.report.censored_endpoints.saturating_add(1);
                     continue;
                 }
-                let terminal = if end == now { mid } else { previous };
-                for r in rows {
-                    if capacity == 0 {
-                        self.report.censored_endpoints = self.report.censored_endpoints.saturating_add(1);
-                        continue;
-                    }
-                    let cohorts = &mut self.report.maker_by_horizon_ns;
-                    if !cohorts.contains_key(&r.horizon) && cohorts.len() >= capacity
-                        && let Some((&old, _)) = cohorts.iter()
-                            .min_by_key(|(_, sides)| sides[0].last_end_ns.max(sides[1].last_end_ns))
-                    {
-                        cohorts.remove(&old);
-                        self.report.retired_markout_horizons =
-                            self.report.retired_markout_horizons.saturating_add(1);
-                    }
-                    let s = &mut cohorts.entry(r.horizon).or_default()[r.side];
-                    s.last_end_ns = end;
-                    let sign = if r.side == 0 { 1. } else { -1. };
-                    s.fills = s.fills.saturating_add(1);
-                    s.quantity_atoms += r.qty;
-                    let w = r.qty / s.quantity_atoms;
-                    s.mean_markout_ticks +=
-                        w * (sign * (terminal - r.price) - s.mean_markout_ticks);
-                    s.mean_mid_move_ticks +=
-                        w * (sign * (terminal - r.mid) - s.mean_mid_move_ticks);
-                    let avg = s.mean_fair_edge_ticks.get_or_insert(0.);
-                    *avg += w * (sign * (r.fair - r.price) - *avg);
+                let cohorts = &mut self.report.maker_by_horizon_ns;
+                if !cohorts.contains_key(&r.horizon) && cohorts.len() >= capacity
+                    && let Some((&old, _)) = cohorts.iter()
+                        .min_by_key(|(_, sides)| sides[0].last_end_ns.max(sides[1].last_end_ns))
+                {
+                    cohorts.remove(&old);
+                    self.report.retired_markout_horizons =
+                        self.report.retired_markout_horizons.saturating_add(1);
                 }
-            }
-            if now >= expires {
-                self.censor();
+                let s = &mut cohorts.entry(r.horizon).or_default()[r.side];
+                s.last_end_ns = end;
+                let sign = if r.side == 0 { 1. } else { -1. };
+                s.fills = s.fills.saturating_add(1);
+                s.quantity_atoms += r.qty;
+                let w = r.qty / s.quantity_atoms;
+                s.mean_markout_ticks +=
+                    w * (sign * (terminal - r.price) - s.mean_markout_ticks);
+                s.mean_mid_move_ticks +=
+                    w * (sign * (terminal - r.mid) - s.mean_mid_move_ticks);
+                let avg = s.mean_fair_edge_ticks.get_or_insert(0.);
+                *avg += w * (sign * (r.fair - r.price) - *avg);
             }
         }
-        self.last = Some((now, until, mid));
+        self.last = cut.map(|(mid, until)| (now, until, mid));
     }
     pub(super) fn interval(
         &mut self,
@@ -249,33 +249,42 @@ impl State {
                         ledger.position,
                         self.ledger.position,
                     ),
-                    _ => None,
+                    _ => Err(crate::control::risk::FillMiss::MissingIdentity),
                 };
-                if !direct { continue; }
+                if !direct {
+                    if matched.is_ok() {
+                        let late = &mut self.realized.report.late_matched_maker_reports;
+                        *late = late.saturating_add(1);
+                    }
+                    continue;
+                }
                 if cut.is_some() && lot > 0 && t.quantity > 0 {
                     self.realized.lots[side] += t.quantity as f64 / lot as f64;
                 }
                 let report = &mut self.realized.report;
-                let (fair, horizon) = if let Some((forecast, wait, horizon)) = matched {
-                    report.matched_reports = report.matched_reports.saturating_add(1);
-                    if let Some(ns) = wait {
-                        report.matched_windows = report.matched_windows.saturating_add(1);
-                        report.mean_first_receipt_wait_ns =
-                            Some(match report.mean_first_receipt_wait_ns {
-                                Some(old) => old + (ns as f64 - old) / report.matched_windows as f64,
-                                None => ns as f64,
-                            });
+                let (fair, wait, horizon) = match matched {
+                    Ok(hit) => hit,
+                    Err(reason) => {
+                        let misses = report.unmatched_by_reason.entry(reason).or_default();
+                        *misses = misses.saturating_add(1);
+                        report.unmatched_maker_reports = report.unmatched_maker_reports.saturating_add(1);
+                        continue;
                     }
-                    (forecast, horizon)
-                } else {
-                    report.unmatched_maker_reports = report.unmatched_maker_reports.saturating_add(1);
-                    continue;
                 };
+                report.matched_reports = report.matched_reports.saturating_add(1);
+                if let Some(ns) = wait {
+                    report.matched_windows = report.matched_windows.saturating_add(1);
+                    report.mean_first_receipt_wait_ns =
+                        Some(match report.mean_first_receipt_wait_ns {
+                            Some(old) => old + (ns as f64 - old) / report.matched_windows as f64,
+                            None => ns as f64,
+                        });
+                }
                 {
                     // Measure from private receipt, not reducer scheduling.
                     // Never let queue delay push a missed endpoint forward.
                     let Some((mid, end)) = pre_mid.zip(origin.checked_add(horizon))
-                        .filter(|&(_, end)| cut.is_some() && end > now && report.pending_endpoints < cap)
+                        .filter(|&(_, end)| end > now && report.pending_endpoints < cap)
                     else {
                         report.censored_endpoints = report.censored_endpoints.saturating_add(1);
                         continue;
@@ -336,5 +345,25 @@ impl State {
             cash.checked_add(self.ledger.marked_position(mark).ok()?.checked_mul(scale)?)
         })();
         r
+    }
+}
+
+#[test]
+fn markout_requires_exact_endpoint_coverage_only() {
+    let mut r = Realized::default();
+    for end in [3, 5, 7, 9] {
+        r.pending.insert(end, vec![FillOrigin {
+            side: 0, price: 10., qty: 1., mid: 10., fair: 11., horizon: end,
+        }]);
+    }
+    r.report.pending_endpoints = 4;
+    r.mark(1, Some((10., 8)), 4);
+    r.mark(2, None, 4);
+    r.mark(5, Some((12., 8)), 4);
+    r.mark(10, Some((20., 12)), 4);
+    assert_eq!(r.report.censored_endpoints, 2);
+    assert_eq!(r.report.pending_endpoints, 0);
+    for h in [5, 7] {
+        assert_eq!(r.report.maker_by_horizon_ns[&h][0].mean_markout_ticks, 2.);
     }
 }

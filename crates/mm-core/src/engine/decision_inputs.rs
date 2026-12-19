@@ -147,6 +147,12 @@ impl State {
             market_until = market_until.min(top.receive_ns.saturating_add(ttl));
         }
         Ok((ControlInputs {
+            funding: QuoteFunding {
+                state: self,
+                depth: account.depth.clone(),
+                obligations: account.obligations.clone(),
+                health: account.funded_account.as_ref().map(|(health,_,_)| health.clone()),
+            },
             displayed_touch,
             mid_bounds,
             external_ladder,

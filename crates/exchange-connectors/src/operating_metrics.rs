@@ -133,17 +133,19 @@ gap_fields! {
     ConditionMissing => "condition_missing",
 }
 /// Empty time partitioned by the applied target's side and the live gates.
-const GAP_CLASS_COUNT: usize = 9;
+const GAP_CLASS_COUNT: usize = 11;
 const GAP_CLASS_FIELDS: [[&str; GAP_CLASS_COUNT]; 2] = [
     [
         "ask_gap_class_below_minimum_ns", "ask_gap_class_illegal_ns", "ask_gap_class_condition_missing_ns",
         "ask_gap_class_value_not_applicable_ns", "ask_gap_class_risk_limited_ns", "ask_gap_class_compute_budget_ns",
         "ask_gap_class_pending_obligation_ns", "ask_gap_class_protection_ns", "ask_gap_class_unattributed_ns",
+        "ask_gap_class_decision_unknown_ns", "ask_gap_class_no_review_due_ns",
     ],
     [
         "bid_gap_class_below_minimum_ns", "bid_gap_class_illegal_ns", "bid_gap_class_condition_missing_ns",
         "bid_gap_class_value_not_applicable_ns", "bid_gap_class_risk_limited_ns", "bid_gap_class_compute_budget_ns",
         "bid_gap_class_pending_obligation_ns", "bid_gap_class_protection_ns", "bid_gap_class_unattributed_ns",
+        "bid_gap_class_decision_unknown_ns", "bid_gap_class_no_review_due_ns",
     ],
 ];
 /// Index into `GAP_CLASS_FIELDS` of the empty time with no structured cause.
@@ -185,6 +187,8 @@ fn gap_class(gap: usize) -> usize {
         classes[Gap::Deadman as usize] = PROTECTION;
         classes[Gap::RiskLimited as usize] = RISK_LIMITED;
         classes[Gap::BelowMinimum as usize] = BELOW_MINIMUM;
+        classes[Gap::DecisionUnknown as usize] = 9;
+        classes[Gap::NoReviewDue as usize] = 10;
         classes
     };
     CLASSES.get(gap).copied().unwrap_or(GAP_UNATTRIBUTED)
@@ -209,6 +213,9 @@ fn unknown_gap(reason: &str) -> Gap {
         r if r.starts_with(SOLVER_BUDGET) => Gap::SolverBudget,
         r if r.contains("unresolved command") || r.contains("pending generation")
             || r.contains("pending command") || r.contains("unresolved delivery") => Gap::CommandInFlight,
+        r if r.contains("reachable prefix exceeds equity")
+            || r.contains("incremental obligation exceeds available margin")
+            || r.contains("contingent loss exceeds authorized resources") => Gap::RiskLimited,
         r if r.contains("depth") => Gap::DepthMissing,
         _ => Gap::DecisionUnknown,
     }
@@ -1370,3 +1377,13 @@ mod quotes;
 mod decisions;
 
 mod reporting;
+
+#[test]
+fn empty_time_has_an_explicit_class_for_each_recorded_cause() {
+    for cause in 0..GAP_COUNT {
+        assert_ne!(gap_class(cause), GAP_UNATTRIBUTED, "{}", GAP_NAMES[cause]);
+    }
+    for reason in ["reachable prefix exceeds equity", "incremental obligation exceeds available margin (principal, no bound reserve)"] {
+        assert_eq!(bit(unknown_gap(reason)), bit(Gap::RiskLimited));
+    }
+}

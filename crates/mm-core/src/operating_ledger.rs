@@ -361,9 +361,9 @@ impl OperatingLedger {
                 self.decisions += 1;
                 self.decisions_with_plan += usize::from(!record.plan.commands.is_empty());
             }
-            Event::Attempt { .. } => {
+            Event::Attempt { peer, .. } => {
                 // Core admits only Prepared -> Attempted, once per command identity.
-                self.attempted_count = Some(self.attempted_count().checked_add(1)
+                self.attempted_count = Some(self.attempted_count().checked_add(1 + usize::from(peer.is_some()))
                     .ok_or("operating attempt counter overflow")?);
             }
             _ => {}

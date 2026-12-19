@@ -267,6 +267,28 @@ impl Clone for MakerFunding {
     fn clone(&self) -> Self { Self::default() }
 }
 
+// Infeasible quantities are a boundary, not a missing account fact.
+enum Funding<T> {
+    Funded(T),
+    Limited(String),
+}
+impl<T> Funding<T> {
+    fn require(self) -> Result<T> {
+        match self {
+            Self::Funded(x) => Ok(x),
+            Self::Limited(reason) => Err(reason),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct QuoteFunding<'a> {
+    state: &'a State,
+    depth: ExitDepth,
+    obligations: BTreeMap<u64, OwnDisplay>,
+    health: Option<AccountHealth>,
+}
+
 struct ControlAccountCut {
     depth: ExitDepth,
     obligations: BTreeMap<u64, OwnDisplay>,
@@ -348,7 +370,7 @@ impl AccountMargin {
         margin_price: i64,
         reserved_atoms: i64,
         exit: [i128; 2],
-    ) -> Result<()> {
+    ) -> Result<Funding<()>> {
         let [reachable_exit, held_exit] = exit;
         let added_exit = reachable_exit.checked_sub(held_exit).ok_or("exit liability overflow")?.max(0);
         let required = |gross, exit: i128| -> Result<i128> {
@@ -362,7 +384,7 @@ impl AccountMargin {
         let added_margin = unpaid
             .checked_add(added_exit).ok_or("incremental margin overflow")?;
         if margin > self.equity {
-            return Err("reachable prefix exceeds equity".into());
+            return Ok(Funding::Limited("reachable prefix exceeds equity".into()));
         }
         if added_margin > self.free_margin {
             let cause = if unpaid > self.free_margin {
@@ -375,9 +397,9 @@ impl AccountMargin {
                 (true, 0) => "bound reserve not credited",
                 (true, _) => "bound reserve credited",
             };
-            return Err(format!("incremental obligation exceeds available margin ({cause}, {credit})"));
+            return Ok(Funding::Limited(format!("incremental obligation exceeds available margin ({cause}, {credit})")));
         }
-        Ok(())
+        Ok(Funding::Funded(()))
     }
 }
 
@@ -1123,6 +1145,7 @@ pub enum EventOf<C, M, D, R, F> {
     },
     Attempt {
         command_id: u64,
+        peer: Option<u64>,
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
     },
@@ -2511,6 +2534,13 @@ impl Follower {
     }
 }
 
+/// A single publication covers exactly the admitted identities. An
+/// inadmissible companion remains Prepared for its own scheduler review.
+pub enum AttemptAdmission {
+    Durable { sequence: u64, paired: bool },
+    Withdraw(u64),
+}
+
 impl Engine {
     fn assemble(state: State, journal: Journal, handback:Option<crate::control::model::Watermark>) -> Self {
         let (next, hash) = journal.head();
@@ -2767,13 +2797,13 @@ impl Engine {
         values: &[&str],
         digests: &[String],
     ) -> Result<u64> {
-        self.commit_with_admission(event, values, &mut false, digests)
+        self.commit_with_admission(event, values, &mut None, digests)
     }
     fn commit_with_admission(
         &mut self,
         mut event: Event,
         values: &[&str],
-        withdraw: &mut bool,
+        withdraw: &mut Option<u64>,
         // The SHA-256 of each embedded value, or none.
         digests: &[String],
     ) -> Result<u64> {
@@ -2791,11 +2821,23 @@ impl Engine {
             Event::Decision { record, .. } => self.state.check_new_identities(&record.plan)?,
             _ => {}
         }
-        if let Event::Attempt { command_id, .. } = &event {
+        if let Event::Attempt { command_id, peer, .. } = &event {
             let intent = self.state.commands.get(command_id).ok_or("missing prepared command")?;
             // The reducer checks the current publication for every Maker
             // and economic cancel before reserving the request.
             self.state.check_installation_flags(intent)?;
+            if let Some(id) = peer {
+                let other = self.state.commands.get(id).ok_or("missing paired command")?;
+                if command_id == id || !intent.is_ordinary()
+                    || intent.decision_certificate != other.decision_certificate
+                    || !matches!((&intent.command.action, &other.command.action),
+                        (Action::Post {..}|Action::Amend {..}, Action::Post {..}|Action::Amend {..})
+                        | (Action::Cancel {..}, Action::Cancel {..}))
+                {
+                    return Err("invalid paired attempt".into());
+                }
+                self.state.check_installation_flags(other)?;
+            }
         }
         if let Event::Decision { record, .. } = &event {
             // The Core epoch: the decided state is the one this writer
@@ -2849,6 +2891,14 @@ impl Engine {
         }
         lap(1);
         next.apply_committed(&event, withdraw)?;
+        // Hash and report only actual debits. No reservation or identity is
+        // fabricated for a peer declined by the reducer.
+        if let Event::Attempt { peer, .. } = &mut event
+            && let Some(id) = *peer
+            && next.commands.get(&id).is_some_and(|i| i.status == CommandStatus::Prepared)
+        {
+            *peer = None;
+        }
         // A withdrawal can validate the old obligations before mutating
         // them. Enable its fresh cache only after all nested events finish.
         // Derivation may replace the market even for a bookkeeping event.
@@ -2938,7 +2988,11 @@ impl Engine {
         let transport_only = matches!(&event, Event::EvidenceApplied { frame, .. }
             if frame.source == "private/transport" && frame.facts.is_empty()
                 && self.state.source_epochs.get(&frame.source) == Some(&frame.epoch));
+        // Expired request retirement releases no live counter and
+        // creates no order. Recovery from the preceding account cut
+        // merely retains already expired entries until the next sweep.
         let transient = local_decision || read_completion || transport_only
+            || matches!(&event, Event::RetireRequests { .. })
             || class == Class::Routine || matches!(&event,
             Event::InstallModel {..} | Event::SwitchModel {..} | Event::InstallControl {..}
             | Event::WithdrawControl {..} | Event::RetireModel {..} | Event::HealthSystem {..}
@@ -3003,7 +3057,7 @@ impl Engine {
         accounting_time: crate::request_budget::TimeRange,
     ) -> Result<()> {
         self.apply(Event::Attempt {
-            command_id,
+            command_id, peer: None,
             now_ns,
             accounting_time,
         })?;
@@ -3015,26 +3069,29 @@ impl Engine {
     pub fn stage_command_attempt(
         &mut self,
         command_id: u64,
+        peer: Option<u64>,
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
-    ) -> Result<Option<u64>> {
+    ) -> Result<AttemptAdmission> {
         self.check_wal_risk_headroom()?;
         // Only a refusal in the Attempt reducer can leave a withdrawable
         // Prepared intent. No journal or transport failure sets this flag.
-        let mut withdraw = false;
+        let mut withdraw = None;
         let sequence = match self.commit_with_admission(Event::Attempt {
-            command_id,
+            command_id, peer,
             now_ns,
             accounting_time,
         }, &[], &mut withdraw, &[]) {
-            Err(_) if withdraw => return Ok(None),
+            Err(reason) => return withdraw.map(AttemptAdmission::Withdraw).ok_or(reason),
             result => result?,
         };
         if !self.journal.sequence_durable(sequence)? {
             return Err("command Attempt lacks a committed account image".into());
         }
-        self.taken_commands = self.taken_commands.saturating_add(1);
-        Ok(Some(sequence))
+        let paired = peer.is_some_and(|id| self.state.commands.get(&id)
+            .is_some_and(|i| i.status == CommandStatus::Attempted));
+        self.taken_commands = self.taken_commands.saturating_add(1 + u64::from(paired));
+        Ok(AttemptAdmission::Durable { sequence, paired })
     }
     /// Call `hold` before any record that is not an observation
     /// (`observation_only`: public market evidence, derived feed health, read-only
@@ -3458,11 +3515,11 @@ impl Engine {
                     command.command.action,
                     Action::Post { .. } | Action::Amend { .. }
                 ) {
-                    if self
-                        .state
-                        .unsent_maker_eligibility(command, now_ns)
-                        .is_err()
-                    {
+                    // Scheduling is not admission. The Attempt reducer
+                    // projects current prices and funds all obligations
+                    // before charging the request. Do not build the same
+                    // target on this older scheduler clock as well.
+                    if self.state.check_maker_commitment(command, now_ns).is_err() {
                         return Ok(Work::Withdraw { command_id: id });
                     }
                     let mut safety = self.state.safety.clone();
@@ -3551,10 +3608,10 @@ impl Engine {
 /// Own orders and covered depth stay fixed during a decision. Build each
 /// reducing side only on first use. A missing book side affects only
 /// quantities that actually need it. No prefix survives its source cut.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ExitDepth {
     // Grow only on demand within this cut. Never clone depth into event snapshots.
-    sides: [std::cell::RefCell<Option<(i64, crate::facts::SweepPrefix)>>; 2],
+    sides: std::rc::Rc<[std::cell::RefCell<Option<(i64, crate::facts::SweepPrefix)>>; 2]>,
 }
 
 impl ExitDepth {
@@ -3622,7 +3679,7 @@ impl FundedExposureBase {
     fn check(
         &self, state: &State, cut: &RiskCut, (low, high): (i64, i64), gross: i64,
         mut funding: AccountMargin, price: i64,
-    ) -> Result<crate::control::select::FundingAudit> {
+    ) -> Result<Funding<crate::control::select::FundingAudit>> {
         let contract = &state.config.contract;
         let health = &cut.health;
         let [lower_mark, upper_mark] = self.marks;
@@ -3676,15 +3733,17 @@ impl FundedExposureBase {
         if stressed_wealth < 0
             || (!reducing && equity.checked_sub(loss - covered_exit).is_none_or(|left| left < required))
         {
-            return Err("contingent loss exceeds authorized resources".into());
+            return Ok(Funding::Limited("contingent loss exceeds authorized resources".into()));
         }
         let reserved = margin_reserve_atoms(gross, self.position, low, high)
             .ok_or("counterquote reserve overflow")?;
-        funding.check_obligations(contract, margin_price, reserved, [exit, held_exit])?;
+        if let Funding::Limited(reason) = funding.check_obligations(contract, margin_price, reserved, [exit, held_exit])? {
+            return Ok(Funding::Limited(reason));
+        }
         state.safety.check_margin()?;
-        Ok(crate::control::select::FundingAudit {
+        Ok(Funding::Funded(crate::control::select::FundingAudit {
             reachable_atoms: [low, high], gross_atoms: gross, reserved_atoms: reserved,
-        })
+        }))
     }
 }
 

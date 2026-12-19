@@ -621,6 +621,15 @@ impl Session {
         self.refresh_health(engine, now_ns)
     }
 
+    /// Immutable expiry of the one outstanding valuation. A newer market
+    /// observation must not keep moving the publication boundary forward.
+    pub(crate) fn applicable_job(&self, now: u64) -> Option<u64> {
+        self.decision_due_ns.get()?;
+        let slot = self.decision_worker.0.borrow();
+        let worker = slot.as_ref()?;
+        worker.submitted_ns.filter(|_| now < worker.applicable_until_ns)
+    }
+
     /// One nonblocking opportunity for the outgoing model. Never wait for
     /// the worker or enqueue another job against a basis about to change.
     pub(crate) fn drain_before_publication(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
@@ -1552,6 +1561,7 @@ struct DecisionWorker {
     jobs: std::sync::mpsc::Sender<DecisionJob>,
     results: std::sync::mpsc::Receiver<FinishedDecision>,
     submitted_ns: Option<u64>,
+    applicable_until_ns: u64,
 }
 
 impl DecisionWorker {
@@ -1635,7 +1645,7 @@ impl DecisionWorker {
                 }
             })
             .map_err(|error| format!("decision worker: {error}"))?;
-        Ok(Self { jobs, results, submitted_ns: None })
+        Ok(Self { jobs, results, submitted_ns: None, applicable_until_ns: 0 })
     }
 
     fn submit(
@@ -1653,6 +1663,7 @@ impl DecisionWorker {
             None => cut_ns,
         };
         let cut_available_at = clock.and_then(|clock| clock.instant_at_ns(cut_ns));
+        self.applicable_until_ns = state.market_applicable_until_ns(cut_ns);
         self.jobs.send(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at })
             .map_err(|_| "decision worker stopped")?;
         self.submitted_ns = Some(cut_ns);

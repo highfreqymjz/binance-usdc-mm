@@ -1167,20 +1167,7 @@ pub(crate) const RECOVERY_READS_IN_FLIGHT:usize={
     let opening=crate::auto_recovery::MAX_OPENING_READS;
     if light>opening{light}else{opening}
 };
-/// The request budget refused a request before anything was recorded:
-/// shared capacity or tokens exhausted, a throttle cooldown, a counter
-/// update past the capacity.
-pub(crate) fn budget_refused(reason: &str) -> bool {
-    reason.starts_with("shared venue request capacity exceeded")
-        || matches!(
-        reason,
-        "shared venue token capacity exceeded"
-            | "venue throttle/ban cooldown active"
-            | "updated counter exceeds remaining capacity"
-            // A range reaching a window not yet opened: refused atomically.
-            | "missing server-counter baseline for possible request window"
-    )
-}
+pub(crate) use mm_core::request_budget::budget_refused;
 
 /// Whether a recovery step failed on its transport or its time bound, not
 /// on what it read: a read answered with a non-2xx status or cut short

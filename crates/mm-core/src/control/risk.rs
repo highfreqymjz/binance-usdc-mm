@@ -180,6 +180,15 @@ impl Selection {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) enum FillMiss {
+    MissingIdentity,
+    MissingClock,
+    NoGenerationWindow,
+    OutsideWindow,
+    AmbiguousExecution,
+}
+
 impl Feedback {
     pub(crate) fn for_basis(&self, basis: &str) -> Self {
         if self.basis == basis {
@@ -323,12 +332,17 @@ impl Feedback {
             for (s, windows) in batch.iter_mut().enumerate() {
                 let mut mature = Vec::new();
                 windows.retain(|_, o| {
-                    if o.until <= now.min(o.end) { return false; }
+                    // An intermediate book gap invalidates this mark only.
+                    // Never use a post-end observation for the frozen label.
                     if now <= o.end {
-                        let Some((mid, until)) = cut else { return false };
-                        o.last = mid;
-                        o.until = until;
+                        if let Some((mid, until)) = cut {
+                            o.last = mid;
+                            o.until = until;
+                        } else {
+                            o.until = now;
+                        }
                     }
+                    if now >= o.end && o.until <= o.end { return false; }
                     if now >= o.end && o.settled && o.unresolved.is_empty() {
                         mature.push((o.end, (o.key, o.start)));
                     }
@@ -565,7 +579,7 @@ impl Feedback {
         mid: Option<f64>,
         before: i64,
         after: i64,
-    ) -> Option<(f64, Option<u64>, u64)> {
+    ) -> std::result::Result<(f64, Option<u64>, u64), FillMiss> {
         if realtime && let Some(r) = self.races[s].as_mut()
             && r.key == key
             && ms > r.after_ms
@@ -579,19 +593,23 @@ impl Feedback {
             // The execution precedes receipt. A late receipt can still
             // identify an in-window execution while the origin is open.
             let start = o.start;
-            if receipt <= start { return None; }
+            if receipt <= start { return Err(FillMiss::OutsideWindow); }
             let Some((earliest, latest)) = execution_bounds else {
                 o.ambiguous = true;
-                return None;
+                return Err(FillMiss::MissingClock);
             };
-            if latest <= start || earliest > o.end { return None; }
+            if latest <= start || earliest > o.end { return Err(FillMiss::OutsideWindow); }
             if qty <= 0 || !price.is_finite() || earliest <= start
                 || earliest > receipt || latest.min(receipt) > o.end {
                 o.ambiguous = true;
-                return None;
+                return Err(FillMiss::AmbiguousExecution);
             }
             let first = if let Some(b) = o.hit.as_mut() {
-                b.qty = b.qty.checked_add(i128::from(qty))?;
+                let Some(total) = b.qty.checked_add(i128::from(qty)) else {
+                    o.ambiguous = true;
+                    return Err(FillMiss::AmbiguousExecution);
+                };
+                b.qty = total;
                 b.price += (price - b.price) * (qty as f64 / b.qty as f64);
                 b.count = b.count.saturating_add(1);
                 b.ms = b.ms.min(ms);
@@ -618,17 +636,22 @@ impl Feedback {
                 });
                 Some(receipt - o.start)
             };
-            Some((o.expected, first, o.horizon))
+            Ok((o.expected, first, o.horizon))
         };
         // Visit all possible origins, including both sides of a clock
         // uncertainty interval. Only a wholly contained fill can match.
-        let mut matched = None;
+        let mut miss = FillMiss::NoGenerationWindow;
         for pool in [&mut self.pending[s], &mut self.renewals[s]] {
             for (_, o) in pool.range_mut((key, 0)..=(key, receipt)) {
-                if let Some(hit) = record(o) { matched = Some(hit); }
+                match record(o) {
+                    // Same-generation windows are disjoint.
+                    Ok(hit) => return Ok(hit),
+                    Err(FillMiss::OutsideWindow) if miss != FillMiss::NoGenerationWindow => {}
+                    Err(reason) => miss = reason,
+                }
             }
         }
-        matched
+        Err(miss)
     }
     pub(crate) fn wait_ratios(&self, s: usize, f: &Fair) -> Option<[f64; 2]> {
         let waits = &self.samples.get(&(f.excitation_dominant, f.horizon_ns))?[s].waits;
@@ -720,6 +743,7 @@ pub struct SideRisk {
     pub calibrated_variance: f64,
     pub entry_supported: bool,
     pub cancel_ticks: f64,
+    pub resting_uncertainty_ticks: f64,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -847,6 +871,7 @@ struct MarketRisk {
     latency_ticks: f64,
     market_width: f64,
     cancel_var: f64,
+    resting_uncertainty_ticks: f64,
     forecast_variance: f64,
     calibrated_variance: f64,
 }
@@ -865,7 +890,12 @@ fn market_risk(
     let timing_variance = |t: &super::fair::Timing| {
         (t.expected_qv + t.shift_variance).max(rate * t.mean_ns as f64 * 1e-9)
     };
-    let cancel_var = timing_variance(cancel);
+    let cancel_variance = timing_variance(cancel);
+    // A persistent error in the selected fair moves the center even for
+    // instantaneous execution. Use the paired mean-error second moment.
+    let bias2 = f.risk.validation_bias.powi(2);
+    let center_error = (bias2 + (f.price_mse-bias2).max(0.) / f.effective_windows).sqrt();
+    let mut uncertainty_by_side = cancel.uncertainty_ticks;
     let mut timing_risk = [0.; 2];
     for s in 0..2 {
         if !f.entry_clock_supported[s] {
@@ -882,6 +912,7 @@ fn market_risk(
             .find(|t| t.operation == operation)
             .ok_or("missing side timing")?;
         timing_risk[s] = timing_variance(clock);
+        uncertainty_by_side[s] = uncertainty_by_side[s].max(clock.uncertainty_ticks[s]);
     }
     let horizon = f.horizon_ns as f64 * 1e-9;
 
@@ -892,17 +923,12 @@ fn market_risk(
         let directional = (2. * f.side_lag_qv[s])
             .max(variance * f.side_lag_ns[s] as f64 * 1e-9)
             .sqrt();
-        // Both bounds cover impact. Never subtract a marginal deviation
-        // from a joint deviation to invent an independent residual.
-        let uncertainty = f.uncertainty_ticks.max(
-            2. * f.side_impact_se_ticks[s],
-        );
+        let resting_uncertainty_ticks = cancel.uncertainty_ticks[s].max(center_error);
+        let uncertainty = uncertainty_by_side[s].max(center_error);
         let entry_var = directional.powi(2).max(timing_risk[s]);
+        let cancel_var = cancel_variance.max(variance * cancel.mean_ns as f64 * 1e-9);
         let latency_ticks = entry_var.max(cancel_var).sqrt();
-        // Tick separation is enforced by strict outward rounding in quote::target.
-        let market_width = uncertainty
-            .max(latency_ticks)
-            .max((2. * f.downside_mse[s]).sqrt());
+        let market_width = uncertainty.max(latency_ticks);
         // Overlapping forecasts describe one price path. Combine the
         // conditional and public variance estimates by earned information.
         // Keep the timing and parameter envelopes even if fills look benign.
@@ -916,6 +942,7 @@ fn market_risk(
             latency_ticks,
             market_width,
             cancel_var,
+            resting_uncertainty_ticks,
             forecast_variance,
             calibrated_variance,
         }
@@ -932,10 +959,10 @@ pub(crate) fn keep_risk(
         let calibrated_variance = base.forecast_variance
             + selection.variance_weight * selection.excess(base.forecast_variance);
         let latency_ticks = base.cancel_ticks;
-        let market_width = base.uncertainty_ticks
-            .max(latency_ticks).max((2. * f.downside_mse[s]).sqrt());
+        let market_width = base.resting_uncertainty_ticks.max(latency_ticks);
         SideRisk {
             selection, market_width, latency_ticks, calibrated_variance,
+            uncertainty_ticks: base.resting_uncertainty_ticks,
             half_width: market_width + base.inventory_width + selection.premium_ticks,
             ..base
         }
@@ -1050,6 +1077,7 @@ pub(crate) fn assess(
             latency_ticks,
             market_width,
             cancel_var,
+            resting_uncertainty_ticks,
             forecast_variance,
             calibrated_variance,
         } = market[s];
@@ -1089,6 +1117,7 @@ pub(crate) fn assess(
             uncertainty_ticks: uncertainty,
             latency_ticks,
             cancel_ticks: cancel_var.sqrt(),
+            resting_uncertainty_ticks,
             margin_pressure,
             reachable_lots: exposed,
             utilization,

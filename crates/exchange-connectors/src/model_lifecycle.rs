@@ -252,6 +252,7 @@ pub struct Lifecycle {
     adapter_binding: String,
     learning: Option<host::Host>,
     observed_ns: u64,
+    draining_cut: Option<u64>,
     /// The installed control snapshot `status.release_solve` was read from.
     /// The control solve totals last recorded in the run log (completed and
     /// stopped units, their wall and CPU time): each newer pass is recorded
@@ -418,6 +419,7 @@ impl Lifecycle {
             adapter_binding: binding.adapter_fingerprint()?,
             learning,
             observed_ns: 0,
+            draining_cut: None,
             solves_recorded: None,
             control_encoding: None,
         })
@@ -671,12 +673,24 @@ impl Lifecycle {
         let installed = engine.state().market.as_ref().map(|market| market.model_sha256.clone());
         // Finish a ready decision while its actual certificate still binds.
         // Any resulting Prepare participates in the ordinary handoff barrier
-        // below. An unfinished worker never holds up a model replacement.
+        // below. The host retains only its latest publication.
         if installed.as_ref().is_some_and(|current| current != model_sha256
             || (snapshot_sha256.is_some() && *snapshot_sha256 != self.status.control_sha256))
         {
             session.drain_before_publication(engine, now_ns)?;
+            // Coalesce compatible refreshes behind exactly one worker cut.
+            // Never wait on its successor, extend its expiry or pin a fault.
+            let state = engine.state();
+            if state.model_fault.is_none() && state.model_unavailable.is_none()
+                && state.control.as_ref().is_some_and(|c| c.covers(now_ns))
+                && state.model.as_ref().is_some_and(|held| model.market.shares_memory_basis(&held.market))
+                && let Some(cut) = session.applicable_job(now_ns)
+                && *self.draining_cut.get_or_insert(cut) == cut
+            {
+                return Ok(());
+            }
         }
+        self.draining_cut = None;
         // Waiting commands can already carry a working-cut certificate.
         // Replacing its model before activation invalidates both legs. The
         // same applies to an economic Cancel until socket handoff. Never

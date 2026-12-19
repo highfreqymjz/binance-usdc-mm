@@ -131,6 +131,7 @@ impl Scores {
             dependence_upper: 0.,
             parameter,
             parameter_parts,
+            unresolved_sensitivity_ticks: 0.,
             impact,
             joint_mass: self.joint_mass,
             impact_diagonal: 0.,

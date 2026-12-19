@@ -163,6 +163,10 @@ impl State {
     /// with every obligation added (margin, the authorized
     /// stress loss). Reads obligations in place and shares reducing depth across candidates.
     pub(super) fn check_risk_at(&self, cut: &RiskCut, now: u64, obligations: Obligations<'_>, active: usize) -> Result<crate::control::select::FundingAudit> {
+        self.funding_at(cut, now, obligations, active)?.require()
+    }
+
+    fn funding_at(&self, cut: &RiskCut, now: u64, obligations: Obligations<'_>, active: usize) -> Result<Funding<crate::control::select::FundingAudit>> {
         let (reachable, gross) = self.check_prefix_exposure(now, obligations, active, None)?;
         self.check_booked_scope(reachable)?;
         let mut base = cut.base;
@@ -329,7 +333,7 @@ impl State {
                 i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
             self.add_exposure(&mut base, &mut sides, id, display, quantity)?;
         }
-        base.check(self, &cut, reachable, gross, funding, price)?;
+        base.check(self, &cut, reachable, gross, funding, price)?.require()?;
         Ok(account.obligations)
     }
 
@@ -412,6 +416,41 @@ impl State {
                 crate::risk::maintenance(notional, &contract.maintenance)?,
             ),
             None => (h.equity, contract.margin_requirement(notional)?),
+        })
+    }
+}
+
+
+// Fixed prices and generations. Reuse one sweep prefix across the entire
+// integer projection. A cancel never frees principal before acknowledgement.
+impl QuoteFunding<'_> {
+    pub(crate) fn capacity(&self, now: u64, first_id: u64, prices: [i64; 2],
+        ids: [Option<u64>; 2]) -> Result<impl Fn([i64; 2]) -> Result<bool> + '_> {
+        let state = self.state;
+        let cut = state.risk_at_mark(self.depth.clone(),
+            self.health.clone().ok_or("Unknown: missing reconciled account facts")?)?;
+        let count = state.active_orders().len();
+        Ok(move |lots: [i64; 2]| {
+            let mut overlay = Vec::with_capacity(2);
+            let mut posts = 0;
+            for s in 0..2 {
+                if lots[s] == 0 { continue; }
+                let (price, quantity) = state.units(prices[s], lots[s])?;
+                let (id, mut display) = if let Some(id) = ids[s] {
+                    (id, *self.obligations.get(&id).ok_or("missing amend obligation")?)
+                } else {
+                    let id = first_id.checked_add(posts).ok_or("order id overflow")?;
+                    posts += 1;
+                    (id, OwnDisplay { side: [1,-1][s], prices: OwnPrices::one(price), size: 0 })
+                };
+                display.size = display.size.max(i128::from(quantity));
+                display.prices.insert(price)?;
+                overlay.push((id, display));
+            }
+            let active = count + posts as usize;
+            let obligations = Obligations { base: &self.obligations, overlay: &overlay };
+            if active.max(obligations.len()) > state.venue_order_limit(now) { return Ok(false); }
+            Ok(matches!(state.funding_at(&cut, now, obligations, active)?, Funding::Funded(_)))
         })
     }
 }

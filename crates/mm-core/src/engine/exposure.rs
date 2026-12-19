@@ -163,6 +163,7 @@ impl State {
                     .and_then(|notional| crate::risk::maintenance(notional, &contract.maintenance))
                     .and_then(|_| if signed == extremes[side] { Ok(*same) } else { liability(signed) })
                     .and_then(|exit| margin.check_obligations(contract, price, reserved, [exit.max(existing), *held]))
+                    .and_then(Funding::require)
                     .is_ok()
             };
             // Bracket the funded size before bisecting the arithmetic ceiling.

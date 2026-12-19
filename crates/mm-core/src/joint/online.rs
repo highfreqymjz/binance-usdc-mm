@@ -606,12 +606,15 @@ impl ProjectedNaturalGradient {
         Ok(())
     }
     /// Solve RᵀR x = b in place by triangular substitution.
-    pub(super) fn solve(r: &[f64], b: &mut [f64]) -> Result<()> {
+    /// The returned squared whitened norm equals the original bᵀ(RᵀR)⁻¹b.
+    #[inline]
+    pub(super) fn solve(r: &[f64], b: &mut [f64]) -> Result<f64> {
         let n = b.len();
         for i in 0..n {
             let cross = (0..i).map(|j| r[j * n + i] * b[j]).sum::<f64>();
             b[i] = (b[i] - cross) / r[i * n + i];
         }
+        let metric = b.iter().map(|x| x*x).sum();
         for i in (0..n).rev() {
             let cross = (i + 1..n).map(|j| r[i * n + j] * b[j]).sum::<f64>();
             b[i] = (b[i] - cross) / r[i * n + i];
@@ -619,7 +622,7 @@ impl ProjectedNaturalGradient {
         if b.iter().chain(r.iter()).any(|v| !v.is_finite()) {
             return Err("online estimator: nonfinite information solve".into());
         }
-        Ok(())
+        Ok(metric)
     }
     /// Apply to a staged estimator. Publish the parameters only after validation.
     ///

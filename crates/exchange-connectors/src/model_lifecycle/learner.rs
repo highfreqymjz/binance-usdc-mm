@@ -2590,10 +2590,12 @@ impl OperatingWindows {
         self.last_clock_ns = Some(now_ns);
         // The requests the constraint prices: economic commands as they are
         // sent. A protective reduction is outside the request authorization.
-        if let Event::Attempt { command_id, .. } = event
-            && before.is_economic_command(*command_id)?
-        {
-            self.attempted_requests = self.attempted_requests.saturating_add(1);
+        if let Event::Attempt { command_id, peer, .. } = event {
+            for id in std::iter::once(command_id).chain(peer.iter()) {
+                if before.is_economic_command(*id)? {
+                    self.attempted_requests = self.attempted_requests.saturating_add(1);
+                }
+            }
         }
         let mut maker_notional = self.maker_notional_atoms;
         for row in rows {

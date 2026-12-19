@@ -1104,6 +1104,17 @@ impl ManagedRequests {
         })
     }
 
+    /// Only a declined companion can leave a previously admitted head
+    /// untouched. Structural accounting faults abort the entire publication.
+    pub(crate) fn admit_leg(
+        &mut self, id: u64, kind: &str, time: TimeRange, purpose: Purpose, companion: bool,
+    ) -> Result<Option<u64>> {
+        match self.begin_command_attempt(id, kind, time, purpose) {
+            Err(reason) if companion && budget_refused(&reason) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     pub(crate) fn reconfigure(
         &mut self,
         version: u64,
@@ -1125,5 +1136,52 @@ impl ManagedRequests {
         self.budget.reconfigure(version, limits.clone())?;
         self.command_costs.clone_from(command_costs);
         Ok(())
+    }
+}
+
+/// The request budget refused a request before anything was recorded:
+/// shared capacity or tokens exhausted, a throttle cooldown, a counter
+/// update past the capacity.
+pub fn budget_refused(reason: &str) -> bool {
+    reason.starts_with("shared venue request capacity exceeded")
+        || matches!(
+        reason,
+        "shared venue token capacity exceeded"
+            | "venue throttle/ban cooldown active"
+            | "updated counter exceeds remaining capacity"
+            // A range reaching a window not yet opened: refused atomically.
+            | "missing server-counter baseline for possible request window"
+    )
+}
+
+#[test]
+fn paired_debits_survive_restart_and_never_spend_missing_capacity() {
+    let time = TimeRange { lower_ms: 2, upper_ms: 3 };
+    for capacity in [1, 2] {
+        let mut requests = ManagedRequests {
+            budget: RequestBudget {
+                token_buckets: BTreeMap::new(), token_states: BTreeMap::new(),
+                version: 1, last_serial: 0,
+                limits: BTreeMap::from([("orders".into(), Limit { window_ms: 10, capacity })]),
+                protected: Costs::new(),
+                usage: [("orders".to_string(), [(0u64, Usage::default())].into_iter().collect::<imbl::OrdMap<u64, Usage>>())]
+                    .into_iter().collect(),
+                reservations: Default::default(), retirement_index: Default::default(),
+                latest_server_lower_ms: 0, blocked_until_ms: 0,
+                throttle: ThrottlePolicy { margin_ms: 1, maximum_ms: 100 },
+                throttle_streak: 0, ready: true,
+            },
+            command_costs: BTreeMap::from([("cancel".into(), Costs::from([("orders".into(), 1)]))]),
+        };
+        assert_eq!(requests.admit_leg(7, "cancel", time, Purpose::Safety, false).unwrap(), Some(1));
+        assert_eq!(requests.admit_leg(8, "cancel", time, Purpose::Safety, true).unwrap(),
+            (capacity == 2).then_some(2));
+        assert!(requests.admit_leg(7, "cancel", time, Purpose::Safety, true).is_err());
+        let mut restored: ManagedRequests = serde_json::from_slice(&serde_json::to_vec(&requests).unwrap()).unwrap();
+        restored.budget.after_restart();
+        assert_eq!(restored.budget.last_serial, capacity);
+        assert_eq!(restored.budget.usage["orders"][&0].attempted, capacity);
+        assert_eq!(restored.budget.reservations.len(), capacity as usize);
+        assert!(restored.budget.reservations.values().all(|r| r.state == AttemptState::Unknown));
     }
 }
