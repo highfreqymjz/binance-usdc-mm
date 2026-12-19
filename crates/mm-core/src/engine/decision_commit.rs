@@ -88,22 +88,36 @@ impl State {
                 control, funding.min(clock.valid_until_ns.unwrap_or(now_ns)),
             ));
         }
+        let mut point_identified = true;
         if deferred && (record.certificate.is_some() || matches!(record.decision.choice,Choice::Quote{..})) {
             let market = self.market.as_deref().ok_or("no market state")?;
-            let (inputs, market_until) = self.control_inputs_for_model(&model, market, now_ns, &account, memory_h)?;
+            let (mut inputs, market_until) = self.control_inputs_for_model(&model, market, now_ns, &account, memory_h)?;
             economic_until = economic_until.min(Self::economic_review_deadline(control, inputs.funding_review_limit_ns));
             if record.review_ns > market_until.min(economic_until) {
                 return Err("economic decision exceeds its review deadline".into());
             }
             if matches!(record.decision.choice,Choice::Quote{..}) {
                 let original = record.decision.target.as_ref().ok_or("missing quote target")?;
-                let cases = original.external_bounds.map_or(0, |(_, count)| count);
-                if inputs.displays.as_ref().is_some_and(|set| set.count > cases) {
-                    return Err("expanded external support".into());
+                for s in 0..2 {
+                    if original.deferred[s].is_some() { inputs.entry[s] = false; }
                 }
-                let next = crate::control::select::current_target(&inputs,&model,&control.continuation,economic_until,|| Ok(()))?;
-                if original.fair.horizon_ns!=next.fair.horizon_ns || (original.external_bounds.is_none() && original.fair.excitation_dominant!=next.fair.excitation_dominant) || (0..2).any(|s| original.deferred[s].is_none() && (!next.sides[s].covers(original.sides[s])
-                    || original.eligibility[s] != next.eligibility[s])) {
+                let next = crate::control::select::current_target(&inputs,&model,&control.continuation,original.price_ticks)?;
+                point_identified = next.external_bounds.is_none()
+                    && original.fair.excitation_dominant == next.fair.excitation_dominant;
+                // Only a signed action or an incumbent renewal binds the side.
+                // A vacant, untouched peer cannot invalidate the other action.
+                let changed = (0..2).any(|s| {
+                    use crate::control::quote::Side;
+                    if original.deferred[s].is_some() { return false; }
+                    let incumbent = inputs.orders.iter().any(|o|
+                        o.remaining_lots > 0 && usize::from(o.side < 0) == s);
+                    if !incumbent && !matches!(original.sides[s], Side::Quote { .. }) {
+                        return false;
+                    }
+                    !next.sides[s].covers(original.sides[s])
+                        || original.eligibility[s] != next.eligibility[s]
+                });
+                if original.fair.horizon_ns != next.fair.horizon_ns || changed {
                     return Err("deferred quote target changed".into());
                 }
             }
@@ -219,7 +233,7 @@ impl State {
             let cancel=t.fair.timing.iter().find(|t| t.operation==1).ok_or("missing withdrawal evidence")?;
             let deadline=super::maker_cutoff(record.review_ns,economic_until,cancel.last_ns);
             let current_forecast = now_ns < evaluated_ns.saturating_add(t.fair.horizon_ns);
-            if deadline>now_ns && current_forecast && t.external_bounds.is_none()
+            if deadline>now_ns && current_forecast && point_identified && t.external_bounds.is_none()
                 && let (Ok(basis),Ok(response),Some(ms),Ok(view))=(model.market_basis_sha256(),
                     model.public_response.as_deref(),self.execution.depth_ms,self.public_mid(now_ns)) {
                 let live=self.live_quality_keys();

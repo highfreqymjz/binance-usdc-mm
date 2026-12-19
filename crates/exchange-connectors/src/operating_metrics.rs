@@ -122,7 +122,6 @@ gap_fields! {
     /// due: the engine has scheduled nothing to decide. Not a compute gap.
     NoReviewDue => "no_review_due",
     DepthMissing => "depth_missing",
-    NoService => "no_service",
     ConditionalDeadline => "conditional_deadline",
     QueueBudget => "queue_budget",
     SolverBudget => "solver_budget",
@@ -130,7 +129,7 @@ gap_fields! {
     DecisionUnknown => "decision_unknown",
     PendingEntry => "pending_entry",
     BelowMinimum => "below_minimum",
-    ReverseLimited => "reverse_limited",
+    RiskLimited => "risk_limited",
     ConditionMissing => "condition_missing",
 }
 /// Empty time partitioned by the applied target's side and the live gates.
@@ -138,12 +137,12 @@ const GAP_CLASS_COUNT: usize = 9;
 const GAP_CLASS_FIELDS: [[&str; GAP_CLASS_COUNT]; 2] = [
     [
         "ask_gap_class_below_minimum_ns", "ask_gap_class_illegal_ns", "ask_gap_class_condition_missing_ns",
-        "ask_gap_class_value_not_applicable_ns", "ask_gap_class_reverse_limited_ns", "ask_gap_class_compute_budget_ns",
+        "ask_gap_class_value_not_applicable_ns", "ask_gap_class_risk_limited_ns", "ask_gap_class_compute_budget_ns",
         "ask_gap_class_pending_obligation_ns", "ask_gap_class_protection_ns", "ask_gap_class_unattributed_ns",
     ],
     [
         "bid_gap_class_below_minimum_ns", "bid_gap_class_illegal_ns", "bid_gap_class_condition_missing_ns",
-        "bid_gap_class_value_not_applicable_ns", "bid_gap_class_reverse_limited_ns", "bid_gap_class_compute_budget_ns",
+        "bid_gap_class_value_not_applicable_ns", "bid_gap_class_risk_limited_ns", "bid_gap_class_compute_budget_ns",
         "bid_gap_class_pending_obligation_ns", "bid_gap_class_protection_ns", "bid_gap_class_unattributed_ns",
     ],
 ];
@@ -155,7 +154,7 @@ fn gap_class(gap: usize) -> usize {
     const ILLEGAL: usize = 1;
     const CONDITION_MISSING: usize = 2;
     const VALUE_NOT_APPLICABLE: usize = 3;
-    const REVERSE_LIMITED: usize = 4;
+    const RISK_LIMITED: usize = 4;
     const COMPUTE_BUDGET: usize = 5;
     const PENDING_OBLIGATION: usize = 6;
     const PROTECTION: usize = 7;
@@ -180,12 +179,11 @@ fn gap_class(gap: usize) -> usize {
         classes[Gap::QueueBudget as usize] = COMPUTE_BUDGET;
         classes[Gap::SolverBudget as usize] = COMPUTE_BUDGET;
         classes[Gap::DepthMissing as usize] = CONDITION_MISSING;
-        classes[Gap::NoService as usize] = CONDITION_MISSING;
         classes[Gap::CommandInFlight as usize] = PENDING_OBLIGATION;
         classes[Gap::PendingEntry as usize] = PENDING_OBLIGATION;
         classes[Gap::Halted as usize] = PROTECTION;
         classes[Gap::Deadman as usize] = PROTECTION;
-        classes[Gap::ReverseLimited as usize] = REVERSE_LIMITED;
+        classes[Gap::RiskLimited as usize] = RISK_LIMITED;
         classes[Gap::BelowMinimum as usize] = BELOW_MINIMUM;
         classes
     };
@@ -308,6 +306,10 @@ struct Totals {
     decisions_applied: u64,
     committed_commands: u64,
     post_prepared: u64,
+    quote_empty_plan: u64,
+    quote_empty_keep: u64,
+    quote_empty_pending: u64,
+    quote_empty_no_target: u64,
     attempts_finished: [u64; 5],
     handoffs: [u64; 5],
     responses: [u64; 5],
@@ -628,6 +630,10 @@ impl Totals {
         put("proposals_ready", self.proposals_ready.into());
         put("decisions_applied", self.decisions_applied.into());
         put("post_prepared", self.post_prepared.into());
+        put("quote_empty_plan", self.quote_empty_plan.into());
+        put("quote_empty_keep", self.quote_empty_keep.into());
+        put("quote_empty_pending", self.quote_empty_pending.into());
+        put("quote_empty_no_target", self.quote_empty_no_target.into());
         put("committed_commands", self.committed_commands.into());
         for (i, [attempt, sent, response]) in [
             ["post_attempt_finished", "post_sent", "post_response"],

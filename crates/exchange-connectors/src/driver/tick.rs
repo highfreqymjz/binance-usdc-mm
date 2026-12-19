@@ -15,44 +15,37 @@ impl Driver {
     ///   the health now held. The cadence is derived so that two waves fit
     ///   in one health (`daemon::derive_network_timing`); the first may
     ///   be yielded to a write, as own activity under its reads would cost
-    ///   it anyway, the last never. With no wave in flight nothing is
-    ///   asked: the ordinary turn below sends the write.
+    ///   it anyway, the last never. A periodic wave due to start is checked
+    ///   before opening any read, on the same health margin.
     /// - Booked basis after a Maker fill (no verified health): the write
     ///   is a pure unwind and goes first while the basis stays valid
     ///   through its admission bound (`maximum_admission_ms`) and one
     ///   recovery cycle, so the refresh it delays still fits.
     /// Cancels and reductions are not asked here: `safe_exit` sends them
     /// ahead of every account read.
-    fn maker_write_ready(&self, engine: &Engine, now: u64, risk_open: bool) -> Result<Option<u64>> {
+    fn maker_write_ready(&self, engine: &Engine, now: u64, risk_open: bool, scheduled: Option<u64>, wave_ns: Option<u64>) -> Result<Option<u64>> {
         if !risk_open || self.config.emergency_only || crate::session::quote_read_only() {
             return Ok(None);
         }
         let state = engine.state();
-        // The scheduler is asked only when there is such a write to hand off.
-        if !state.pending_commands().any(|(_, intent)| {
-            intent.status == mm_core::engine::CommandStatus::Prepared && is_maker_write(intent)
-        }) {
-            return Ok(None);
-        }
-        let mm_core::engine::Work::Submit { command_id } = engine.next_work(now, state.next_command_id()?)? else {
-            return Ok(None);
-        };
+        let Some(command_id) = scheduled else { return Ok(None) };
         let Some(intent) = state.commands.get(&command_id) else { return Ok(None) };
         if !is_maker_write(intent) || !self.route_ready(intent) {
             return Ok(None);
         }
         let recovery = &self.config.recovery;
-        let through = if state.health.is_some() {
-            let Some(wave) = self.last_light.filter(|_| self.refresh.is_some()) else { return Ok(None) };
-            recovery.refresh_ms.checked_add(recovery.maximum_cycle_ms)
-                .and_then(|ms| ms.checked_mul(1_000_000))
-                .and_then(|ns| wave.actual_ns.checked_add(ns))
+        // An old in-flight wave must not reserve a deadline in the past.
+        // The next read starts after both its cadence and this admission.
+        let after_ms = |at: u64, ms: u64| ms.checked_mul(1_000_000)
+            .and_then(|ns| at.checked_add(ns)).ok_or("write and refresh margin overflow");
+        let admitted = after_ms(now, self.config.maximum_admission_ms)?;
+        let read_at = if state.health.is_some() {
+            let Some(wave) = wave_ns else { return Ok(None) };
+            admitted.max(after_ms(wave, recovery.refresh_ms)?)
         } else {
-            self.config.maximum_admission_ms.checked_add(recovery.maximum_cycle_ms)
-                .and_then(|ms| ms.checked_mul(1_000_000))
-                .and_then(|ns| now.checked_add(ns))
-        }
-        .ok_or("write and refresh margin overflow")?;
+            admitted
+        };
+        let through = after_ms(read_at, recovery.maximum_cycle_ms)?;
         Ok(state.account_basis().is_some_and(|health| !health.expired(through)).then_some(command_id))
     }
 
@@ -297,10 +290,18 @@ impl Driver {
                 reason: "watchdog_unavailable".into(),
             })?;
         }
+        // next_work includes current command evidence and joint risk. Reuse
+        // its Submit only at the identical writer sequence and scheduler time.
+        let selected_at = engine.state().sequence;
+        let mut selected = None;
         let protective_write = if let Some(kind) = self.protection.pending_write_kind() {
             Some(kind)
         } else {
             match engine.next_work(now, next_id)? {
+                Work::Submit { command_id } => {
+                    selected = Some(command_id);
+                    None
+                }
                 // Protective work must progress even with an account read
                 // pending or the ordinary quote worker blocked.
                 Work::ProtectiveCancel { plan, expires_ns } => {
@@ -366,7 +367,12 @@ impl Driver {
         // (`next_cycle`). A full reconciliation is never preempted.
         let risk_open = allow_new_risk && watchdog_ready && protection_ready;
         if self.recovery.is_none()
-            && let Some(command_id) = self.maker_write_ready(engine, now, risk_open)?
+            && !self.full_required && !session.account_update_pending()
+            && (engine.state().health.is_none()
+                || (self.refresh.is_some() && self.last_recovery_ns != 0))
+            && let Some(command_id) = self.maker_write_ready(engine, now, risk_open,
+                selected.filter(|_| engine.state().sequence == selected_at),
+                self.last_light.map(|wave| wave.actual_ns))?
             && self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp)?
         {
             if self.refresh.take().is_some() {
@@ -413,6 +419,20 @@ impl Driver {
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
                     }
                     Some(Cycle::Light(start)) => {
+                        // Admit before opening a periodic read whose evidence
+                        // the write would invalidate. Leave the refresh due:
+                        // no consumed read slot, no renewed account authority.
+                        if matches!(start.reason, LightReason::Periodic)
+                            && self.last_recovery_ns != 0
+                            && !session.account_update_pending()
+                            && engine.state().health.is_some()
+                            && let Some(command_id) = self.maker_write_ready(engine, now, risk_open,
+                                selected.filter(|_| engine.state().sequence == selected_at),
+                                Some(start.actual_ns))?
+                            && self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp)?
+                        {
+                            return Ok(None);
+                        }
                         self.refresh = Some(crate::auto_recovery::Refresh::new(
                             self.config.recovery.clone(),
                             now,
@@ -589,9 +609,10 @@ impl Driver {
         {
             return Err("watchdog cannot submit risk-increasing commands".into());
         }
-        let safety_command = self.next_safety_command(engine.state(), now);
+        let command = self.next_safety_command(engine.state(), now)
+            .or_else(|| selected.filter(|_| engine.state().sequence == selected_at));
         let id = engine.state().next_command_id()?;
-        let work = safety_command.map_or_else(
+        let work = command.map_or_else(
             || engine.next_work(now, id),
             |command_id| Ok(mm_core::engine::Work::Submit { command_id }),
         )?;

@@ -118,7 +118,7 @@ impl State {
             for (s,(px,size)) in [(ticker.bid,ticker.bid_quantity),(ticker.ask,ticker.ask_quantity)]
                 .into_iter().enumerate()
             {
-                if !proof.pending[s] && !proof.touch[s] && size > 0 && size % lot == 0
+                if proof.sweep_touch[s] && !proof.touch[s] && size > 0 && size % lot == 0
                     && best[s].is_some_and(|(&price,_)| price == px)
                 {
                     proof.post_anchor[s] = Some(PostAnchor { sequence: id, transaction_ms: top_ms, lots: size / lot });

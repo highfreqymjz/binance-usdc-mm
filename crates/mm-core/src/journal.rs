@@ -86,41 +86,65 @@ fn number(bytes: &[u8]) -> Result<usize> {
     usize::try_from(u64::from_le_bytes(bytes.try_into().map_err(err)?)).map_err(err)
 }
 
-// Same-length changes use disjoint spans. Bridging a gap up to a frame
-// header costs no more than another header. A length change splices the
-// differing middle only, preserving the common tail.
-fn splices(old: &[u8], new: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut put = |start: usize, removed: usize, data: &[u8]| {
-        for n in [start, removed, data.len()] { out.extend_from_slice(&(n as u64).to_le_bytes()); }
-        out.extend_from_slice(data);
-    };
-    if old.len() != new.len() {
-        let start = old.iter().zip(new).take_while(|(a,b)| a == b).count();
-        let tail = old[start..].iter().rev().zip(new[start..].iter().rev())
-            .take_while(|(a,b)| a == b).count();
-        put(start, old.len()-start-tail, &new[start..new.len()-tail]);
-    } else {
-        let mut run: Option<usize> = None;
-        let mut end = 0usize;
-        for (i,(a,b)) in old.iter().zip(new).enumerate() {
-            if a == b { continue; }
-            if let Some(start) = run && i - end > 3 * size_of::<u64>() {
-                put(start, end-start, &new[start..end]);
-                run = None;
-            }
-            run.get_or_insert(i);
-            end = i+1;
+// Offset in each splice is relative to the already patched image. Changing
+// the length of e.g. a cursor must not rewrite the settled archive between
+// it and the next change (clock, requests, etc.). Only reuse byte-identical
+// regions, even when the total size is unchanged by opposing edits.
+const FRAME_HEADER: usize = 3 * size_of::<u64>();
+
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let len = a.len().min(b.len());
+    if a[..len] == b[..len] { return len; }
+    let mut i = 0;
+    while len - i >= 1024 && a[i..i+1024] == b[i..i+1024] { i += 1024; }
+    i + a[i..len].iter().zip(&b[i..len]).take_while(|(x,y)| x == y).count()
+}
+
+// One common frame-header's worth of bytes pays for a second edit.
+// Probe both directions at geometrically increasing offsets. Each search
+// scans O(probe) bytes and a match consumes at least the probe on one
+// side, bounding total work even for unrelated snapshots.
+fn edit_span(old: &[u8], new: &[u8]) -> (usize, usize) {
+    let mut offset = 0;
+    while offset + FRAME_HEADER <= old.len().min(new.len()) {
+        if old[offset..offset+FRAME_HEADER] == new[offset..offset+FRAME_HEADER] {
+            return (offset,offset);
         }
-        if let Some(start) = run { put(start, end-start, &new[start..end]); }
+        let stop = 2 * (offset + FRAME_HEADER);
+        let find = |a: &[u8], b: &[u8]| {
+            let needle = &a[offset..offset+FRAME_HEADER];
+            b[..b.len().min(stop)].windows(FRAME_HEADER).position(|w| w == needle)
+        };
+        if let Some(n) = find(old, new) { return (offset,n); }
+        if let Some(n) = find(new, old) { return (n,offset); }
+        offset = (offset * 2).max(FRAME_HEADER);
+    }
+    (old.len(), new.len())
+}
+
+fn splices(mut old: &[u8], mut new: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        let matched = common_prefix(old,new);
+        pos += matched;
+        old = &old[matched..];
+        new = &new[matched..];
+        if old.is_empty() && new.is_empty() { break; }
+        let (removed, added) = edit_span(old,new);
+        for n in [pos, removed, added] { out.extend_from_slice(&(n as u64).to_le_bytes()); }
+        out.extend_from_slice(&new[..added]);
+        pos += added;
+        old = &old[removed..];
+        new = &new[added..];
     }
     out
 }
 
 fn frames(mut bytes: &[u8], mut visit: impl FnMut(&[u8],usize,usize) -> Result<()>) -> Result<()> {
     while !bytes.is_empty() {
-        let h = bytes.get(..24).ok_or("truncated ledger delta")?;
-        let n = number(&h[16..])?.checked_add(24).ok_or("ledger delta overflow")?;
+        let h = bytes.get(..FRAME_HEADER).ok_or("truncated ledger delta")?;
+        let n = number(&h[16..])?.checked_add(FRAME_HEADER).ok_or("ledger delta overflow")?;
         visit(bytes.get(..n).ok_or("short ledger delta")?, number(&h[..8])?, number(&h[8..16])?)?;
         bytes = &bytes[n..];
     }
@@ -159,7 +183,7 @@ fn regular(path: &Path, writable: bool) -> Result<File> {
     Ok(file)
 }
 
-fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>)> {
+fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>, Option<(usize, usize, [u8;32])>)> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(err)?;
     if bytes.len() <= 80 { return Err("short permanent ledger".into()); }
@@ -169,14 +193,14 @@ fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>)> {
         return Err("invalid ledger sequence".into());
     }
     let hash = bytes[16..48].try_into().map_err(err)?;
-    let body = if &bytes[..8] == MAGIC {
+    let (body, layout) = if &bytes[..8] == MAGIC {
         if Sha256::digest(&bytes[..end])[..] != bytes[end..] {
             return Err("account ledger checksum mismatch".into());
         }
         bytes.truncate(end);
         bytes.drain(..48);
         // Header fields have already been captured.
-        bytes
+        (bytes, None)
     } else if &bytes[..8] == DELTA && end > 56 {
         let base = number(&bytes[end-8..end])?;
         let (initial, log) = bytes[48..end-8].split_at_checked(base).ok_or("invalid checkpoint length")?;
@@ -193,13 +217,13 @@ fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>)> {
             let to = pos.checked_add(remove).filter(|&n| n <= body.len()).ok_or("invalid ledger splice")?;
             let tail = body.split_off(to);
             body.truncate(pos);
-            body.extend(frame[24..].iter().copied());
+            body.extend(frame[FRAME_HEADER..].iter().copied());
             body.append(tail);
             Ok(())
         })?;
-        body.into_iter().collect()
+        (body.into_iter().collect(), Some((base, base + log.len(), root)))
     } else { return Err("invalid permanent ledger format".into()); };
-    Ok((sequence, hash, body))
+    Ok((sequence, hash, body, layout))
 }
 
 impl Journal {
@@ -212,7 +236,7 @@ impl Journal {
         loop {
             let mut file=regular(path,false)?;
             let before=file.metadata().map_err(err)?;
-            let result=decode(&mut file);
+            let result=decode(&mut file).map(|(seq,hash,body,_)| (seq,hash,body));
             let after=file.metadata().map_err(err)?;
             let current=std::fs::symlink_metadata(path).map_err(err)?;
             if !current.is_file() || current.nlink()!=1 {return Err("invalid account path".into())}
@@ -245,13 +269,18 @@ impl Journal {
         let mut file = regular(path, true)?;
         file.try_lock().map_err(err)?;
         let before = stamp(&file.metadata().map_err(err)?);
-        let (seq, hash, body) = decode(&mut file)?;
+        let (seq, hash, body, layout) = decode(&mut file)?;
         if stamp(&file.metadata().map_err(err)?) != before {
             return Err("account changed during recovery".into());
         }
         let mut j = Self::new(path, max_record, (seq + 1, hash));
         j.checkpoint_bytes = body.len() as u64 + 80;
         j.bytes = file.metadata().map_err(err)?.len();
+        // The recovered inode becomes the inactive staging file after the
+        // first swap. Its verified physical layout can continue the chain.
+        let (base, end, root) = layout.unwrap_or_else(||
+            (body.len(), body.len(), Sha256::digest(&body).into()));
+        j.active = Some(Image { body: body.clone(), base, end, root, stamp: before });
         j.owner = Some(file);
         j.durable = seq;
         j.check_owner()?;
@@ -535,6 +564,32 @@ impl Drop for Journal {
 }
 
 #[test]
+fn multiple_resized_fields_do_not_rewrite_unchanged_archive() {
+    let path = std::env::temp_dir().join(format!("mm-resize-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let archive: Vec<u8> = (0..65536u32).flat_map(u32::to_le_bytes).collect();
+    let mut journal = Journal::new(&path, 1 << 20, (1,[0;32]));
+    for seq in 1..=8u64 {
+        let mut body = vec![0; seq as usize * 19];
+        body.extend_from_slice(&archive);
+        body.extend(vec![1; (10-seq as usize)*19]);
+        body.extend_from_slice(&archive);
+        body.extend(vec![2; (seq as usize / 4)+1]);
+        let hash = [seq as u8; 32];
+        if seq == 5 {
+            drop(journal);
+            (journal, _) = Journal::open(&path, 1 << 20).unwrap();
+        }
+        let before = journal.appended_bytes();
+        journal.accept(seq, hash, Class::Safety, Some(body.clone())).unwrap();
+        if seq > 2 && seq != 5 { assert!(journal.appended_bytes() - before < 1024); }
+        assert_eq!(Journal::read(&path).unwrap(), (seq,hash,body));
+    }
+    drop(journal);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn inactive_blocks_are_reused_and_stable_corruption_is_fatal() {
     let path = std::env::temp_dir().join(format!("mm-ledger-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -557,5 +612,21 @@ fn inactive_blocks_are_reused_and_stable_corruption_is_fatal() {
     regular(&path, true).unwrap().write_all_at(&[42], 48).unwrap();
     assert!(Journal::inspect(&path, || panic!("stable integrity error retried")).is_err());
     drop(journal);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn local_cut_is_not_a_send_and_attempt_is_a_recovery_boundary() {
+    let path = std::env::temp_dir().join(format!("mm-prepared-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let mut j = Journal::new(&path, 65536, (1, [0; 32]));
+    j.accept(1, [1; 32], Class::Safety, Some(vec![1; 256])).unwrap();
+    let before = j.appended_bytes();
+    j.accept(2, [2; 32], Class::Risk, None).unwrap();
+    assert_eq!(j.appended_bytes(), before);
+    assert_eq!(Journal::read(&path).unwrap(), (1, [1; 32], vec![1; 256]));
+    j.accept(3, [3; 32], Class::Risk, Some(vec![3; 512])).unwrap();
+    drop(j);
+    assert_eq!(Journal::read(&path).unwrap(), (3, [3; 32], vec![3; 512]));
     std::fs::remove_file(path).unwrap();
 }

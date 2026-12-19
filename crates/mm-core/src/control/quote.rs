@@ -38,7 +38,7 @@ fn revalidation_never_reprices_or_enlarges_the_signed_order() {
 pub struct ScenarioRisk {
     pub price_limits: [i64; 2],
     pub uncertainty_ticks: f64,
-    pub exit_limit_lots: [i64; 2],
+    pub risk_limit_lots: [i64; 2],
     pub size_factor: [f64; 2],
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,8 +73,7 @@ pub enum Eligibility {
     EntryUnavailable,
     TimingUnavailable,
     DepthUnavailable,
-    ServiceUnavailable,
-    ReverseLimited,
+    RiskLimited,
     QueueLost,
     BelowMinimum,
     RetainPriority,
@@ -88,27 +87,54 @@ pub struct Priority {
     pub replace_seconds: f64,
 }
 
-pub(crate) fn display_lots(flow: f64, depth: f64, factor: f64, minimum: i64) -> i64 {
-    if !(flow.is_finite()
-        && flow > 0.
-        && depth.is_finite()
-        && depth > 0.
-        && factor.is_finite()
-        && factor > 0.
-        && minimum > 0)
-    {
-        return 0;
+// A supported physical price need not have a fitted Hawkes channel.
+// Beyond the model domain read only the exact level on the matched L2 cut.
+fn observed(i: &ControlInputs<'_>, s: usize, ticks: i64) -> Option<i64> {
+    let d = super::risk::distance(i, s, ticks)?;
+    if let Some(row) = i.external_ladder.get(d) { return row[s]; }
+    if !i.depth.ladder(s) { return None; }
+    let sign = [1_i8, -1][s];
+    let price = ticks.checked_mul(i.tick_atoms)?;
+    let unit = i.contract.units().lot;
+    let level = super::execution::covered_depth_lots(i.book, sign, price, unit)?;
+    let [lo, hi] = i.own_bounds.map(|m| m.get(&(i64::from(sign),price)).copied().unwrap_or(0));
+    if lo != hi || lo % i128::from(unit) != 0 { return None; }
+    level.checked_sub(i64::try_from(lo / i128::from(unit)).ok()?).filter(|n| *n >= 0)
+}
+
+// Deleveraging and fresh participation share one order. A reducing lot
+// consumes one lot of displayed depth but no new inventory budget.
+fn display_lots(depth: i64, factor: f64, closing: i64, minimum: i64, maximum: i64) -> i64 {
+    let cap = depth.min(maximum);
+    if cap < minimum || minimum <= 0 || !(0. ..=1.).contains(&factor) { return 0; }
+    let release = closing.min(cap);
+    // Pure release never borrows a lot from unavailable fresh capacity.
+    // Liquidity scales the observed depth, not the already priced cap.
+    let fresh = ((depth - release) as f64 * factor).floor() as i64;
+    let lots = release + fresh.min(cap - release);
+    if lots >= minimum { lots } else { 0 }
+}
+
+#[test]
+fn sizing_separates_release_from_incremental_inventory() {
+    assert_eq!(display_lots(80, 0., 19, 10, 100), 19);
+    assert_eq!(display_lots(80, 0., 9, 10, 100), 0);
+    assert_eq!(display_lots(80, 0.5, 19, 10, 25), 25);
+    assert_eq!(display_lots(80, 0.5, 0, 10, 100), 40);
+    assert_eq!(display_lots(80, 0.5, 0, 10, 10), 10);
+    for closing in 0..=19 {
+        for maximum in 0..=24 {
+            let mut previous = 0;
+            for factor in [0., 0.25, 1.] {
+                let n = display_lots(21, factor, closing, 5, maximum);
+                assert!(n == 0 || (5..=maximum.min(21)).contains(&n));
+                if factor == 0. { assert!(n <= closing); }
+                if closing >= 5 && maximum >= 5 { assert!(n >= closing.min(maximum)); }
+                assert!(n >= previous);
+                previous = n;
+            }
+        }
     }
-    let capacity = (depth * factor).floor() as i64;
-    if capacity < minimum {
-        return 0;
-    }
-    // Nearest legal display to expected service. Ties conserve capacity.
-    let target = flow.min(depth) * factor;
-    if target <= minimum as f64 / 2. {
-        return 0;
-    }
-    ((target - 0.5).ceil() as i64).clamp(minimum, capacity)
 }
 
 // Compare time to the first lot at the two actual levels. A less passive
@@ -160,7 +186,6 @@ pub(crate) fn target(
     model: &super::model::Model,
     (fair, integrals): (Fair, super::fair::Integrals),
     common_price: Option<[i64; 2]>,
-    economic_until_ns: u64,
 ) -> Result<(Target, super::fair::Integrals)> {
     let clock = super::fair::ServiceClock::new(i, model, &fair, integrals)?;
     let q = i.inventory_lots;
@@ -197,9 +222,11 @@ pub(crate) fn target(
         lo.saturating_neg().max(0)
     };
     let x = (q as f64 / bound.max(1) as f64).clamp(-1., 1.);
+    // Closing demand already accounts for inventory. Across zero, never
+    // give fresh exposure the reducing leg's participation boost.
+    let inventory_factor = [1. - x.max(0.), 1. + x.min(0.)];
     let held = old.map(|o| o.map_or(0, |o| o.remaining_lots));
     let before = [high.saturating_sub(held[0]), low.saturating_neg().saturating_sub(held[1])];
-    let exposure_ns = economic_until_ns.saturating_sub(i.now_ns);
     let (center, mut risk) = super::risk::assess(
         &clock,
         i,
@@ -233,6 +260,7 @@ pub(crate) fn target(
     let keep = if old.iter().any(Option::is_some) {
         super::risk::keep_risk(i, &fair, &risk)
     } else { risk };
+    let closing = before.map(|x| x.saturating_neg().max(0));
     let can_keep = [0usize, 1].map(|s| {
         let Some(o) = old[s] else { return false };
         let boundary = center - [1., -1.][s] * keep[s].half_width;
@@ -242,17 +270,12 @@ pub(crate) fn target(
             .price_ticks
             .checked_mul(tick)
             .is_some_and(|p| i.depth.permits(s, p, top));
-        // A partial remainder already has a slot. New-order minimums
-        // and expected future flow are not cancellation criteria. Reprice
-        // the entire remainder and verify actual depth and rank instead.
-        let supported = o.queue_ahead_lots.is_some()
-            && super::risk::distance(i, s, o.price_ticks)
-                .and_then(|d| i.external_ladder.get(d)?[s])
-                .is_some_and(|depth| {
-                    let factor = keep[s].size_factor * [1. - x, 1. + x][s];
-                    held[s] as f64 <= (depth as f64 * factor).floor()
-                });
-        safe && covered && supported && held[s] <= risk[s].exit_limit_lots
+        // Remainders already own a slot. Require actual price coverage,
+        // but never an exact posterior or a new-order minimum for renewal.
+        safe && covered && observed(i, s, o.price_ticks).is_some_and(|depth| {
+            held[s] <= closing[s] || held[s] <= display_lots(depth,
+                keep[s].size_factor * inventory_factor[s], closing[s], 1, risk[s].risk_limit_lots)
+        })
     });
     let mut priority_checks = [None; 2];
     let mut minimum_lots = [None; 2];
@@ -261,25 +284,27 @@ pub(crate) fn target(
     let mut eligibility = [Eligibility::Ready; 2];
     for s in 0..2 {
         if i.locked[s]
-            || old[s].is_some_and(|o| !o.resting || o.command_pending || o.awaiting_rank())
+            || old[s].is_some_and(|o| !o.resting || o.command_pending)
         {
             eligibility[s] = Eligibility::Pending;
             continue;
         }
-        if old[s].is_some_and(super::select::missing_queue) {
+        if held[s] > closing[s] && old[s].is_some_and(super::select::invalid_queue) {
             size[s] = 0;
             sides[s] = Side::Withdraw;
             eligibility[s] = Eligibility::QueueLost;
             continue;
         }
-        if risk[s].exit_limit_lots == 0 {
+        if risk[s].risk_limit_lots == 0 {
             size[s] = 0;
             sides[s] = Side::Withdraw;
-            eligibility[s] = Eligibility::ReverseLimited;
+            eligibility[s] = Eligibility::RiskLimited;
             continue;
         }
-        if old[s].is_some_and(|o| o.price_ticks == prices[s])
-            && can_keep[s]
+        // Repairing a vacant peer must not depend on a discretionary
+        // amendment. A retained order still goes through peer_limit below.
+        if can_keep[s] && (old[1-s].is_none()
+            || old[s].is_some_and(|o| o.price_ticks == prices[s]))
         {
             eligibility[s] = Eligibility::RetainPriority;
             continue;
@@ -302,14 +327,8 @@ pub(crate) fn target(
             .saturating_sub(old[s].map_or(0, |o| o.filled_lots))
             .max(0)
             .min(held[s].saturating_add(cap[s]));
-        let evidence = super::risk::distance(i, s, prices[s])
-            .and_then(|d| fair.ladder.get(d))
-            .and_then(|row| {
-                let depth = row.projected_depth[s]?;
-                Some((clock.display_service(row, s, exposure_ns)?, depth))
-            });
-        let Some((service, projected_depth)) = evidence else {
-            eligibility[s] = Eligibility::ServiceUnavailable;
+        let Some(depth) = observed(i, s, prices[s]) else {
+            eligibility[s] = Eligibility::DepthUnavailable;
             continue;
         };
         let Ok(minimum) = i.contract.minimum_post_lots(price) else {
@@ -317,15 +336,14 @@ pub(crate) fn target(
             continue;
         };
         minimum_lots[s] = Some(minimum);
-        size[s] = display_lots(
-            service,
-            projected_depth,
-            risk[s].size_factor * [1. - x, 1. + x][s],
-            minimum,
-        )
-        .min(limit)
-        .min(super::risk::priced_lots(&risk, s, before[s], prices[s], &fair));
-
+        let factor = risk[s].size_factor * inventory_factor[s];
+        let economic_cap = super::risk::priced_lots(&risk, s, before[s], prices[s], &fair);
+        let maximum = limit.min(economic_cap);
+        if maximum < minimum {
+            eligibility[s] = Eligibility::RiskLimited;
+            continue;
+        }
+        size[s] = display_lots(depth, factor, closing[s], minimum, maximum);
     }
     // A known excessive resting obligation must not survive a failed
     // repricing or missing new entry evidence. Pending commands stay locked.
@@ -461,7 +479,7 @@ pub(crate) fn target(
     let original = sides;
     let limit_for = |s: usize, peer: Side| {
         let r = 1 - s;
-        let base = risk[s].exit_limit_lots;
+        let base = risk[s].risk_limit_lots;
         if size[s] == 0 || eligibility[s] == Eligibility::Pending
             || matches!(peer, Side::Hold)
             || (peer == Side::Withdraw && (old[r].is_none()
@@ -494,7 +512,7 @@ pub(crate) fn target(
     }
     for s in 0..2 {
         if eligibility[s] == Eligibility::Pending { continue; }
-        risk[s].exit_limit_lots = limits[s];
+        risk[s].risk_limit_lots = limits[s];
         if size[s] <= limits[s] { continue; }
         if let Side::Quote { price, .. } = original[s]
             && minimum_lots[s].is_some_and(|min| limits[s] >= min)
@@ -504,15 +522,15 @@ pub(crate) fn target(
         } else {
             sides[s] = Side::Withdraw;
             size[s] = 0;
-            eligibility[s] = Eligibility::ReverseLimited;
+            eligibility[s] = Eligibility::RiskLimited;
             priority_checks[s] = None;
         }
     }
     for s in 0..2 {
         if eligibility[s] == Eligibility::RetainPriority {
-            let exit_limit_lots = risk[s].exit_limit_lots;
+            let risk_limit_lots = risk[s].risk_limit_lots;
             risk[s] = keep[s];
-            risk[s].exit_limit_lots = exit_limit_lots;
+            risk[s].risk_limit_lots = risk_limit_lots;
         }
     }
     Ok((Target {
@@ -523,11 +541,7 @@ pub(crate) fn target(
         price_ticks: prices,
         size_lots: size,
         headroom_lots: cap,
-        external_depth_lots: [0, 1].map(|s| {
-            super::risk::distance(i, s, prices[s])
-                .and_then(|d| i.external_ladder.get(d))
-                .and_then(|row| row[s])
-        }),
+        external_depth_lots: [0, 1].map(|s| observed(i, s, prices[s])),
         joint_extra_lots: free,
         inventory_lots: q,
         inventory_fraction: x,

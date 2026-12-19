@@ -115,12 +115,7 @@ impl State {
             })
         }).collect();
         let open = self.exit_tier() != ExitTier::Reduce;
-        let support = [0, 1].map(|s| {
-            if !open || !self.config.mandate.allows_side(if s == 0 { 1 } else { -1 }) {
-                return (false, false);
-            }
-            self.execution.entry_support(model.queue_filter_budget, self.service_through_ms[s])
-        });
+        let entry = [0, 1].map(|s| open && self.config.mandate.allows_side(if s == 0 { 1 } else { -1 }));
         let mut market_until = depth_until.min(mark_until);
         if let Some(top) = economic_bbo {
             let ttl = self.config.safety_policy.health_ttl_ms.checked_mul(1_000_000)
@@ -129,6 +124,7 @@ impl State {
         }
         Ok((ControlInputs {
             displayed_touch,
+            book: &self.book, own_bounds: [own, certain],
             external_ladder,
             calibration: market.calibration.clone(),
             joint_extra_lots, holding_by_side:[1,-1].map(|q|self.holding.seconds(q,self.ledger.position,now_ns)),
@@ -139,8 +135,8 @@ impl State {
             memory,features,
             lattice: [*lattice.start(),*lattice.end()],
             next_order_id: self.next_order_id()?,
-            entry: support.map(|(immediate, _)| immediate),
-            exit_supported: support.map(|(_, projected)| projected),
+            entry,
+            exit_supported: entry,
             now_ns,
             economic_wealth,
             official_mark: mark,

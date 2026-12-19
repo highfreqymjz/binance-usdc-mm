@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
     pub(crate) displayed_touch: [Option<i64>; 2],
+    pub(crate) book: &'a crate::facts::Book,
+    pub(crate) own_bounds: [&'a std::collections::BTreeMap<(i64,i64),i128>; 2],
     pub(crate) external_ladder: Vec<[Option<i64>; 2]>,
     pub(crate) calibration: super::fair::Calibration,
     pub(crate) memory: Vec<Vec<f64>>,
@@ -166,9 +168,9 @@ impl DesiredState {
             || !inputs
                 .orders
                 .iter()
-                .any(|o| o.order_id == key.id && o.generation == key.generation && missing_queue(o))
+                .any(|o| o.order_id == key.id && o.generation == key.generation && invalid_queue(o))
         {
-            return Err("withdrawal requires a confirmed generation without a queue law".into());
+            return Err("withdrawal requires a confirmed generation with invalid queue evidence".into());
         }
         let mut target = self.clone();
         let index = target
@@ -182,13 +184,20 @@ impl DesiredState {
     }
 }
 
-pub(super) fn missing_queue(o: &OrderBelief) -> bool {
+// The reachable interval already includes every unconfirmed remainder.
+pub(super) fn closing_order(i: &ControlInputs<'_>, o: &OrderBelief) -> bool {
+    let [low, high] = i.reachable_inventory_lots;
+    if o.side > 0 { i.inventory_lots < 0 && high <= 0 }
+    else { i.inventory_lots > 0 && low >= 0 }
+}
+
+pub(super) fn invalid_queue(o: &OrderBelief) -> bool {
     o.remaining_lots > 0
         && o.resting
         && !o.reduce_only
         && !o.command_pending
         && !o.awaiting_rank()
-        && o.queue_ahead.as_ref().is_none_or(|q| q.validate().is_err())
+        && o.queue_ahead.as_ref().is_some_and(|q| q.validate().is_err())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -233,7 +242,7 @@ fn reconcile(i: &ControlInputs<'_>, target: &super::quote::Target) -> Result<(De
         }
         if i.locked[s]
             || old.is_some_and(|o| {
-                o.command_pending || !o.resting || o.awaiting_rank() || o.reduce_only
+                o.command_pending || !o.resting || o.reduce_only
             })
         {
             return Err("working side changed".into());
@@ -514,7 +523,7 @@ pub(crate) fn continuous_decision(
         let check_reachable = |state: &DesiredState| {
             continuation.check_portfolio(inputs.inventory_lots, state.reachable_inventory_lots)
         };
-        if let Some(o) = inputs.orders.iter().filter(|o| missing_queue(o))
+        if let Some(o) = inputs.orders.iter().filter(|o| invalid_queue(o) && !closing_order(inputs, o))
             .min_by_key(|o| (o.side < 0) != (inputs.inventory_lots > 0)) {
             if !inputs.cancel_allowed || !inputs.admits_cancel()? {
                 return Err("Unknown: mandatory queue withdrawal lacks command capacity".into());
@@ -562,58 +571,120 @@ pub(crate) fn continuous_decision(
             return Err("Unknown: unresolved delivery or position".into());
         }
         work.check_deadline()?;
-        let target = current_target(inputs, model, continuation, economic_until_ns, || work.check_deadline())?;
-        let target = decision.target.insert(Box::new(target)).as_mut();
-        let mut admit = |t: &super::quote::Target| -> Result<(DesiredState, Plan)> {
-            let (desired, plan) = reconcile(inputs, t)?;
-            check_reachable(&desired)?;
-            if !plan.commands.is_empty() {
-                quote_legal(&plan, review_ns, &work)?;
-            }
-            Ok((desired, plan))
-        };
-        let (desired, plan) = match admit(target) {
-            Ok(result) => result,
-            Err(reason) => {
-                use super::quote::Side;
-                // Each restricted diff starts from the same committed cut.
-                // Never rely on a deferred cancellation, new queue or margin credit.
-                let active = [0, 1].map(|s| match target.sides[s] {
-                    Side::Hold => false,
-                    Side::Quote { .. } => true,
-                    Side::Withdraw => inputs
-                        .orders
-                        .iter()
-                        .any(|o| o.remaining_lots > 0 && usize::from(o.side < 0) == s),
-                });
-                if active != [true, true] {
-                    return Err(reason);
+        let mut projection = super::fair::Projection::new(model);
+        let mut frozen = None;
+        let mut evaluate = |bounds| target_at(inputs, model, continuation,
+            bounds, &mut projection, Some(&mut frozen), || work.check_deadline());
+        let mut base = evaluate(None)?;
+        // Joint and isolated actions each require a fresh allocation.
+        use super::quote::{Eligibility, Side, Target};
+        let covered = |t: &Target| [0, 1].map(|s| {
+            matches!(t.sides[s], Side::Quote { .. })
+                || (t.sides[s] == Side::Hold && t.eligibility[s] == Eligibility::RetainPriority)
+        });
+        let mut admit = |t: &mut super::quote::Target| -> Result<(DesiredState, Plan)> {
+            let mut check = |(desired, plan): (DesiredState, Plan)| {
+                check_reachable(&desired)?;
+                if !plan.commands.is_empty() {
+                    quote_legal(&plan, review_ns, &work)?;
                 }
-                let first = usize::from(inputs.inventory_lots > 0);
-                let mut accepted = None;
-                for keep in [first, 1 - first] {
-                    let skip = 1 - keep;
-                    if matches!(target.sides[skip], Side::Withdraw)
-                        && !matches!(target.sides[keep], Side::Withdraw)
-                    {
+                Ok::<_, String>((desired, plan))
+            };
+            // Request count and request-window costs cannot change with lots.
+            // Reject that action pattern once before iterating quantities.
+            let result = check(reconcile(inputs, t)?);
+            if result.is_ok() { return result; }
+            // The economic and scenario caps cover every positive prefix.
+            // At fixed prices peer_limit uses the action and level, never the
+            // proposed size. Reconcile each integer pair with actual funding.
+            let original = t.sides;
+            let mut room = [0_i64; 2];
+            for s in 0..2 {
+                if let Side::Quote { price, lots } = original[s] {
+                    let atoms = price.checked_mul(inputs.tick_atoms).ok_or("quote price overflow")?;
+                    room[s] = (lots - inputs.contract.minimum_post_lots(atoms)?).max(0);
+                }
+            }
+            for loss in 1..=room[0].saturating_add(room[1]) {
+                for bid in (loss-room[1]).max(0)..=loss.min(room[0]) {
+                    work.check_deadline()?;
+                    for (s, reduction) in [bid, loss-bid].into_iter().enumerate() {
+                        if let Side::Quote { price, lots } = original[s] {
+                            t.size_lots[s] = lots - reduction;
+                            t.sides[s] = Side::Quote { price, lots: lots - reduction };
+                        }
+                    }
+                    if let Ok(pair) = reconcile(inputs, t).and_then(&mut check) { return Ok(pair); }
+                }
+            }
+            result
+        };
+        let origin = base.price_ticks;
+        let depth = i64::try_from(base.fair.ladder.len()).map_err(|_| "price domain overflow")?;
+        let capacity = [0, 1].map(|s| {
+            let last = if s == 0 {
+                inputs.touch.bid_ticks.saturating_sub(depth.saturating_sub(1)).max(1)
+            } else {
+                inputs.touch.ask_ticks.saturating_add(depth.saturating_sub(1)).min((1_i64 << 53)-1)
+            };
+            (if s == 0 { origin[s].saturating_sub(last) }
+            else { last.saturating_sub(origin[s]) }).max(0)
+        });
+        let eligibility = base.eligibility;
+        let proposed = base.sides;
+        let admitted = admit(&mut base);
+        let present = covered(&base);
+        let mut winner = admitted.map(|pair| (base, pair));
+        // An in-flight side cannot be replaced. Missing operation evidence is
+        // independent of price. Queue withdrawal must precede ordinary work.
+        let searchable = (0..2).all(|s| present[s] || matches!(
+            eligibility[s], Eligibility::BelowMinimum | Eligibility::DepthUnavailable |
+                Eligibility::RiskLimited | Eligibility::ExternalUncertain
+        ));
+        if searchable && !(winner.is_ok() && present == [true; 2])
+            && !matches!(decision.choice, Choice::Cancel { .. })
+        {
+            // Increasing total outward displacement, then smaller bid displacement.
+            // Each lattice point is repriced under every possible external display.
+            'grid: for radius in 1..=capacity[0].saturating_add(capacity[1]) {
+                for bid in (radius-capacity[1]).max(0)..=radius.min(capacity[0]) {
+                    work.check_deadline()?;
+                    let prices = [origin[0]-bid, origin[1]+(radius-bid)];
+                    let mut candidate = evaluate(Some(prices))?;
+                    if candidate.price_ticks != prices || covered(&candidate) != [true; 2] {
                         continue;
                     }
-                    // The joint target already intersects the existing and
-                    // proposed exit limits. Deferral earns no extra queue credit.
-                    target.deferred[skip] = Some(reason.clone());
-                    match admit(target) {
-                        Ok(result) => {
-                            accepted = Some(result);
-                            break;
-                        }
-                        Err(_) => {
-                            target.deferred[skip] = None;
-                        }
+                    if let Ok(pair) = admit(&mut candidate) {
+                        winner = Ok((candidate, pair));
+                        break 'grid;
                     }
                 }
-                accepted.ok_or(reason)?
             }
-        };
+        }
+        // A joint request may exceed the remaining request window even
+        // though an individual action fits. Solve again with a vacant
+        // side fixed at zero. Never suppress a live order or cancellation.
+        if let Err(reason) = &winner {
+            let reason = reason.clone();
+            let first = usize::from(inputs.inventory_lots > 0);
+            for skip in [1-first, first] {
+                if !matches!(proposed[skip], Side::Quote{..})
+                    || inputs.orders.iter().any(|o| o.remaining_lots > 0 && usize::from(o.side < 0) == skip)
+                    || matches!(proposed[1-skip], Side::Hold) { continue; }
+                work.check_deadline()?;
+                let mut isolated = inputs.clone();
+                isolated.entry[skip] = false;
+                let mut t = target_at(&isolated, model, continuation,
+                    Some(origin), &mut projection, Some(&mut frozen), || work.check_deadline())?;
+                t.deferred[skip] = Some(reason.clone());
+                if let Ok(pair) = admit(&mut t) && !pair.1.commands.is_empty() {
+                    winner = Ok((t, pair));
+                    break;
+                }
+            }
+        }
+        let (target, (desired, plan)) = winner?;
+        decision.target = Some(Box::new(target));
         if work.expired() {
             return Err("Unknown: quote review budget elapsed".into());
         }
@@ -649,10 +720,21 @@ pub(crate) fn current_target(
     inputs: &ControlInputs<'_>,
     model: &super::model::Model,
     continuation: &super::snapshot::LocalContinuation,
-    economic_until_ns: u64,
+    prices: [i64; 2],
+) -> Result<super::quote::Target> {
+    target_at(inputs, model, continuation, Some(prices),
+        &mut super::fair::Projection::new(model), None, || Ok(()))
+}
+
+fn target_at(
+    inputs: &ControlInputs<'_>,
+    model: &super::model::Model,
+    continuation: &super::snapshot::LocalContinuation,
+    price_bounds: Option<[i64; 2]>,
+    projection: &mut super::fair::Projection<'_>,
+    mut frozen: Option<&mut Option<(super::fair::Fair, super::fair::Integrals)>>,
     mut charge: impl FnMut() -> Result<()>,
 ) -> Result<super::quote::Target> {
-    let mut projection = super::fair::Projection::new(model);
     let target = if let Some(set) = &inputs.displays {
         use super::quote::Side;
         let mut cut = (*inputs).clone();
@@ -661,7 +743,7 @@ pub(crate) fn current_target(
         let mut envelope = super::quote::ScenarioRisk {
             price_limits: [i64::MAX, i64::MIN],
             uncertainty_ticks: 0.,
-            exit_limit_lots: [i64::MAX; 2],
+            risk_limit_lots: [i64::MAX; 2],
             size_factor: [f64::INFINITY; 2],
         };
         for s in 0..2 {
@@ -705,7 +787,7 @@ pub(crate) fn current_target(
                 } else {
                     projection.project(&cut, continuation)?
                 };
-                let (mut next, integrals) = super::quote::target(&cut, continuation, model, forecast, common_price, economic_until_ns)?;
+                let (mut next, integrals) = super::quote::target(&cut, continuation, model, forecast, common_price.or(price_bounds))?;
                 if let Some(prev) = &common {
                     price_conflict |= (0..2).any(|s| !cut.locked[s] && prev.price_ticks[s] != next.price_ticks[s]);
                 }
@@ -714,8 +796,8 @@ pub(crate) fn current_target(
                 envelope.uncertainty_ticks =
                     envelope.uncertainty_ticks.max(next.fair.uncertainty_ticks);
                 for s in 0..2 {
-                    envelope.exit_limit_lots[s] =
-                        envelope.exit_limit_lots[s].min(next.risk[s].exit_limit_lots);
+                    envelope.risk_limit_lots[s] =
+                        envelope.risk_limit_lots[s].min(next.risk[s].risk_limit_lots);
                     envelope.size_factor[s] = envelope.size_factor[s].min(next.risk[s].size_factor);
                 }
                 bounds = [bounds[0].min(next.fair.mid), bounds[1].max(next.fair.mid)];
@@ -769,14 +851,14 @@ pub(crate) fn current_target(
                 if let (Some(previous), Some((index, counts))) = (common.take(), prior_integrals) {
                     forecasts.insert(index, (previous.fair, counts));
                 }
-                envelope.exit_limit_lots = [i64::MAX; 2];
+                envelope.risk_limit_lots = [i64::MAX; 2];
                 envelope.size_factor = [f64::INFINITY; 2];
                 continue;
             }
             let mut t = common.ok_or("empty external support")?;
             for s in 0..2 {
                 if let Side::Quote { price, lots } = t.sides[s]
-                    && (price != envelope.price_limits[s] || lots > envelope.exit_limit_lots[s])
+                    && (price != envelope.price_limits[s] || lots > envelope.risk_limit_lots[s])
                 {
                     return Err("quote outside scenario bounds".into());
                 }
@@ -786,7 +868,13 @@ pub(crate) fn current_target(
             break t;
         }
     } else {
-        super::quote::target(inputs, continuation, model, projection.project(inputs, continuation)?, None, economic_until_ns)?.0
+        let forecast = match frozen.as_deref_mut().and_then(Option::take) {
+            Some(pair) => pair,
+            None => projection.project(inputs, continuation)?,
+        };
+        let (t, counts) = super::quote::target(inputs, continuation, model, forecast, price_bounds)?;
+        if let Some(slot) = frozen { *slot = Some((t.fair.clone(), counts)); }
+        t
     };
     Ok(target)
 }

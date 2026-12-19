@@ -669,6 +669,14 @@ impl Lifecycle {
         self.status.publication_lag_records = engine.committed_watermark().0
             .checked_sub(model.built_through.sequence);
         let installed = engine.state().market.as_ref().map(|market| market.model_sha256.clone());
+        // Finish a ready decision while its actual certificate still binds.
+        // Any resulting Prepare participates in the ordinary handoff barrier
+        // below. An unfinished worker never holds up a model replacement.
+        if installed.as_ref().is_some_and(|current| current != model_sha256
+            || (snapshot_sha256.is_some() && *snapshot_sha256 != self.status.control_sha256))
+        {
+            session.drain_before_publication(engine, now_ns)?;
+        }
         // Waiting commands can already carry a working-cut certificate.
         // Replacing its model before activation invalidates both legs. The
         // same applies to an economic Cancel until socket handoff. Never

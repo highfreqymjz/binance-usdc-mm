@@ -617,7 +617,19 @@ impl Session {
     pub fn tick_model(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
         self.refresh_health(engine, now_ns)?;
         let trigger = self.pending_review_source.take();
-        self.observe_model(engine, trigger.as_ref(), now_ns, true)?;
+        self.observe_model(engine, trigger.as_ref(), now_ns, Review::Evaluate)?;
+        self.refresh_health(engine, now_ns)
+    }
+
+    /// One nonblocking opportunity for the outgoing model. Never wait for
+    /// the worker or enqueue another job against a basis about to change.
+    pub(crate) fn drain_before_publication(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
+        if !self.decision_worker.0.borrow().as_ref()
+            .and_then(|w| w.submitted_ns).is_some_and(|cut| cut <= now_ns) {
+            return Ok(());
+        }
+        self.refresh_health(engine, now_ns)?;
+        self.observe_model(engine, self.pending_review_source.as_ref(), now_ns, Review::Drain)?;
         self.refresh_health(engine, now_ns)
     }
 
@@ -629,13 +641,12 @@ impl Session {
         let private = source.name.starts_with("private/");
         let market = source.name.starts_with("public/");
         if !private && !market { return Ok(false); }
-        // Public bursts coalesce while the single worker is busy. The
-        // end-of-drain poll consumes the newest cut. Never postpone a fill
-        // or a crossed-order check behind public valuation.
-        let protect = private || (engine.state().active_orders().len() != 0
-            && matches!(source.name.as_str(), "public/bookTicker" | "public/depth"));
-        if !protect && self.decision_worker.0.borrow().as_ref()
-            .is_some_and(|worker| worker.submitted_ns.is_some()) {
+        // Every frame already ran protection in observe_model(Protect).
+        // Keep crossed-order cancellation synchronous. Submit public valuation
+        // once after this bounded drain's lifecycle publication, so installing
+        // the pending model cannot immediately obsolete a just-submitted cut.
+        if !private && (engine.state().active_orders().len() == 0
+            || !matches!(source.name.as_str(), "public/bookTicker" | "public/depth")) {
             return Ok(false);
         }
         let at = engine.state().clock_ns;
@@ -644,8 +655,8 @@ impl Session {
             None => engine.state().config.safety_policy.health_ttl_ms.checked_mul(1_000_000)
                 .ok_or("health ttl overflow")?,
         };
-        if protect { engine.prepare_crossed_cancels(ttl, at)?; }
-        self.tick_model(engine, at)?;
+        engine.prepare_crossed_cancels(ttl, at)?;
+        if private { self.tick_model(engine, at)?; }
         Ok(engine.state().pending_commands().any(|(_, intent)| {
             intent.status == mm_core::engine::CommandStatus::Prepared
                 && matches!(intent.command.action, mm_core::joint::control::Action::Cancel { .. })
@@ -773,15 +784,15 @@ impl Session {
         self.refresh_health(engine, apply_ns)?;
         if metadata_only || unsupported_query {
             if had_prefix {
-                self.observe_model(engine, None, apply_ns, false)?;
+                self.observe_model(engine, None, apply_ns, Review::Protect)?;
             }
             return Ok(sequence);
         }
         if self.defer_economic_review {
             self.pending_review_source = Some(source);
-            self.observe_model(engine, None, apply_ns, false)?;
+            self.observe_model(engine, None, apply_ns, Review::Protect)?;
         } else {
-            self.observe_model(engine, Some(&source), apply_ns, true)?;
+            self.observe_model(engine, Some(&source), apply_ns, Review::Evaluate)?;
         }
         self.refresh_health(engine, apply_ns)?;
         Ok(sequence)
@@ -1674,6 +1685,13 @@ impl std::fmt::Debug for DecisionWorkerSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DecisionWorkerSlot")
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Review {
+    Protect,
+    Drain,
+    Evaluate,
 }
 
 mod decision;

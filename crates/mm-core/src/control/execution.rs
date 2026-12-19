@@ -292,23 +292,6 @@ impl ExecutionBelief {
         (through <= last).then_some((first,through))
     }
 
-    // Projecting a later queue needs a continuous trade span and storage.
-    // Entering now additionally needs the pre-effect book inside that span.
-    pub(crate) fn entry_support(&self, budget: Option<super::model::QueueFilterBudget>, service: Option<u64>)
-        -> (bool, bool)
-    {
-        if self.depth_rebased || !budget.is_some_and(|b| b.states >= 3 && b.work > 0) {
-            return (false, false);
-        }
-        let Some((first, through)) = self.entry_span(service) else { return (false, false) };
-        let immediate = self.depth_ms.is_some_and(|depth| first < depth && through <= depth);
-        (immediate, true)
-    }
-
-    pub(crate) fn can_start_entry(&self, budget: Option<super::model::QueueFilterBudget>, service: Option<u64>) -> bool {
-        self.entry_support(budget, service).0
-    }
-
     pub(crate) fn reached(&mut self, key: OrderKey, fill: &crate::ledger::Trade) -> Result<()> {
         if fill.quantity <= 0 {
             return Err("invalid FIFO report quantity".into());
@@ -3174,20 +3157,12 @@ fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
 }
 
 #[test]
-fn entry_needs_an_observable_pre_effect_window() {
+fn queue_evidence_tracks_only_the_observed_tape() {
     let mut execution = ExecutionBelief::default();
-    let budget = Some(super::model::QueueFilterBudget { states: 3, work: 10 });
-    execution.depth_ms = Some(10);
+    assert_eq!(execution.entry_span(Some(11)), None);
     execution.continuous_prints = Some((1, 10));
-    assert!(execution.can_start_entry(budget, Some(10)));
-    assert!(!execution.can_start_entry(None, Some(10)));
-    execution.continuous_prints = Some((1, 11));
-    assert!(execution.can_start_entry(budget, Some(10)));
-    assert!(!execution.can_start_entry(budget, Some(11)));
+    assert_eq!(execution.entry_span(Some(11)), None);
     assert_eq!(execution.entry_span(Some(10)), Some((1,10)));
-    execution.continuous_prints = Some((1, 9));
-    execution.depth_rebased = true;
-    assert!(!execution.can_start_entry(budget, Some(9)));
 }
 
 #[test]

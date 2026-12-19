@@ -1,7 +1,7 @@
 use super::*;
 
 impl State {
-    pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
+    pub(super) fn waiting_quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         if !matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             return Ok(());
         }
@@ -10,13 +10,15 @@ impl State {
         let model = self.model.as_deref().ok_or("OutOfDomain: no model declares a support")?;
         let market = self.maker_market(now_ns);
         self.support_gate(model, &market)?;
-        self.quote_gate_for_model(action, &market, model, None)
+        // Waiting commands already appear in execution_obligations.
+        let pending = self.execution_obligations()?;
+        self.quote_gate_for_model(action, &market, model, Obligations::of(&pending))
     }
 
-    /// A standalone gate has no candidate activation to establish quantity.
+    /// Waiting and dispatch both bind the entire funded remainder.
     pub(super) fn quote_gate_for_model(
         &self, action: &Action, market: &MakerMarket, model: &Model,
-        obligations: Option<Obligations<'_>>,
+        obligations: Obligations<'_>,
     ) -> Result<()> {
         self.check_quote_quantity(action)?;
         // Standalone admission checked support above. Dispatch checked it
@@ -36,19 +38,10 @@ impl State {
 
     fn check_quote_leg(
         &self, (side, price, post): (i64, i64, Option<&OrderKey>),
-        market: &MakerMarket, model: &Model, obligations: Option<Obligations<'_>>,
+        market: &MakerMarket, model: &Model, obligations: Obligations<'_>,
     ) -> Result<()> {
         if !self.config.mandate.allows_side(side) {
             return Err("risk mandate does not authorize quoting this side".into());
-        }
-        // An entry needs a pre-effect cut, continuous prints and space
-        // for the initial depth, its odds and the first closing update.
-        // Without these a successful ACK leads straight to protective Cancel.
-        let service = self.service_through_ms[usize::from(side < 0)];
-        if !self.execution.can_start_entry(model.queue_filter_budget, service) {
-            return Err(format!("Unknown: FIFO entry span {:?}, depth {:?}, rebased {}, service {:?}, budget {:?}",
-                self.execution.continuous_prints, self.execution.depth_ms, self.execution.depth_rebased,
-                service, model.queue_filter_budget));
         }
         if crate::control::execution::covered_depth_lots(
                 &self.book, i8::try_from(side).map_err(|_| "invalid order side")?, price, self.config.contract.units().lot,
@@ -218,17 +211,9 @@ impl State {
         side: i64,
         price: i64,
         market: &MakerMarket,
-        obligations: Option<Obligations<'_>>,
+        obligations: Obligations<'_>,
         post: Option<&OrderKey>,
     ) -> Result<()> {
-        let current_obligations;
-        let obligations = match obligations {
-            Some(obligations) => obligations,
-            None => {
-                current_obligations = self.execution_obligations()?;
-                Obligations::of(&current_obligations)
-            }
-        };
         if obligations.iter().any(|(_, order)| order.side != side
             && order.prices.iter().any(|own| if side > 0 { price >= own } else { price <= own }))
         { return Err("quote crosses a reachable opposite own order".into()); }
@@ -404,7 +389,7 @@ impl State {
         if let Some(work) = review { work.check_deadline()?; }
         self.support_gate(model, market)?;
         for quote in quotes.into_iter().flatten() {
-            self.check_quote_leg(quote, market, model, Some(obligations))?;
+            self.check_quote_leg(quote, market, model, obligations)?;
         }
         self.check_risk_at(risk, now, obligations, active).map(|_| ())
     }

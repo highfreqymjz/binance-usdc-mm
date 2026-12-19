@@ -83,6 +83,7 @@ pub struct Fair {
     pub timing: Vec<Timing>,
     pub entry_clock_supported: [bool; 2],
     pub service_ns: u64,
+    pub inventory_horizon_ns: u64,
     pub entry_ns: [u64; 2],
     pub side_lag_ns: [u64; 2],
     pub ladder: Vec<LevelForecast>,
@@ -229,31 +230,6 @@ fn restart_counts_each_withdrawal_once() {
 }
 
 impl<'a> ServiceClock<'a> {
-    // Display targets are flow budgets, not predicted private fills. Use
-    // the supported service clock, independent of the next price review.
-    pub(super) fn display_service(&self, row: &LevelForecast, side: usize,
-        through: u64) -> Option<f64>
-    {
-        let release = row.release[side].as_ref()?;
-        if through >= release.through_ns {
-            return row.exit_volume(side, true);
-        }
-        // Clip each measured entry lag before averaging. A late entry
-        // consumes the whole window, never another observation's flow.
-        let atoms = self.delays[side];
-        let total = self.count(release.channel, through)?;
-        let mut mass = 0.;
-        let mut flow = 0.;
-        for &(seconds, w) in atoms {
-            let lag = (seconds * 1e9).ceil() as u64;
-            if lag < through {
-                flow += w * (total - self.count(release.channel, lag)?).max(0.);
-            }
-            mass += w;
-        }
-        (mass > 0.).then(|| flow / mass * release.lots_per_mark)
-    }
-
     pub(super) fn into_integrals(self) -> Integrals { self.counts.into_inner() }
 
     pub(super) fn count(&self, j: usize, t: u64) -> Option<f64> {
@@ -770,6 +746,7 @@ impl<'a> Projection<'a> {
             timing,
             entry_clock_supported,
             service_ns,
+            inventory_horizon_ns: upper,
             entry_ns,
             side_lag_ns,
             excitation_dominant,

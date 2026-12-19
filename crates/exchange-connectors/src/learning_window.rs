@@ -204,6 +204,7 @@ impl Assembler {
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
         core_trade_clock_rejected: bool,
+        last_tick: usize,
     ) -> Result<Option<PublicPiece>> {
         self.depth_short = false;
         let frame = batch.frame;
@@ -246,7 +247,7 @@ impl Assembler {
                 self.end("unidentified_trade_distance");
                 return Ok(None);
             };
-            if d <= self.levels as u64 {
+            if d <= last_tick as u64 {
                 marks.push((EventKind::trade(print.side < 0, d), print.lots));
             }
         }
@@ -254,7 +255,7 @@ impl Assembler {
             && frame.facts.iter().any(|f| matches!(f, mm_core::input::Fact::BookDelta(d) if d.sequence == *sequence))
         {
             marks.extend(packet.iter().copied().filter(|(kind, _)| {
-                matches!(kind, EventKind::NetDepth { ticks, .. } if *ticks <= self.levels as u64)
+                matches!(kind, EventKind::NetDepth { ticks, .. } if *ticks <= last_tick as u64)
             }));
         }
         Ok(Some(PublicPiece {

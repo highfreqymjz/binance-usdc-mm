@@ -248,17 +248,20 @@ impl State {
         let account=view.control_account_cut(now_ns).map_err(refused)?;
         let market=view.market.as_deref().ok_or("missing current market")?;
         let control=view.control.as_ref().ok_or("missing active control")?;
-        let (inputs,_)=view.control_inputs_for_model(model,market,now_ns,&account,None).map_err(refused)?;
+        let (mut inputs,_)=view.control_inputs_for_model(model,market,now_ns,&account,None).map_err(refused)?;
         if inputs.reduction_outstanding || inputs.unallocated.as_ref().map_err(Clone::clone)?!=&[0,0] {
             return Err(refused("unsettled exposure before maker dispatch".into()));
         }
-        let cases = pricing.external_cases.unwrap_or(0);
-        if inputs.displays.as_ref().is_some_and(|set| set.count > cases) {
-            return Err(refused("expanded external support at dispatch".into()));
-        }
         let hard = Self::economic_review_deadline(control, inputs.funding_review_limit_ns);
+        // Never invent an unsigned new peer during dispatch. Its future
+        // exit service is independent of its present permission to enter.
+        let r = 1 - s;
+        if !pricing.check_planned[r] && !inputs.orders.iter().any(|o|
+            o.remaining_lots > 0 && usize::from(o.side < 0) == r) {
+            inputs.entry[r] = false;
+        }
         let target = crate::control::select::current_target(
-            &inputs, model, &control.continuation, hard, || Ok(()),
+            &inputs, model, &control.continuation, pricing.planned_prices,
         ).map_err(&refused)?;
         let cancel = target.fair.timing.iter().find(|t| t.operation==1).ok_or("missing cancel timing")?;
         if hard.saturating_sub(now_ns) <= pricing.cancel_ns.max(cancel.last_ns) {
@@ -284,7 +287,7 @@ impl State {
                 &intent.command.action,
                 &self.maker_market(now_ns),
                 model,
-                Some(Obligations::of(funded)),
+                Obligations::of(funded),
             ).map_err(&refused)
         };
         if let Some(funded) = self.maker_funding.verified() {

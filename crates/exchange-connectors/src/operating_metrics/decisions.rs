@@ -77,6 +77,18 @@ impl OperatingMetrics {
         self.each(|totals| {
             totals.decisions += 1;
             match record.decision.choice {
+                Choice::Quote { .. } if record.plan.commands.is_empty() => {
+                    use mm_core::control::quote::Eligibility::{Pending, RetainPriority};
+                    totals.quote_empty_plan += 1;
+                    let target = record.decision.target.as_ref();
+                    if target.is_some_and(|t| t.eligibility.contains(&RetainPriority)) {
+                        totals.quote_empty_keep += 1;
+                    } else if target.is_some_and(|t| t.eligibility.contains(&Pending)) {
+                        totals.quote_empty_pending += 1;
+                    } else {
+                        totals.quote_empty_no_target += 1;
+                    }
+                }
                 Choice::Quote { .. } => {},
                 Choice::Cancel { .. } => totals.decisions_protective_cancel += 1,
                 Choice::Unknown(_) => totals.decisions_unknown += 1,
@@ -111,8 +123,7 @@ impl OperatingMetrics {
                     Pending | CancelBeforeRepost => bit(Gap::PendingEntry),
                     ExternalUncertain | EntryUnavailable | TimingUnavailable | QueueLost => bit(Gap::ConditionMissing),
                     DepthUnavailable => bit(Gap::DepthMissing),
-                    ServiceUnavailable => bit(Gap::NoService),
-                    ReverseLimited => bit(Gap::ReverseLimited),
+                    RiskLimited => bit(Gap::RiskLimited),
                     BelowMinimum => bit(Gap::BelowMinimum),
                 });
                 Valuation { review_ns: record.review_ns, causes }

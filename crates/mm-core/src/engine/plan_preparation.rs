@@ -204,7 +204,7 @@ impl State {
             );
             if (maker
                 && (self.healthy(now).is_err()
-                    || self.quote_gate(&intent.command.action, now).is_err()))
+                    || self.waiting_quote_gate(&intent.command.action, now).is_err()))
                 || (matches!(intent.command.action, Action::Reduce { .. })
                     && !self.position_confirmed)
             {

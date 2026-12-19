@@ -706,7 +706,7 @@ pub struct SideRisk {
     pub queue_seconds: Option<f64>,
     pub queue_ahead: Option<f64>,
     pub release_seconds: Option<f64>,
-    pub exit_limit_lots: i64,
+    pub risk_limit_lots: i64,
     pub market_width: f64,
     pub uncertainty_ticks: f64,
     pub latency_ticks: f64,
@@ -761,14 +761,6 @@ impl Exit {
             + end * (hi-b) * (hi+b) * 0.5
     }
 
-    // Workload in lots². Bound exposed y by y(A+y) <= V². Use the
-    // rationalized root even when A >> V. This limits participation,
-    // not the probability of completing a FIFO exit.
-    fn workload_limit(self) -> f64 {
-        let half = self.ahead * 0.5;
-        self.available * (self.available / (half.hypot(self.available) + half))
-    }
-
     fn rate(self) -> f64 {
         self.available * 1e9 / (self.through_ns - self.delay_ns) as f64
     }
@@ -796,22 +788,18 @@ pub(crate) fn distance(i: &ControlInputs<'_>, s: usize, price: i64) -> Option<us
     usize::try_from(d).ok()
 }
 
-/// Capacity for the whole passive order. Deduct other reachable same-side
-/// exposure, but do not count the order being replaced twice.
-fn capacity(
-    i: &ControlInputs<'_>,
-    s: usize,
-    held: i64,
-    exit: Option<Exit>,
-) -> i64 {
-    let [low, high] = i.reachable_inventory_lots;
-    let other = if s == 0 { high } else { low.saturating_neg() }.saturating_sub(held);
-    let budget = exit.map_or(0, |e| {
-        let supported = e.workload_limit();
-        let room = (supported - other.max(0) as f64).max(0.);
-        room.floor() as i64
-    });
-    budget.saturating_add(other.saturating_neg().max(0))
+// Carry the entire lot through the supported risk horizon unless an
+// observed exit curve shortens exposure. No implied fill or synthetic rate.
+fn inventory_time(curve: Option<Exit>, horizon: f64, held: Option<f64>, z: f64) -> f64 {
+    let t = curve.map_or(horizon, |e| e.duration(e.ahead + z));
+    held.map_or(t, |elapsed| t.max(elapsed))
+}
+
+fn exposure_integral(curve: Option<Exit>, horizon: f64, held: Option<f64>, lo: f64, hi: f64) -> f64 {
+    match curve {
+        Some(e) => e.integral(lo, hi, held),
+        None => inventory_time(None, horizon, held, lo) * (hi-lo) * (hi+lo) * 0.5,
+    }
 }
 
 // A canceled generation contributes no rank. Charge service consumed
@@ -842,13 +830,12 @@ pub(super) fn peer_limit(
         super::quote::Side::Withdraw => rejoin(i, f, clock, r),
         super::quote::Side::Quote { price, .. } if f.entry_clock_supported[r] && !i.locked[r] =>
             distance(i, r, price).and_then(|d| exit(f, r, d, None, true)),
-        super::quote::Side::Hold => return risk[s].exit_limit_lots,
+        super::quote::Side::Hold => return risk[s].risk_limit_lots,
         _ => None,
     };
-    if reverse == risk[s].release_curve { return risk[s].exit_limit_lots; }
+    if reverse == risk[s].release_curve { return risk[s].risk_limit_lots; }
     let mut projected = *risk;
     projected[s].release_curve = reverse;
-    projected[s].exit_limit_lots = capacity(i, s, held, reverse).min(risk[s].exit_limit_lots);
     let [low, high] = i.reachable_inventory_lots;
     let x = if s == 0 { high } else { low.saturating_neg() }.saturating_sub(held);
     priced_lots(&projected, s, x, price, f)
@@ -982,28 +969,24 @@ pub(crate) fn priced_lots(
     let variance = (fair.horizon_qv * 1e9 / fair.horizon_ns as f64).max(fair.error_rate);
     let cost = |j: usize, lo: f64, hi: f64| {
         let row = risk[j];
-        row.release_curve.map(|e| row.curvature * variance.max(row.downside_rate)
-            * e.integral(lo, hi, row.holding_seconds))
+        row.curvature * variance.max(row.downside_rate)
+            * exposure_integral(row.release_curve, fair.inventory_horizon_ns as f64 * 1e-9,
+                row.holding_seconds, lo, hi)
     };
-    let mut hi = risk[s].exit_limit_lots;
+    let mut hi = risk[s].risk_limit_lots;
     let closing = x.saturating_neg().max(0);
-    if closing > 0 && risk[1-s].release_curve.is_none() {
-        return if b >= 0. { hi.min(closing) } else { 0 };
-    }
-    if risk[s].release_curve.is_none() { hi = hi.min(closing); }
     let allowed = |n: i64| {
         let close = n.min(closing);
         let open = n - close;
         let debit = if open == 0 { 0. } else {
             let start = x.max(0) as f64;
-            let Some(v) = cost(s, start, start + open as f64) else { return false };
-            v
+            cost(s, start, start + open as f64)
         };
         let credit = if close == 0 { 0. } else {
-            let Some(v) = cost(1-s, (closing-close) as f64, closing as f64) else { return false };
-            v
+            cost(1-s, (closing-close) as f64, closing as f64)
         };
-        debit.is_finite() && credit.is_finite() && debit - credit <= b * n as f64
+        let edge = b * n as f64 - (debit - credit);
+        edge.is_finite() && edge > 0.
     };
     if hi == 0 || allowed(hi) { return hi; }
     let mut lo = 0;
@@ -1038,9 +1021,10 @@ pub(crate) fn assess(
         let r = 1 - s;
         let held = old[s].map_or(0, |o| o.remaining_lots);
         let restarting = i.locked[r] || old[r].is_some_and(|o| o.command_pending
-            || !o.resting || o.awaiting_rank() || super::select::missing_queue(o));
+            || !o.resting);
         let reverse = match old[r] {
             _ if restarting => rejoin(i, f, clock, r),
+            Some(o) if o.queue_ahead.as_ref().is_none_or(|q| q.validate().is_err()) => None,
             Some(o) => {
                 distance(i, r, o.price_ticks).and_then(|d| exit(f, r, d, Some(o), false))
             }
@@ -1073,24 +1057,18 @@ pub(crate) fn assess(
         let curvature = cash / (wealth * remaining);
         let reducing = if s == 0 { q < 0 } else { q > 0 };
         let queue_time = reverse.map(|e| e.duration(e.ahead));
-        let release = reverse.map(|e| {
-            let time = e.duration(e.ahead + q.unsigned_abs() as f64);
-            i.holding_by_side[s].map_or(time, |observed| time.max(observed))
-        });
-        if q != 0
-            && !reducing
-            && let Some(time) = release
-        {
+        let horizon = f.inventory_horizon_ns as f64 * 1e-9;
+        let pos = q.unsigned_abs() as f64;
+        let time = inventory_time(reverse, horizon, i.holding_by_side[s], pos);
+        if !reducing {
             center -= q as f64 * curvature * variance * time;
         }
-        let inventory_width = if let Some((e,time)) = reverse.zip(release).filter(|_| !reducing) {
-            let pos = q.unsigned_abs() as f64;
+        let inventory_width = if reducing { 0. } else {
             let start = (exposed - held as f64).max(pos);
-            let marginal = e.integral(start, start+1., i.holding_by_side[s]);
+            let marginal = exposure_integral(reverse, horizon, i.holding_by_side[s], start, start+1.);
             curvature * variance * (marginal - pos * time).max(0.)
-        } else {
-            0.
         };
+        let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
         let half_width = market_width + inventory_width + selection.premium_ticks;
         let size_risk_ticks = scale;
         let size_factor = reference / size_risk_ticks;
@@ -1102,8 +1080,8 @@ pub(crate) fn assess(
             reverse_lots_per_second: reverse.map(Exit::rate),
             queue_seconds: queue_time,
             queue_ahead: reverse.map(|e| e.ahead),
-            release_seconds: release,
-            exit_limit_lots: capacity(i, s, held, reverse),
+            release_seconds: reverse.map(|_| time),
+            risk_limit_lots: limits[s].saturating_sub(before).max(0),
             market_width,
             uncertainty_ticks: uncertainty,
             latency_ticks,
@@ -1121,15 +1099,6 @@ pub(crate) fn assess(
             size_factor,
         }
     });
-    // With an unidentified exit no new exposure can be justified.
-    // Keep only the portion that reduces every reachable inventory.
-    let mut sides = sides;
-    if q != 0 && sides[usize::from(q < 0)].release_seconds.is_none() {
-        for s in 0..2 {
-            let held = old[s].map_or(0, |o| o.remaining_lots);
-            sides[s].exit_limit_lots = capacity(i, s, held, None);
-        }
-    }
     if !center.is_finite()
         || sides.iter().any(|s| {
             !s.half_width.is_finite()
@@ -1147,14 +1116,23 @@ pub(crate) fn assess(
 
 
 #[test]
-fn congested_exit_keeps_the_unserved_workload_in_capacity() {
-    let empty = Exit { ahead: 0., available: 1400., delay_ns: 0, through_ns: 25_000_000_000 };
-    let busy = Exit { ahead: 15514., ..empty };
-    let slower = Exit { ahead: 31028., ..empty };
-    assert_eq!(empty.workload_limit(), empty.available);
-    assert_eq!(busy.duration(busy.ahead), slower.duration(slower.ahead));
-    let lots = busy.workload_limit().floor();
-    assert!(slower.workload_limit() < lots && lots > 0.);
-    assert!(lots * (busy.ahead + lots) <= busy.available.powi(2));
-    assert!((lots + 1.) * (busy.ahead + lots + 1.) > busy.available.powi(2));
+fn liquidation_information_changes_cost_without_setting_a_volume_quota() {
+    let quick = Exit { ahead: 0., available: 100., delay_ns: 0, through_ns: 10_000_000_000 };
+    let busy = Exit { ahead: 1000., ..quick };
+    let cost = |curve| exposure_integral(curve, 10., None, 0., 20.);
+    assert!(cost(Some(quick)) < cost(Some(busy)));
+    assert_eq!(cost(None), 2000.);
+    assert_eq!(cost(Some(busy)), cost(None));
+    assert_eq!(exposure_integral(None, 10., Some(12.), 3., 5.), 96.);
+}
+
+#[test]
+fn inventory_charge_is_additive_across_queue_and_holding_boundaries() {
+    let exit = Exit { ahead: 2., available: 10., delay_ns: 1_000_000_000, through_ns: 11_000_000_000 };
+    for curve in [None, Some(exit)] {
+        let charge = |a, b| exposure_integral(curve, 11., Some(5.), a, b);
+        let parts = charge(0., 2.) + charge(2., 8.) + charge(8., 15.);
+        assert!((charge(0., 15.) - parts).abs() < 1e-9);
+        assert!(charge(7., 8.) <= charge(8., 9.));
+    }
 }

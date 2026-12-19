@@ -2794,7 +2794,7 @@ impl Engine {
             _ => {}
         }
         if let Event::Attempt { command_id, .. } = &event {
-            let intent = self.state.commands.get(command_id).ok_or("missing durable command")?;
+            let intent = self.state.commands.get(command_id).ok_or("missing prepared command")?;
             // The reducer checks the current publication for every Maker
             // and economic cancel before reserving the request.
             self.state.check_installation_flags(intent)?;
@@ -2908,12 +2908,13 @@ impl Engine {
         if self.state.operating_opening.is_some() && self.state.operating_ledger.closing.is_none() {
             next.record_operating_bookings(sequence, &self.state, &event);
         }
-        // An uncertified empty decision only updates the in-memory quote
-        // seed and last decision, except when it changes protection. Keep
-        // its authenticated cut and all durability guards below.
-        let observation_only = matches!(&event, Event::Decision { record, .. }
-            if record.certificate.is_none() && record.plan.commands.is_empty()
-                && next.protective_cancel_ttl_ns.is_none());
+        // Decision only reserves local identities and exposure. It cannot
+        // write to the venue. The next durable account cut (at latest the
+        // first Attempt) includes all prepared peers, watermarks and the
+        // charged request before transport. A crash before that cut leaves
+        // the original venue orders intact, including any proposed cancels.
+        // Standalone protection, SafeExit, Attempt and receipts stay durable.
+        let local_decision = matches!(&event, Event::Decision { .. });
         // Preserve every attempt before dispatch. Read completions can
         // travel with the next durable account snapshot: on crash the
         // saved attempt remains charged and restart marks it Unknown.
@@ -2939,7 +2940,7 @@ impl Engine {
         let transport_only = matches!(&event, Event::EvidenceApplied { frame, .. }
             if frame.source == "private/transport" && frame.facts.is_empty()
                 && self.state.source_epochs.get(&frame.source) == Some(&frame.epoch));
-        let transient = observation_only || read_completion || transport_only
+        let transient = local_decision || read_completion || transport_only
             || class == Class::Routine || matches!(&event,
             Event::InstallModel {..} | Event::SwitchModel {..} | Event::InstallControl {..}
             | Event::WithdrawControl {..} | Event::RetireModel {..} | Event::HealthSystem {..}
@@ -2951,7 +2952,8 @@ impl Engine {
             || self.state.safety.emergency_reason != next.safety.emergency_reason
             || self.state.reduce_halts != next.reduce_halts
             || self.state.protective_cancel_ttl_ns != next.protective_cancel_ttl_ns
-            || !self.state.orders.ptr_eq(&next.orders) || !self.state.commands.ptr_eq(&next.commands)
+            || (!local_decision && (!self.state.orders.ptr_eq(&next.orders)
+                || !self.state.commands.ptr_eq(&next.commands)))
             || self.state.service_stop.is_some();
         let proof = if next.handback_sequence.is_some() { self.handback.as_ref() } else { None };
         let body = persist.then(|| account::encode(&next, &mut self.command_encoding, proof)).transpose()?;

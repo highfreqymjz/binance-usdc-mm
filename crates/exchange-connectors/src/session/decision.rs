@@ -9,8 +9,9 @@ impl Session {
         engine: &mut Engine,
         source: Option<&ReviewSource>,
         now_ns: u64,
-        evaluate_economics: bool,
+        mode: Review,
     ) -> Result<()> {
+        let evaluate_economics = mode != Review::Protect;
         let trigger = source.map(|source| source.name.as_str());
         let ingress_receive_ns = source.and_then(|source| source.ingress_receive_ns);
         // A turn that does not reach a due review (a blocker, no review due)
@@ -153,12 +154,14 @@ impl Session {
                         due_ns: due_ns.min(finished.cut_ns),
                         blocked: false,
                     });
-                    self.submit_cut(worker, engine, now_ns, ingress_receive_ns, due_ns)?;
+                    if mode == Review::Evaluate {
+                        self.submit_cut(worker, engine, now_ns, ingress_receive_ns, due_ns)?;
+                    }
                     None
                 }
                 (Some(finished), None) => Some(finished),
                 (None, _) => {
-                    if worker.submitted_ns.is_none() {
+                    if mode == Review::Evaluate && worker.submitted_ns.is_none() {
                         self.submit_cut(worker, engine, now_ns, ingress_receive_ns, due_ns)?;
                     }
                     None
@@ -296,7 +299,7 @@ impl Session {
         let resubmit = !handoff_conflict && ((!preview && note.record.is_some())
             || superseded || engine.state().sequence != evaluated_sequence);
         self.decision_notes.borrow_mut().push(note);
-        if !resubmit { return Ok(()); }
+        if !resubmit || mode == Review::Drain { return Ok(()); }
         // Refill (#407 K7): when the applied record no longer binds the
         // current cut, or a fill, terminal state or other effective change
         // arrived while it was searched, a decision is due now. Value the
