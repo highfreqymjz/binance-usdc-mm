@@ -423,94 +423,69 @@ impl Touch {
     }
 }
 
-/// Cartesian outer set of possible displayed lots. Do not attach
-/// probabilities to unacknowledged posts, amendments or cancels.
-#[derive(Clone)]
-pub(crate) struct Displays<'a> {
-    book: &'a Book,
-    base: Display,
-    axes: Vec<((i64, i64), usize)>,
-    pub count: usize,
-    pub affected: [bool; 2],
+// Bound a prefix without expanding an order into one case per lot. A price
+// that can disappear may expose a deeper level. At most one additional
+// raw rank per such price can enter the prefix.
+fn prefix_bounds(book: &Book, side: i64, levels: usize, upper: &Display, lower: &Display)
+    -> Result<[i128; 2]>
+{
+    let descending = side > 0;
+    let tree = if descending { &book.bids } else { &book.asks };
+    let coverage = book.coverage.as_ref().ok_or("uncovered external book")?;
+    let covered = |p| if descending { p >= coverage.bid_floor } else { p <= coverage.ask_ceiling };
+    let (last, raw) = tree.prefix(levels, descending)
+        .filter(|(p,_)| covered(*p)).ok_or("uncovered depth prefix")?;
+    let mut removed = [0i128;2];
+    let mut skips = 0;
+    for (&key,&hi) in upper.range((side,i64::MIN)..=(side,i64::MAX)) {
+        let lo = lower.get(&key).copied().unwrap_or(0);
+        let d = i128::from(tree.get(&key.1).copied().unwrap_or(0));
+        if lo < 0 || hi < lo || d < lo {
+            return Err("contradictory displayed depth".into());
+        }
+        if d > 0 && hi >= d { skips += 1; }
+        if (descending && key.1 >= last) || (!descending && key.1 <= last) {
+            removed[0] += lo;
+            removed[1] += hi.min(d);
+        }
+    }
+    let (_, extended) = tree.prefix(levels.checked_add(skips).ok_or("rank overflow")?, descending)
+        .filter(|(p,_)| covered(*p)).ok_or("uncertain depth outside coverage")?;
+    Ok([raw-removed[1], extended-removed[0]])
 }
-impl<'a> Displays<'a> {
-    pub fn new(book: &'a Book, upper: &Display, lower: &Display) -> Result<Self> {
-        let mut base = lower.clone();
-        let mut axes = Vec::new();
-        let mut count = 1usize;
-        let mut affected = [false; 2];
-        let lot = i128::from(book.units.lot);
-        if lot <= 0 {
-            return Err("invalid display lot".into());
-        }
-        for (&key, &hi) in upper {
-            let (side, p) = key;
-            let lo = lower.get(&key).copied().unwrap_or(0);
-            if lo == hi {
-                continue;
-            }
-            let tree = if side == 1 { &book.bids } else { &book.asks };
-            let visible = i128::from(tree.get(&p).copied().unwrap_or(0));
-            let end = hi.min(visible);
-            if lo < 0 || hi < lo || lo % lot != 0 || end % lot != 0 {
-                return Err("invalid uncertain display".into());
-            }
-            if end <= lo {
-                continue;
-            }
-            let n = usize::try_from(1 + (end - lo) / lot).map_err(|_| "display range overflow")?;
-            count = count
-                .checked_mul(n)
-                .ok_or("display combinations overflow")?;
-            axes.push((key, n));
-            affected[usize::from(side < 0)] = true;
-            if lo == 0 {
-                base.remove(&key);
-            }
-        }
-        Ok(Self {
-            book,
-            base,
-            axes,
-            count,
-            affected,
-        })
+
+fn imbalance_bounds([b0,b1]: [i128;2], [a0,a1]: [i128;2]) -> Result<[f64;2]> {
+    if b0 < 0 || a0 < 0 || b1 < b0 || a1 < a0 || b1 == 0 || a1 == 0 {
+        return Err("empty or inconsistent depth interval".into());
     }
-    pub(super) fn displayed_lots(&self, s: usize, touch: &Touch) -> Option<i64> {
-        let price = [touch.bid_ticks, touch.ask_ticks][s].checked_mul(self.book.units.tick)?;
-        super::execution::covered_depth_lots(self.book, if s == 0 { 1 } else { -1 }, price, self.book.units.lot)
-    }
-    pub fn at(
-        &self,
-        mut index: usize,
-        law: &MarketLaw,
-        mark: &crate::facts::OfficialMark,
-    ) -> Result<(Touch, Vec<f64>)> {
-        let mut own = self.base.clone();
-        for &(key, n) in &self.axes {
-            let q = (index % n) as i128 * i128::from(self.book.units.lot);
-            if q > 0 {
-                *own.entry(key).or_default() += q;
-            }
-            index /= n;
+    let imbalance = |b:i128,a:i128| (b-a) as f64 / (b as f64+a as f64);
+    Ok([imbalance(b0,a1), imbalance(b1,a0)])
+}
+
+pub(crate) fn identified_features(book: &Book, upper: &Display, lower: &Display, law: &MarketLaw)
+    -> Result<Vec<f64>>
+{
+    let view = DepthView::new(book, upper, lower).ok_or("uncovered external book")?;
+    law.features.iter().map(|feature| match feature {
+        MarketFeature::Intercept => Ok(1.),
+        MarketFeature::DepthImbalance { levels } => {
+            if let Some(Some(value)) = view.imbalance(*levels) { return Ok(value); }
+            let [lo,hi] = imbalance_bounds(prefix_bounds(book,1,*levels,upper,lower)?,
+                prefix_bounds(book,-1,*levels,upper,lower)?)?;
+            // Mask only the unidentifiable predictor term in the linear
+            // logits. Neither endpoint is a bound on the nonlinear forecast.
+            Ok(if lo == hi { lo } else { 0. })
         }
-        let t = Touch::of_book(
-            self.book,
-            &own,
-            mark,
-            self.book.units.tick,
-            self.book.units.lot,
-        )?;
-        let view = DepthView::new(self.book, &own, &own).ok_or("uncovered external book")?;
-        let features = law
-            .features
-            .iter()
-            .map(|f| match f {
-                MarketFeature::Intercept => Some(1.),
-                MarketFeature::DepthImbalance { levels } => view.imbalance(*levels).flatten(),
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or("uncovered scenario features")?;
-        Ok((t, features))
+    }).collect()
+}
+
+#[test]
+fn depth_interval_encloses_each_identified_imbalance() {
+    let [lo,hi] = imbalance_bounds([0,12],[2,14]).unwrap();
+    for b in 0..=12 {
+        for a in 2..=14 {
+            assert!((lo..=hi).contains(&((b-a) as f64 / (b+a) as f64)));
+        }
     }
+    assert!(imbalance_bounds([0,0],[0,0]).is_err());
 }

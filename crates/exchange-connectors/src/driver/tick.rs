@@ -73,23 +73,10 @@ impl Driver {
             return Ok(false);
         }
         let (timestamp, time) = if increases_risk {
-            let send_clock_ns = self.clock.now_ns()?;
-            let timestamp = crate::rest::system_wall_ms()?;
-            let time = accounting_policy.range(timestamp)?;
-            let state = engine.state();
-            let endpoint = "/fapi/v1/time";
-            let clock_covers_send = !state.authority_faults.contains_key(endpoint)
-                && state
-                    .authority_sources
-                    .get(endpoint)
-                    .and_then(|proof| proof.request_accounting_range(send_clock_ns))
-                    .is_some_and(|range| {
-                        range.lower_ms <= time.lower_ms && time.upper_ms <= range.upper_ms
-                    });
-            if !risk_open || !clock_covers_send {
-                return Ok(false);
-            }
-            (timestamp, time)
+            if !risk_open { return Ok(false); }
+            let Some(sample) = self.command_sample(engine.state(), accounting_policy, true)?
+                else { return Ok(false) };
+            sample
         } else {
             (timestamp, time)
         };
@@ -193,11 +180,7 @@ impl Driver {
             self.send_trace = Some(first.trace());
             self.sent_leg = None;
             if let Some(peer)=&self.dispatch { peer.bind_peer(None); }
-            self.revalidate_pending(engine, session)?;
             return Ok(Some(outcome));
-        }
-        if self.dispatch.is_some() {
-            self.revalidate_pending(engine, session)?;
         }
         if let Some(task) = &mut self.dispatch {
             if let Some(outcome) = task.poll(engine)? {

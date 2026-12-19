@@ -121,7 +121,7 @@ impl OperatingMetrics {
                 let causes = [1, 0].map(|i| match target.eligibility[i] {
                     Ready | RetainPriority => 0,
                     Pending | CancelBeforeRepost => bit(Gap::PendingEntry),
-                    ExternalUncertain | EntryUnavailable | TimingUnavailable | QueueLost => bit(Gap::ConditionMissing),
+                    EntryUnavailable | TimingUnavailable | QueueLost => bit(Gap::ConditionMissing),
                     DepthUnavailable => bit(Gap::DepthMissing),
                     RiskLimited => bit(Gap::RiskLimited),
                     BelowMinimum => bit(Gap::BelowMinimum),

@@ -1716,17 +1716,15 @@ impl TradeImpacts {
         Ok(classes)
     }
 
-    /// The discounted marks of one aggressor side over all its classed
-    /// trades and by class of `marks`; None with less than one unit of
-    /// weight or of attributed weight. Every category holding weight is a
-    /// class, its weight its frequency, so the classes hold exactly the sums
-    /// of the side; one without an attributed mark or touch outcome keeps
-    /// its frequency with no marks (`QuantityImpact::marked`), so only what
-    /// reads its marks is Unknown: nothing joins a neighbouring category.
+    /// Estimate aligned price moments and the ordinary size law independently.
+    /// No price attribution is needed to retain an observed size distribution.
+    /// Without a conditional size law only the measured row risk is usable.
     fn impact(&self, side: usize, marks: &mm_core::joint::hawkes::MarkLaw, features: usize)
-        -> Option<(mm_core::joint::response::EventImpact, Vec<mm_core::joint::response::QuantityImpact>)>
+        -> (Option<mm_core::joint::response::EventImpact>, Vec<mm_core::joint::response::QuantityImpact>)
     {
-        let sums = self.sums.get(side)?;
+        let sums = &self.sums[side];
+        let law = self.class_laws[side].as_ref()
+            .filter(|law| law.features == features && law.categories == marks.bins.len() + 2);
         let mut total = [0.0; SHARED + 1];
         let mut classes = Vec::new();
         for (lower_lots, index) in mm_core::joint::response::ClassKey::categories(marks) {
@@ -1735,9 +1733,8 @@ impl TradeImpacts {
                 total[field] += sum[field];
             }
             let scored = sum[SCORED];
-            let tilt = self.class_laws.get(side)?.as_ref()
-                .filter(|law| law.features == features && index < law.categories)?
-                .tilt(index).to_vec();
+            let Some(law) = law else { continue };
+            let tilt = law.tilt(index).to_vec();
             classes.push(mm_core::joint::response::QuantityImpact {
                 category:index, lower_lots,
                 weight: sum[WEIGHT],
@@ -1758,7 +1755,7 @@ impl TradeImpacts {
             });
         }
         let [class_scored, class_log, class_frequency] = self.class_scores[side];
-        (total[WEIGHT] > 0.0 && total[JUMP_WEIGHT] > 0.0 && total[JUMP_WEIGHT_SQUARED] > 0.0).then(|| (
+        let impact = (total[JUMP_WEIGHT] > 0.0).then(||
             mm_core::joint::response::EventImpact {
                 weight: total[WEIGHT],
                 excitation_strength: total[STRENGTH] / total[WEIGHT],
@@ -1772,14 +1769,13 @@ impl TradeImpacts {
                 class_forecast_weight: class_scored,
                 class_log_likelihood: if class_scored > 0.0 { class_log / class_scored } else { 0.0 },
                 class_frequency_log_likelihood: if class_scored > 0.0 { class_frequency / class_scored } else { 0.0 },
-            },
-            classes,
-        ))
+            }
+        );
+        (impact, classes)
     }
 
     /// The response inputs of `market` over `maximum_seconds`, in its
-    /// canonical aggressor order. Each direction needs positive attributed
-    /// weight, or sums of another observation basis. Nothing is filled in.
+    /// canonical aggressor order. Retain empty rows to preserve Hawkes coordinates.
     pub(in crate::model_lifecycle) fn response(
         &self, market: &MarketLaw, basis: &str, maximum_seconds: f64,
     ) -> Result<mm_core::joint::response::PriceResponse> {
@@ -1791,11 +1787,11 @@ impl TradeImpacts {
         let mut joint_classes = Vec::new();
         for law in &market.parameters.channels {
             let Some(row) = law.kind.impact_index() else { continue };
-            if row != impacts.len() || row >= self.joint_sums.len() {
+            if row != impacts.len() || row >= self.joint_sums.len() || row >= self.sums.len()
+                || row >= self.class_laws.len() || row >= self.class_scores.len() {
                 return Err(format!("missing observed price level {row}"));
             }
-            let (impact, quantities) = self.impact(row, &law.marks, market.features.len())
-                .ok_or_else(|| format!("missing observed impact at trade row {row}"))?;
+            let (impact, quantities) = self.impact(row, &law.marks, market.features.len());
             impacts.push(impact);
             classes.push(quantities);
             joint_classes.push(self.joint_impact(row, &law.marks)?);

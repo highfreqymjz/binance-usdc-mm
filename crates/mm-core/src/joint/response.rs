@@ -426,7 +426,8 @@ impl ClassKey {
 pub struct PriceResponse {
     /// The market law whose channels `impacts` follows.
     pub market_parameters_sha256: String,
-    pub impacts: Vec<EventImpact>,
+    /// Canonical Hawkes trade rows. None means no aligned price evidence.
+    pub impacts: Vec<Option<EventImpact>>,
     /// Per channel, the event marks by quantity class in increasing
     /// `lower_lots`: the joint law of an event's quantity and its price and
     /// memory marks, from which E[response · 1{S ≥ x}] follows.
@@ -489,6 +490,10 @@ fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(Conditio
     let jumps: Vec<_> = classes.iter().map(|c| c.jump_weight).collect();
     super::online::tilted_probabilities(&weights, &linear, &mut all)
         .ok_or("invalid conditional size distribution")?;
+    if jumps.iter().all(|&w| w == 0.) {
+        let ordinary_lots = classes.iter().zip(&all).map(|(c,p)| p*c.mean_lots).sum();
+        return Ok((ConditionalImpact { ordinary_lots, ..Default::default() }, aligned, all));
+    }
     super::online::tilted_probabilities(&jumps, &linear, &mut aligned)
         .ok_or("no aligned price response in trade row")?;
     let mut result = ConditionalImpact::default();
@@ -528,11 +533,26 @@ impl ImpactCut {
 impl PriceResponse {
     pub(crate) fn impact_cut(&self,features:&[f64])->Result<ImpactCut>{
         if self.classes.is_empty() || self.classes.len()!=self.impacts.len(){return Err("missing per-level impacts".into());}
+        for direction in 0..2 {
+            if !self.impacts.iter().skip(direction).step_by(2).any(Option::is_some) {
+                return Err(format!("no observed price risk for trade direction {direction}"));
+            }
+        }
         let mut moments=Vec::new();
         let mut ordinary_probabilities=Vec::new();
         let mut imbalance_slopes=Vec::with_capacity(self.classes.len());
         let mut influence=std::collections::BTreeMap::new();
         for (i,row) in self.classes.iter().enumerate(){
+            if row.is_empty() {
+                let mut moment = ConditionalImpact::default();
+                if let Some(observed) = self.impacts[i] {
+                    moment.second = observed.jump_ticks_squared;
+                }
+                moments.push(moment);
+                ordinary_probabilities.push(Vec::new());
+                imbalance_slopes.push(0.);
+                continue;
+            }
             let (moment,probs,ordinary)=aligned_row(row,features)?;
             // Differentiate the normalized class weights as well as the
             // event intensities. Intercept-only diagnostic laws have no z1.
@@ -565,9 +585,13 @@ impl PriceResponse {
         let eps=f64::EPSILON*(self.cluster_products.len()+8) as f64;
         let mut excluded=vec![false;n];
         for (i,h) in concentration.iter_mut().enumerate(){
-            // Omit a single-cluster deep predictor from BOTH origin and live
+            if self.impacts[i].is_none() || self.classes[i].is_empty() {
+                excluded[i] = true;
+                continue;
+            }
+            // Omit a single-cluster predictor from BOTH origin and live
             // prices. Keep the observed second moment in market risk.
-            if i>=2 && *h>0. && (1.-*h).abs()<=eps {
+            if *h>0. && (1.-*h).abs()<=eps {
                 excluded[i]=true;
                 moments[i].jump_ticks=0.;
                 moments[i].supported_mass=0.;
@@ -605,7 +629,7 @@ impl PriceResponse {
 
 impl PriceResponse {
     pub fn new(
-        market_parameters_sha256: String, impacts: Vec<EventImpact>, classes: Vec<Vec<QuantityImpact>>,
+        market_parameters_sha256: String, impacts: Vec<Option<EventImpact>>, classes: Vec<Vec<QuantityImpact>>,
         joint_classes: Vec<Vec<JointQuantityImpact>>, cluster_products:Vec<([(usize,usize);2],[f64;4])>, maximum_seconds: f64, forgetting_per_second: f64,
     ) -> Result<Self> {
         let response = Self {
@@ -636,6 +660,7 @@ impl PriceResponse {
             return fail("maximum seconds");
         }
         for (channel, impact) in self.impacts.iter().enumerate() {
+            let Some(impact) = impact else { continue };
             let what = if !(impact.weight > 0.0 && impact.weight.is_finite()) {
                 "weight"
             } else if !(impact.jump_weight > 0.0 && impact.jump_weight.is_finite()) {
@@ -659,7 +684,7 @@ impl PriceResponse {
             };
             return fail(&format!("channel {channel} {what}"));
         }
-        if self.cluster_products.is_empty() || self.cluster_products.windows(2).any(|p|p[0].0>=p[1].0)
+        if self.cluster_products.windows(2).any(|p|p[0].0>=p[1].0)
             || self.cluster_products.iter().any(|([a,b],v)|a>b || b.0>=self.impacts.len()
                 || v[0]<=0. || v.iter().any(|x|!x.is_finite())) {
             return fail("invalid joint impact covariance evidence");
@@ -671,16 +696,15 @@ impl PriceResponse {
         // weights, and their attributed weights, sum to the channel's to
         // the rounding of the sum.
         for (channel, (classes, impact)) in self.classes.iter().zip(&self.impacts).enumerate() {
+            if classes.is_empty() { continue; }
             let rounding = f64::EPSILON * (classes.len() as f64 + 1.0);
             let weight: f64 = classes.iter().map(|class| class.weight).sum();
             let jump_weight: f64 = classes.iter().map(|class| class.jump_weight).sum();
-            if (weight - impact.weight).abs() > impact.weight * rounding
-                || (jump_weight - impact.jump_weight).abs() > impact.jump_weight * rounding
+            if impact.as_ref().map_or(jump_weight != 0., |impact|
+                (weight - impact.weight).abs() > impact.weight * rounding
+                || (jump_weight - impact.jump_weight).abs() > impact.jump_weight * rounding)
             {
                 return fail(&format!("channel {channel} class weights do not sum to the channel's"));
-            }
-            if classes.is_empty() {
-                return fail(&format!("channel {channel} has no class"));
             }
             if classes.windows(2).any(|pair| pair[0].lower_lots >= pair[1].lower_lots) {
                 return fail(&format!("channel {channel} classes out of order"));
@@ -775,7 +799,7 @@ impl PriceResponse {
             return Err("conditional price response belongs to another Hawkes parameter version".into());
         }
         let op = self.operator.0.get_or_init(|| {
-            ResponseOperator::build(law, &self.impacts, self.maximum_seconds).map(Arc::new)
+            ResponseOperator::build(law, self.impacts.len(), self.maximum_seconds).map(Arc::new)
         }).clone()?;
         // A cloned response can retain its OnceLock while a caller changes
         // an input. Compare the generator directly without hashing the full
@@ -1099,7 +1123,7 @@ impl ResponseOperator {
         Ok(())
     }
 
-    fn build(law: &Parameters, impacts: &[EventImpact], maximum_seconds: f64) -> Result<Self> {
+    fn build(law: &Parameters, rows: usize, maximum_seconds: f64) -> Result<Self> {
         let channels = law.channels.len();
         let decays = law.beta.len();
         if !law.joint_support() || decays < 2 || law.mean_baseline.len() != channels
@@ -1109,7 +1133,7 @@ impl ResponseOperator {
         }
         let memory = channels.checked_mul(decays).ok_or("response dimension overflow")?;
         let n = memory + channels + 1;
-        if impacts.len() != channels / 3
+        if rows != channels / 3
             || law.excitation.len() != channels
             || law.excitation.iter().any(|row| row.len() != channels || row.iter().any(|a| a.len() != decays))
             || !(maximum_seconds.is_finite() && maximum_seconds > 0.0)
@@ -1169,9 +1193,9 @@ impl ResponseOperator {
         let gamma = n as f64 * u / (1. - n as f64 * u);
         // Keep sensitivities separate. Today's conditioned jumps can differ
         // from the training averages and can have opposite signs.
-        let mut horizon_error = vec![vec![0.;n];impacts.len()];
-        let mut horizon_rounding = vec![vec![0.;n];impacts.len()];
-        let mut channel_rows = vec![vec![0.;n];impacts.len()];
+        let mut horizon_error = vec![vec![0.;n];rows];
+        let mut horizon_rounding = vec![vec![0.;n];rows];
+        let mut channel_rows = vec![vec![0.;n];rows];
         for (rate, direction) in rates.iter().zip(&directions) {
             let Some(side) = *direction else { continue };
             let mut coarse = vec![0.;n];
@@ -1379,7 +1403,10 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     assert_eq!(row.second, 10.);
     assert_eq!(row.supported_mass, 0.5);
     assert_eq!(row.ordinary_lots, 1.75);
-    assert!(aligned_row(&sample[..1], &[1.]).is_err());
+    let (size_only, aligned, ordinary) = aligned_row(&sample[..1], &[1.]).unwrap();
+    assert_eq!(size_only.supported_mass, 0.);
+    assert!(aligned.is_empty());
+    assert_eq!(ordinary, vec![1.]);
 
     // Two independent touch events and one deep print in the first
     // cluster. Sharing that timestamp must not create a third cluster.
@@ -1391,7 +1418,7 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     };
     let mut r = PriceResponse {
         market_parameters_sha256: "a".repeat(64),
-        impacts: vec![impact;3],
+        impacts: vec![Some(impact);3],
         classes: vec![sample.to_vec(), sample.to_vec(), vec![class(0,1.,1.,6.)]],
         joint_classes: vec![], maximum_seconds: 1., forgetting_per_second: 0.,
         prospective: vec![], operator: CachedOperator::default(),
@@ -1404,6 +1431,25 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
             ([(2,0),(2,0)], [1.,6.,6.,36.]),
         ],
     };
+    // A publication can include a size-only level and a wholly absent
+    // opposite level without changing the coordinates of the touch rows.
+    let mut published = r.clone();
+    let measured = Some(EventImpact { weight: 4., ..impact });
+    published.impacts = vec![measured, measured, None, None];
+    published.classes[2] = sample[..1].to_vec();
+    published.classes.push(Vec::new());
+    published.joint_classes = vec![Vec::new(); 4];
+    published.cluster_products.retain(|([_, b], _)| b.0 < 2);
+    published.validate().unwrap();
+    let cut = published.impact_cut(&[1.]).unwrap();
+    assert_eq!(cut.moments.len(), 4);
+    assert_eq!(cut.ordinary_probabilities[2], vec![1.]);
+    assert!(cut.ordinary_probabilities[3].is_empty());
+    assert_eq!(cut.moments[0].jump_ticks, 3.);
+    assert_eq!(cut.moments[1].jump_ticks, 3.);
+    published.impacts[0] = None;
+    assert!(published.validate().is_err());
+
     // One deep cluster supplies risk but cannot identify a directional
     // contribution. It must not suppress either estimable touch row.
     let partial = r.impact_cut(&[1.]).unwrap();
@@ -1414,7 +1460,23 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     assert_eq!(partial.moments[2].second, 36.);
     let mut no_touch = r.clone();
     no_touch.classes[0].truncate(2);
-    assert!(matches!(no_touch.impact_cut(&[1.]), Err(e) if e.contains("independent price clusters at row 0")));
+    let touch = no_touch.impact_cut(&[1.]).unwrap();
+    assert_eq!(touch.moments[0].jump_ticks, 0.);
+    assert_eq!(touch.moments[0].second, 4.);
+    let mut sparse = r.clone();
+    sparse.impacts[0] = None;
+    sparse.classes[0].clear();
+    let cut = sparse.impact_cut(&[1.]).unwrap();
+    assert_eq!(cut.moments[0].supported_mass, 0.);
+    assert_eq!(cut.moments[1].jump_ticks, 3.);
+    assert_eq!(cut.moments[2].second, 36.);
+    sparse.impacts[2] = None;
+    sparse.classes[2].clear();
+    assert!(sparse.impact_cut(&[1.]).is_err());
+    sparse.impacts[0] = Some(impact);
+    let cut = sparse.impact_cut(&[1.]).unwrap();
+    assert_eq!(cut.moments[0].second, 10.);
+    assert!(cut.ordinary_probabilities[0].is_empty());
     // A second independent deep observation makes its own error estimable.
     r.classes[2][0].jump_weight=2.;
     r.classes[2][0].weight=2.;

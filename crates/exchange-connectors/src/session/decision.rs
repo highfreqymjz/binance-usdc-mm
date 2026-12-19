@@ -296,7 +296,10 @@ impl Session {
         }
         // A refusal on the unchanged cut must not wake itself forever.
         // New ingress, a superseding cut or a normal scheduler turn retries.
-        let resubmit = !handoff_conflict && ((!preview && note.record.is_some())
+        // A newly prepared command already has a scheduler consumer. Do
+        // not search the same cut again before its first dispatch.
+        let prepared = !preview && note.record.as_ref().is_some_and(|r| !r.plan.commands.is_empty());
+        let resubmit = !prepared && !handoff_conflict && ((!preview && note.record.is_some())
             || superseded || engine.state().sequence != evaluated_sequence);
         self.decision_notes.borrow_mut().push(note);
         if !resubmit || mode == Review::Drain { return Ok(()); }

@@ -141,7 +141,7 @@ fn splices(mut old: &[u8], mut new: &[u8]) -> Vec<u8> {
     out
 }
 
-fn frames(mut bytes: &[u8], mut visit: impl FnMut(&[u8],usize,usize) -> Result<()>) -> Result<()> {
+fn frames<'a>(mut bytes: &'a [u8], mut visit: impl FnMut(&'a [u8],usize,usize) -> Result<()>) -> Result<()> {
     while !bytes.is_empty() {
         let h = bytes.get(..FRAME_HEADER).ok_or("truncated ledger delta")?;
         let n = number(&h[16..])?.checked_add(FRAME_HEADER).ok_or("ledger delta overflow")?;
@@ -183,9 +183,91 @@ fn regular(path: &Path, writable: bool) -> Result<File> {
     Ok(file)
 }
 
-fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>, Option<(usize, usize, [u8;32])>)> {
+// A run of edits preserves the order of surviving input ranges. Compose two
+// runs with one forward scan, carrying literal slices of the immutable log.
+// Balanced composition costs O(k log k) for k edits, plus one linear copy.
+// No byte-level tree or repeated shifts of the unmodified account archive.
+#[derive(Clone, Copy)]
+enum Piece<'a> {
+    Input(usize, usize),
+    Literal(&'a [u8]),
+}
+
+fn compose<'a>(left: &[Piece<'a>], right: &[Piece<'a>]) -> Vec<Piece<'a>> {
+    use Piece::*;
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    let (mut index, mut offset) = (0, 0);
+    for &part in right {
+        let Input(mut start, end) = part else {
+            out.push(part);
+            continue;
+        };
+        while start < end {
+            let piece = left[index];
+            let next = offset + match piece {
+                Input(a, b) => b - a,
+                Literal(bytes) => bytes.len(),
+            };
+            if start < next {
+                let lo = start - offset;
+                let hi = end.min(next) - offset;
+                out.push(match piece {
+                    Input(a, _) => Input(a + lo, a + hi),
+                    Literal(bytes) => Literal(&bytes[lo..hi]),
+                });
+                start = offset + hi;
+            }
+            if next <= start {
+                index += 1;
+                offset = next;
+            }
+        }
+    }
+    out
+}
+
+fn replay<'a>(base: &[u8], log: &'a [u8]) -> Result<(Vec<u8>, [u8;32])> {
+    let mut root = Sha256::digest(base).into();
+    let mut len = base.len();
+    // Each occupied level represents 2^level consecutive frames.
+    let mut levels: Vec<Option<Vec<Piece<'a>>>> = Vec::new();
+    frames(log, |frame, pos, remove| {
+        let end = pos.checked_add(remove).filter(|&n| n <= len).ok_or("invalid ledger splice")?;
+        let added = &frame[FRAME_HEADER..];
+        let mut run = Vec::with_capacity(3);
+        if pos > 0 { run.push(Piece::Input(0, pos)); }
+        if !added.is_empty() { run.push(Piece::Literal(added)); }
+        if end < len { run.push(Piece::Input(end, len)); }
+        len = len - remove + added.len();
+        root = extend(root, frame);
+        for level in &mut levels {
+            match level.take() {
+                None => { *level = Some(run); return Ok(()); }
+                Some(prior) => run = compose(&prior, &run),
+            }
+        }
+        levels.push(Some(run));
+        Ok(())
+    })?;
+    let parts = levels.into_iter().rev().flatten()
+        .reduce(|prior, run| compose(&prior, &run)).ok_or("empty ledger generation")?;
+    let mut body = Vec::with_capacity(len);
+    for piece in parts {
+        body.extend_from_slice(match piece {
+            Piece::Input(a, b) => &base[a..b],
+            Piece::Literal(bytes) => bytes,
+        });
+    }
+    Ok((body, root))
+}
+
+fn read_image(file: &mut File) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(err)?;
+    Ok(bytes)
+}
+
+fn decode(mut bytes: Vec<u8>) -> Result<(u64, [u8; 32], Vec<u8>, Option<(usize, usize, [u8;32])>)> {
     if bytes.len() <= 80 { return Err("short permanent ledger".into()); }
     let end = bytes.len() - 32;
     let sequence = u64::from_le_bytes(bytes[8..16].try_into().map_err(err)?);
@@ -205,23 +287,11 @@ fn decode(file: &mut File) -> Result<(u64, [u8; 32], Vec<u8>, Option<(usize, usi
         let base = number(&bytes[end-8..end])?;
         let (initial, log) = bytes[48..end-8].split_at_checked(base).ok_or("invalid checkpoint length")?;
         if initial.is_empty() || log.is_empty() { return Err("empty ledger generation".into()); }
-        let mut root = Sha256::digest(initial).into();
-        frames(log, |frame,_,_| { root = extend(root,frame); Ok(()) })?;
+        let (body, root) = replay(initial, log)?;
         if seal(&bytes[..48],base,root)[..] != bytes[end..] {
             return Err("account delta checksum mismatch".into());
         }
-        // Split the tree at edit boundaries. A length change near the
-        // beginning must not shift the entire tail on every frame.
-        let mut body: imbl::Vector<u8> = initial.iter().copied().collect();
-        frames(log, |frame, pos, remove| {
-            let to = pos.checked_add(remove).filter(|&n| n <= body.len()).ok_or("invalid ledger splice")?;
-            let tail = body.split_off(to);
-            body.truncate(pos);
-            body.extend(frame[FRAME_HEADER..].iter().copied());
-            body.append(tail);
-            Ok(())
-        })?;
-        (body.into_iter().collect(), Some((base, base + log.len(), root)))
+        (body, Some((base, base + log.len(), root)))
     } else { return Err("invalid permanent ledger format".into()); };
     Ok((sequence, hash, body, layout))
 }
@@ -230,19 +300,27 @@ impl Journal {
     pub(crate) fn read(path: &Path) -> Result<(u64, [u8; 32], Vec<u8>)> {
         Self::inspect(path, || false)
     }
-    // A publisher may exchange the path during verification. Never return
-    // a stale inode. Retry only a proven generation change within the lease.
-    pub(crate) fn inspect(path:&Path, mut retry:impl FnMut()->bool)->Result<(u64,[u8;32],Vec<u8>)>{
+    // A preflight proves recoverability at the copy cut, not ownership.
+    // A later swap cannot change the private bytes. Takeover reads afresh
+    // under the fence. Never retry corruption of a stable generation.
+    pub(crate) fn inspect(path: &Path, retry: impl FnMut() -> bool) -> Result<(u64,[u8;32],Vec<u8>)> {
+        let bytes = Self::snapshot(path, retry)?;
+        decode(bytes).map(|(seq, hash, body, _)| (seq, hash, body))
+    }
+    fn snapshot(path: &Path, mut retry: impl FnMut() -> bool) -> Result<Vec<u8>> {
         loop {
-            let mut file=regular(path,false)?;
-            let before=file.metadata().map_err(err)?;
-            let result=decode(&mut file).map(|(seq,hash,body,_)| (seq,hash,body));
-            let after=file.metadata().map_err(err)?;
-            let current=std::fs::symlink_metadata(path).map_err(err)?;
-            if !current.is_file() || current.nlink()!=1 {return Err("invalid account path".into())}
-            if (before.dev(),before.ino())==(current.dev(),current.ino())
-                && stamp(&before) == stamp(&after) && stamp(&after) == stamp(&current) {return result}
-            if !retry(){return Err("account changed during inspection".into())}
+            let mut file = regular(path, false)?;
+            let before = file.metadata().map_err(err)?;
+            let bytes = read_image(&mut file)?;
+            let current = std::fs::symlink_metadata(path).map_err(err)?;
+            if !current.is_file() || current.nlink() != 1 {
+                return Err("invalid account path".into());
+            }
+            if (before.dev(), before.ino()) == (current.dev(), current.ino())
+                && stamp(&before) == stamp(&current) && current.len() == bytes.len() as u64 {
+                return Ok(bytes);
+            }
+            if !retry() { return Err("account changed during inspection".into()); }
         }
     }
     pub(crate) fn new(path: &Path, max_record: usize, head: (u64, [u8; 32])) -> Self {
@@ -269,7 +347,7 @@ impl Journal {
         let mut file = regular(path, true)?;
         file.try_lock().map_err(err)?;
         let before = stamp(&file.metadata().map_err(err)?);
-        let (seq, hash, body, layout) = decode(&mut file)?;
+        let (seq, hash, body, layout) = decode(read_image(&mut file)?)?;
         if stamp(&file.metadata().map_err(err)?) != before {
             return Err("account changed during recovery".into());
         }
@@ -629,4 +707,48 @@ fn local_cut_is_not_a_send_and_attempt_is_a_recovery_boundary() {
     drop(j);
     assert_eq!(Journal::read(&path).unwrap(), (3, [3; 32], vec![3; 512]));
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn watchdog_copy_survives_publication_and_staging_inode_reuse() {
+    let path = std::env::temp_dir().join(format!("mm-inspection-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let mut journal = Journal::new(&path, 65536, (1, [0; 32]));
+    let mut body = vec![0; 16_384];
+    let mut publish = |seq: u64| {
+        body[0] = seq as u8;
+        journal.accept(seq, [seq as u8; 32], Class::Safety, Some(body.clone())).unwrap();
+    };
+    for seq in 1..=3 { publish(seq); }
+    let snapshot = Journal::snapshot(&path, || false).unwrap();
+    for seq in 4..=7 { publish(seq); }
+    let (seq, hash, old, layout) = decode(snapshot).unwrap();
+    assert!(layout.is_some());
+    assert_eq!((seq, hash, old[0]), (3, [3; 32], 3));
+    assert_eq!(Journal::read(&path).unwrap(), (7, [7; 32], body));
+    drop(journal);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn compose_interleaved_edits_matches_sequential_splices() {
+    let base = [23; 4096];
+    let mut expected = base.to_vec();
+    let mut log = Vec::new();
+    let mut root = Sha256::digest(base).into();
+    for i in 0..12_000usize {
+        let pos = i.wrapping_mul(7919) % (expected.len() + 1);
+        let remove = (i % 13).min(expected.len() - pos);
+        let added = vec![i as u8; (i * 7) % 13];
+        expected.splice(pos..pos + remove, added.iter().copied());
+        let from = log.len();
+        for n in [pos, remove, added.len()] {
+            log.extend_from_slice(&(n as u64).to_le_bytes());
+        }
+        log.extend_from_slice(&added);
+        root = extend(root, &log[from..]);
+    }
+    assert_eq!(replay(&base, &log).unwrap(), (expected, root));
+    for n in [usize::MAX, 1, 0] { log.extend_from_slice(&(n as u64).to_le_bytes()); }
+    assert!(replay(&base, &log).is_err());
 }

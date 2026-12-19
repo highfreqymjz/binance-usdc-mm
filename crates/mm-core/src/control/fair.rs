@@ -76,6 +76,7 @@ pub struct LevelForecast {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fair {
+    pub partial_depth: bool,
     pub amend: Option<[bool; 2]>,
     pub risk: PriceRisk,
     pub excitation_dominant: bool,
@@ -197,7 +198,14 @@ impl LevelForecast {
         Some(hi as f64 * 1e-9)
     }
 }
-pub(super) type Integrals = std::collections::BTreeMap<u64, std::sync::Arc<[f64]>>;
+type Counts = std::collections::BTreeMap<u64, std::sync::Arc<[f64]>>;
+
+/// Reuse the exact cut that produced the quote for reverse queue pricing.
+pub(crate) struct Integrals {
+    operator: std::sync::Arc<crate::joint::response::ResponseOperator>,
+    base: Vec<f64>,
+    counts: Counts,
+}
 
 pub(crate) struct ServiceClock<'a> {
     operator: std::sync::Arc<crate::joint::response::ResponseOperator>,
@@ -205,7 +213,7 @@ pub(crate) struct ServiceClock<'a> {
     base: Vec<f64>,
     delays: [&'a [(f64, f64)]; 2],
     pub(super) restart_ns: [Option<u64>;2],
-    counts: std::cell::RefCell<Integrals>,
+    counts: std::cell::RefCell<Counts>,
 }
 // Conditional on successful withdrawal. An in-flight Cancel already
 // consumes the withdrawal leg. This clock never releases account liability.
@@ -230,7 +238,6 @@ fn restart_counts_each_withdrawal_once() {
 }
 
 impl<'a> ServiceClock<'a> {
-    pub(super) fn into_integrals(self) -> Integrals { self.counts.into_inner() }
 
     pub(super) fn count(&self, j: usize, t: u64) -> Option<f64> {
         let mut cache = self.counts.borrow_mut();
@@ -244,16 +251,7 @@ impl<'a> ServiceClock<'a> {
         cache.get(&t)?.get(j).copied()
     }
     pub fn new(i: &'a ControlInputs<'_>, model: &'a Model, f: &Fair, integrals: Integrals) -> Result<Self> {
-        let operator = model
-            .public_response
-            .as_deref()
-            .map_err(Clone::clone)?
-            .operator(&model.market.parameters)?;
-        let (base, _) = super::condition::intensities(
-            &model.market,
-            &i.memory,
-            i.features.as_deref().ok_or("missing market features")?,
-        )?;
+        let Integrals { operator, base, counts } = integrals;
         let latency = model
             .execution
             .confirmation_latency
@@ -281,13 +279,12 @@ impl<'a> ServiceClock<'a> {
                 };
                 restart_delay(i.pending_clock[s], latest)
             }),
-            counts: std::cell::RefCell::new(integrals),
+            counts: std::cell::RefCell::new(counts),
         })
     }
 }
 
-// Only raw class totals are invariant across display scenarios. The
-// probabilities and every risk decision belong to the individual cut.
+// Per-cut sufficient statistics for observed service.
 #[derive(Default)]
 struct ServiceClass {
     exposure: f64,
@@ -304,12 +301,11 @@ struct LevelEvidence {
 
 pub(crate) struct Projection<'a> {
     model: &'a Model,
-    service: std::collections::BTreeMap<usize, Option<LevelEvidence>>,
 }
 
 impl<'a> Projection<'a> {
     pub(crate) fn new(model: &'a Model) -> Self {
-        Self { model, service: Default::default() }
+        Self { model }
     }
 
     fn collect_service(model: &Model, row: usize, d: usize, s: usize) -> Result<Option<LevelEvidence>> {
@@ -319,6 +315,7 @@ impl<'a> Projection<'a> {
             .get(row)
             .ok_or("missing joint mark classes")?;
         let classes = response.classes.get(row).ok_or("missing impact classes")?;
+        if classes.is_empty() { return Ok(None); }
         let Some(law) = model.execution.service.as_ref() else {
             return Ok(None);
         };
@@ -364,11 +361,9 @@ impl<'a> Projection<'a> {
         s: usize,
     ) -> Result<(Option<(f64, f64, f64)>, Option<f64>)> {
         let row = 2 * d + 1 - s;
-        let cached = match self.service.entry(row) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => e.insert(Self::collect_service(self.model, row, d, s)?),
+        let Some(evidence) = Self::collect_service(self.model, row, d, s)? else {
+            return Ok((None, None));
         };
-        let Some(evidence) = cached.as_ref() else { return Ok((None, None)) };
         let probabilities = cut.ordinary_probabilities.get(row)
             .filter(|p| p.len() == evidence.classes.len())
             .ok_or("price and service class coordinates differ")?;
@@ -398,7 +393,10 @@ impl<'a> Projection<'a> {
     }
 
     pub(crate) fn project(&mut self, i: &ControlInputs<'_>, c: &LocalContinuation) -> Result<(Fair, Integrals)> {
-        let mid = (i.touch.bid_ticks as f64 + i.touch.ask_ticks as f64) * 0.5;
+        let mid = match i.mid_bounds {
+            Some([lo,hi]) => (lo+hi)*0.5,
+            None => (i.touch.bid_ticks as f64 + i.touch.ask_ticks as f64) * 0.5,
+        };
         let limit = c.operating_end_ns.saturating_sub(c.table_ns(i.now_ns)).min(
             i.earliest_funding_ns
                 .saturating_sub(i.now_ns)
@@ -417,6 +415,10 @@ impl<'a> Projection<'a> {
             Some(amend),
             limit,
         )?;
+        if let Some([lo,hi]) = i.mid_bounds {
+            f.partial_depth = true;
+            f.uncertainty_ticks += (hi-lo)*0.5;
+        }
         for (d, level) in f.ladder.iter_mut().enumerate() {
             for s in 0..2 {
                 level.public_depth[s] = if d == 0 {
@@ -710,8 +712,10 @@ impl<'a> Projection<'a> {
             second[k] += total[j] * c.second;
             support[k] += total[j] * c.supported_mass;
             ordinary_lots[1 - k] += active[j] * c.ordinary_lots;
-            class_adjustment_ticks[1 - k] +=
-                total[j] * (c.jump_ticks - response.impacts[row].jump_ticks);
+            if c.supported_mass > 0. {
+                let measured = response.impacts[row].as_ref().ok_or("aligned mark lacks observed impact")?;
+                class_adjustment_ticks[1 - k] += total[j] * (c.jump_ticks - measured.jump_ticks);
+            }
             side_lag_qv[1 - k] += early[j] * c.second;
         }
         let raw = mid + contribution.iter().sum::<f64>();
@@ -740,7 +744,10 @@ impl<'a> Projection<'a> {
         {
             return Err("invalid conditional price moments".into());
         }
+        let intensity = aggregate(&rates);
+        let baseline = aggregate(&base);
         let mut f = Fair {
+            partial_depth: false,
             amend,
             risk: PriceRisk::default(),
             timing,
@@ -770,8 +777,8 @@ impl<'a> Projection<'a> {
             side_impact_se_ticks,
             downside_mse: [0.; 2],
             horizon_qv,
-            intensity: channels.map(|j| aggregate(&rates)[j]),
-            baseline: channels.map(|j| aggregate(&base)[j]),
+            intensity: channels.map(|j| intensity[j]),
+            baseline: channels.map(|j| baseline[j]),
             marks: channels.map(|j| total[j]),
             jump_ticks: channels.map(|j| contribution[j] / total[j]),
             raw_contribution_ticks: channels.map(|j| contribution[j]),
@@ -783,6 +790,6 @@ impl<'a> Projection<'a> {
         scores.apply(&mut f, parameter)?;
         f.risk.impact_diagonal = impact_diagonal;
         f.risk.impact_cross = impact_cross;
-        Ok((f,integrals))
+        Ok((f, Integrals { operator: op, base, counts: integrals }))
     }
 }

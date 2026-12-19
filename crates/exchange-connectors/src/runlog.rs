@@ -243,8 +243,7 @@ pub enum Reason {
     /// Command prepared by its decision → its Attempt event.
     LatencyDecisionToAttempt,
     LatencyDecisionCommitToSend,
-    /// Attempt event → its durable watermark seen by the event thread (the
-    /// journal's fsync wakes the service loop; the wake is inside the wait).
+    /// Attempt → synchronously confirmed WAL watermark, before staging a peer.
     LatencyAttemptToDurable,
     /// Attempt event → the socket handoff.
     LatencyAttemptToSend,

@@ -94,9 +94,11 @@ SOLUSDC 经营使用已授权的专用账户动态权益，保留逐仓清算保
 公共行情：单合约实时 bookTicker（/public），最快正式支持且可桥接的 diff depth（当前公开 100ms）及 /market aggTrade、markPrice，私有 listenKey 流优先 TRADE_LITE 早期成交证据、ORDER_TRADE_UPDATE/ACCOUNT_UPDATE 补全订单/费用/账务。raw trade 仅当官方稳定支持该合约、身份/方向/时间/普通成交与 RPI 区分、缺口恢复及实测优势均核验后接管相应消费者；否则保留 aggTrade.nq，不将 q 或未知普通量当 FIFO 服务。两个流共存必须按原生 ID/区间统一归属、去重、晚到补证，不重复 Hawkes 计数、队列服务或价格标记，不跨不同 epoch 伪造全序，不把聚合接收时刻当撮合时刻；历史统计按流/聚合语义和执行协议身份隔离，重用有依据的父层不直接迁移 REST 延迟或减固定毫秒数。BBO 不等完整 L2；保持快盘口和深度桥接、缺口覆盖及恢复。无需独立 recorder 或研究任务。用户只读 RTT 数据（100次/方法）：ping WS/REST p50 0.79/2.28ms，time 0.81/2.22，ticker.book 1.06/1.97；不是订单单程或生效延迟。报告接收/提交/排队/决策/WAL/发送/ACK/可辨 effect/私有回报时间，分开本地与交易所时钟，禁止伪造 effect；目标机验收与授权后真实命令校准分开，不发试探单。官方依据：https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info ，https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-api/trade ，https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public ，https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market 。
 
 
-将赢家 desired orders 与已提交 working/pending 做 Order Diff。发送前按最新切面复验经济依赖的适用性、硬事实、围栏、预算、订单身份及 Maker 合法性。仍适用的已估候选按最终规范 §6 复用，失效项重估。复验通过并确认 Attempt 持久水位后发送。Connector 负责协议/签名/传输，Core 唯一提交私有回报、成交、费用、Funding 与现金/库存。超时先按身份查询。Watchdog 只在围栏及保护授权内工作。
+将唯一目标 desired orders 与已提交 working/pending 做 Order Diff。发送前按最新切面复验经济依赖的适用性、硬事实、围栏、预算、订单身份及 Maker 合法性。仍适用的已估候选按最终规范 §6 复用，失效项重估。复验通过并确认 Attempt 持久水位后发送。Connector 负责协议/签名/传输，Core 唯一提交私有回报、成交、费用、Funding 与现金/库存。超时先按身份查询。Watchdog 只在围栏及保护授权内工作。
 
-真实发送复验使用最终规范 §5–6 的最小充分实际依赖；局部故障不自动全局禁止，诊断和未完成搜索不作门；真实资本、身份、保护和权威状态不放宽。不设置独立历史统计或容量研究前置任务及新增运行时资格门；约化及任何自适应均不修改真实 Core 订单/在途责任、权限、硬保护或 WAL。独立 Watchdog 与 [Execution.tla](../verification/tla/Execution.tla) 保留。权威状态按原生身份去重；迟到成交、费用、Funding、账户更新及未决义务完整保存，真实账本不得被 f64 模型覆盖。发送请求 durable-before-send；交易账本单独持久化；写入屏障与保护优先于求解、诊断；后台不能争抢权威写者。保存真实因果身份和恢复所需状态，不需要在每个模型中间值复制哈希。
+真实发送复验使用最终规范 §5–6 的最小充分实际依赖；局部故障不自动全局禁止，诊断不作准入条件；真实资本、身份、保护和权威状态不放宽。不设置独立历史统计或容量研究前置任务及新增运行时资格门；约化及任何自适应均不修改真实 Core 订单/在途责任、权限、硬保护或 WAL。独立 Watchdog 与 [Execution.tla](../verification/tla/Execution.tla) 保留。权威状态按原生身份去重；迟到成交、费用、Funding、账户更新及未决义务完整保存，真实账本不得被 f64 模型覆盖。发送请求 durable-before-send；交易账本单独持久化；写入屏障与保护优先于求解、诊断；后台不能争抢权威写者。保存真实因果身份和恢复所需状态，不需要在每个模型中间值复制哈希。
+
+同计划双动作分别绑定命令、订单代际、累计成交、请求时钟和持久化责任。两帧交付之间不要求写入第一条 Sent，但交付前每条 Attempt 都必须已耐久。崩溃不能以缺少 Sent 推断未送达。预检副本仅用于证明有能力恢复，不能作为接管账本或延长原租约。核账与交易事实始终优先于经济目标。
 
 ## 5. 迁移与交接
 

@@ -20,6 +20,25 @@ fn prepared_pair(
 }
 
 impl Driver {
+    /// A peer staged after an fsync needs its own accounting window.
+    pub(super) fn command_sample(
+        &self, state: &mm_core::engine::State, policy: &mm_core::input::AccountingTimePolicy,
+        maker: bool,
+    ) -> Result<Option<(u64, TimeRange)>> {
+        let now = self.clock.now_ns()?;
+        let timestamp = crate::rest::system_wall_ms()?;
+        let time = policy.range(timestamp)?;
+        let endpoint = "/fapi/v1/time";
+        if maker && (state.authority_faults.contains_key(endpoint)
+            || !state.authority_sources.get(endpoint)
+                .and_then(|proof| proof.request_accounting_range(now))
+                .is_some_and(|range| range.lower_ms <= time.lower_ms && time.upper_ms <= range.upper_ms))
+        {
+            return Ok(None);
+        }
+        Ok(Some((timestamp, time)))
+    }
+
     /// Authorize overlap only for the two actual commands of one
     /// economic decision. The regular scheduler still admits the next
     /// command, and its own durable Attempt and final checks still apply.
@@ -98,7 +117,12 @@ impl Driver {
         dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
         self.hold.bind(&dispatch);
         self.dispatch = Some(dispatch);
-        if let Some(next)=group {
+        if let Some(next) = group {
+            let state = engine.state();
+            let Some(intent) = state.commands.get(&next) else { return Err("prepared peer lost".into()) };
+            let Some((timestamp,time)) = self.command_sample(
+                state, &self.accounting_policy(state)?, matches!(intent.command.action, mm_core::joint::control::Action::Post{..}|mm_core::joint::control::Action::Amend{..}),
+            )? else { return Ok(()) };
             let options=self.config.dispatch_options(&self.authority,self.term,self.maximum_bytes,time,timestamp)?;
             let result=crate::execution::AsyncDispatch::start(
                 engine,session.binding(),next,&self.client,&self.credentials,options,

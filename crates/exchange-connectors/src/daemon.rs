@@ -342,7 +342,9 @@ pub(crate) fn exit_before_stop(
             return StopExitOutcome::TimedOut { steps };
         }
         steps = steps.saturating_add(1);
-        if let Err(reason) = exit.tick_with_ingress(engine, session, false) {
+        if let Err(reason) = exit.tick_with_ingress(engine, session, false)
+            .and_then(|_| exit.finish_mutation_turn(engine, session))
+        {
             return StopExitOutcome::Failed { steps, reason };
         }
         // The send runs on its own worker; poll it without spinning.
@@ -1545,6 +1547,12 @@ pub(crate) fn run_claimed(
             if tick.is_some() {
                 latency.record_since(Stage::DriverTick, ticking);
             }
+            // The driver has consumed this turn's facts. Release durable
+            // writes before serializing the preparation trace or starting
+            // another review. On a driver error no new write can leave.
+            if !matches!(&tick, Some(Err(_))) && let Some(driver) = &mut driver {
+                driver.finish_mutation_turn(&mut engine, &session)?;
+            }
             if let Some((cut, due, notes)) = pending_notes {
                 record_decisions(&runlog, notes.into_iter(), &cut, &mut operating, &mut latency, due);
             }
@@ -1592,28 +1600,9 @@ pub(crate) fn run_claimed(
                 failures += 1;
                 return Err(format!("scheduler driver failed: {reason}; service stopped").into());
             }
-            if let Some(driver) = &mut driver {
-                driver.release_cancel(&mut engine, &session)?;
-            }
             if let Some(driver) = &driver {
                 public_gate.store(driver.stream_ready(engine.state(), false), Ordering::Relaxed);
                 private_gate.store(driver.stream_ready(engine.state(), true), Ordering::Relaxed);
-            }
-            if let Some(driver) = &mut driver
-                && driver.unsent_dispatch()
-            {
-                // The last check of an order write still held back (K8):
-                // its attempt durable, then the hard facts as this turn
-                // left them. A write that passes leaves when the turn ends.
-                // The attempt and everything before it are durable: the
-                // journal publishes each persisted record synchronously.
-                driver.revalidate_pending(&mut engine, &session)?;
-            }
-            // The final permit follows all fact mutations and the flush
-            // request. Snapshotting and latency serialization must not
-            // consume the gap between this recheck and socket handoff.
-            if let Some(driver) = &mut driver {
-                driver.finish_mutation_turn(&mut engine)?;
             }
             latency.record_fsyncs(engine.journal_fsyncs());
             for ns in engine.take_journal_fsync_ns() {

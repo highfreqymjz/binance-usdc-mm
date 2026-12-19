@@ -458,7 +458,7 @@ impl Feedback {
         let (Some(t), Some(desired)) = (d.target.as_deref(), d.desired_state.as_ref()) else {
             return;
         };
-        if t.external_bounds.is_some() {
+        if t.fair.partial_depth {
             return;
         }
         let f = &t.fair;
@@ -719,8 +719,6 @@ pub struct SideRisk {
     pub forecast_variance: f64,
     pub calibrated_variance: f64,
     pub entry_supported: bool,
-    pub size_factor: f64,
-    pub size_risk_ticks: f64,
     pub cancel_ticks: f64,
 }
 
@@ -823,7 +821,7 @@ fn rejoin(
 // changed exit. The original cap still applies until the peer is confirmed.
 pub(super) fn peer_limit(
     i: &ControlInputs<'_>, f: &Fair, clock: &super::fair::ServiceClock<'_>,
-    risk: &[SideRisk; 2], s: usize, held: i64, price: i64, peer: super::quote::Side,
+    risk: &[SideRisk; 2], s: usize, held: i64, price: i64, minimum: i64, peer: super::quote::Side,
 ) -> i64 {
     let r = 1 - s;
     let reverse = match peer {
@@ -838,13 +836,12 @@ pub(super) fn peer_limit(
     projected[s].release_curve = reverse;
     let [low, high] = i.reachable_inventory_lots;
     let x = if s == 0 { high } else { low.saturating_neg() }.saturating_sub(held);
-    priced_lots(&projected, s, x, price, f)
+    priced_lots(&projected, s, x, price, minimum, f)
 }
 
 #[derive(Clone, Copy)]
 struct MarketRisk {
     selection: Selection,
-    variance: f64,
     tail_rate: f64,
     uncertainty: f64,
     latency_ticks: f64,
@@ -852,13 +849,10 @@ struct MarketRisk {
     cancel_var: f64,
     forecast_variance: f64,
     calibrated_variance: f64,
-    scale: f64,
-    reference: f64,
 }
 
 fn market_risk(
     f: &Fair,
-    spread: f64,
     feedback: &Feedback,
     now: u64,
 ) -> Result<[MarketRisk; 2]> {
@@ -905,23 +899,18 @@ fn market_risk(
         );
         let entry_var = directional.powi(2).max(timing_risk[s]);
         let latency_ticks = entry_var.max(cancel_var).sqrt();
-        // Tick separation is enforced by passive_prices after outward rounding.
+        // Tick separation is enforced by strict outward rounding in quote::target.
         let market_width = uncertainty
             .max(latency_ticks)
             .max((2. * f.downside_mse[s]).sqrt());
         // Overlapping forecasts describe one price path. Combine the
         // conditional and public variance estimates by earned information.
         // Keep the timing and parameter envelopes even if fills look benign.
-        let reference = spread;
         let forecast_variance = f.horizon_qv.max(f.price_mse).max(2. * f.downside_mse[s]);
         let calibrated_variance =
             forecast_variance + selection.variance_weight * selection.excess(forecast_variance);
-        let exposure_variance = calibrated_variance.max(entry_var).max(cancel_var);
-
-        let scale = reference.hypot(uncertainty.max(exposure_variance.sqrt()));
         MarketRisk {
             selection,
-            variance,
             tail_rate,
             uncertainty,
             latency_ticks,
@@ -929,8 +918,6 @@ fn market_risk(
             cancel_var,
             forecast_variance,
             calibrated_variance,
-            scale,
-            reference,
         }
     }))
 }
@@ -939,7 +926,6 @@ fn market_risk(
 pub(crate) fn keep_risk(
     i: &ControlInputs<'_>, f: &Fair, risk: &[SideRisk; 2],
 ) -> [SideRisk; 2] {
-    let reference = (i.touch.ask_ticks - i.touch.bid_ticks) as f64 * 0.5;
     [0, 1].map(|s| {
         let base = risk[s];
         let selection = i.feedback.at(s, i.now_ns, f, false);
@@ -948,53 +934,80 @@ pub(crate) fn keep_risk(
         let latency_ticks = base.cancel_ticks;
         let market_width = base.uncertainty_ticks
             .max(latency_ticks).max((2. * f.downside_mse[s]).sqrt());
-        let size_risk_ticks = reference.hypot(base.uncertainty_ticks.max(calibrated_variance.sqrt()).max(latency_ticks));
         SideRisk {
-            selection, market_width, latency_ticks, calibrated_variance, size_risk_ticks,
+            selection, market_width, latency_ticks, calibrated_variance,
             half_width: market_width + base.inventory_width + selection.premium_ticks,
-            size_factor: reference / size_risk_ticks,
             ..base
         }
     })
 }
 
-/// The directional marginal inventory charge z * tau(A+z) is increasing.
-/// Thus the average cost of a fill is monotone, including across zero.
-/// Invert that single constraint over legal integers without path search.
-pub(crate) fn priced_lots(
-    risk: &[SideRisk; 2], s: usize, x: i64, price: i64, fair: &Fair,
-) -> i64 {
-    let b = [1., -1.][s] * (fair.price - price as f64)
-        - risk[s].market_width - risk[s].selection.premium_ticks;
-    let variance = (fair.horizon_qv * 1e9 / fair.horizon_ns as f64).max(fair.error_rate);
-    let cost = |j: usize, lo: f64, hi: f64| {
-        let row = risk[j];
-        row.curvature * variance.max(row.downside_rate)
-            * exposure_integral(row.release_curve, fair.inventory_horizon_ns as f64 * 1e-9,
-                row.holding_seconds, lo, hi)
+// Cost is expressed in ticks × lots. Invert z τ(z) analytically, with
+// the same floor and saturation points as Exit::integral.
+fn inverse_time(exit: Option<Exit>, horizon: f64, held: Option<f64>, y: f64) -> f64 {
+    if y == 0. { return 0.; }
+    let Some(e) = exit else { return y / inventory_time(None, horizon, held, 0.); };
+    let end = e.through_ns as f64 * 1e-9;
+    let delay = e.delay_ns as f64 * 1e-9;
+    let floor = held.map_or(delay, |v| v.max(delay));
+    let last = e.available - e.ahead;
+    if floor >= end || y >= last * end { return y / floor.max(end); }
+    let slope = (end - delay) / e.available;
+    let first = (floor - delay) / slope - e.ahead;
+    if y <= first * floor { return y / floor; }
+    let intercept = delay + e.ahead * slope;
+    y / (0.5 * intercept + (0.5 * intercept).hypot(slope.sqrt() * y.sqrt()))
+}
+
+fn coefficient(row: &SideRisk, fair: &Fair) -> f64 {
+    row.curvature * (row.calibrated_variance * 1e9 / fair.horizon_ns as f64).max(fair.error_rate)
+}
+
+pub(super) fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair) -> f64 {
+    let cost = |j: usize, lo: i64, hi: i64| {
+        if lo == hi { return 0.; }
+        let row = &risk[j];
+        coefficient(row, f) * exposure_integral(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9,
+            row.holding_seconds, lo as f64, hi as f64)
     };
-    let mut hi = risk[s].risk_limit_lots;
     let closing = x.saturating_neg().max(0);
-    let allowed = |n: i64| {
-        let close = n.min(closing);
-        let open = n - close;
-        let debit = if open == 0 { 0. } else {
-            let start = x.max(0) as f64;
-            cost(s, start, start + open as f64)
-        };
-        let credit = if close == 0 { 0. } else {
-            cost(1-s, (closing-close) as f64, closing as f64)
-        };
-        let edge = b * n as f64 - (debit - credit);
-        edge.is_finite() && edge > 0.
+    let filled = x.saturating_add(n);
+    cost(s, x.max(0), filled.max(0)) - cost(1-s, filled.saturating_neg().max(0), closing)
+}
+
+pub(super) fn edge(risk: &[SideRisk; 2], s: usize, x: i64, price: i64, n: i64, f: &Fair) -> f64 {
+    let b = [1., -1.][s] * (f.price - price as f64)
+        - risk[s].market_width - risk[s].selection.premium_ticks;
+    b * n as f64 - block_cost(risk, s, x, n, f)
+}
+
+// Concavity leaves only the two integers adjacent to the projected optimum.
+// If the venue minimum binds, compare its whole block with zero.
+pub(super) fn priced_lots(
+    risk: &[SideRisk; 2], s: usize, x: i64, price: i64, minimum: i64, f: &Fair,
+) -> i64 {
+    let cap = risk[s].risk_limit_lots;
+    if cap < minimum { return 0; }
+    let b = [1., -1.][s] * (f.price - price as f64)
+        - risk[s].market_width - risk[s].selection.premium_ticks;
+    let row = &risk[if b < 0. { 1-s } else { s }];
+    let k = coefficient(row, f);
+    let z = if b == 0. { 0. } else if k == 0. { f64::INFINITY } else {
+        inverse_time(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9, row.holding_seconds, b.abs()/k)
     };
-    if hi == 0 || allowed(hi) { return hi; }
-    let mut lo = 0;
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if allowed(mid) { lo = mid; } else { hi = mid; }
+    let optimum = z.copysign(b) - x as f64;
+    integer_block(optimum, minimum, cap, |n| edge(risk, s, x, price, n, f))
+}
+
+fn integer_block(optimum: f64, minimum: i64, cap: i64, value: impl Fn(i64) -> f64) -> i64 {
+    let lo = (optimum.floor() as i64).clamp(minimum, cap);
+    let hi = (optimum.ceil() as i64).clamp(minimum, cap);
+    let left = value(lo);
+    if hi != lo {
+        let right = value(hi);
+        if right.is_finite() && right > left.max(0.) { return hi; }
     }
-    lo
+    if left.is_finite() && left > 0. { lo } else { 0 }
 }
 
 pub(crate) fn assess(
@@ -1014,8 +1027,7 @@ pub(crate) fn assess(
     let gross = q.unsigned_abs() as f64 + high as f64 - low as f64;
     let spare = i.joint_extra_lots.max(0) as f64;
     let margin_pressure = gross / (gross + spare).max(1.);
-    let spread = (i.touch.ask_ticks - i.touch.bid_ticks) as f64 * 0.5;
-    let market = market_risk(f, spread, &i.feedback, i.now_ns)?;
+    let market = market_risk(f, &i.feedback, i.now_ns)?;
     let mut center = f.price;
     let sides = [0usize, 1].map(|s| {
         let r = 1 - s;
@@ -1033,7 +1045,6 @@ pub(crate) fn assess(
         };
         let MarketRisk {
             selection,
-            variance,
             tail_rate,
             uncertainty,
             latency_ticks,
@@ -1041,8 +1052,6 @@ pub(crate) fn assess(
             cancel_var,
             forecast_variance,
             calibrated_variance,
-            scale,
-            reference,
         } = market[s];
         let exposed = if s == 0 {
             high.max(0)
@@ -1061,17 +1070,11 @@ pub(crate) fn assess(
         let pos = q.unsigned_abs() as f64;
         let time = inventory_time(reverse, horizon, i.holding_by_side[s], pos);
         if !reducing {
-            center -= q as f64 * curvature * variance * time;
+            center -= q as f64 * curvature * (calibrated_variance * 1e9 / f.horizon_ns as f64).max(f.error_rate) * time;
         }
-        let inventory_width = if reducing { 0. } else {
-            let start = (exposed - held as f64).max(pos);
-            let marginal = exposure_integral(reverse, horizon, i.holding_by_side[s], start, start+1.);
-            curvature * variance * (marginal - pos * time).max(0.)
-        };
+        let inventory_width = 0.;
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
         let half_width = market_width + inventory_width + selection.premium_ticks;
-        let size_risk_ticks = scale;
-        let size_factor = reference / size_risk_ticks;
         SideRisk {
             selection,
             curvature,
@@ -1086,7 +1089,6 @@ pub(crate) fn assess(
             uncertainty_ticks: uncertainty,
             latency_ticks,
             cancel_ticks: cancel_var.sqrt(),
-            size_risk_ticks,
             margin_pressure,
             reachable_lots: exposed,
             utilization,
@@ -1096,15 +1098,12 @@ pub(crate) fn assess(
             forecast_variance,
             calibrated_variance,
             entry_supported: f.entry_clock_supported[s],
-            size_factor,
         }
     });
     if !center.is_finite()
         || sides.iter().any(|s| {
             !s.half_width.is_finite()
                 || !s.calibrated_variance.is_finite()
-                || !s.size_risk_ticks.is_finite()
-                || !(0. ..=1.).contains(&s.size_factor)
                 || !s.curvature.is_finite()
                 || s.release_seconds.is_some_and(|v| !v.is_finite())
         })
@@ -1134,5 +1133,38 @@ fn inventory_charge_is_additive_across_queue_and_holding_boundaries() {
         let parts = charge(0., 2.) + charge(2., 8.) + charge(8., 15.);
         assert!((charge(0., 15.) - parts).abs() < 1e-9);
         assert!(charge(7., 8.) <= charge(8., 9.));
+    }
+}
+
+#[test]
+fn inverse_matches_marginal_across_release_segments() {
+    let curve = Exit { ahead: 1., available: 10., delay_ns: 1_000_000_000, through_ns: 11_000_000_000 };
+    for e in [None, Some(curve), Some(Exit { ahead: 20., ..curve })] {
+        for held in [None, Some(5.), Some(13.)] {
+            for z in [0., 1., 3., 4., 9., 11.] {
+                let y = z * inventory_time(e, 11., held, z);
+                assert!((inverse_time(e, 11., held, y) - z).abs() < 1e-10);
+                let delta = 1e-5;
+                let derivative = exposure_integral(e, 11., held, z, z+delta) / delta;
+                assert!((derivative - y).abs() < 0.001);
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_projection_compares_block_with_zero_and_respects_capacity() {
+    // Quadratic C(z) = z²/2. When b < 0 and X < 0, releasing the
+    // inventory remains worthwhile up to a finite negative terminal X.
+    for (x, b, min, cap, want) in [
+        (-19., -0.25, 10, 50, 19), (-19., 1.75, 10, 50, 21),
+        (0., 5., 10, 50, 0), (0., 5.25, 10, 50, 10),
+        (2., 30., 10, 17, 17), (4., 16.5, 10, 50, 12),
+    ] {
+        let best = integer_block(b-x, min, cap, |n| {
+            let n = n as f64;
+            n * (b-x-n/2.)
+        });
+        assert_eq!(best, want);
     }
 }

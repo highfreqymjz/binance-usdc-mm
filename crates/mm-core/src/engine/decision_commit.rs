@@ -102,7 +102,7 @@ impl State {
                     if original.deferred[s].is_some() { inputs.entry[s] = false; }
                 }
                 let next = crate::control::select::current_target(&inputs,&model,&control.continuation,original.price_ticks)?;
-                point_identified = next.external_bounds.is_none()
+                point_identified = !next.fair.partial_depth
                     && original.fair.excitation_dominant == next.fair.excitation_dominant;
                 // Only a signed action or an incumbent renewal binds the side.
                 // A vacant, untouched peer cannot invalidate the other action.
@@ -117,7 +117,8 @@ impl State {
                     !next.sides[s].covers(original.sides[s])
                         || original.eligibility[s] != next.eligibility[s]
                 });
-                if original.fair.horizon_ns != next.fair.horizon_ns || changed {
+                point_identified &= original.fair.horizon_ns == next.fair.horizon_ns;
+                if changed {
                     return Err("deferred quote target changed".into());
                 }
             }
@@ -177,26 +178,18 @@ impl State {
                 // An economic certificate above requires a working cut.
                 self.refresh_execution(false)?;
                 let commands = record.plan.commands.as_slice();
-                // Two prepared peers exclude the same two command IDs and
-                // neither has been accepted. Only the peer identifier differs.
-                // Recompute from live state at Attempt and again at dispatch.
-                let pair = match commands {
-                    [first, second] if commands.iter().all(|c|
-                        self.commands.get(&c.id).is_some_and(|i| i.status == CommandStatus::Prepared)
-                    ) => Some(self.prepared_working_cut(first.id, Some(second.id))?),
-                    _ => None,
-                };
+                // Each cut recognizes only the opposite command's exact
+                // acknowledgement; its own pending generation stays bound.
+                let paired = commands.len() == 2 && commands.iter().all(|c|
+                    self.commands.get(&c.id).is_some_and(|i| i.status == CommandStatus::Prepared));
                 for (index, command) in commands.iter().enumerate() {
                     let filled = match &command.action {
                         Action::Cancel { key } => Some(self.orders.get(&key.id)
                             .ok_or("economic cancel target missing")?.order.filled),
                         _ => None,
                     };
-                    let cut = match &pair {
-                        Some(shared) if index == 0 => shared.clone(),
-                        Some(shared) => PreparedCut { peer: Some(commands[0].id), ..shared.clone() },
-                        None => self.prepared_working_cut(command.id, None)?,
-                    };
+                    let peer = paired.then(|| commands[1 - index].id);
+                    let cut = self.prepared_working_cut(command.id, peer)?;
                     let intent = self.commands.get_mut(&command.id).ok_or("missing decided intent")?;
                     intent.economic_cancel_filled = filled;
                     if matches!(command.action,Action::Post{..}|Action::Amend{..}) {
@@ -233,7 +226,7 @@ impl State {
             let cancel=t.fair.timing.iter().find(|t| t.operation==1).ok_or("missing withdrawal evidence")?;
             let deadline=super::maker_cutoff(record.review_ns,economic_until,cancel.last_ns);
             let current_forecast = now_ns < evaluated_ns.saturating_add(t.fair.horizon_ns);
-            if deadline>now_ns && current_forecast && point_identified && t.external_bounds.is_none()
+            if deadline>now_ns && current_forecast && point_identified && !t.fair.partial_depth
                 && let (Ok(basis),Ok(response),Some(ms),Ok(view))=(model.market_basis_sha256(),
                     model.public_response.as_deref(),self.execution.depth_ms,self.public_mid(now_ns)) {
                 let live=self.live_quality_keys();

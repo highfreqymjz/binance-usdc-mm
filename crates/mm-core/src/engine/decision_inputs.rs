@@ -53,17 +53,19 @@ impl State {
             let gross=i64::try_from(i128::from(high)-i128::from(low)+i128::from(self.ledger.position).abs())
                 .map_err(|_|"joint gross overflow")?;
             let price=(*price).max(self.risk_marks(health)?[1]);
-            let mut left=0;
-            let mut right=lattice.end().saturating_sub(high/units.lot).max(0)
-                .saturating_add((low/units.lot).saturating_sub(*lattice.start()).max(0))
-                .min((i64::MAX-gross)/units.lot);
-            while left<right {
-                let mid=right-(right-left)/2;
-                if margin.check_obligations(contract,price,gross+mid*units.lot,[0,0]).is_ok() {
-                    left=mid;
-                } else {right=mid-1;}
-            }
-            left
+            let unit = contract.notional(price, units.lot)?;
+            let (_, leverage) = contract.initial_margin_rate();
+            let room = |cash| funded_principal(cash, leverage, &contract.maintenance)
+                .map(|value| value / unit);
+            let equity = room(margin.equity)?;
+            let free = if margin.free_margin < 0 { 0 } else {
+                room(margin.free_margin.checked_add(margin.prepaid).ok_or("margin credit overflow")?)?
+                    .checked_add(i128::from(margin.held_atoms / units.lot)).ok_or("held capacity overflow")?
+            };
+            let limit = equity.min(free).min(i128::from(i64::MAX / units.lot)) as i64;
+            limit.saturating_sub(gross/units.lot).max(0)
+                .min(lattice.end().saturating_sub(high/units.lot).max(0)
+                    .saturating_add((low/units.lot).saturating_sub(*lattice.start()).max(0)))
         } else {0};
         let (_, funding_clock, (earliest_funding_ns, _)) =
             self.current_inventory_funding(now_ns)?;
@@ -95,13 +97,35 @@ impl State {
                 &self.book,if s==0 {1}else{-1},[touch.bid_ticks,touch.ask_ticks][s].checked_mul(units.tick)?,units.lot));
             (displayed, scope.book_matches().then(|| market.features.clone()).flatten())
         };
+        let partial = scope.usable() && own != certain
+            && (features.is_none() || uncertain_touch || (newer && lower.is_some()));
+        let features = if partial {
+            let mut z = crate::control::market::identified_features(&self.book,own,certain,&model.market)?;
+            if newer {
+                for (value, feature) in z.iter_mut().zip(&model.market.features) {
+                    if matches!(feature, crate::control::model::MarketFeature::DepthImbalance { levels: 1 }) {
+                        let [b,a] = touch.depth_lots.map(|q| q as f64);
+                        *value = if lower.is_some() { 0. } else { (b-a)/(b+a) };
+                    }
+                }
+            }
+            Some(z)
+        } else { features };
+        let mid_bounds = if partial {
+            let inner = lower.as_ref().unwrap_or(&touch);
+            Some([(touch.bid_ticks as f64 + inner.ask_ticks as f64)*0.5,
+                  (inner.bid_ticks as f64 + touch.ask_ticks as f64)*0.5])
+        } else { None };
         self.check_touch_support(model, &touch, lower.as_ref())
             .map_err(|_| "market outside the model support")?;
         let external_ladder = (0..model.market.parameters.channels.len()/6).map(|d| {
             [0,1].map(|side| {
                 if newer {
-                    return (d == 0 && scope.sweep_touch(side)).then_some(touch.depth_lots[side]);
+                    let exact = lower.as_ref().is_none_or(|other| other.depth_lots[side] == touch.depth_lots[side]);
+                    return (d == 0 && exact && scope.sweep_touch(side)).then_some(touch.depth_lots[side]);
                 }
+                if lower.as_ref().is_some_and(|t| [t.bid_ticks,t.ask_ticks][side]
+                    != [touch.bid_ticks,touch.ask_ticks][side]) { return None; }
                 let sign: i8 = if side == 0 { 1 } else { -1 };
                 let price = if side == 0 { touch.bid_ticks.checked_sub(d as i64)? }
                     else { touch.ask_ticks.checked_add(d as i64)? }.checked_mul(units.tick)?;
@@ -124,14 +148,11 @@ impl State {
         }
         Ok((ControlInputs {
             displayed_touch,
-            book: &self.book, own_bounds: [own, certain],
+            mid_bounds,
             external_ladder,
             calibration: market.calibration.clone(),
             joint_extra_lots, holding_by_side:[1,-1].map(|q|self.holding.seconds(q,self.ledger.position,now_ns)),
             feedback:self.realized.feedback.for_basis(&model.market_basis_sha256()?),
-            displays: if scope.book_matches() && own!=certain && (features.is_none() || uncertain_touch){
-                Some(crate::control::market::Displays::new(&self.book,own,certain)?)
-            }else{None},
             memory,features,
             lattice: [*lattice.start(),*lattice.end()],
             next_order_id: self.next_order_id()?,
@@ -372,5 +393,48 @@ impl State {
             working_transition_cut,
             service_identity_sequence: self.service_identity.as_ref().map(|identity| identity.sequence),
         })
+    }
+}
+
+// Invert ceil(N / leverage) and ceil(N r) - cumulative together.
+// This is the gross principal envelope only. Directional sweep liabilities
+// remain in the funded lattice and the final plan checks every prefix.
+fn funded_principal(cash: i128, leverage: i128, brackets: &[crate::risk::Bracket]) -> Result<i128> {
+    if cash < 0 { return Ok(0); }
+    let initial = cash.checked_mul(leverage).ok_or("principal capacity overflow")?;
+    let mut limit = 0;
+    for b in brackets {
+        if b.floor != limit || b.cap <= b.floor || b.rate_denominator <= 0
+            || b.rate_numerator < 0 || b.cumulative < 0 || leverage <= 0 {
+            return Err("invalid principal schedule".into());
+        }
+        let mut end = initial.min(b.cap - 1);
+        if b.rate_numerator > 0 {
+            let budget = cash.checked_add(b.cumulative)
+                .and_then(|x| x.checked_mul(b.rate_denominator)).ok_or("maintenance capacity overflow")?;
+            end = end.min(budget / b.rate_numerator);
+        }
+        if end < b.cap - 1 || initial < b.cap {
+            return Ok(end.max(b.floor.saturating_sub(1)).max(0));
+        }
+        limit = b.cap;
+    }
+    if limit == 0 { return Err("missing principal schedule".into()); }
+    Ok(limit - 1)
+}
+
+#[test]
+fn direct_principal_matches_rounded_tier_boundaries() {
+    use crate::risk::{Bracket, maintenance};
+    let tiers = [
+        Bracket { floor:0, cap:100, rate_numerator:1, rate_denominator:10, cumulative:0 },
+        Bracket { floor:100, cap:300, rate_numerator:3, rate_denominator:10, cumulative:20 },
+    ];
+    for leverage in [2,5,10,20] {
+        for cash in 0..=150 {
+            let n = funded_principal(cash, leverage, &tiers).unwrap();
+            let funded = |v| v <= cash * leverage && maintenance(v,&tiers).is_ok_and(|m| m<=cash);
+            assert!(funded(n) && !funded(n+1));
+        }
     }
 }

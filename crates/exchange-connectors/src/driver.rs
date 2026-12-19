@@ -953,45 +953,39 @@ impl Driver {
     pub(crate) fn begin_mutation_turn(&mut self) {
         self.dispatch_paused = true;
     }
-    pub(crate) fn unsent_dispatch(&self) -> bool {
-        self.dispatch.as_ref().is_some_and(|task| task.unsent())
-    }
-    pub(crate) fn release_cancel(&mut self, engine: &mut Engine, session: &Session) -> Result<()> {
-        if self.dispatch.as_ref().is_some_and(|task| task.is_cancel() && task.unsent()) {
-            self.revalidate_pending(engine, session)?;
-            self.resume_dispatch(engine)?;
-        }
-        Ok(())
-    }
-    fn resume_dispatch(&mut self, engine: &mut Engine) -> Result<bool> {
-        let Some(task) = &mut self.dispatch else { return Ok(false) };
-        if !task.resume() { return Ok(false); }
-        // WS resume is synchronous. Journal delivery before any inbound
-        // evidence (including a peer's answer) can close the decision.
-        task.record_sent(engine)?;
-        if let Some(peer) = task.ws_handoff()
-            && let Some(mut next) = self.staged_leg.take() {
-            self.sent_leg = self.dispatch.take();
-            next.bind_peer(Some(peer));
-            self.hold.bind(&next);
+    /// Validate both independently durable attempts on one committed cut.
+    /// Between the socket writes no Core fact can change. A Sent event only
+    /// stamps delivery; it changes neither exposure nor the request charge.
+    /// Publishing it between frames would let a fast ACK systematically win
+    /// the peer race. The channel still checks for that ACK under its lock.
+    pub(crate) fn finish_mutation_turn(&mut self, engine: &mut Engine, session: &Session) -> Result<()> {
+        self.dispatch_paused = false;
+        self.revalidate_pending(engine, session)?;
+        let Some(first) = &mut self.dispatch else { return Ok(()) };
+        if let Some(next) = &mut self.staged_leg {
             let clock = &self.clock;
-            // No intervening ingress. Sent is already in the Core and both
-            // commands have independent deadlines, budgets and WAL identities.
-            let revoked = next.revalidate(engine, |_| clock.now_ns())?;
-            if let Some(reason) = revoked {
-                use crate::runlog::{Category,Event,Reason};
-                self.runlog.emit(Event::new(Category::Command,Reason::CommandRevokedAfterAttempt)
+            if let Some(reason) = next.revalidate(engine, |_| clock.now_ns())? {
+                use crate::runlog::{Category, Event, Reason};
+                self.runlog.emit(Event::new(Category::Command, Reason::CommandRevokedAfterAttempt)
                     .command(next.command_id()).state_sequence(engine.state().sequence).detail(&reason));
             }
-            if next.resume() { next.record_sent(engine)?; }
-            self.dispatch = Some(next);
+        }
+        if !first.resume() { return Ok(()) }
+        if let Some(peer) = first.ws_handoff()
+            && let Some(mut next) = self.staged_leg.take()
+        {
+            next.bind_peer(Some(peer));
+            self.hold.bind(&next);
+            next.resume();
+            // Both liabilities are already in the durable account image.
+            // A crash at either handoff requires reconciliation, never retry.
+            first.record_sent(engine)?;
+            next.record_sent(engine)?;
+            self.sent_leg = self.dispatch.replace(next);
+        } else {
+            first.record_sent(engine)?;
         }
         if let Some(waker) = &self.waker { waker.wake(); }
-        Ok(true)
-    }
-    pub(crate) fn finish_mutation_turn(&mut self, engine: &mut Engine) -> Result<()> {
-        self.dispatch_paused = false;
-        self.resume_dispatch(engine)?;
         Ok(())
     }
     pub fn begin_shutdown(&mut self, engine: &mut Engine) -> Result<()> {

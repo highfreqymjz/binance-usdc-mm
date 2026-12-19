@@ -726,13 +726,10 @@ pub struct AsyncDispatch {
     deadline: std::sync::Arc<std::sync::Mutex<u64>>,
     finished: bool,
     rest_reserve_ns: u64,
-    wal_deadline: std::time::Instant,
     completion_deadline: std::time::Instant,
     completion_deadline_ns: u64,
-    durable_attempt: Option<u64>,
     cancel: bool,
     attempt_ns: u64,
-    attempted: std::time::Instant,
     durable_wait_ns: Option<u64>,
     response_ns: Option<u64>,
 }
@@ -796,15 +793,17 @@ impl AsyncDispatch {
         let attempted = clock.origin.checked_add(std::time::Duration::from_nanos(
             before.checked_sub(clock.base_ns).ok_or("attempt predates service clock")?,
         )).ok_or("asynchronous attempt time overflow")?;
+        // Encoding and scheduling consume this leg's original request
+        // window. Starting the durable Attempt cannot reset that clock.
+        let setup_ms = crate::rest::system_wall_ms()?.checked_sub(options.timestamp_ms)
+            .ok_or(WRITE_NOT_COVERED)?;
+        let remaining = options.maximum_admission_ns
+            .saturating_sub(setup_ms.saturating_mul(1_000_000));
         let available = deadline.saturating_sub(before);
-        if available == 0 || (!ws && available <= options.maximum_admission_ns) {
+        if remaining == 0 || available == 0 || (!ws && available <= remaining) {
             return Err(WRITE_NOT_COVERED.into());
         }
-        let admission_ns = options.maximum_admission_ns.min(available);
-        let wal_window_ns = options.maximum_admission_ns.checked_add(timeout_ns)
-            .ok_or("asynchronous WAL window overflow")?;
-        let wal_deadline = attempted.checked_add(std::time::Duration::from_nanos(wal_window_ns))
-            .ok_or("asynchronous WAL deadline overflow")?;
+        let admission_ns = remaining.min(available);
         let window_ns = admission_ns.checked_add(timeout_ns)
             .ok_or("asynchronous completion window overflow")?;
         let completion_deadline_ns = before.checked_add(window_ns)
@@ -839,8 +838,11 @@ impl AsyncDispatch {
             engine.take_command(id, before, options.accounting_time)?;
             None
         };
-        // Writes start paused until their Attempt record is durable and the
-        // reactor revalidates, including protective/economic cancels.
+        // stage_command_attempt returns only after synchronous publication.
+        // Observe it here, before staging another leg or constructing traces.
+        // The final transport gate stays paused through risk revalidation.
+        let durable_wait_ns = durable_attempt.map(|_|
+            u64::try_from(attempted.elapsed().as_nanos()).unwrap_or(u64::MAX));
         let revalidated: Result<u64> = (|| {
             let after = clock.now_ns()?;
             if after < before || after.saturating_sub(before) > admission_ns {
@@ -906,7 +908,7 @@ impl AsyncDispatch {
                 let worker_clock = clock.clone();
                 let owner = options.owner.to_owned();
                 let term = options.term;
-                let maximum_admission_ns = options.maximum_admission_ns;
+                let maximum_admission_ns = admission_ns;
                 let timestamp_ms = options.timestamp_ms;
                 let worker_handoff = handoff.clone();
                 let worker_deadline = live_deadline.clone();
@@ -1013,14 +1015,11 @@ impl AsyncDispatch {
             deadline: live_deadline,
             finished: false,
             rest_reserve_ns,
-            wal_deadline,
             completion_deadline,
             completion_deadline_ns,
-            durable_attempt,
             cancel,
             attempt_ns: before,
-            attempted,
-            durable_wait_ns: None,
+            durable_wait_ns,
             response_ns: None,
         };
         // A write permitted from its admission goes now.
@@ -1057,8 +1056,7 @@ impl AsyncDispatch {
     }
     pub(crate) fn resume(&self) -> bool {
         use std::sync::atomic::Ordering;
-        if self.durable_attempt.is_none()
-            && self.handoff.compare_exchange(WRITE_PAUSED, WRITE_PERMITTED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        if self.handoff.compare_exchange(WRITE_PAUSED, WRITE_PERMITTED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             match &self.writer {
                 Writer::Thread { worker, .. } => worker.unpark(),
                 Writer::Ws(_) => self.send_permitted(),
@@ -1084,14 +1082,6 @@ impl AsyncDispatch {
         &mut self, engine: &mut Engine,
         refresh: impl FnOnce(&mut Engine) -> Result<u64>,
     ) -> Result<Option<String>> {
-        if let Some(sequence) = self.durable_attempt {
-            if !engine.command_attempt_durable(sequence)? {
-                return Ok(None);
-            }
-            self.durable_wait_ns.get_or_insert_with(|| {
-                u64::try_from(self.attempted.elapsed().as_nanos()).unwrap_or(u64::MAX)
-            });
-        }
         let now = refresh(engine)?;
         let revoked = match self.recheck(engine.state(), now) {
             Err(reason) if self.cancel_unsent() => {
@@ -1103,7 +1093,6 @@ impl AsyncDispatch {
             },
             _ => None,
         };
-        self.durable_attempt = None;
         Ok(revoked)
     }
     /// Commit the time the write was handed to its socket, once the
@@ -1153,7 +1142,7 @@ impl AsyncDispatch {
         }
     }
     pub(crate) fn awaiting_ws_answer(&self) -> bool {
-        self.ws && !self.finished && self.sent_recorded && self.durable_attempt.is_none()
+        self.ws && !self.finished && self.sent_recorded
             && self.sent_ns.load(std::sync::atomic::Ordering::Acquire) != 0
             && !self.not_sent.load(std::sync::atomic::Ordering::Acquire)
             && std::time::Instant::now() < self.completion_deadline
@@ -1184,20 +1173,6 @@ impl AsyncDispatch {
             return Ok(None);
         }
         self.record_sent(engine)?;
-        // A revoked worker may finish while its Attempt is still flushing.
-        // Persist its terminal record through the same ordered chain once
-        // that prefix is durable. A missed deadline still exits to recovery.
-        if self.durable_attempt.is_some_and(|_| {
-            std::time::Instant::now() >= self.wal_deadline
-        }) {
-            self.cancel_unsent();
-            return Err("order admission exceeded its bounded WAL completion deadline".into());
-        }
-        if let Some(sequence) = self.durable_attempt
-            && !engine.command_attempt_durable(sequence)?
-        {
-            return Ok(None);
-        }
         let polled = match &self.writer {
             Writer::Thread { receiver, .. } => receiver.try_recv(),
             Writer::Ws(writer) => {

@@ -35,24 +35,12 @@ fn revalidation_never_reprices_or_enlarges_the_signed_order() {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ScenarioRisk {
-    pub price_limits: [i64; 2],
-    pub uncertainty_ticks: f64,
-    pub risk_limit_lots: [i64; 2],
-    pub size_factor: [f64; 2],
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Target {
-    pub scenario_risk: Option<ScenarioRisk>,
-    pub external_bounds: Option<([f64; 2], usize)>,
     pub price_ticks: [i64; 2],
     pub size_lots: [i64; 2],
     pub headroom_lots: [i64; 2],
-    pub external_depth_lots: [Option<i64>; 2],
     pub joint_extra_lots: i64,
     pub inventory_lots: i64,
-    pub inventory_fraction: f64,
     pub eligibility: [Eligibility; 2],
     pub fair: Fair,
     pub observed_holding_seconds: [Option<f64>; 2],
@@ -69,7 +57,6 @@ pub struct Target {
 pub enum Eligibility {
     Ready,
     Pending,
-    ExternalUncertain,
     EntryUnavailable,
     TimingUnavailable,
     DepthUnavailable,
@@ -87,58 +74,6 @@ pub struct Priority {
     pub replace_seconds: f64,
 }
 
-// A supported physical price need not have a fitted Hawkes channel.
-// Beyond the model domain read only the exact level on the matched L2 cut.
-fn observed(i: &ControlInputs<'_>, s: usize, ticks: i64) -> Option<i64> {
-    let d = super::risk::distance(i, s, ticks)?;
-    if let Some(row) = i.external_ladder.get(d) { return row[s]; }
-    if !i.depth.ladder(s) { return None; }
-    let sign = [1_i8, -1][s];
-    let price = ticks.checked_mul(i.tick_atoms)?;
-    let unit = i.contract.units().lot;
-    let level = super::execution::covered_depth_lots(i.book, sign, price, unit)?;
-    let [lo, hi] = i.own_bounds.map(|m| m.get(&(i64::from(sign),price)).copied().unwrap_or(0));
-    if lo != hi || lo % i128::from(unit) != 0 { return None; }
-    level.checked_sub(i64::try_from(lo / i128::from(unit)).ok()?).filter(|n| *n >= 0)
-}
-
-// Deleveraging and fresh participation share one order. A reducing lot
-// consumes one lot of displayed depth but no new inventory budget.
-fn display_lots(depth: i64, factor: f64, closing: i64, minimum: i64, maximum: i64) -> i64 {
-    let cap = depth.min(maximum);
-    if cap < minimum || minimum <= 0 || !(0. ..=1.).contains(&factor) { return 0; }
-    let release = closing.min(cap);
-    // Pure release never borrows a lot from unavailable fresh capacity.
-    // Liquidity scales the observed depth, not the already priced cap.
-    let fresh = ((depth - release) as f64 * factor).floor() as i64;
-    let lots = release + fresh.min(cap - release);
-    if lots >= minimum { lots } else { 0 }
-}
-
-#[test]
-fn sizing_separates_release_from_incremental_inventory() {
-    assert_eq!(display_lots(80, 0., 19, 10, 100), 19);
-    assert_eq!(display_lots(80, 0., 9, 10, 100), 0);
-    assert_eq!(display_lots(80, 0.5, 19, 10, 25), 25);
-    assert_eq!(display_lots(80, 0.5, 0, 10, 100), 40);
-    assert_eq!(display_lots(80, 0.5, 0, 10, 10), 10);
-    for closing in 0..=19 {
-        for maximum in 0..=24 {
-            let mut previous = 0;
-            for factor in [0., 0.25, 1.] {
-                let n = display_lots(21, factor, closing, 5, maximum);
-                assert!(n == 0 || (5..=maximum.min(21)).contains(&n));
-                if factor == 0. { assert!(n <= closing); }
-                if closing >= 5 && maximum >= 5 { assert!(n >= closing.min(maximum)); }
-                assert!(n >= previous);
-                previous = n;
-            }
-        }
-    }
-}
-
-// Compare time to the first lot at the two actual levels. A less passive
-// resting price, missing queue, or oversized obligation cannot qualify.
 fn priority(
     clock: &super::fair::ServiceClock<'_>,
     i: &ControlInputs<'_>,
@@ -168,16 +103,99 @@ fn priority(
     })
 }
 
-fn passive_prices(raw: [i64;2], external: [i64;2], visible: [i64;2]) -> [i64;2] {
-    [raw[0].min(external[0]).min(visible[0]), raw[1].max(external[1]).max(visible[1])]
+// Pre-reserve each feasible minimum. Closing demand beyond that minimum
+// also consumes gross resources, but precedes every discretionary increase.
+fn allocate(free: i64, demand: [i64;2], minimum: [i64;2], release: [i64;2], first: usize) -> [i64;2] {
+    let mut left = free;
+    let mut amount = [0;2];
+    let mut eligible = demand;
+    for s in [first,1-first] {
+        if minimum[s] > left {
+            eligible[s] = 0;
+        } else {
+            amount[s] = minimum[s];
+            left -= minimum[s];
+        }
+    }
+    for s in [first,1-first] {
+        let close = (release[s].min(eligible[s]) - amount[s]).clamp(0,left);
+        amount[s] += close;
+        left -= close;
+    }
+    let extra = [0,1].map(|s| i128::from(eligible[s] - amount[s]));
+    let sum = extra[0] + extra[1];
+    if sum != 0 {
+        for s in 0..2 {
+            amount[s] += (extra[s] * i128::from(left).min(sum) / sum) as i64;
+        }
+    }
+    amount
+}
+
+fn funded_additions(
+    [q,low,high]: [i64;3], gross_room: i64, principal: i64, add: [i64;2],
+    minimum: [i64;2], release: [i64;2], preferred: usize,
+) -> [i64;2] {
+    let mut need = allocate(gross_room.min(principal), add, minimum, release, preferred);
+    // The account reserves the held principal once for a pure unwind.
+    // Never extend this exemption across zero or to a mixed portfolio.
+    if (q > 0 && high == q && low >= 0) || (q < 0 && low == q && high <= 0) {
+        let closing_room = release[preferred].min(gross_room);
+        if need[1-preferred] == 0 && closing_room >= minimum[preferred] {
+            need[preferred] = need[preferred].max(closing_room);
+        }
+    }
+    need
 }
 
 #[test]
-fn passive_projection_does_not_improve_or_pull_deeper_quotes_inward() {
-    assert_eq!(passive_prices([101,101],[100,103],[100,103]), [100,103]);
-    assert_eq!(passive_prices([101,102],[100,103],[100,103]), [100,103]);
-    assert_eq!(passive_prices([99,105],[100,103],[100,103]), [99,105]);
-    assert_eq!(passive_prices([101,102],[99,104],[100,103]), [99,104]);
+fn funded_unwind_cannot_spend_held_principal_across_zero() {
+    let long = |low, high, room| funded_additions(
+        [19,low,high], room, 0, [40,40], [10,10], [0,low.max(0)], 1);
+    assert_eq!(long(19,19,40), [0,19]);
+    assert_eq!(long(19,19,13), [0,13]);
+    assert_eq!(long(9,19,40), [0,0]);
+    assert_eq!(long(19,20,40), [0,0]);
+    assert_eq!(long(-1,19,40), [0,0]);
+    assert_eq!(funded_additions([-19,-19,-19],40,0,[40,40],[10,10],[19,0],0),[19,0]);
+}
+
+#[test]
+fn shared_capital_preserves_minimums_and_prioritizes_release() {
+    let mut prior = [0,0];
+    for free in 0..=180 {
+        let funded = allocate(free,[80,80],[10,10],[0,19],1);
+        assert!(funded[0]+funded[1] <= free);
+        for s in 0..2 {
+            assert!(funded[s] == 0 || (10..=80).contains(&funded[s]));
+            // At the exact admission of the second minimum the first
+            // gives up discretionary lots. Beyond that both are monotone.
+            if free != 20 { assert!(funded[s] >= prior[s]); }
+        }
+        prior = funded;
+    }
+    assert_eq!(allocate(19,[80,80],[10,10],[0,19],1), [0,19]);
+    assert_eq!(allocate(20,[80,80],[10,10],[0,19],1), [10,10]);
+    assert_eq!(allocate(29,[80,80],[10,10],[0,19],1), [10,19]);
+    assert_eq!(allocate(40,[70,30],[10,10],[0,0],0), [25,15]);
+    assert_eq!(allocate(9,[80,80],[10,10],[0,19],1), [0,0]);
+}
+
+fn strict_passive(s: usize, boundary: f64, maker: i64) -> Result<i64> {
+    if !boundary.is_finite() || boundary.abs() >= (1_u64 << 53) as f64 {
+        return Err("quote grid out of range".into());
+    }
+    Ok(if s == 0 { maker.min(boundary.ceil() as i64 - 1) }
+       else { maker.max(boundary.floor() as i64 + 1) })
+}
+
+#[test]
+fn positive_edge_inside_the_spread_stays_passive() {
+    // Book 6010 / 6014. A zero edge at 6012 must round strictly out.
+    assert_eq!(strict_passive(0, 6012., 6013).unwrap(), 6011);
+    assert_eq!(strict_passive(1, 6012., 6011).unwrap(), 6013);
+    assert_eq!(strict_passive(0, 6015.1, 6013).unwrap(), 6013);
+    assert_eq!(strict_passive(1, 6008.1, 6011).unwrap(), 6011);
 }
 
 pub(crate) fn target(
@@ -185,8 +203,8 @@ pub(crate) fn target(
     c: &LocalContinuation,
     model: &super::model::Model,
     (fair, integrals): (Fair, super::fair::Integrals),
-    common_price: Option<[i64; 2]>,
-) -> Result<(Target, super::fair::Integrals)> {
+    signed_prices: Option<[i64; 2]>,
+) -> Result<Target> {
     let clock = super::fair::ServiceClock::new(i, model, &fair, integrals)?;
     let q = i.inventory_lots;
     let bbo = i.economic_bbo.ok_or("missing passive boundaries")?;
@@ -216,15 +234,6 @@ pub(crate) fn target(
         hi.saturating_sub(high).max(0),
         low.saturating_sub(lo).max(0),
     ];
-    let bound = if q >= 0 {
-        hi.max(0)
-    } else {
-        lo.saturating_neg().max(0)
-    };
-    let x = (q as f64 / bound.max(1) as f64).clamp(-1., 1.);
-    // Closing demand already accounts for inventory. Across zero, never
-    // give fresh exposure the reducing leg's participation boost.
-    let inventory_factor = [1. - x.max(0.), 1. + x.min(0.)];
     let held = old.map(|o| o.map_or(0, |o| o.remaining_lots));
     let before = [high.saturating_sub(held[0]), low.saturating_neg().saturating_sub(held[1])];
     let (center, mut risk) = super::risk::assess(
@@ -236,21 +245,39 @@ pub(crate) fn target(
         cash,
         wealth,
     )?;
-    // Project onto the passive external ladder before pricing service or inventory.
-    let bid = (center - risk[0].half_width).floor();
-    let ask = (center + risk[1].half_width).ceil();
-    if !(bid >= 1. && ask >= bid && ask < (1_u64 << 53) as f64) {
-        return Err("quote grid out of range".into());
+    // Price the smallest executable block at the passive boundaries.
+    // Recompute the actual notional minimum once after outward rounding.
+    let mut passive = [i.touch.ask_ticks.min(top[1]/tick) - 1,
+        i.touch.bid_ticks.max(top[0]/tick).checked_add(1).ok_or("maker grid overflow")?];
+    let rules = &i.contract.limits;
+    if rules.max_price > 0 { passive[0] = passive[0].min(rules.max_price / tick); }
+    let first = 1 + rules.min_price.saturating_sub(1).max(0) / tick;
+    passive[1] = passive[1].max(first);
+    if let Some(band) = &i.contract.price_band {
+        let [lower, upper] = band.quote_bounds(i.official_mark)?;
+        let unit = i128::from(tick);
+        passive[0] = passive[0].min((upper / unit).min(i128::from(i64::MAX)) as i64);
+        passive[1] = passive[1].max(i64::try_from((lower+unit-1)/unit).map_err(|_|"ask band overflow")?);
     }
-    let mut prices = passive_prices([bid as i64,ask as i64],
-        [i.touch.bid_ticks,i.touch.ask_ticks],[top[0]/tick,top[1]/tick]);
+    let mut prices = passive;
+    for s in 0..2 {
+        let sign = [1., -1.][s];
+        let reference = passive[s].max(1).checked_mul(tick).ok_or("block price overflow")?;
+        let m = i.contract.minimum_post_lots(reference)?;
+        let cost = super::risk::block_cost(&risk, s, before[s], m, &fair) / m as f64;
+        let row = &mut risk[s];
+        row.inventory_width = cost - sign * (fair.price - center);
+        row.half_width = row.market_width + row.inventory_width + row.selection.premium_ticks;
+        let boundary = fair.price - sign * (row.market_width + row.selection.premium_ticks + cost);
+        prices[s] = strict_passive(s, boundary, passive[s])?;
+    }
     if let Some(o) = old[1] {
         prices[0] = prices[0].min(o.price_ticks - 1);
     }
     if let Some(o) = old[0] {
         prices[1] = prices[1].max(o.price_ticks.checked_add(1).ok_or("price overflow")?);
     }
-    if let Some(limit) = common_price {
+    if let Some(limit) = signed_prices {
         prices[0] = prices[0].min(limit[0]);
         prices[1] = prices[1].max(limit[1]);
     }
@@ -263,19 +290,14 @@ pub(crate) fn target(
     let closing = before.map(|x| x.saturating_neg().max(0));
     let can_keep = [0usize, 1].map(|s| {
         let Some(o) = old[s] else { return false };
-        let boundary = center - [1., -1.][s] * keep[s].half_width;
-        let safe = (o.price_ticks as f64 - boundary) * [1., -1.][s] <= 0.
-            && held[s] <= super::risk::priced_lots(&keep, s, before[s], o.price_ticks, &fair);
+        let safe = held[s] <= super::risk::priced_lots(&keep, s, before[s], o.price_ticks, 1, &fair);
         let covered = o
             .price_ticks
             .checked_mul(tick)
             .is_some_and(|p| i.depth.permits(s, p, top));
         // Remainders already own a slot. Require actual price coverage,
         // but never an exact posterior or a new-order minimum for renewal.
-        safe && covered && observed(i, s, o.price_ticks).is_some_and(|depth| {
-            held[s] <= closing[s] || held[s] <= display_lots(depth,
-                keep[s].size_factor * inventory_factor[s], closing[s], 1, risk[s].risk_limit_lots)
-        })
+        safe && covered
     });
     let mut priority_checks = [None; 2];
     let mut minimum_lots = [None; 2];
@@ -318,32 +340,30 @@ pub(crate) fn target(
             continue;
         }
         let price = prices[s].checked_mul(tick).ok_or("price overflow")?;
+        if price <= 0 || price < rules.min_price || (rules.max_price > 0 && price > rules.max_price) {
+            eligibility[s] = Eligibility::EntryUnavailable;
+            continue;
+        }
         let anchored = old[s].is_none() && price == top[s] && i.depth.post_anchor(s).is_some();
         if !anchored && !i.depth.permits(s, price, top) {
             eligibility[s] = Eligibility::DepthUnavailable;
             continue;
         }
-        let limit = (i.contract.limits.max_quantity / lot)
+        let limit = (rules.max_quantity / lot)
             .saturating_sub(old[s].map_or(0, |o| o.filled_lots))
-            .max(0)
-            .min(held[s].saturating_add(cap[s]));
-        let Some(depth) = observed(i, s, prices[s]) else {
-            eligibility[s] = Eligibility::DepthUnavailable;
-            continue;
-        };
+            .max(0);
         let Ok(minimum) = i.contract.minimum_post_lots(price) else {
             eligibility[s] = Eligibility::EntryUnavailable;
             continue;
         };
         minimum_lots[s] = Some(minimum);
-        let factor = risk[s].size_factor * inventory_factor[s];
-        let economic_cap = super::risk::priced_lots(&risk, s, before[s], prices[s], &fair);
+        let economic_cap = super::risk::priced_lots(&risk, s, before[s], prices[s], minimum, &fair);
         let maximum = limit.min(economic_cap);
         if maximum < minimum {
             eligibility[s] = Eligibility::RiskLimited;
             continue;
         }
-        size[s] = display_lots(depth, factor, closing[s], minimum, maximum);
+        size[s] = maximum;
     }
     // A known excessive resting obligation must not survive a failed
     // repricing or missing new entry evidence. Pending commands stay locked.
@@ -366,13 +386,12 @@ pub(crate) fn target(
         }
     }
     // No offsetting cancellations, even if both sides change together.
-    let free = (i128::from(c.maximum_gross_lots) - i128::from(q).abs() - i128::from(high)
+    let gross_room = (i128::from(c.maximum_gross_lots) - i128::from(q).abs() - i128::from(high)
         + i128::from(low))
-    .min(i128::from(i.joint_extra_lots))
     .max(0) as i64;
     // Reserve feasible indivisible blocks before apportioning the surplus.
     // No new responsibility can exceed its own approved size.
-    let mut add = [0, 1].map(|s| {
+    let add = [0, 1].map(|s| {
         if minimum_lots[s].is_some_and(|m| size[s] >= m)
             && (old[s].is_none() || i.contract.capabilities.amend_loses_priority)
         {
@@ -381,43 +400,13 @@ pub(crate) fn target(
             0
         }
     });
-    let mut need = [0, 1].map(|s| minimum_lots[s].map_or(0, |m| (m - held[s]).max(0).min(add[s])));
-    let preferred = if q != 0 {
-        usize::from(q > 0)
-    } else {
-        usize::from(
-            risk[1].size_factor > risk[0].size_factor
-                || (risk[1].size_factor == risk[0].size_factor && i.next_order_id % 2 == 1),
-        )
+    let minimum = [0, 1].map(|s| minimum_lots[s].map_or(0, |m| (m - held[s]).max(0).min(add[s])));
+    let release = [0, 1].map(|s| (closing[s] - held[s]).max(0).min(add[s]));
+    let preferred = if q != 0 { usize::from(q > 0) } else {
+        let value = [0, 1].map(|s| super::risk::edge(&risk, s, before[s], prices[s], minimum[s] + held[s], &fair));
+        usize::from(value[1] > value[0] || (value[1] == value[0] && i.next_order_id % 2 == 1))
     };
-    let order = [preferred, 1 - preferred];
-    let mut available = free;
-    for s in order {
-        if need[s] > available {
-            need[s] = 0;
-            add[s] = 0;
-        } else {
-            available -= need[s];
-        }
-    }
-    let extra = [0, 1].map(|s| i128::from(add[s] - need[s]));
-    let sum = extra[0] + extra[1];
-    let budget = i128::from(available).min(sum);
-    if sum > 0 {
-        let mut share = extra.map(|a| a * budget / sum);
-        if share[0] + share[1] < budget {
-            let r = extra.map(|a| a * budget % sum);
-            let winner = if r[0] == r[1] {
-                preferred
-            } else {
-                usize::from(r[1] > r[0])
-            };
-            share[winner] += 1;
-        }
-        for s in 0..2 {
-            need[s] += share[s] as i64;
-        }
-    }
+    let need = funded_additions([q,low,high], gross_room, i.joint_extra_lots, add, minimum, release, preferred);
     for s in 0..2 {
         if eligibility[s] != Eligibility::Ready {
             continue;
@@ -495,7 +484,11 @@ pub(crate) fn target(
             },
             Side::Withdraw => return base,
         };
-        super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, peer)
+        let minimum = match original[s] {
+            Side::Quote { .. } => minimum_lots[s].expect("quoted minimum"),
+            _ => 1,
+        };
+        super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, minimum, peer)
     };
     let mut limits = [0, 1].map(|s| limit_for(s, original[1-s]));
     let blocked = [0, 1].map(|s| match original[s] {
@@ -533,25 +526,21 @@ pub(crate) fn target(
             risk[s].risk_limit_lots = risk_limit_lots;
         }
     }
-    Ok((Target {
-        scenario_risk: None,
-        external_bounds: None,
+    Ok(Target {
         deferred: [None, None],
         priority: priority_checks,
         price_ticks: prices,
         size_lots: size,
         headroom_lots: cap,
-        external_depth_lots: [0, 1].map(|s| observed(i, s, prices[s])),
-        joint_extra_lots: free,
+        joint_extra_lots: gross_room.min(i.joint_extra_lots),
         inventory_lots: q,
-        inventory_fraction: x,
         eligibility,
         observed_holding_seconds: i.holding_by_side,
         fair,
         risk,
         center,
         sides,
-    }, clock.into_integrals()))
+    })
 }
 
 /// Durations are measured on the Core booking clock. A crossing closes

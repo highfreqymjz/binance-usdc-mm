@@ -34,7 +34,7 @@ impl DepthEvidence {
         if !self.usable || side > 1 || price <= 0 || top[0] <= 0 || top[1] <= top[0] {
             return false;
         }
-        if (side == 0 && price > top[0]) || (side == 1 && price < top[1]) {
+        if (side == 0 && price >= top[1]) || (side == 1 && price <= top[0]) {
             return false;
         }
         // A print ahead of the depth stream invalidates its own side.
@@ -159,7 +159,7 @@ fn rank_requires_matching_side_and_unserved_cut() {
     assert!(!partial.permits(0, 9, [10, 13]));
     assert!(!partial.permits(1, 12, [10, 13]));
     let full = resolve((8,20),(8,20),[None;2],both).unwrap();
-    assert!(!full.permits(0,11,[10,13]) && !full.permits(1,12,[10,13]));
+    assert!(full.permits(0,11,[10,13]) && full.permits(1,12,[10,13]));
     assert!(full.permits(0,10,[10,13]) && full.permits(1,13,[10,13]));
     assert_eq!(resolve((8, 20), (8, 20), [Some(21), Some(22)], both).unwrap().touch(), [false; 2]);
 }

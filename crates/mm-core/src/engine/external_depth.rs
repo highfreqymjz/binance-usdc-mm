@@ -59,30 +59,30 @@ impl State {
     pub(super) fn pricing_touch(&self, scope: DepthEvidence) -> Result<(Touch, Option<Touch>)> {
         if !scope.usable() || scope.book_matches() { return self.external_touch_bounds(); }
         let top = self.last_ticker.as_ref().ok_or("missing native touch")?;
-        let lots = self.ticker_lots(top)?.ok_or("ambiguous external ticker depth")?;
+        let [least,most] = self.ticker_lot_bounds(top)?.ok_or("unidentified external ticker price")?;
         let mark = self.official_mark.as_ref().ok_or("official mark evidence missing")?;
-        let touch = Touch::from_top(top.bid, top.ask, lots, mark, self.config.contract.units().tick)?;
-        Ok((touch, None))
+        let touch = |lots| Touch::from_top(top.bid, top.ask, lots, mark, self.config.contract.units().tick);
+        Ok((touch(least)?, (least != most).then(|| touch(most)).transpose()?))
     }
 
     /// Native L1 can replace a stale price and size, never a FIFO rank.
-    pub(super) fn ticker_lots(&self, t: &crate::facts::Ticker) -> Result<Option<[i64; 2]>> {
+    fn ticker_lot_bounds(&self, t: &crate::facts::Ticker) -> Result<Option<[[i64; 2];2]>> {
         let own = self.own_displayed_index()?;
         let lot = i128::from(self.config.contract.units().lot);
         if lot <= 0 { return Err("invalid lot".into()); }
-        let mut pair = [0; 2];
+        let mut pair = [[0;2];2];
         for (s, (side, price, qty)) in [(1,t.bid,t.bid_quantity), (-1,t.ask,t.ask_quantity)]
             .into_iter().enumerate()
         {
             let key = (side, price);
             let upper = own.totals.get(&key).copied().unwrap_or(0);
-            let external = i128::from(qty) - upper;
-            if upper != own.certain.get(&key).copied().unwrap_or(0)
-                || upper % lot != 0 || external % lot != 0 || external < lot
-            {
-                return Ok(None);
+            let lower = own.certain.get(&key).copied().unwrap_or(0);
+            if lower < 0 || upper < lower || upper > i128::from(qty) { return Ok(None); }
+            for (bound, removed) in pair.iter_mut().zip([upper,lower]) {
+                let depth = i128::from(qty) - removed;
+                if removed % lot != 0 || depth % lot != 0 || depth < lot { return Ok(None); }
+                bound[s] = i64::try_from(depth / lot).map_err(|_| "ticker size overflow")?;
             }
-            pair[s] = i64::try_from(external / lot).map_err(|_| "ticker size overflow")?;
         }
         Ok(Some(pair))
     }
@@ -96,7 +96,8 @@ impl State {
         }
         if !scope.usable() { return Ok(None); }
         let Some(t) = economic_bbo else { return Ok(None) };
-        let Some(pair) = self.ticker_lots(t)? else { return Ok(None) };
+        let Some([pair,other]) = self.ticker_lot_bounds(t)? else { return Ok(None) };
+        if pair != other { return Ok(None); }
         Ok(Self::ticker_features(model, market, pair).map(std::borrow::Cow::Owned))
     }
 

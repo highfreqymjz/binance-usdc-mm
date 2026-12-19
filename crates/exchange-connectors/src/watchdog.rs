@@ -401,6 +401,7 @@ impl PreflightWorker {
     fn start(
         source: PathBuf,
         emergency_wal: PathBuf,
+        clock: Clock,
     ) -> Result<Self> {
         let (request, requests) = std::sync::mpsc::sync_channel::<Preflight>(1);
         let (results, result) = std::sync::mpsc::sync_channel(1);
@@ -408,8 +409,14 @@ impl PreflightWorker {
             .name("watchdog-preflight".into())
             .spawn(move || {
                 while let Ok(preflight) = requests.recv() {
-                    let checked = Engine::verify_during_publication(&source,std::time::Duration::from_nanos(preflight.valid_until_ns.saturating_sub(preflight.started_ns)))
-                        .and_then(|_| storage_ready(&emergency_wal, false));
+                    // Scheduling time consumes the same lease as snapshot capture.
+                    // A verification never extends the proof or supplies takeover state.
+                    let checked = clock.fencing_sample().and_then(|now| {
+                        let remaining = preflight.valid_until_ns.checked_sub(now.upper_ns)
+                            .filter(|&ns| ns > 0).ok_or("watchdog preflight expired in queue")?;
+                        Engine::verify_during_publication(&source, Duration::from_nanos(remaining))?;
+                        storage_ready(&emergency_wal, false)
+                    });
                     if results.send((preflight, checked)).is_err() {
                         break;
                     }
@@ -540,7 +547,7 @@ pub fn run(
     };
     let authority = Authority::open(&execution.authority, config.maximum_record_bytes)?;
     let preflight_worker = (!existing_emergency).then(|| PreflightWorker::start(
-        config.core_wal.clone(), emergency_wal.clone(),
+        config.core_wal.clone(), emergency_wal.clone(), clock.clone(),
     )).transpose()?;
     let mut preflight = None::<Preflight>;
     let mut preflight_pending = false;

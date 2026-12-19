@@ -542,7 +542,6 @@ fn required_decision_certificate<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MakerPricing {
-    external_cases:Option<usize>,
     horizon_ns: u64,
     amend: [bool;2],
     endogenous: bool,
@@ -568,7 +567,6 @@ impl MakerPricing {
         let target=decision.target.as_deref()?;
         let fair=&target.fair;
         Some(Self {
-            external_cases:target.external_bounds.map(|(_,n)|n),
             horizon_ns:fair.horizon_ns, amend:fair.amend?, endogenous:fair.excitation_dominant,
             cancel_ns:fair.timing.iter().find(|t|t.operation==1)?.last_ns,
             planned_prices:target.price_ticks,
@@ -3012,8 +3010,8 @@ impl Engine {
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(())
     }
-    /// Only the async transport may use this admission path. It must await
-    /// the returned WAL sequence before its writable socket permit.
+    /// A transport can only own an Attempt after its full account image
+    /// has been committed. No caller may defer this check to a later poll.
     pub fn stage_command_attempt(
         &mut self,
         command_id: u64,
@@ -3032,11 +3030,11 @@ impl Engine {
             Err(_) if withdraw => return Ok(None),
             result => result?,
         };
+        if !self.journal.sequence_durable(sequence)? {
+            return Err("command Attempt lacks a committed account image".into());
+        }
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(Some(sequence))
-    }
-    pub fn command_attempt_durable(&mut self, sequence: u64) -> Result<bool> {
-        self.journal.sequence_durable(sequence)
     }
     /// Call `hold` before any record that is not an observation
     /// (`observation_only`: public market evidence, derived feed health, read-only

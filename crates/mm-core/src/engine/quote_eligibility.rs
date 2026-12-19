@@ -220,8 +220,8 @@ impl State {
         // support_gate already proved book validity and freshness.
         let &([bid, ask], scope) = market.touch.as_ref().map_err(Clone::clone)?;
         let index = usize::from(side < 0);
-        if (side > 0 && price > bid) || (side < 0 && price < ask) {
-            return Err("maker price improves the visible touch".into());
+        if (side > 0 && price >= ask) || (side < 0 && price <= bid) {
+            return Err("maker price crosses the visible book".into());
         }
         if !self.book.coverage.as_ref().is_some_and(|c| (c.bid_floor..=c.ask_ceiling).contains(&price))
         {

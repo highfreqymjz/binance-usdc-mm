@@ -1,5 +1,15 @@
 use super::*;
 
+fn confirms_sibling(
+    id: u64, receipt: &Receipt, order: &ManagedOrder, pending: Pending, target: (u64,i64,i64),
+) -> bool {
+    let o = &order.order;
+    receipt.command_id == id && receipt.outcome == ReceiptOutcome::Accepted
+        && (order.generation, order.price, o.total) == target
+        && o.pending == Pending::None && o.terminal == (pending == Pending::Cancel)
+        && receipt.terminal == o.terminal && receipt.filled == o.filled && receipt.total == o.total
+}
+
 impl State {
     /// Fingerprint of the own order and command facts a decision was taken
     /// on: a change ends the hold on the decision before its review.
@@ -86,33 +96,57 @@ impl State {
     }
 
     pub(super) fn prepared_working_cut(&self, command_id: u64, peer: Option<u64>) -> Result<PreparedCut> {
-        // Normalize only the acceptance of the exact unfilled sibling Post.
-        // Its price, size, identity and funded liability stay in the cut.
-        let mut accepted = None;
-        if let Some(id) = peer {
+        // Bind the peer's exact operation and cumulative fills. Its pending
+        // reservation and the proven outcome have the same identity, but
+        // changed exposure, rejection and intervening generations never do.
+        // Only the fingerprint uses this projection. Current funding and
+        // quote revalidation consume the actual orders and account.
+        let sibling = peer.map(|id| -> Result<_> {
             let other = self.commands.get(&id).ok_or("prepared sibling absent")?;
-            if other.status == CommandStatus::Confirmed {
-                let Action::Post {key,..} = &other.command.action else {
-                    return Err("prepared sibling changed generation or cancelled".into());
-                };
-                let same = self.commands.get(&command_id).is_some_and(|this|
-                    this.is_ordinary() && this.decision_certificate == other.decision_certificate
-                    && this.created_ns == other.created_ns);
-                if !same || other.sent_ns.is_none()
-                    || !other.receipt.as_ref().is_some_and(|r| r.outcome == ReceiptOutcome::Accepted
-                        && !r.terminal && r.filled == 0)
-                    || !self.orders.get(&key.id).is_some_and(|o| o.generation == key.generation
-                        && o.order.pending == Pending::None && !o.order.terminal && o.order.filled == 0)
-                { return Err("prepared sibling changed exposure".into()); }
-                accepted = Some(key.id);
-            } else if !matches!(other.status,CommandStatus::Prepared|CommandStatus::Attempted) {
-                return Err("prepared sibling no longer available".into());
-            }
-        }
-        let orders = SerializeIterator(self.active_orders().map(|(id, order)| {
-            let pending = if accepted == Some(*id) { Pending::Place } else { order.order.pending };
-            (*id, order.generation, order.price, order.order.total, order.order.filled, pending)
-        }));
+            let this = self.commands.get(&command_id).ok_or("prepared command absent")?;
+            let oid = Self::command_order_id(&other.command);
+            if oid == Self::command_order_id(&this.command)
+                || this.created_ns != other.created_ns || this.decision_sequence != other.decision_sequence
+            { return Err("unrelated prepared sibling".into()); }
+            let order = self.orders.get(&oid).ok_or("prepared sibling order absent")?;
+            let o = &order.order;
+            let (key, pending, target) = match &other.command.action {
+                Action::Post { key, price, lots, side } if i64::from(*side) == o.side => {
+                    let (p,n) = self.units(*price,*lots)?;
+                    (key, Pending::Place, (key.generation,p,n))
+                }
+                Action::Cancel { key } => (key, Pending::Cancel, (key.generation,order.price,o.total)),
+                Action::Amend { key,new_generation,price,total_lots } => {
+                    let (p,n) = self.units(*price,*total_lots)?;
+                    (key, Pending::Amend {new_total:n}, (*new_generation,p,n))
+                }
+                _ => return Err("unsupported prepared sibling".into()),
+            };
+            let actual = (order.generation, order.price, o.total);
+            let valid = match other.status {
+                CommandStatus::Prepared | CommandStatus::Attempted =>
+                    order.generation == key.generation && !o.terminal && o.pending == pending
+                    && match pending {
+                        Pending::Place => actual == target,
+                        Pending::Amend { .. } => other.previous_price
+                            .is_some_and(|price| order.price == price.max(target.1)),
+                        Pending::Cancel => true,
+                        _ => false,
+                    },
+                CommandStatus::Confirmed =>
+                    this.is_ordinary() && this.decision_certificate.is_some()
+                    && this.decision_certificate == other.decision_certificate
+                    && other.sent_ns.is_some() && other.receipt.as_ref()
+                        .is_some_and(|r| confirms_sibling(id, r, order, pending, target)),
+                _ => false,
+            };
+            if !valid { return Err("prepared sibling changed exposure".into()); }
+            Ok((oid, &other.command, o.side, o.filled, order.reduce_only, target, other.previous_price))
+        }).transpose()?;
+        let peer_order = sibling.as_ref().map(|x| x.0);
+        let orders = SerializeIterator(self.active_orders().filter(|(id,_)| Some(**id) != peer_order)
+            .map(|(id, order)| (*id, order.generation, order.price, order.order.total,
+                order.order.filled, order.order.pending)));
         let other_commands = SerializeIterator(self.pending_commands()
             .filter(|(id, _)| *id != command_id && Some(*id) != peer)
             .map(|(id, intent)| (id,intent.status)));
@@ -133,13 +167,13 @@ impl State {
             book: fingerprint(&(self.book.epoch, &self.book.invalid))?,
             market: fingerprint(&(market_inputs, self.model_since_ns))?,
             position: (self.position_confirmed, self.ledger.position),
-            orders: fingerprint(&orders)?,
+            orders: fingerprint(&(sibling,orders))?,
             commands: fingerprint(&other_commands)?,
             sweep: self.venue_sweep.execution_key(),
-            execution: fingerprint(&SerializeIterator(self.execution.orders.values().map(|order| {
+            execution: fingerprint(&SerializeIterator(self.execution.orders.values().filter(|o| Some(o.order_id) != peer_order).map(|order| {
                 (order.order_id, order.generation, order.side, order.price_ticks, order.remaining_lots,
-                    order.filled_lots, order.resting && accepted != Some(order.order_id),
-                    order.command_pending || accepted == Some(order.order_id), order.reduce_only)
+                    order.filled_lots, order.resting,
+                    order.command_pending, order.reduce_only)
             })))?,
         })
     }
@@ -234,5 +268,32 @@ impl State {
                 .is_some_and(|quantity| self.check_reduce(command_id, *side, quantity).is_ok()),
             _ => false,
         }
+    }
+}
+
+#[test]
+fn sibling_ack_only_normalizes_the_exact_effect() {
+    for pending in [Pending::Place, Pending::Cancel, Pending::Amend { new_total: 30 }] {
+        let terminal = pending == Pending::Cancel;
+        let mut order = ManagedOrder {
+            order: Order::new(1, 30).unwrap(), price: 89, generation: 4, reduce_only: false,
+        };
+        order.order.reconcile(30, 0, terminal).unwrap();
+        let mut ack = Receipt {
+            command_id: 70, outcome: ReceiptOutcome::Accepted, rejection_rule: None,
+            total: 30, filled: 0, terminal, effective_ms: None, placed_ms: None, evidence: "proof".into(),
+        };
+        let exact = |r: &Receipt| confirms_sibling(70, r, &order, pending, (4,89,30));
+        assert!(exact(&ack));
+        assert!(!confirms_sibling(70, &ack, &order, pending, (3,89,30)));
+        assert!(!confirms_sibling(70, &ack, &order, pending, (4,90,30)));
+        ack.terminal = !terminal;
+        assert!(!exact(&ack));
+        ack.terminal = terminal;
+        ack.filled = 1;
+        assert!(!exact(&ack));
+        ack.filled = 0;
+        ack.outcome = ReceiptOutcome::Rejected;
+        assert!(!exact(&ack));
     }
 }
