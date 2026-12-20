@@ -407,9 +407,13 @@ pub(crate) fn target(
         if !priced[s] { continue; }
         let Some(price) = o.price_ticks.checked_mul(tick) else { continue };
         if !i.depth.permits(s, price, top) { continue; }
+        let room = if before[s] >= 0 && keep[s].calibrated_variance == 0. && keep[s].inventory_qv == 0. {
+            let Ok(m) = i.contract.minimum_post_lots(price) else { continue };
+            keep[s].sizing_room(before[s], m)
+        } else { keep[s].risk_limit_lots };
         renewal_lots[s] = Some(super::risk::renewal_capacity(
             &keep, s, before[s], o.price_ticks, held[s], &fair,
-        ));
+        ).min(room));
     }
     let can_keep = [0, 1].map(|s| held[s] > 0 && renewal_lots[s].is_some_and(|limit| held[s] <= limit));
     let mut priority_checks = [None; 2];
@@ -498,6 +502,8 @@ pub(crate) fn target(
             continue;
         }
         minimum_lots[s] = Some(minimum);
+        risk[s].risk_limit_lots = risk[s].sizing_room(before[s], minimum)
+            .min(keep[s].sizing_room(before[s], minimum));
         let economic_cap = super::risk::priced_lots(&risk, s, before[s], prices[s], minimum, &fair);
         // Price a same-level unwind on the entire proposed block. An
         // unsafe resting order can still only shrink at its current price.

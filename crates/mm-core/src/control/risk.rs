@@ -1084,7 +1084,33 @@ fn opening_stress(side: usize, expected: f64, jump: f64, reducing: bool) -> f64 
     (1. - expected).max(0.) * ([-1., 1.][side] * jump).max(0.)
 }
 
+// A flat sample supplies no curvature for scaling an opening position.
+// Keep the smallest legal exposure as a total, not a fresh allowance per fill.
+fn identified_room(room: i64, before: i64, minimum: i64, short: f64, long: f64) -> i64 {
+    if before >= 0 && short == 0. && long == 0. {
+        room.min((minimum - before).max(0))
+    } else {
+        room
+    }
+}
+
+#[test]
+fn flat_sample_does_not_maximize_or_replenish_opening_exposure() {
+    assert_eq!(identified_room(119, 0, 9, 0., 0.), 9);
+    assert_eq!(identified_room(119, 4, 9, 0., 0.), 5);
+    assert_eq!(identified_room(119, 9, 9, 0., 0.), 0);
+    assert_eq!(identified_room(119, -119, 9, 0., 0.), 119);
+    assert_eq!(identified_room(3, 0, 9, 0., 0.), 3);
+    assert_eq!(identified_room(119, 0, 9, 0., 0.01), 119);
+    assert_eq!(identified_room(119, 0, 9, 0.01, 0.), 119);
+}
+
 impl SideRisk {
+    pub(super) fn sizing_room(&self, before: i64, minimum: i64) -> i64 {
+        identified_room(self.risk_limit_lots, before, minimum,
+            self.calibrated_variance, self.inventory_qv)
+    }
+
     pub(super) fn required_width(&self) -> f64 {
         (self.market_width + self.selection.premium_ticks).max(self.opening_stress_ticks)
     }
