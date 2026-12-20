@@ -1141,10 +1141,37 @@ fn inventory_rate(short_variance: f64, short_ns: u64, inventory_qv: f64, invento
     (short_variance / short_ns as f64).max(inventory_qv / inventory_ns as f64) * 1e9
 }
 
+// Both terms are ticks / (lot * second). At full service duration
+// the capacity term gives a marginal cost of one RMS move at D lots
+// before the capital multiplier. Never discount the wealth charge.
+fn inventory_coefficient(rate: f64, wealth_curvature: f64, capacity: f64, seconds: f64) -> f64 {
+    (wealth_curvature * rate).max((rate / seconds).sqrt() / capacity.max(1.))
+}
+
 fn coefficient(row: &SideRisk, fair: &Fair) -> f64 {
-    // The feedback-adjusted short variance already includes paired MSE.
-    row.curvature * inventory_rate(row.calibrated_variance, fair.horizon_ns,
-        row.inventory_qv, fair.inventory_horizon_ns)
+    let rate = inventory_rate(row.calibrated_variance, fair.horizon_ns,
+        row.inventory_qv, fair.inventory_horizon_ns);
+    let support = fair.inventory_horizon_ns as f64 * 1e-9;
+    let seconds = row.observed_hold_seconds.map_or(support, |t| support.max(t));
+    inventory_coefficient(rate, row.curvature, row.capital_lots, seconds)
+}
+
+#[test]
+fn opening_block_prices_capacity_before_first_completed_hold() {
+    // Frozen 7dfbfa24 Bid decision. No private duration history.
+    let horizon = 7.106502774;
+    let rate = inventory_rate(0.459347562995716, 339097437, 5.910308169712287, 7106502774);
+    let curve = Some(Exit { ahead: 3912.154290751887, available: 6228.220255936429,
+        delay_ns: 2455730, through_ns: 7106502774 });
+    let k = inventory_coefficient(rate, 2.381012611500928e-6, 175., horizon);
+    let value = |n: i64| n as f64 * (0.488067520946 - 0.11541959715293695)
+        - k * capital_cost(curve, horizon, None, 175., 0., n as f64);
+    let best = integer_block(9, 151, value);
+    assert_eq!(best, 26);
+    assert!((0..=151).all(|n| value(n) <= value(best)));
+    assert!(value(151) < 0.);
+    assert_eq!(inventory_coefficient(0., 1., 0., horizon), 0.);
+    assert_eq!(inventory_coefficient(2., 3., 175., horizon), 6.);
 }
 
 #[test]
