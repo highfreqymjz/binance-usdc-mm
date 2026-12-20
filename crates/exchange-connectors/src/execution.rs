@@ -477,6 +477,8 @@ const WRITE_PAUSED: u8 = 3;
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub(crate) struct AdmissionTrace {
     pub driver_ns: u64,
+    pub reserve_start_ns: u64,
+    pub reserve_published: bool,
     pub protected_ns: u64,
     pub ready_ns: u64,
     pub checked_ns: u64,

@@ -142,7 +142,10 @@ impl Driver {
         let publications = engine.journal_fsyncs();
         self.note_command_session(engine)?;
         self.reads.collect_abandoned(engine)?;
+        let reserve_start_ns = self.clock.now_ns()?;
+        let before_reserve = engine.journal_fsyncs();
         let protection_ready = self.protect_requests(engine)?;
+        let reserve_published = engine.journal_fsyncs() != before_reserve;
         let protected_ns = self.clock.now_ns()?;
         if self.dispatch.is_none()
             && !self.protection.write_pending()
@@ -356,7 +359,7 @@ impl Driver {
             return Ok(None);
         }
         let admission = crate::execution::AdmissionTrace {
-            driver_ns, protected_ns, ready_ns: now, checked_ns,
+            driver_ns, reserve_start_ns, reserve_published, protected_ns, ready_ns: now, checked_ns,
             selected_ns: self.clock.now_ns()?, submit_ns: 0, prior_publications: publications,
         };
         // Safe exit outranks recovery: a prepared cancel/reduce is sent, and

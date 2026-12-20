@@ -5,6 +5,22 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub type Costs = BTreeMap<String, u64>;
+
+/// Missing dimensions reserve nothing. Any increase must survive a crash.
+pub(crate) fn reserve_covers(held: &Costs, next: &Costs) -> bool {
+    next.iter().all(|(key, cost)| held.get(key).is_some_and(|old| old >= cost))
+}
+
+#[test]
+fn reserve_release_is_componentwise_not_a_total() {
+    let held = Costs::from([("orders".into(), 3), ("weight".into(), 10)]);
+    assert!(reserve_covers(&held, &held));
+    assert!(reserve_covers(&held, &Costs::from([("orders".into(), 2)])));
+    assert!(reserve_covers(&held, &Costs::new()));
+    assert!(!reserve_covers(&held, &Costs::from([("orders".into(), 4), ("weight".into(), 1)])));
+    assert!(!reserve_covers(&held, &Costs::from([("new".into(), 1)])));
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limit {
     pub window_ms: u64,

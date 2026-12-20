@@ -3080,11 +3080,13 @@ impl Engine {
         // Expired request retirement releases no live counter and
         // creates no order. Recovery from the preceding account cut
         // merely retains already expired entries until the next sweep.
-        // A prepared Post does not prove that it caused the whole reserve
-        // increase. The same update can cover a restored order, a new cost
-        // schedule or an unsettled report. Persist every changed footprint;
-        // the driver already suppresses identical ProtectRequests.
-        let transient = local_only || read_completion || transport_only
+        // A pure release leaves the last durable protection reserve at
+        // least as large in every dimension. The next durable cut includes
+        // the lower reserve and any actual debit before a request leaves.
+        // Mixed changes and increases remain synchronous, even with Prepared.
+        let release = matches!(&event, Event::ProtectRequests { costs }
+            if crate::request_budget::reserve_covers(&self.state.requests.budget.protected, costs));
+        let transient = local_only || read_completion || transport_only || release
             || matches!(&event, Event::RetireRequests { .. })
             || class == Class::Routine || matches!(&event,
             Event::InstallModel {..} | Event::SwitchModel {..} | Event::InstallControl {..}
