@@ -1676,9 +1676,7 @@ impl TradeImpacts {
         if let Some(frontier) = needed {
             self.place_moves_before(frontier);
         }
-        while self.quotes.len() > 1 && needed.is_none_or(|needed| self.quotes[1].0 < needed) {
-            self.quotes.pop_front();
-        }
+        self.trim_quotes(needed);
         if (!self.open.is_empty() || self.quotes.len() > 1) && memory_short() {
             // The trades already contributed to their frequencies. Drop the
             // incomplete association window without assigning it an outcome.
@@ -1688,6 +1686,16 @@ impl TradeImpacts {
             let latest = self.quotes.back().copied();
             self.quotes.clear();
             self.quotes.extend(latest.filter(|quote| self.trade_ms.is_none_or(|trade| quote.0 > trade)));
+        }
+    }
+
+    fn trim_quotes(&mut self, frontier: Option<u64>) {
+        // Before the first print, even a ticker older than the latest
+        // can be the strict predecessor of a delayed trade. Only a trade
+        // watermark proves which predecessors are obsolete.
+        let Some(ms) = frontier else { return };
+        while self.quotes.len() > 1 && self.quotes[1].0 < ms {
+            self.quotes.pop_front();
         }
     }
 
@@ -2641,6 +2649,23 @@ fn feature_coordinates(features: &[f64], bid_rate: f64, ask_rate: f64) -> Result
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+    #[test]
+    fn ticker_leading_first_print_preserves_strict_predecessor() {
+        let mut impacts = TradeImpacts::default();
+        for ms in [97, 99, 100, 101] {
+            impacts.quotes.push_back(TouchQuote(ms, ms as i64, ms as i64 + 1, None, false));
+            impacts.trim_quotes(None);
+        }
+        impacts.trim_quotes(Some(100));
+        assert_eq!(impacts.quotes.iter().map(|q| q.0).collect::<Vec<_>>(), [99, 100, 101]);
+        assert_eq!(TradeImpacts::mid_jump(impacts.quotes[0], impacts.quotes[1]), 1.);
+        impacts.trim_quotes(Some(102));
+        assert_eq!(impacts.quotes.len(), 1);
+        assert_eq!(impacts.quotes[0].0, 101);
+        impacts.interrupt(None);
+        assert!(impacts.quotes.is_empty());
+    }
+
     #[test]
     fn changed_coordinates_preserve_only_continuous_mark_pairs() {
         let point = |n: u64| Observation {
