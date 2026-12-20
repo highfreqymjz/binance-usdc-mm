@@ -92,7 +92,6 @@ struct Pending {
     ambiguous: bool,
     sequence: u64,
     hit: Option<FillBatch>,
-    proposed_premium: f64,
     proposed_excess: f64,
     applied_premium: f64,
     applied_excess: f64,
@@ -107,7 +106,7 @@ struct Pending {
 }
 // Weighted least squares of realized incremental loss on the proposal
 // frozen before the fill. Score the proposal even when its deployed weight
-// is zero. The public estimate is the origin of both regressions.
+// is zero. The public variance is the regression baseline.
 #[derive(Debug, Clone, Default)]
 struct Calibration {
     cross: f64,
@@ -146,7 +145,7 @@ struct Estimate {
     mass: f64,
     mass2: f64,
     overlap: std::collections::VecDeque<(u64, f64)>,
-    premium_fit: Calibration,
+    applied_premium_gain: f64,
     variance_fit: Calibration,
     mean: f64,
     variance: f64,
@@ -161,16 +160,29 @@ pub struct Selection {
     pub variance_ratio: Option<f64>,
     pub variance_information: f64,
     pub effective_windows: f64,
-    pub premium_gain_ticks2: Option<f64>,
     pub variance_gain_ticks4: Option<f64>,
     pub applied_premium_gain_ticks2: Option<f64>,
     pub applied_variance_gain_ticks4: Option<f64>,
     pub mean_adverse_ticks: Option<f64>,
-    pub proposed_premium_ticks: f64,
-    pub premium_weight: f64,
     pub variance_weight: f64,
     pub premium_ticks: f64,
 }
+// Shrink the observed incremental cost once. A second regression on
+// earlier premiums cannot learn from the first informative fill pair.
+fn adverse_premium(mean: f64, information: f64, noise: f64) -> f64 {
+    let signal = mean.max(0.).powi(2) * information;
+    if signal > 0. { mean / (1. + noise / signal) } else { 0. }
+}
+
+#[test]
+fn adverse_premium_uses_information_without_prior_deployment() {
+    assert_eq!(adverse_premium(1., 0., 0.), 0.);
+    assert_eq!(adverse_premium(-1., 2., 1.), 0.);
+    assert_eq!(adverse_premium(1., 1., 1.), 0.5);
+    assert_eq!(adverse_premium(1., 0.5, 1.), 1. / 3.);
+    assert_eq!(adverse_premium(1., 1., 0.), 1.);
+}
+
 impl Selection {
     fn excess(&self, base: f64) -> f64 {
         match self.variance_ratio {
@@ -429,8 +441,8 @@ impl Feedback {
                     }
                     v.mass2 = v.mass2 * decay * decay + weight * (weight + 2. * shared);
                     v.overlap.push_back((o.end, weight));
-                    v.premium_fit
-                        .update(o.proposed_premium, o.applied_premium, loss, share);
+                    let gain = o.applied_premium * (2. * loss - o.applied_premium);
+                    v.applied_premium_gain += (gain - v.applied_premium_gain) * share;
                     let squared = (loss - o.applied_premium).powi(2);
                     v.applied_mse += (squared - v.applied_mse) * share;
                     v.variance_fit.update(
@@ -580,7 +592,6 @@ impl Feedback {
                 sequence,
                 hit: None,
                 retained,
-                proposed_premium: t.risk[s].selection.proposed_premium_ticks,
                 applied_premium: t.risk[s].selection.premium_ticks,
                 applied_excess: t.risk[s].calibrated_variance - t.risk[s].forecast_variance,
                 proposed_excess: t.risk[s].selection.excess(t.risk[s].forecast_variance),
@@ -743,14 +754,6 @@ impl Feedback {
         let n = v.mass * v.mass / v.mass2;
         let age = (-v.discount * now.saturating_sub(v.end) as f64 * 1e-9).exp();
         let information = (n - 1.).max(0.) * age;
-        let noise = v.variance.max(f.price_mse);
-        let signal = v.mean.max(0.).powi(2) * information;
-        let premium = if signal > 0. {
-            v.mean * signal / (signal + noise)
-        } else {
-            0.
-        };
-        let premium_weight = v.premium_fit.coefficient();
         Selection {
             exposure_fair_skill,
             exposure_bias_ticks,
@@ -764,15 +767,12 @@ impl Feedback {
                 None
             },
             effective_windows: n,
-            premium_gain_ticks2: v.premium_fit.gain(),
             variance_gain_ticks4: v.variance_fit.gain(),
-            applied_premium_gain_ticks2: Some(v.premium_fit.deployed_gain),
+            applied_premium_gain_ticks2: Some(v.applied_premium_gain),
             applied_variance_gain_ticks4: Some(v.variance_fit.deployed_gain),
             mean_adverse_ticks: Some(v.mean),
-            proposed_premium_ticks: premium,
-            premium_weight,
             variance_weight: v.variance_fit.coefficient(),
-            premium_ticks: premium * premium_weight,
+            premium_ticks: adverse_premium(v.mean, information, v.variance.max(f.price_mse)),
         }
     }
 }
