@@ -1378,7 +1378,20 @@ impl TradeImpacts {
             Ok(observed) => observed,
             Err(reason) => {
                 self.attribution.refuse(&reason.to_string());
-                self.interrupt(ms);
+                // An unclassifiable print still proves the trade watermark.
+                // Settle strictly older complete nodes, never its own millisecond.
+                if let Some(t) = ms.filter(|t| self.trade_ms.is_none_or(|last| *t >= last)) {
+                    self.trade_ms = Some(t);
+                    self.discount(trade.receive_ns, forgetting_rate);
+                    self.settle();
+                    self.censored_trade_ms = Some(self.censored_trade_ms.map_or(t, |old| old.max(t)));
+                    self.attribution.discarded_open += self.open.len() as u64;
+                    self.open.clear();
+                    self.break_identification();
+                    self.features_before = None;
+                } else {
+                    self.interrupt(ms);
+                }
                 return;
             }
         };
@@ -1387,11 +1400,15 @@ impl TradeImpacts {
             let mut attribution = std::mem::take(&mut self.attribution);
             attribution.basis_resets += 1;
             attribution.discarded_open += self.open.len() as u64;
+            // Committed native ticks do not depend on mark bins or excitation scales.
+            let quotes = std::mem::take(&mut self.quotes);
+            let quote_ms = self.quote_ms;
             let identified_events = std::mem::take(&mut self.identified_events);
             let (pending_break, refused, without_quote) =
                 (self.pending_break, self.identified_services_refused, self.identified_without_quote);
             *self = Self {
                 market_basis_sha256: Some(basis), censored_trade_ms, identified_events, pending_break,
+                quotes, quote_ms,
                 identified_services_refused: refused, identified_without_quote: without_quote,
                 attribution,
                 ..Self::default()
