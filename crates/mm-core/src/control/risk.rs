@@ -201,26 +201,24 @@ struct Estimate {
     variance_fit: Calibration,
     mean: f64,
     variance: f64,
-    discount: f64,
 }
 impl Estimate {
     // Each window contributes one price observation, weighted by executed
     // atoms. The squared mass uses exactly the same units and overlap.
-    fn fill_share(&mut self, atoms: i128, age: f64, decay: f64, end: u64,
+    fn fill_share(&mut self, atoms: i128, end: u64,
         horizon: u64, starts: &[u64]) -> f64 {
-        let weight = atoms as f64 * age;
-        self.mass = self.mass * decay + weight;
+        let weight = atoms as f64;
+        self.mass += weight;
         // Out-of-order settlement can still overlap older windows.
         self.overlap.retain(|(prior, _)| {
             let n = starts.partition_point(|t| t < prior);
             n > 0 && *prior - starts[n - 1] < horizon.saturating_mul(2)
         });
         let mut shared = 0.;
-        for (prior, w) in &mut self.overlap {
-            *w *= decay;
+        for (prior, w) in &self.overlap {
             shared += *w * (horizon.saturating_sub(prior.abs_diff(end)) as f64 / horizon as f64);
         }
-        self.mass2 = self.mass2 * decay * decay + weight * (weight + 2. * shared);
+        self.mass2 += weight * (weight + 2. * shared);
         self.overlap.push_back((end, weight));
         weight / self.mass
     }
@@ -229,10 +227,10 @@ impl Estimate {
 #[test]
 fn filled_atoms_weight_loss_without_counting_lots_as_independent_windows() {
     for unit in [1, 1000] {
-        for (end, expected) in [(20, 1.6), (15, 16. / 13.), (10, 1.)] {
+        for (end, expected) in [(20, 1.6), (15, 16. / 13.), (10, 1.), (90_000_000_000, 1.6)] {
             let mut v = Estimate::default();
-            assert_eq!(v.fill_share(unit, 1., 1., 10, 10, &[0]), 1.);
-            let share = v.fill_share(3 * unit, 1., 1., end, 10, &[0, end - 10]);
+            assert_eq!(v.fill_share(unit, 10, 10, &[0]), 1.);
+            let share = v.fill_share(3 * unit, end, 10, &[0, end - 10]);
             assert_eq!(share, 0.75);
             assert_eq!(v.mass * v.mass / v.mass2, expected);
         }
@@ -267,42 +265,41 @@ fn fill_loss_is_frozen_edge_less_same_window_markout() {
     let loss = fill_loss(1, fair, 6092.);
     assert_eq!(loss, 0.5075187108068349);
     assert_eq!(fill_loss(0, fair, 6092.), -loss);
-    assert!(adverse_premium(loss, 0., 1., 1., 1.) > 0.);
+    assert!(adverse_premium(loss, 0., 1., 1.) > 0.);
 }
 
 // A frozen fair makes one settled loss informative about the mean.
 // Use the raw second moment so a singleton never gets unit weight.
-fn adverse_premium(mean: f64, variance: f64, public_mse: f64, n: f64, age: f64) -> f64 {
+fn adverse_premium(mean: f64, variance: f64, public_mse: f64, information: f64) -> f64 {
     let square = mean.max(0.).powi(2);
-    let signal = square * n * age;
+    let signal = square * information;
     let noise = (variance + square).max(public_mse);
     if signal > 0. { mean / (1. + noise / signal) } else { 0. }
 }
 
 #[test]
 fn single_frozen_loss_informs_mean_without_claiming_zero_noise() {
-    assert_eq!(adverse_premium(1., 0., 0., 0., 1.), 0.);
-    assert_eq!(adverse_premium(-1., 0., 1., 2., 1.), 0.);
-    assert_eq!(adverse_premium(1., 0., 0., 1., 1.), 0.5);
-    assert_eq!(adverse_premium(1., 0., 1., 1., 0.5), 1. / 3.);
-    assert_eq!(adverse_premium(1., 2., 1., 1., 1.), 0.25);
-    assert_eq!(adverse_premium(1., 0., 3., 1., 1.), 0.25);
+    assert_eq!(adverse_premium(1., 0., 0., 0.), 0.);
+    assert_eq!(adverse_premium(-1., 0., 1., 2.), 0.);
+    assert_eq!(adverse_premium(1., 0., 0., 1.), 0.5);
+    assert_eq!(adverse_premium(1., 0., 1., 0.5), 1. / 3.);
+    assert_eq!(adverse_premium(1., 2., 1., 1.), 0.25);
+    assert_eq!(adverse_premium(1., 0., 3., 1.), 0.25);
     let loss = 1.116484006639439;
-    assert_eq!(adverse_premium(loss, 0., 0.7307364466425014, 1., 1.), loss / 2.);
-    assert_eq!(adverse_premium(loss, 0., 0., 1., 0.), 0.);
+    assert_eq!(adverse_premium(loss, 0., 0.7307364466425014, 1.), loss / 2.);
+    assert_eq!(adverse_premium(loss, 0., 0., 0.), 0.);
 }
 
 // Smooth only the conditional loss, never the frozen Fair label or
 // variance calibration. The triangle inequality bounds the weight norm
 // when overlap between different horizon cohorts is unobserved.
 fn loss_selection(samples: &BTreeMap<u64, [Estimate; 2]>, side: usize,
-    now: u64, horizon: u64, mse: f64) -> Selection {
+    horizon: u64, mse: f64) -> Selection {
     let (mut total, mut mean, mut variance, mut norm) = (0., 0., 0., 0.);
     for (&h, pair) in samples {
         let v = &pair[side];
         if v.mass2 <= 0. { continue; }
-        let overlap = h.min(horizon) as f64 / h.max(horizon) as f64;
-        let relevance = overlap * (-v.discount * now.saturating_sub(v.end) as f64 * 1e-9).exp();
+        let relevance = h.min(horizon) as f64 / h.max(horizon) as f64;
         let weight = relevance * v.mass;
         if weight <= 0. { continue; }
         total += weight;
@@ -317,7 +314,7 @@ fn loss_selection(samples: &BTreeMap<u64, [Estimate; 2]>, side: usize,
     Selection {
         premium_information: information,
         mean_adverse_ticks: Some(mean),
-        premium_ticks: adverse_premium(mean, variance, mse, information, 1.),
+        premium_ticks: adverse_premium(mean, variance, mse, information),
         ..Selection::default()
     }
 }
@@ -326,17 +323,17 @@ fn loss_selection(samples: &BTreeMap<u64, [Estimate; 2]>, side: usize,
 fn premium_information_is_continuous_without_double_counting_neighbors() {
     let mut samples = BTreeMap::new();
     let row = || [Estimate { mass: 9., mass2: 81., mean: 1., end: 1,
-        discount: 1., ..Default::default() }, Estimate::default()];
+        ..Default::default() }, Estimate::default()];
     samples.insert(100, row());
-    assert_eq!(loss_selection(&samples, 1, 1, 100, 0.).mean_adverse_ticks, None);
-    assert_eq!(loss_selection(&samples, 0, 1, 100, 0.).premium_ticks, 0.5);
-    let nearby = loss_selection(&samples, 0, 1, 101, 0.).premium_ticks;
+    assert_eq!(loss_selection(&samples, 1, 100, 0.).mean_adverse_ticks, None);
+    assert_eq!(loss_selection(&samples, 0, 100, 0.).premium_ticks, 0.5);
+    let nearby = loss_selection(&samples, 0, 101, 0.).premium_ticks;
     assert!(nearby < 0.5 && nearby > 0.49);
-    assert!(loss_selection(&samples, 0, 1_000_000_001, 101, 0.).premium_ticks < nearby);
+    assert!(loss_selection(&samples, 0, 200, 0.).premium_ticks < nearby);
     samples.insert(101, row());
-    assert!(loss_selection(&samples, 0, 1, 101, 0.).premium_information <= 1.);
+    assert!(loss_selection(&samples, 0, 101, 0.).premium_information <= 1.);
     samples.get_mut(&101).unwrap()[0].mean = -1.;
-    assert_eq!(loss_selection(&samples, 0, 1, 101, 0.).premium_ticks, 0.);
+    assert_eq!(loss_selection(&samples, 0, 101, 0.).premium_ticks, 0.);
 }
 
 impl Selection {
@@ -565,14 +562,17 @@ impl Feedback {
                     let stamp = v.exposure_end.max(o.end);
                     let decay = |dt: u64| (-o.discount * dt as f64 * 1e-9).exp();
                     let w = decay(stamp - o.end);
-                    if w == 0. { continue; }
-                    v.exposure_mass = v.exposure_mass * decay(stamp - v.exposure_end) + w;
-                    let fraction = w / v.exposure_mass;
-                    let residual = o.last - o.expected;
-                    v.exposure_bias += (residual - v.exposure_bias) * fraction;
-                    v.mid_mse += ((o.last - o.origin_mid).powi(2) - v.mid_mse) * fraction;
-                    v.fair_mse += (residual.powi(2) - v.fair_mse) * fraction;
-                    v.exposure_end = stamp;
+                    if w > 0. {
+                        v.exposure_mass = v.exposure_mass * decay(stamp - v.exposure_end) + w;
+                        let fraction = w / v.exposure_mass;
+                        let residual = o.last - o.expected;
+                        v.exposure_bias += (residual - v.exposure_bias) * fraction;
+                        v.mid_mse += ((o.last - o.origin_mid).powi(2) - v.mid_mse) * fraction;
+                        v.fair_mse += (residual.powi(2) - v.fair_mse) * fraction;
+                        v.exposure_end = stamp;
+                    }
+                    // A missing trade is not an observation of zero loss.
+                    // Public response decay only applies to the exposure diagnostic.
                     let Some(b) = o.hit else { continue };
                     let quantity_atoms = b.qty;
                     let price_ticks = b.price;
@@ -580,8 +580,7 @@ impl Feedback {
                     // adding it here would score a price never used to quote.
                     let loss = fill_loss(s, o.expected, o.last);
                     let stamp = v.end.max(o.end);
-                    let share = v.fill_share(quantity_atoms, decay(stamp - o.end),
-                        decay(stamp - v.end), o.end, o.horizon, &starts[&o.horizon]);
+                    let share = v.fill_share(quantity_atoms, o.end, o.horizon, &starts[&o.horizon]);
                     let gain = o.applied_premium * (2. * loss - o.applied_premium);
                     v.applied_premium_gain += (gain - v.applied_premium_gain) * share;
                     let squared = (loss - o.applied_premium).powi(2);
@@ -619,7 +618,6 @@ impl Feedback {
                     v.variance = (1. - share) * (v.variance + diff * diff * share);
                     v.mean += diff * share;
                     v.end = stamp;
-                    v.discount = o.discount;
                 }
             }
         }
@@ -873,13 +871,13 @@ impl Feedback {
             waits[1].lower / waits[1].predicted,
         ])
     }
-    fn at(&self, s: usize, now: u64, f: &Fair, entering: bool) -> Selection {
+    fn at(&self, s: usize, f: &Fair, entering: bool) -> Selection {
         let samples = if entering {
             &self.samples
         } else {
             &self.renewal_samples
         };
-        let loss = loss_selection(samples, s, now, f.horizon_ns, f.price_mse);
+        let loss = loss_selection(samples, s, f.horizon_ns, f.price_mse);
         let Some(rows) = samples.get(&f.horizon_ns) else {
             return loss;
         };
@@ -891,8 +889,7 @@ impl Feedback {
             return Selection { exposure_fair_skill, exposure_bias_ticks, exposure_mass: v.exposure_mass, ..loss };
         }
         let n = v.mass * v.mass / v.mass2;
-        let age = (-v.discount * now.saturating_sub(v.end) as f64 * 1e-9).exp();
-        let information = (n - 1.).max(0.) * age;
+        let information = (n - 1.).max(0.);
         Selection {
             exposure_fair_skill,
             exposure_bias_ticks,
@@ -1113,7 +1110,6 @@ fn market_risk(
     f: &Fair,
     reducing: [bool; 2],
     feedback: &Feedback,
-    now: u64,
 ) -> Result<[MarketRisk; 2]> {
     let rate = (f.horizon_qv * 1e9 / f.horizon_ns as f64).max(f.error_rate);
     let cancel = f
@@ -1151,7 +1147,7 @@ fn market_risk(
     let horizon = f.horizon_ns as f64 * 1e-9;
 
     Ok([0usize, 1].map(|s| {
-        let selection = feedback.at(s, now, f, true);
+        let selection = feedback.at(s, f, true);
         let tail_rate = f.downside_mse[s] * 2. / horizon;
         let variance = rate.max(tail_rate);
         // Compare variances in tick² before the single conversion to ticks.
@@ -1267,7 +1263,7 @@ pub(crate) fn keep_risk(
 ) -> [SideRisk; 2] {
     [0, 1].map(|s| {
         let base = risk[s];
-        let selection = i.feedback.at(s, i.now_ns, f, false);
+        let selection = i.feedback.at(s, f, false);
         let calibrated_variance = base.forecast_variance
             + selection.variance_weight * selection.excess(base.forecast_variance);
         let latency_ticks = base.cancel_ticks;
@@ -1571,7 +1567,7 @@ pub(crate) fn assess(
     let margin_pressure = gross / (gross + spare).max(1.);
     // The same mask selects the no-crossing capacity and the price charge.
     let unwinds = [q < 0, q > 0];
-    let market = market_risk(f, unwinds, &i.feedback, i.now_ns)?;
+    let market = market_risk(f, unwinds, &i.feedback)?;
     let inventory_qv = f.inventory_qv.ok_or("execution forecast missing release counts")?;
     let sides = [0usize, 1].map(|s| {
         let r = 1 - s;
