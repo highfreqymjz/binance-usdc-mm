@@ -39,33 +39,37 @@ impl State {
     // Only subtract principal already secured for the very same order.
     // An aggregate cannot be apportioned after one member changes. New
     // siblings, counterquote capacity and exit costs get no credit.
-    fn prepaid_order_margin(&self, health: &AccountHealth, obligations: Obligations<'_>) -> Result<i128> {
-        let Some(proof) = health.reserved_orders else { return Ok(0) };
+    fn prepaid_order_margin(&self, health: &AccountHealth, obligations: Obligations<'_>) -> Result<(i128, &'static str)> {
+        let Some(proof) = health.reserved_orders else { return Ok((0, "no bound reserve")) };
         let mut covered = 0i128;
         for (slot, member) in proof.sides.iter().enumerate() {
             let Some(bound) = member else { continue };
             // A same-price cut still creates a new generation. Its
             // max(old,new) display can equal the old one exactly. Apply the
             // same collateral rule here as after activation (Pending::Amend).
-            if obligations.overlay.iter().any(|(id, _)| *id == bound.id) { return Ok(0); }
-            let Some(current) = self.orders.get(&bound.id) else { return Ok(0) };
+            if obligations.overlay.iter().any(|(id, _)| *id == bound.id) { return Ok((0, "amend overlay")); }
+            let Some(current) = self.orders.get(&bound.id) else { return Ok((0, "order absent")) };
             let side = if slot == 0 { 1 } else { -1 };
-            if current.generation != bound.generation || current.price != bound.price
-                // A cancel cannot enlarge or reprice the confirmed order.
-                // Until its outcome, both the full obligation and the
-                // matching frozen principal remain in the same cut. Never
-                // infer a release of funds or bind a new proof mid-cancel.
-                || !matches!(current.order.pending, Pending::None | Pending::Cancel)
-                || current.order.terminal || current.reduce_only
-                || current.order.side != side || current.order.total.checked_sub(current.order.filled) != Some(bound.remaining)
-                || !obligations.iter().any(|(id, d)| id == bound.id && d.side == side
-                    && d.size == i128::from(bound.remaining) && d.prices == OwnPrices::one(bound.price))
-            { return Ok(0); }
+            // A cancel cannot enlarge or reprice the confirmed order.
+            // Do not release its obligation or bind new credit mid-cancel.
+            if current.generation != bound.generation || current.price != bound.price {
+                return Ok((0, "generation or price changed"));
+            } else if !matches!(current.order.pending, Pending::None | Pending::Cancel) {
+                return Ok((0, "unconfirmed order change"));
+            } else if current.order.terminal || current.reduce_only || current.order.side != side
+                || current.order.total.checked_sub(current.order.filled) != Some(bound.remaining)
+            {
+                return Ok((0, "order state or remaining changed"));
+            } else if !obligations.iter().any(|(id, d)| id == bound.id && d.side == side
+                && d.size == i128::from(bound.remaining) && d.prices == OwnPrices::one(bound.price))
+            {
+                return Ok((0, "obligation differs"));
+            }
             let principal = self.config.contract.opening_order_margin(
                 self.ledger.position, side as i8, bound.remaining, bound.price.min(health.mark_price))?;
             covered = covered.checked_add(principal).ok_or("confirmed margin overflow")?;
         }
-        Ok(covered.min(proof.amount))
+        Ok((covered.min(proof.amount), if covered == 0 { "no opening principal" } else { "bound reserve credited" }))
     }
 
     fn add_exposure(
@@ -90,7 +94,7 @@ impl State {
     ) -> Result<(AccountMargin, i64)> {
         let mut margin =
             AccountMargin::at_position(health, self.ledger.position);
-        margin.prepaid = self.prepaid_order_margin(health, obligations)?;
+        (margin.prepaid, margin.credit_reason) = self.prepaid_order_margin(health, obligations)?;
         // Preserve error precedence: all margin errors precede exposure failures.
         let mut exposure_result: Result<()> = Ok(());
         let mut sides = [false; 2];

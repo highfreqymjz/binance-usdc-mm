@@ -248,6 +248,14 @@ impl State {
                 && self.health.is_none()
                 && self.account_basis().is_some())
         {
+            if name == "account" && feed.status == crate::health::FeedStatus::Missing {
+                let cause = if self.health.is_some() { "feed awaiting verified snapshot" }
+                    else if !self.position_confirmed { "position unconfirmed" }
+                    else if self.ledger.missing_fees() != 0 { "fee outstanding" }
+                    else if self.booked.is_none() { "no carryable fill basis" }
+                    else { "booked basis invalidated" };
+                return Err(format!("Unknown: unusable risk feed account Missing, {cause}"));
+            }
             return Err(format!("Unknown: unusable risk feed {name} {:?}, expired_ns={:?}",
                 feed.status, feed.valid_until_ns.map(|end| now.saturating_sub(end))));
         }

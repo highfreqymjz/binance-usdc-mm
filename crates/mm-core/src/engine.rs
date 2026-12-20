@@ -203,7 +203,7 @@ pub(crate) struct AccountMargin {
     free_margin: i128,
     held_atoms: i64,
     prepaid: i128,
-    reserve_bound: bool,
+    credit_reason: &'static str,
 }
 
 /// The quantity Core's disposal may reduce (final design §5.2): the
@@ -340,7 +340,7 @@ impl AccountMargin {
             free_margin: health.free_margin.min(eligible),
             held_atoms: held_atoms.saturating_abs(),
             prepaid: 0,
-            reserve_bound: health.reserved_orders.is_some(),
+            credit_reason: "no verified order credit",
         }
     }
 
@@ -391,12 +391,8 @@ impl AccountMargin {
             } else {
                 "exit reserve"
             };
-            let credit = match (self.reserve_bound, self.prepaid) {
-                (false, _) => "no bound reserve",
-                (true, 0) => "bound reserve not credited",
-                (true, _) => "bound reserve credited",
-            };
-            return Ok(Funding::Limited(format!("incremental obligation exceeds available margin ({cause}, {credit})")));
+            let credit = self.credit_reason;
+            return Ok(Funding::Limited(format!("incremental obligation exceeds available margin ({cause}, {credit}, shortfall_18={})", added_margin.abs_diff(self.free_margin))));
         }
         Ok(Funding::Funded(()))
     }
