@@ -790,7 +790,7 @@ impl<'a> Projection<'a> {
             }
             side_lag_qv[1 - k] += early[j] * c.second;
         }
-        let raw = mid + contribution.iter().sum::<f64>();
+        let raw = projected_price(mid, contribution);
         let horizon_qv = second.iter().sum::<f64>();
         if let (Some(qv), Some(observed)) = (&mut inventory_qv, calibration.inventory_mid_qv(inventory_horizon_ns)) {
             *qv = qv.max(observed);
@@ -882,4 +882,9 @@ impl<'a> Projection<'a> {
         f.risk.impact_cross = impact_cross;
         Ok((f, Integrals { operator: op, base, counts: integrals }))
     }
+}
+
+
+fn projected_price(mid: f64, contribution: [f64; 2]) -> f64 {
+    mid + contribution.iter().sum::<f64>()
 }

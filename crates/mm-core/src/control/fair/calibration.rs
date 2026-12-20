@@ -96,7 +96,8 @@ impl Scores {
         }
         self.last_end = o.end;
         self.validated = self.validated.saturating_add(1);
-        self.validation_mass = self.validation_mass * decay + 1.;
+        let retained = self.validation_mass * decay;
+        self.validation_mass = retained + 1.;
         self.validation_square = self.validation_square * decay * decay + 1.;
         self.positive_gain_norm = (self.positive_gain_norm * decay).hypot(gain.max(0.));
         for (mean, value) in [
@@ -106,11 +107,16 @@ impl Scores {
             (&mut self.fair_loss, e*e),
             (&mut self.fair_bias, e),
         ] {
-            *mean += (value - *mean) / self.validation_mass;
+            // Avoid cancellation when nearly all old mass has expired.
+            *mean = if retained < 1. {
+                value + (*mean - value) * (retained / self.validation_mass)
+            } else {
+                *mean + (value - *mean) / self.validation_mass
+            };
         }
         for (s, sign) in [-1., 1.].into_iter().enumerate() {
             let loss = (sign * e).max(0.);
-            self.downside[s] += (loss * loss - self.downside[s]) / self.validation_mass;
+            self.downside[s] = self.downside[s] * (retained / self.validation_mass) + loss * loss / self.validation_mass;
         }
         // Price labels do not depend on a simultaneous depth update.
         self.joint_mass *= decay;
@@ -417,7 +423,8 @@ impl Calibration {
                     mix_sensitivity += n * cut.imbalance_slopes[j];
                 }
             }
-            let x = contribution.iter().sum::<f64>();
+            // Score the displacement representable by the published price.
+            let x = projected_price(mid, contribution) - mid;
             let sensitivity = match op.imbalance_sensitivity(&law.parameters, features, h, &jumps) {
                 Ok(slope) => Some(mix_sensitivity + slope),
                 Err(error) => { self.window_failure = Some((h, error)); None }
@@ -566,4 +573,26 @@ fn horizon_rank_separates_isolated_gain_from_repeated_gain_and_keeps_losses() {
     o.last = o.start;
     s.record(&o).unwrap();
     assert!((s.rank(1_000_000_000).unwrap().1 - (0.75 * gain - 1.) / 1.75).abs() < 1e-12);
+}
+
+#[test]
+fn horizon_energy_tracks_published_displacement_after_forgetting() {
+    let mid = 6003.5;
+    let mut o = Origin {
+        end: 1_000_000_000, valid_until: u64::MAX, start: mid, last: mid, x: 1., discount: 0.,
+        jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
+    };
+    let mut s = Scores::default();
+    s.record(&o).unwrap();
+    o.end += 1_000_000_000;
+    o.discount = 1000.;
+    o.x = projected_price(mid, [-1e-11, 0.]) - mid;
+    s.record(&o).unwrap();
+    assert!(o.x < 0.);
+    assert_eq!(s.prediction_energy, o.x * o.x);
+    assert_eq!(s.gain_mean, -s.prediction_energy);
+    o.end += 1_000_000_000;
+    o.x = projected_price(mid, [-1e-14, 0.]) - mid;
+    s.record(&o).unwrap();
+    assert_eq!(s.rank(1_000_000_000), Some((false, 0.)));
 }
