@@ -1,8 +1,0 @@
-[package]
-name = "joint-prr-check"
-version = "0.1.0"
-edition = "2024"
-[workspace]
-[dependencies]
-mm-core = { path = "/Users/jackyzhang/Desktop/high freq/binance-usdc-mm-main-integration/crates/mm-core" }
-serde_json = "1"
