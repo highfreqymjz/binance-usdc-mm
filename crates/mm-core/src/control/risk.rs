@@ -1326,8 +1326,8 @@ pub(super) fn priced_lots(
     // nonnegative cost. On a pure unwind with nonnegative gross edge,
     // both the spread contribution and released cost increase up to cap.
     if x >= 0 && b <= 0. { return 0; }
-    let depth = outward_ticks(s, x, risk[s].touch_ticks, price);
-    let net = |n| sizing_credit(b, depth, x, minimum, n) - block_cost(risk, s, x, n, f);
+    let reserve = exit_reserve(s, x, f.mid, price);
+    let net = |n| sizing_credit(b, reserve, x, minimum, n) - block_cost(risk, s, x, n, f);
     if cap == minimum || (x < 0 && b >= 0.) {
         let value = net(cap);
         return if value.is_finite() && value > 0. { cap } else { 0 };
@@ -1335,17 +1335,14 @@ pub(super) fn priced_lots(
     integer_block(minimum, cap, net)
 }
 
-// The mandatory block must clear at the executable price. Beyond it,
-// retreating another tick cannot by itself justify more opening lots.
-fn outward_ticks(s: usize, x: i64, touch: i64, price: i64) -> f64 {
+fn exit_reserve(s: usize, x: i64, mid: f64, price: i64) -> f64 {
     if x < 0 { return 0.; }
-    let delta = if s == 0 { touch - price } else { price - touch };
-    delta.max(0) as f64
+    ([1., -1.][s] * (mid - price as f64)).max(0.)
 }
 
-fn sizing_credit(edge: f64, depth: f64, x: i64, minimum: i64, n: i64) -> f64 {
+fn sizing_credit(edge: f64, reserve: f64, x: i64, minimum: i64, n: i64) -> f64 {
     let first = (minimum - x.max(0)).clamp(0, n);
-    edge * first as f64 + (edge - depth) * (n - first) as f64
+    edge * first as f64 + (edge - reserve) * (n - first) as f64
 }
 
 #[test]
@@ -1367,6 +1364,21 @@ fn reentry_cannot_renew_the_first_blocks_depth_credit() {
 }
 
 #[test]
+fn touch_spread_cannot_scale_inventory_on_a_quiet_book() {
+    // 42f88fed, 40085 ms: 10 held, 56 proposed at the best bid.
+    let width = 0.1204;
+    for (s, price, fair) in [(0, 6143, 6143.5046), (1, 6144, 6143.4954)] {
+        let edge = [1., -1.][s] * (fair - price as f64) - width;
+        let value = |x, n| sizing_credit(edge, exit_reserve(s, x, 6143.5, price), x, 9, n);
+        assert_eq!(integer_block(9, 100, |n| value(0, n)), 9);
+        assert_eq!(integer_block(9, 100, |n| value(10, n)), 0);
+        assert!(value(10, 56) < 0.);
+        assert!(value(-56, 56) > 0.);
+        assert!(sizing_credit(edge + width, 0.5, 10, 9, 56) > 0.);
+    }
+}
+
+#[test]
 fn passive_rounding_cannot_fund_incremental_opening_size() {
     // fbeaf3e8, first real Post. The ask mirror must have identical economics.
     let horizon = 21.27585278;
@@ -1378,13 +1390,13 @@ fn passive_rounding_cannot_fund_incremental_opening_size() {
     for (s, touch, price) in [(0,5989,5988),(1,5990,5991)] {
         for d in 1..=3 {
             let p = touch + d * (price - touch);
-            let depth = outward_ticks(s, 0, touch, p);
+            let depth = exit_reserve(s, 0, 5989.5, p);
             let value = |n| sizing_credit(b + (d-1) as f64, depth, 0, 9, n) - cost(n);
             assert_eq!(integer_block(9, 123, value), 9);
             assert!((10..=123).all(|n| value(n) < value(9)));
-            assert_eq!(outward_ticks(s, -20, touch, p), 0.);
+            assert_eq!(exit_reserve(s, -20, 5989.5, p), 0.);
         }
-        assert_eq!(outward_ticks(s, 10, touch, touch), 0.);
+        assert_eq!(exit_reserve(s, 10, 5989.5, touch), 0.5);
     }
 }
 
