@@ -618,3 +618,76 @@ impl Ledger {
         self.fee_residual_total - self.cash_residual_total
     }
 }
+
+// Keep the exact LedgerWire JSON layout. A hot fill or a fee correction
+// must not traverse the two file-backed history trees.
+type LedgerParts = [std::sync::Arc<[u8]>; 5];
+
+#[derive(Default)]
+pub(crate) struct LedgerEncoding {
+    last: Option<(Ledger, LedgerParts)>,
+    trades: cold::ArchiveEncoding,
+    cash: cold::ArchiveEncoding,
+}
+
+impl LedgerEncoding {
+    pub(crate) fn encode(&mut self, ledger: &Ledger) -> Result<LedgerParts> {
+        if let Some((prior, parts)) = &self.last && prior == ledger {
+            return Ok(parts.clone());
+        }
+        let mut buf = vec![b'{'];
+        macro_rules! field {
+            ($name:ident) => {{
+                buf.extend_from_slice(concat!('"', stringify!($name), "\":").as_bytes());
+                crate::finite::check(&ledger.$name)?;
+                serde_json::to_writer(&mut buf, &ledger.$name).map_err(crate::journal::err)?;
+                buf.push(b',');
+            }};
+        }
+        field!(symbol);
+        field!(position);
+        field!(cash_product_atoms);
+        field!(notional_multiplier);
+        field!(trades);
+        buf.extend_from_slice(br#""archived_trades":"#);
+        let prefix = std::mem::take(&mut buf);
+        buf.push(b',');
+        field!(cash_events);
+        field!(cash_residuals);
+        field!(capital_events);
+        buf.pop();
+        buf.push(b'}');
+        let parts: LedgerParts = [
+            prefix.into(),
+            self.trades.encode(&ledger.archived_trades)?,
+            (&br#","archived_cash":"#[..]).into(),
+            self.cash.encode(&ledger.archived_cash)?,
+            buf.into(),
+        ];
+        self.last = Some((ledger.clone(), parts.clone()));
+        Ok(parts)
+    }
+}
+
+#[test]
+fn ledger_sections_match_wire_and_reuse_unchanged_archive() -> Result<()> {
+    let mut ledger: Ledger = serde_json::from_str(r#"{"symbol":"SOLUSDC","position":0,
+        "cash_product_atoms":0,"notional_multiplier":1,"trades":{},"archived_trades":[],
+        "archived_cash":[],"cash_events":{},"cash_residuals":{},"capital_events":[]}"#)
+        .map_err(crate::journal::err)?;
+    let mut cache = LedgerEncoding::default();
+    let check = |l: &Ledger, parts: LedgerParts| {
+        let wire = parts.concat();
+        assert_eq!(wire, serde_json::to_vec(l).unwrap());
+        assert_eq!(&serde_json::from_slice::<Ledger>(&wire).unwrap(), l);
+    };
+    check(&ledger, cache.encode(&ledger)?);
+    ledger.archived_cash.insert(&"old".to_string(), &(0, 0, false))?;
+    let old = cache.encode(&ledger)?;
+    check(&ledger, old.clone());
+    ledger.cash_flow("new".into(), 1, 0, false)?;
+    let next = cache.encode(&ledger)?;
+    assert!(std::sync::Arc::ptr_eq(&old[3], &next[3]));
+    check(&ledger, next);
+    Ok(())
+}

@@ -100,7 +100,7 @@ impl State {
 #[derive(Default)]
 pub(super) struct CommandEncoding {
     last: Option<Encoded>,
-    ledger: Cached<Ledger>,
+    ledger: crate::ledger::LedgerEncoding,
     orders: Cached<imbl::OrdMap<u64, ManagedOrder>>,
     config: Cached<Arc<Config>>,
     services: Cached<Services>,
@@ -182,7 +182,7 @@ pub(super) fn encode(
     handback: Option<&crate::control::model::Watermark>,
 ) -> Result<crate::journal::Body> {
     cache.refresh(s)?;
-    let ledger = component(&mut cache.ledger, &s.ledger, |a, b| a == b)?;
+    let ledger = cache.ledger.encode(&s.ledger)?;
     let orders = component(&mut cache.orders, &s.orders, |a, b| a.ptr_eq(b))?;
     let config = component(&mut cache.config, &s.config, Arc::ptr_eq)?;
     let encoded = cache.last.as_ref().ok_or("missing command encoding")?;
@@ -298,7 +298,7 @@ pub(super) fn encode(
                 }};
                 (config, $value:expr) => { shared(&mut parts, &mut buf, $value) };
                 (services, $value:expr) => { shared(&mut parts, &mut buf, $value) };
-                (ledger, $value:expr) => { shared(&mut parts, &mut buf, $value) };
+                (ledger, $value:expr) => {{ parts.push(std::mem::take(&mut buf).into()); parts.extend($value); }};
                 (orders, $value:expr) => { shared(&mut parts, &mut buf, $value) };
                 (terminal_reports, $value:expr) => { shared(&mut parts, &mut buf, $value) };
                 (settled_reports, $value:expr) => { shared(&mut parts, &mut buf, $value) };
