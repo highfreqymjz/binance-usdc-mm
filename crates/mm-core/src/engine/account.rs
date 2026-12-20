@@ -410,7 +410,7 @@ pub(super) fn open(
             CommandStatus::Unknown => AttemptState::Unknown,
             CommandStatus::TerminalUnknown => {
                 // Resolved reservations may already have aged out. The
-                // native order itself must still prove both totals exhausted.
+                // native order must still prove exhaustion of its final total.
                 let order_id = State::command_order_id(&intent.command);
                 let managed = state.orders.get(&order_id).ok_or("missing exhausted order")?;
                 let units = state.config.contract.units();
@@ -426,13 +426,21 @@ pub(super) fn open(
                         intent.rule_version < rules && atoms % count == 0
                     }
                 };
+                let evidence = intent.resolved_evidence.as_deref().ok_or("missing exhaustion proof")?;
+                let identical = evidence.strip_prefix("exhausted:").is_some_and(crate::control::model::is_sha256);
+                let reduced_atoms = evidence.strip_prefix("exhausted-before-shrink:")
+                    .and_then(|e| e.split_once(':'))
+                    .filter(|(_, hash)| crate::control::model::is_sha256(hash))
+                    .and_then(|(n, _)| n.parse::<i64>().ok());
                 let key = match &intent.command.action {
                     Action::Amend { key, new_generation, price, total_lots }
                         if *new_generation > key.generation
-                            && matches_atoms(*total_lots, units.lot, managed.order.total)
-                            && matches_atoms(*price, units.tick, managed.price)
+                            && ((identical && matches_atoms(*total_lots, units.lot, managed.order.total)
+                                && matches_atoms(*price, units.tick, managed.price))
+                                || (*price > 0 && reduced_atoms.is_some_and(|n|
+                                    n < managed.order.filled && matches_atoms(*total_lots, units.lot, n))))
                             && intent.previous_price == Some(managed.price) => key,
-                    Action::Cancel { key } if intent.origin == CommandOrigin::CrossedBook
+                    Action::Cancel { key } if identical && intent.origin == CommandOrigin::CrossedBook
                         && !intent.is_ordinary() && intent.previous_price.is_none() => key,
                     _ => return Err("invalid exhausted command terms".into()),
                 };
@@ -446,8 +454,6 @@ pub(super) fn open(
                     || intent.rule_version > rules || intent.request_serial.is_none()
                     || intent.attempted_ns.is_none_or(|at| at < intent.created_ns
                         || intent.sent_ns.is_some_and(|sent| sent < at))
-                    || !intent.resolved_evidence.as_deref().and_then(|e| e.strip_prefix("exhausted:"))
-                        .is_some_and(crate::control::model::is_sha256)
                 {
                     return Err("recovered ambiguous command is not exhausted".into());
                 }

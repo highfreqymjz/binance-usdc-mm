@@ -1,14 +1,16 @@
 use super::*;
 
-// The order can be retired without identifying the winning generation only
-// if both possible generations have zero remaining quantity at the same price.
+// A native full fill above the requested reduced total rules out the
+// amendment as the final terms. Equal totals require identical prices.
 fn exhausted_terms(order: &Order, original: Option<i64>, amended: Option<i64>,
     total: Option<i64>, fact: &crate::recovery::OrderFact) -> bool {
     fact.terminal && fact.total > 0 && fact.filled == fact.total
         && order.terminal && order.total == fact.total && order.filled == fact.total
-        && original == Some(fact.price_atoms) && amended == original && fact.price_atoms > 0
-        && total == Some(fact.total)
-        && matches!(order.pending, Pending::UnknownAmend { new_total } if new_total == fact.total)
+        && original == Some(fact.price_atoms) && fact.price_atoms > 0
+        && amended.is_some_and(|p| p > 0)
+        && matches!(order.pending, Pending::UnknownAmend { new_total }
+            if total == Some(new_total) && new_total > 0
+            && (new_total < fact.filled || (new_total == fact.total && amended == original)))
 }
 
 #[test]
@@ -35,8 +37,31 @@ fn unchanged_amend_requires_both_generations_exhausted() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn original_full_fill_excludes_smaller_amendment() -> Result<()> {
+    let mut order = Order::new(-1, 75)?;
+    order.reconcile(75, 0, false)?;
+    order.begin(Pending::Amend { new_total: 12 })?;
+    order.timeout();
+    order.fill(1, 75)?;
+    order.close_if_filled();
+    let mut fact = crate::recovery::OrderFact {
+        id: 1, generation: 26, side: -1, price_atoms: 5961, total: 75,
+        filled: 75, terminal: true, terminal_observed_by_ms: Some(123),
+    };
+    let check = |f: &crate::recovery::OrderFact, n| exhausted_terms(&order, Some(5961), Some(5963), Some(n), f);
+    assert!(check(&fact, 12));
+    assert!(!check(&fact, 11));
+    fact.price_atoms = 5963;
+    assert!(!check(&fact, 12));
+    fact.price_atoms = 5961;
+    fact.filled = 74;
+    assert!(!check(&fact, 12));
+    Ok(())
+}
+
 impl State {
-    // A full fill exhausts both indistinguishable totals. Stage retirement
+    // A native full fill proves no remaining exposure. Stage retirement
     // on a private state until the complete account reconciles, never
     // manufacture a write receipt, generation change or rejection.
     fn reconcile_terminal(&mut self, snapshot: &crate::recovery::Snapshot) -> Result<crate::recovery::Report> {
@@ -45,11 +70,20 @@ impl State {
             let Some((id, serial)) = self.exhausted_command(snapshot, fact)? else { continue };
             let next = staged.get_or_insert_with(|| self.clone());
             next.requests.budget.resolve(&format!("core/{id}"), serial)?;
-            next.orders.get_mut(&fact.id).ok_or("missing exhausted order")?.order.pending = Pending::None;
+            let managed = next.orders.get_mut(&fact.id).ok_or("missing exhausted order")?;
+            let proof = match managed.order.pending {
+                Pending::UnknownAmend { new_total } if new_total < fact.total =>
+                    format!("exhausted-before-shrink:{new_total}:{}", snapshot.evidence_hash),
+                _ => format!("exhausted:{}", snapshot.evidence_hash),
+            };
+            managed.order.pending = Pending::None;
+            // Preparation stored the requested price. Restore the proven
+            // native terminal price only on the staged reconciliation copy.
+            managed.price = fact.price_atoms;
             next.refresh_order_indexes(fact.id);
             let intent = next.commands.get_mut(&id).ok_or("missing exhausted command")?;
             intent.status = CommandStatus::TerminalUnknown;
-            intent.resolved_evidence = Some(format!("exhausted:{}", snapshot.evidence_hash));
+            intent.resolved_evidence = Some(proof);
             next.remove_pending_command(id);
         }
         if let Some(mut next) = staged {
@@ -95,6 +129,9 @@ impl State {
                     if !identical { return Ok(None); }
                     (intent.previous_price, Some(managed.order.total))
                 };
+                if terms.1.is_some_and(|n| n < fact.total)
+                    && (terms.0 != Some(managed.price) || managed.order.side != fact.side)
+                { return Ok(None); }
                 if !exhausted_terms(&managed.order, intent.previous_price, terms.0, terms.1, fact) {
                     return Ok(None);
                 }
