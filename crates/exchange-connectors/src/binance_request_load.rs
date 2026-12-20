@@ -611,11 +611,13 @@ pub(crate) const LIGHT_ADVANCES: u64 = 2;
 
 /// Count accelerated starts against every applicable request pool.
 pub(crate) fn scheduled_starts(work: Work, window_ms: u64, period_ms: u64) -> Result<u64> {
-    // Price one out-of-cadence terminal reconciliation into the same
-    // feasibility search as ordinary starts. No extra venue quota is assumed.
+    // Reserve the observed sequence: terminal read, aborted-read retry,
+    // post-sweep snapshot, post-reduction reconciliation. The cadence
+    // solver pays for these by spacing routine full reads farther apart.
+    // All starts, including aborted reads, remain in the rolling ledger.
     per_window(window_ms, period_ms)?.checked_add(match work {
         Work::Light => LIGHT_ADVANCES,
-        Work::Full => 1,
+        Work::Full => 4,
         Work::Sweep | Work::Deadman => 0,
     })
         .ok_or_else(|| "accelerated refresh count overflow".into())
@@ -814,4 +816,12 @@ fn ws_usage_is_independent_for_each_valid_window() {
     assert_eq!(parse_ws_rate_limits(&rows).unwrap()["x-mbx-order-count-10s"].1, Some(0));
     rows[0]["limit"] = serde_json::json!(-1);
     assert!(parse_ws_rate_limits(&rows).is_err());
+}
+
+#[test]
+fn full_load_covers_terminal_retry_sweep_and_reduce_in_one_window() {
+    let window = 60_000;
+    let spacing = 12_001;
+    assert_eq!(per_window(window, spacing).unwrap(), 5);
+    assert_eq!(scheduled_starts(Work::Full, window, spacing).unwrap(), 9);
 }

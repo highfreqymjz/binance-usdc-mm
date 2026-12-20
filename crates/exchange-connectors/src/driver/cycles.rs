@@ -1,5 +1,20 @@
 use super::*;
 
+// Keep a post-Attempt full cycle until it finishes. Emergency reads may
+// start before the entire request interval is visible. Only the kernel
+// decides whether the resulting evidence actually settles the command.
+fn needs_post_attempt_read(attempt: u64, in_flight: Option<u64>) -> bool {
+    in_flight.is_none_or(|started| started <= attempt)
+}
+
+#[test]
+fn abandoned_full_read_does_not_claim_a_terminal_attempt() {
+    assert!(needs_post_attempt_read(10, Some(9)));
+    assert!(needs_post_attempt_read(10, Some(10)));
+    assert!(!needs_post_attempt_read(10, Some(11)));
+    assert!(needs_post_attempt_read(10, None));
+}
+
 impl Driver {
     /// Whether a due deadman renewal may be sent now: admitted at `now`, it
     /// completes within `maximum_admission_ms`, before any health deadline
@@ -42,17 +57,25 @@ impl Driver {
         state.outstanding_attempts().filter_map(|(id, intent)| {
             use mm_core::engine::{CommandOrigin, CommandStatus};
             use mm_core::joint::control::Action;
-            let key = match intent.command.action {
-                Action::Cancel { key } | Action::Amend { key, .. } => key,
+            if intent.status != CommandStatus::Unknown { return None; }
+            let attempt = intent.attempted_ns?;
+            match intent.command.action {
+                Action::Cancel { key } | Action::Amend { key, .. }
+                    if intent.origin != CommandOrigin::SafeExit
+                        && state.orders.get(&key.id).is_some_and(|m| m.generation == key.generation
+                            && m.order.terminal && m.order.filled == m.order.total) => {}
+                Action::Reduce { .. } if intent.origin == CommandOrigin::SafeExit => {}
                 _ => return None,
-            };
-            if intent.origin == CommandOrigin::SafeExit || intent.status != CommandStatus::Unknown
-                || intent.attempted_ns <= self.last_full_started_ns
-                || !state.orders.get(&key.id).is_some_and(|m| m.generation == key.generation
-                    && m.order.terminal && m.order.filled == m.order.total)
-            { return None; }
+            }
             let request = state.requests.budget.reservations.get(&format!("core/{id}"))?;
-            (intent.request_serial == Some(request.serial)).then_some(request.interval.upper_ms)
+            if intent.request_serial != Some(request.serial) { return None; }
+            let upper = request.interval.upper_ms;
+            // The spacing clock accounts for load, not evidence. An abandoned
+            // read consumes its slot but cannot suppress a still-needed retry.
+            if !needs_post_attempt_read(attempt, self.recovery.as_ref().map(|r| r.started_ns())) {
+                return None;
+            }
+            Some(upper)
         }).max()
     }
     /// A due light refresh runs if `auto_recovery::refresh_refusal` allows it;
@@ -73,7 +96,7 @@ impl Driver {
             .checked_mul(1_000_000)
             .ok_or("full spacing overflow")?;
         let state = engine.state();
-        // Only advance a full read for fresh, fully booked terminal fills.
+        // Advance full reads for terminal fills and unresolved safety reductions.
         // This changes scheduling only. No local evidence resolves a request.
         let scheduled = self.last_full_started_ns.is_none_or(|started|
             now.saturating_sub(started) >= spacing);
