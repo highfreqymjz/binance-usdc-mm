@@ -415,7 +415,7 @@ pub(crate) fn target(
     let pending = [0, 1].map(|s| i.locked[s]
         || old[s].is_some_and(|o| !o.resting || o.command_pending));
     let priced = [0, 1].map(|s| !pending[s] && risk[s].risk_limit_lots > 0);
-    let mut keep = super::risk::keep_risk(i, &fair, &risk);
+    let mut keep = super::risk::keep_risk(i, &fair, &risk, before);
     let mut prices = passive;
     for s in 0..2 {
         if !priced[s] { continue; }
@@ -432,9 +432,9 @@ pub(crate) fn target(
             super::risk::reservation_cost(&keep, s, before[s], m, &fair)
         };
         risk[s].inventory_width = cost;
-        risk[s].half_width = risk[s].required_width() + cost;
+        risk[s].half_width = risk[s].required_width(before[s]) + cost;
         keep[s].inventory_width = renewal_cost;
-        keep[s].half_width = keep[s].required_width() + renewal_cost;
+        keep[s].half_width = keep[s].required_width(before[s]) + renewal_cost;
         prices[s] = sustainable_price(s, fair.price, risk[s].half_width, keep[s].half_width, passive[s])?;
     }
     if let Some(o) = old[1] {
@@ -562,7 +562,7 @@ pub(crate) fn target(
         // until it rests. Entry timing already covers cancel timing;
         // only a worse measured renewal premium or variance needs pricing.
         let economic_cap = if !resize[s] && economic_cap > 0
-            && (keep[s].required_width() > risk[s].required_width()
+            && (keep[s].required_width(before[s]) > risk[s].required_width(before[s])
                 || (before[s] >= 0 && keep[s].calibrated_variance > risk[s].calibrated_variance)
                 || (before[s] < 0 && keep[1-s].calibrated_variance < risk[1-s].calibrated_variance))
         {

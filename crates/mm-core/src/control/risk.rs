@@ -1181,6 +1181,24 @@ fn market_risk(
     }))
 }
 
+// A capped unwind ends exposure on the filled lots. Require the edge to
+// cover both measured hurdles on that path, without summing them. An
+// opening fill leaves inventory at risk after execution.
+fn execution_width(unwind: bool, market: f64, premium: f64, stress: f64) -> f64 {
+    let hurdle = if unwind { market.max(premium) } else { market + premium };
+    hurdle.max(stress)
+}
+
+#[test]
+fn capped_unwind_covers_each_hurdle_without_spending_opening_capacity() {
+    let (market, premium) = (0.29044063, 0.48376362);
+    assert_eq!(execution_width(true, market, premium, 0.), premium);
+    assert_eq!(execution_width(true, premium, market, 0.), premium);
+    assert_eq!(execution_width(false, market, premium, 0.), market + premium);
+    assert_eq!(execution_width(false, market, premium, 1.), 1.);
+    assert_eq!(unwind_capacity(-2, 9), 2);
+}
+
 // Stress a new exposure with one adverse same-side trade, net of
 // the expected count already priced in Fair. This is a scenario, not
 // a conditional fill probability or a claim of observed queue service.
@@ -1263,8 +1281,8 @@ impl SideRisk {
             before, minimum, self.calibrated_variance, self.inventory_qv)
     }
 
-    pub(super) fn required_width(&self) -> f64 {
-        (self.market_width + self.selection.premium_ticks).max(self.opening_stress_ticks)
+    pub(super) fn required_width(&self, before: i64) -> f64 {
+        execution_width(before < 0, self.market_width, self.selection.premium_ticks, self.opening_stress_ticks)
     }
 }
 
@@ -1279,7 +1297,7 @@ fn adverse_mark_stress_only_charges_unpriced_opening_exposure() {
 
 /// Renewal only changes timing and the decision-conditioned feedback.
 pub(crate) fn keep_risk(
-    i: &ControlInputs<'_>, f: &Fair, risk: &[SideRisk; 2],
+    i: &ControlInputs<'_>, f: &Fair, risk: &[SideRisk; 2], before: [i64; 2],
 ) -> [SideRisk; 2] {
     [0, 1].map(|s| {
         let base = risk[s];
@@ -1291,7 +1309,7 @@ pub(crate) fn keep_risk(
         SideRisk {
             selection, market_width, latency_ticks, calibrated_variance,
             uncertainty_ticks: base.resting_uncertainty_ticks,
-            half_width: (market_width + selection.premium_ticks).max(base.opening_stress_ticks) + base.inventory_width,
+            half_width: execution_width(before[s] < 0, market_width, selection.premium_ticks, base.opening_stress_ticks) + base.inventory_width,
             ..base
         }
     })
@@ -1412,13 +1430,13 @@ pub(super) fn renewal_capacity(
     priced_lots(risk,s,x,price,1,f)
 }
 
-fn gross_edge(risk: &[SideRisk; 2], s: usize, price: i64, f: &Fair) -> f64 {
+fn gross_edge(risk: &[SideRisk; 2], s: usize, x: i64, price: i64, f: &Fair) -> f64 {
     [1., -1.][s] * (f.price - price as f64)
-        - risk[s].required_width()
+        - risk[s].required_width(x)
 }
 
 pub(super) fn edge(risk: &[SideRisk; 2], s: usize, x: i64, price: i64, n: i64, f: &Fair) -> f64 {
-    let b = gross_edge(risk, s, price, f);
+    let b = gross_edge(risk, s, x, price, f);
     b * n as f64 - block_cost(risk, s, x, n, f)
 }
 
@@ -1428,7 +1446,7 @@ pub(super) fn priced_lots(
     risk: &[SideRisk; 2], s: usize, x: i64, price: i64, minimum: i64, f: &Fair,
 ) -> i64 {
     let cap = unwind_capacity(x, risk[s].risk_limit_lots);
-    let b = gross_edge(risk, s, price, f);
+    let b = gross_edge(risk, s, x, price, f);
     if cap < minimum { return 0; }
     // An opening block with nonpositive gross edge cannot pay its
     // nonnegative cost. On a pure unwind with nonnegative gross edge,
@@ -1637,7 +1655,7 @@ pub(crate) fn assess(
         if !reducing && let Some(loss) = i.quality.receipt_stress(s, f.horizon_ns) {
             opening_stress_ticks = opening_stress_ticks.max(loss);
         }
-        let half_width = (market_width + selection.premium_ticks).max(opening_stress_ticks);
+        let half_width = execution_width(before < 0, market_width, selection.premium_ticks, opening_stress_ticks);
         let risk_limit_lots = if reducing || f.distinct_time_mass.iter().any(|&d| d > 0.) {
             reachable_room(limits[s], before, reducing)
         } else { 0 };
