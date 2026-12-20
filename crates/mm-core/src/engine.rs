@@ -302,6 +302,34 @@ fn only_unwinds(held: i64, low: i64, high: i64) -> bool {
     held != 0 && low <= held && held <= high && low >= held.min(0) && high <= held.max(0)
 }
 
+// One executable closing order has a linear worst-price fill loss.
+// Sweep loss is convex in residual quantity (successive levels worsen).
+// The maximum over all partial fills is therefore at zero or full fill.
+// Keep the zero-fill reserve and charge only the excess at full fill.
+fn unwind_extra_loss(fill: i128, held_exit: i128, residual_exit: i128) -> Result<i128> {
+    let displaced = held_exit.checked_sub(residual_exit)
+        .filter(|v| *v >= 0).ok_or("nonmonotone unwind sweep")?;
+    Ok((fill - displaced).max(0))
+}
+
+#[test]
+fn unwind_loss_matches_every_reachable_prefix() {
+    // Marginal costs of successive sweep levels, in cash atoms.
+    let sweep = [0_i128, 0, 1, 2, 5, 8];
+    let exit = |n: usize| sweep[..n].iter().sum::<i128>();
+    for held in 1..=sweep.len() {
+        for size in 0..=held {
+            for gap in 0..=10 {
+                let worst = (0..=size).map(|q| gap * q as i128 + exit(held-q)).max().unwrap();
+                let extra = unwind_extra_loss(gap * size as i128, exit(held), exit(held-size)).unwrap();
+                assert_eq!(exit(held) + extra, worst);
+            }
+        }
+    }
+    assert_eq!(unwind_extra_loss(1_400_000, 1_400_000, 0), Ok(0));
+    assert!(unwind_extra_loss(0, 1, 2).is_err());
+}
+
 /// In one-way mode a pure unwind shares principal with the position.
 /// The margin price bounds both the mark and every executable limit, so
 /// both the starting notional and the absolute difference after any
@@ -386,7 +414,9 @@ impl AccountMargin {
             return Ok(Funding::Limited("reachable prefix exceeds equity".into()));
         }
         if added_margin > self.free_margin {
-            let cause = if unpaid > self.free_margin {
+            let cause = if self.free_margin < 0 {
+                "fill loss exceeds available margin"
+            } else if unpaid > self.free_margin {
                 "principal"
             } else {
                 "exit reserve"
@@ -3859,11 +3889,19 @@ impl FundedExposureBase {
         let held_exit = if self.position == low.min(0) { short }
             else if self.position == high.max(0) { long }
             else { cut.depth.exit_cost(state, self.position, self.marks[usize::from(self.position >= 0)])? };
-        let loss = self.fill_loss.checked_add(exit).ok_or("contingent loss overflow")?;
+        let reducing = only_unwinds(self.position, low, high);
+        let extra_loss = if reducing && self.fill_loss > 0 {
+            let residual = if self.position > 0 { low } else { high };
+            let reference = if self.position > 0 { upper_mark } else { lower_mark };
+            let residual_exit = cut.depth.exit_cost(state, residual, reference)?;
+            unwind_extra_loss(self.fill_loss, held_exit, residual_exit)?
+        } else {
+            self.fill_loss
+        };
+        let loss = extra_loss.checked_add(exit).ok_or("contingent loss overflow")?;
         if loss > self.wealth {
             return Ok(Funding::Limited("contingent loss exceeds authorized resources".into()));
         }
-        let reducing = only_unwinds(self.position, low, high);
         let covered = if reducing {
             true
         } else if let Some(own) = health.position_equity {
@@ -3878,17 +3916,9 @@ impl FundedExposureBase {
                 .checked_add(held_exit).ok_or("margin reserve overflow")?;
             health.equity.checked_sub(loss - held_exit).is_some_and(|left| left >= required)
         };
-        // The obligations check charges the exit slippage; the price loss of
-        // filled orders are reserved here.
-        funding.reserve_loss(self.fill_loss)?;
-        // Every reachable inventory lies between the held position and zero:
-        // no fill adds exposure, and neither the reachable inventory nor the
-        // stressed loss exceeds the held position's own. Such obligations
-        // are admitted when the held position alone is past the stress
-        // bound (a mark move after a fill can put it there), since they can
-        // only move the account back inside it. Tokyo 00:33 UTC: short 116
-        // lots at the 5 USDC stress bound, every buy refused, the position
-        // held until the price came back.
+        // A pure unwind keeps its original principal and exit reserve.
+        // Charge only the additional loss at the other reachable endpoint.
+        funding.reserve_loss(extra_loss)?;
         if !covered {
             return Ok(Funding::Limited("contingent loss exceeds authorized resources".into()));
         }
