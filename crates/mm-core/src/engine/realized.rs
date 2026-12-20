@@ -63,9 +63,10 @@ impl Quality {
                 (row.mid_quantity_atoms, row.mean_mid_move_ticks),
             ].into_iter().enumerate() {
                 if let Some(delta) = movement {
-                    let w = atoms * relevance;
-                    mass[i] += w;
-                    loss[i] -= w * delta;
+                    // Normalize by paired volume, not overlap-weighted volume.
+                    // Otherwise a single distant cohort gets full influence.
+                    mass[i] += atoms;
+                    loss[i] -= atoms * relevance * delta;
                 }
             }
         }
@@ -475,6 +476,8 @@ fn signed_fair_decomposition_uses_only_paired_quantity_on_each_side() {
     r.mark(7, Some((12., 8)), 1);
     assert_eq!(r.report.receipt_stress(0, 5, 0.), Some(0.5));
     assert_eq!(r.report.receipt_stress(1, 5, 0.), Some(1.));
+    assert_eq!(r.report.receipt_stress(1, 100, 0.), Some(0.05));
+    assert_eq!(r.report.receipt_stress(1, 1, 0.), Some(0.2));
     for (row, sign) in r.report.maker_by_horizon_ns[&5].iter().zip([1., -1.]) {
         assert_eq!(row.quantity_atoms, 13.);
         assert_eq!(row.fair_quantity_atoms, 4.);

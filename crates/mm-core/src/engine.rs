@@ -3087,7 +3087,10 @@ impl Engine {
         let release = matches!(&event, Event::ProtectRequests { costs }
             if crate::request_budget::reserve_covers(&self.state.requests.budget.protected, costs));
         let transient = local_only || read_completion || transport_only || release
-            || matches!(&event, Event::RetireRequests { .. })
+            // Exclusive windows only advance proven time and materialize
+            // empty counters. A crash before the next durable debit leaves
+            // older counters and requires a fresh proof for missing windows.
+            || matches!(&event, Event::RetireRequests { .. } | Event::RequestExclusiveWindows { .. })
             || class == Class::Routine || matches!(&event,
             Event::InstallModel {..} | Event::SwitchModel {..} | Event::InstallControl {..}
             | Event::WithdrawControl {..} | Event::RetireModel {..} | Event::HealthSystem {..}
