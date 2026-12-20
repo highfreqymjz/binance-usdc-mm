@@ -252,7 +252,7 @@ impl State {
             };
             for (prev, t) in ledger.trade_changes(&self.ledger) {
                 let bounds = t.execution_ms.and_then(|ms| {
-                    self.current_exchange_clock(now)?.exchange_clock_bounds_ns(ms)
+                    self.current_exchange_clock(now)?.fill_clock_bounds_ns(ms, origin)
                 });
                 // A terminal quantity may arrive before attribution. Resolve
                 // each identity before settling any window from this frame.

@@ -105,6 +105,9 @@ impl AccountingTimePolicy {
     }
 }
 
+/// Linux MAXFREQ, shared by clock certification and fill attribution.
+pub const CLOCK_SLEW_PPM: u64 = 500;
+
 /// Verified official response metadata. Unknown validity stays unknown; this
 /// record alone never grants model qualification or account authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +150,29 @@ impl AuthorityObservation {
         (self.receive_ns <= lower && lower <= upper).then_some((lower, upper))
     }
 
+
+    /// A private print is known to precede receipt. Use signed server-local
+    /// offsets and only the slew that could have accrued by that receipt.
+    pub(crate) fn fill_clock_bounds_ns(&self, ms: u64, receipt: u64) -> Option<(u64, u64)> {
+        let started = self.request_started_ns?;
+        if started > self.receive_ns || receipt < self.receive_ns || receipt >= self.valid_until_ns? {
+            return None;
+        }
+        let (lo, hi) = self.exchange_clock_bounds_ns(ms)?;
+        let (a, b) = self.clock_offset_ms?;
+        let total = i128::from(self.accounting_time_policy?.uncertainty_ms) * 1_000_000;
+        let slew = (i128::from(receipt - started) * i128::from(CLOCK_SLEW_PPM) + 999_999) / 1_000_000;
+        // Keep the resolution term from calibration and the original
+        // timestamp/anchor rounding terms already included in lo and hi.
+        let margin = 1_000_000 + slew;
+        if total < margin + i128::from(a.unsigned_abs().max(b.unsigned_abs())) * 1_000_000 {
+            return None;
+        }
+        let earliest = i128::from(lo) + total - i128::from(b) * 1_000_000 - margin;
+        let latest = i128::from(hi) - total - i128::from(a) * 1_000_000 + margin;
+        if earliest < i128::from(started) { return None; }
+        Some((u64::try_from(earliest).ok()?, u64::try_from(latest).ok()?))
+    }
 
     pub fn exchange_clock_bounds_ns(&self, exchange_ms: u64) -> Option<(u64, u64)> {
         const NS_PER_MS: i128 = 1_000_000;
@@ -830,4 +856,23 @@ fn unknown_prehistory_does_not_break_the_live_print_suffix() {
     cursor.gap = Some(PublicGap::AggregateTradeGap);
     assert!(cursor.identified_gap());
     assert!(!cursor.prints_continuous());
+}
+
+#[test]
+fn fill_clock_uses_signed_offset_and_elapsed_slew() {
+    let mut proof = AuthorityObservation {
+        endpoint: "/fapi/v1/time".into(), evidence_hash: String::new(),
+        contract_sha256: String::new(), receive_ns: 105_000_000,
+        request_started_ns: Some(100_000_000), wall_time_ns: Some(105_000_000),
+        valid_until_ns: Some(12_100_000_000), clock_offset_ms: Some((0, 5)),
+        accounting_time_policy: Some(AccountingTimePolicy {
+            uncertainty_ms: 12, admission_ms: 350, timeout_ms: 245,
+        }),
+        rate_limits: Default::default(), max_open_orders: None,
+    };
+    assert_eq!(proof.fill_clock_bounds_ns(2000, 2_100_000_000), Some((1_991_000_000, 2_005_000_000)));
+    proof.clock_offset_ms = Some((-5, 0));
+    assert_eq!(proof.fill_clock_bounds_ns(2000, 2_100_000_000), Some((1_996_000_000, 2_010_000_000)));
+    assert_eq!(proof.fill_clock_bounds_ns(100, 2_100_000_000), None);
+    assert_eq!(proof.fill_clock_bounds_ns(12000, 12_100_000_000), None);
 }

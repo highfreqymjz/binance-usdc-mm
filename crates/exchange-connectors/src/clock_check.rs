@@ -30,11 +30,11 @@ use std::{
 
 /// Core halt latched when the venue clock offset is out of bounds or unverified.
 pub(crate) const SERVER_CLOCK_HALT: &str = "server_clock_offset";
-/// The fastest the local clock can move against true time: the Linux
-/// kernel bounds the frequency correction a disciplined clock is slewed at
-/// to `MAXFREQ`, 500 ppm (`include/linux/timex.h`). A clock moving faster
-/// (a step) is caught by the next measurement before the proof expires.
-pub(crate) const CLOCK_SLEW_PPM: u64 = 500;
+// The fastest the local clock can move against true time: the Linux
+// kernel bounds the frequency correction a disciplined clock is slewed at
+// to `MAXFREQ`, 500 ppm (`include/linux/timex.h`). A clock moving faster
+// (a step) is caught by the next measurement before the proof expires.
+use mm_core::input::CLOCK_SLEW_PPM;
 
 /// The calibration of one measured offset interval (ms, server − local):
 /// the accounting uncertainty and the proof's life from its request start
