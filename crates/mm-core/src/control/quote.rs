@@ -414,7 +414,7 @@ pub(crate) fn target(
         if risk[s].risk_limit_lots == 0 {
             size[s] = 0;
             sides[s] = Side::Withdraw;
-            eligibility[s] = if closing[s] == 0 && !super::risk::response_identified(fair.class_support) {
+            eligibility[s] = if closing[s] == 0 && !(fair.class_support[s] > 0.) {
                 Eligibility::ResponseUnavailable
             } else { Eligibility::RiskLimited };
             continue;

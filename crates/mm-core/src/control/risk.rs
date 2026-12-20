@@ -1166,17 +1166,30 @@ fn integer_block(mut lo: i64, mut hi: i64, value: impl Fn(i64) -> f64) -> i64 {
     if best.is_finite() && best > 0. { lo } else { 0 }
 }
 
-// Zero observed drift is valid. With no identifiable signed row at
-// all, the midpoint is only a reference for reducing current exposure.
-pub(super) fn response_identified(support: [f64; 2]) -> bool {
-    support.into_iter().any(|mass| mass.is_finite() && mass > 0.)
+// Coverage is a share of forecast marks, not a probability of profit.
+// Allocate that share of the full directional quadratic risk budget.
+// Charge the existing endpoint before offering additional lots, so a
+// sequence of partial fills cannot regenerate the same allowance.
+fn response_room(limit: i64, before: i64, reducing: bool, coverage: f64) -> i64 {
+    if reducing { return reachable_room(limit, before, true); }
+    if !coverage.is_finite() || coverage <= 0. { return 0; }
+    let funded = if coverage >= 1. { limit } else {
+        ((limit.max(0) as f64 * coverage.sqrt()).floor() as i64).min(limit)
+    };
+    reachable_room(funded, before.max(0), false)
 }
 
 #[test]
-fn observed_support_is_independent_of_drift_sign_and_side() {
-    assert!(!response_identified([0., 0.]));
-    assert!(response_identified([0., 0.1]));
-    assert!(response_identified([0.1, 0.]));
+fn directional_coverage_allocates_total_exposure_and_never_blocks_unwinds() {
+    assert_eq!(response_room(100, 0, false, 0.), 0);
+    assert_eq!(response_room(100, 0, false, 0.25), 50);
+    assert_eq!(response_room(100, 40, false, 0.25), 10);
+    assert_eq!(response_room(100, 50, false, 0.25), 0);
+    assert_eq!(response_room(100, 40, false, 1.), 60);
+    assert_eq!(response_room(177, 46, false, 0.000034637), 0);
+    assert_eq!(response_room(177, -175, true, 0.), 175);
+    assert_eq!(response_room(177, -175, true, f64::NAN), 175);
+    assert_eq!(response_room(177, 0, false, f64::NAN), 0);
 }
 
 fn reachable_room(limit: i64, before: i64, reducing: bool) -> i64 {
@@ -1275,9 +1288,7 @@ pub(crate) fn assess(
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
         let opening_stress_ticks = opening_stress(s, f.marks[s], f.jump_ticks[s], reducing);
         let half_width = (market_width + selection.premium_ticks).max(opening_stress_ticks);
-        let risk_limit_lots = if reducing || response_identified(f.class_support) {
-            reachable_room(limits[s], before, reducing)
-        } else { 0 };
+        let risk_limit_lots = response_room(limits[s], before, reducing, f.class_support[s]);
         SideRisk {
             selection,
             curvature,
