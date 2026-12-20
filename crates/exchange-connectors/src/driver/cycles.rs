@@ -38,17 +38,20 @@ impl Driver {
     }
     // A delayed fee or terminal event may complete an already Unknown
     // cancel. The authoritative snapshot must start after Attempt.
-    pub(super) fn crossed_terminal_due(&self, state: &mm_core::engine::State) -> bool {
-        state.outstanding_attempts().any(|(_, intent)| {
+    pub(super) fn cancel_terminal_upper(&self, state: &mm_core::engine::State) -> Option<u64> {
+        state.outstanding_attempts().filter_map(|(id, intent)| {
             use mm_core::engine::{CommandOrigin, CommandStatus};
             let mm_core::joint::control::Action::Cancel { key } = intent.command.action else {
-                return false;
+                return None;
             };
-            intent.origin == CommandOrigin::CrossedBook && intent.status == CommandStatus::Unknown
-                && intent.attempted_ns > self.last_full_started_ns
-                && state.orders.get(&key.id).is_some_and(|m| m.generation == key.generation
+            if !matches!(intent.origin, CommandOrigin::CrossedBook | CommandOrigin::Protective) || intent.status != CommandStatus::Unknown
+                || intent.attempted_ns <= self.last_full_started_ns
+                || !state.orders.get(&key.id).is_some_and(|m| m.generation == key.generation
                     && m.order.terminal && m.order.filled == m.order.total)
-        })
+            { return None; }
+            let request = state.requests.budget.reservations.get(&format!("core/{id}"))?;
+            (intent.request_serial == Some(request.serial)).then_some(request.interval.upper_ms)
+        }).max()
     }
     /// A due light refresh runs if `auto_recovery::refresh_refusal` allows it;
     /// otherwise a full cycle within the validated load and backoff.
@@ -60,6 +63,7 @@ impl Driver {
         session: &Session,
         now: u64,
         due: bool,
+        history_end_ms: u64,
     ) -> Result<Option<Cycle>> {
         let light = &self.config.recovery.light;
         let spacing = light
@@ -67,11 +71,21 @@ impl Driver {
             .checked_mul(1_000_000)
             .ok_or("full spacing overflow")?;
         let state = engine.state();
-        // Only advance a full read for fresh, fully booked crossed fills.
+        // Only advance a full read for fresh, fully booked terminal fills.
         // This changes scheduling only. No local evidence resolves a request.
         let scheduled = self.last_full_started_ns.is_none_or(|started|
             now.saturating_sub(started) >= spacing);
-        let urgent = self.crossed_terminal_due(state);
+        let terminal = self.cancel_terminal_upper(state);
+        // Both history windows are half-open. An earlier snapshot cannot
+        // cover the charged request and would consume the only burst slot.
+        if terminal.is_some_and(|upper| history_end_ms <= upper)
+            && self.last_full_started_ns.is_some() && !self.config.emergency_only
+            && !state.halted.contains("shutdown_requested")
+            && state.reduce_reconciliation_required_after().is_none()
+        {
+            return Ok(None);
+        }
+        let urgent = terminal.is_some();
         // Count all starts, even expired/abandoned ones. Advancing may use
         // unused slots, never increase the validated load in any window.
         // Stop and sweep explicitly clear last_full_started_ns for a mandatory read.

@@ -45,7 +45,7 @@ pub fn history_since(policy: &Policy, state: &mm_core::engine::State, end_ms: u6
     // Bind the rewind to the reservation of the actual attempt.
     let since = state.outstanding_attempts().filter_map(|(command, intent)| {
         if !is_placement(intent) && !matches!(intent.command.action, mm_core::joint::control::Action::Amend { .. })
-            && intent.origin != mm_core::engine::CommandOrigin::CrossedBook {
+            && !matches!(intent.origin, mm_core::engine::CommandOrigin::CrossedBook | mm_core::engine::CommandOrigin::Protective) {
             return None;
         }
         state.requests.budget.reservations.get(&format!("core/{command}"))

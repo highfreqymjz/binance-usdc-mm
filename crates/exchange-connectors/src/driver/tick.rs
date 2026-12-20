@@ -343,12 +343,12 @@ impl Driver {
         if self.verify_identities(engine, session, now, time, timestamp)? {
             return Ok(None);
         }
-        // Neither light reads nor a snapshot begun before the crossed
+        // Neither light reads nor a snapshot begun before the cancel
         // Attempt can settle it. Discard only the incomplete read set.
         if (self.refresh.is_some() || self.recovery.is_some())
-            && self.crossed_terminal_due(engine.state())
+            && self.cancel_terminal_upper(engine.state()).is_some()
         {
-            self.note_abandoned_in_flight(engine, "crossed terminal requires post-attempt evidence");
+            self.note_abandoned_in_flight(engine, "terminal cancel requires post-attempt evidence");
             self.reads.abandon(engine)?;
             self.recovery = None;
             self.refresh = None;
@@ -421,7 +421,7 @@ impl Driver {
                 || session.account_update_pending()
                 || now.saturating_sub(self.last_recovery_ns) >= interval;
             if self.recovery.is_none() && self.refresh.is_none() {
-                match self.next_cycle(engine, session, now, due)? {
+                match self.next_cycle(engine, session, now, due, timestamp)? {
                     Some(Cycle::Full { read_rules }) => {
                         self.recovery = Some(crate::auto_recovery::Recovery::new(
                             self.config.recovery.clone(),
