@@ -1663,8 +1663,8 @@ pub(crate) fn assess(
             f.jump_second_moment[s].filter(|_| f.distinct_time_mass[s] > 0.), reducing)
             .max(response_stress([1., -1.][s] * (f.price - f.mid), f.distinct_time_mass[s], reducing));
         // A late fill can leave almost no exposure in the decision window.
-        // Compare the two scenarios on the same frozen fair, never sum them.
-        if !reducing && let Some(loss) = i.quality.receipt_stress(s, f.horizon_ns) {
+        // Compare the scenarios in current fair coordinates, never sum them.
+        if !reducing && let Some(loss) = i.quality.receipt_stress(s, f.horizon_ns, [1., -1.][s] * (f.price - f.mid)) {
             opening_stress_ticks = opening_stress_ticks.max(loss);
         }
         let half_width = execution_width(before < 0, market_width, selection.premium_ticks, opening_stress_ticks);

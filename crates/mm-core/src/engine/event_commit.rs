@@ -38,7 +38,7 @@ impl State {
                 distance[s]=Some([1.,-1.][s]*(b[s] as f64/tick as f64-o.price_ticks as f64));
             }
         }
-        // Capture only a diagnostic pre-report mid. Production forecasts
+        // Capture the separate pre-report mid anchor. Fair forecasts
         // were already frozen by the admitted generation's decision.
         let receipt=match event {
             Event::EvidenceApplied{frame,..}|Event::EvidenceFrame(frame)

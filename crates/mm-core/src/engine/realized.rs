@@ -1,5 +1,5 @@
 //! Receipt-relative markouts measure execution risk separately from
-//! decision-horizon forecast errors. Only matched residuals price exposure.
+//! decision-horizon forecast errors. Each reference uses only its own paired endpoints.
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -52,17 +52,29 @@ pub struct Quality {
 impl Quality {
     // Empirical stress across the session's actual maker executions.
     // Horizon overlap weights transferability, never a count of independent hits.
-    pub(crate) fn receipt_stress(&self, side: usize, horizon: u64) -> Option<f64> {
-        let mut mass = 0.;
-        let mut loss = 0.;
+    pub(crate) fn receipt_stress(&self, side: usize, horizon: u64, signed_tilt: f64) -> Option<f64> {
+        let mut mass = [0.; 2];
+        let mut loss = [0.; 2];
         for (&h, pair) in &self.maker_by_horizon_ns {
             let row = &pair[side];
-            let Some(residual) = row.mean_signed_terminal_minus_fair_ticks else { continue };
-            let w = row.fair_quantity_atoms * h.min(horizon) as f64 / h.max(horizon) as f64;
-            mass += w;
-            loss -= w * residual;
+            let relevance = h.min(horizon) as f64 / h.max(horizon) as f64;
+            for (i, (atoms, movement)) in [
+                (row.fair_quantity_atoms, row.mean_signed_terminal_minus_fair_ticks),
+                (row.mid_quantity_atoms, row.mean_mid_move_ticks),
+            ].into_iter().enumerate() {
+                if let Some(delta) = movement {
+                    let w = atoms * relevance;
+                    mass[i] += w;
+                    loss[i] -= w * delta;
+                }
+            }
         }
-        (mass > 0.).then(|| (loss / mass).max(0.))
+        // Require edge relative to each observed anchor. For the mid
+        // scenario s(F-P) = s(M-P) + s(F-M). Never assign F to a miss.
+        [0., signed_tilt].into_iter().enumerate()
+            .filter(|(i, _)| mass[*i] > 0.)
+            .map(|(i, tilt)| (loss[i] / mass[i] + tilt).max(0.))
+            .reduce(f64::max)
     }
 }
 
@@ -458,11 +470,11 @@ fn signed_fair_decomposition_uses_only_paired_quantity_on_each_side() {
             });
         }
     }
-    assert_eq!(r.report.receipt_stress(0, 5), None);
+    assert_eq!(r.report.receipt_stress(0, 5, 0.), None);
     r.report.pending_endpoints = 6;
     r.mark(7, Some((12., 8)), 1);
-    assert_eq!(r.report.receipt_stress(0, 5), Some(0.5));
-    assert_eq!(r.report.receipt_stress(1, 5), Some(0.));
+    assert_eq!(r.report.receipt_stress(0, 5, 0.), Some(0.5));
+    assert_eq!(r.report.receipt_stress(1, 5, 0.), Some(1.));
     for (row, sign) in r.report.maker_by_horizon_ns[&5].iter().zip([1., -1.]) {
         assert_eq!(row.quantity_atoms, 13.);
         assert_eq!(row.fair_quantity_atoms, 4.);
@@ -483,4 +495,21 @@ fn reversal_is_not_a_completed_flat_excursion() {
     r.interval(3, 9, -4, 0, 1, [0; 2], None);
     assert_eq!(r.durations.get(&8), Some(&1));
     assert_eq!(r.report.completed_holds, 1);
+}
+
+#[test]
+fn unmatched_receipt_prices_only_observed_mid_displacement() {
+    let mut r = Realized::default();
+    r.pending.insert(7, vec![
+        FillOrigin { side: 0, price: 5986., qty: 9., mid: Some(5986.5), fair: None, horizon: 5 },
+        FillOrigin { side: 0, price: 5986., qty: 90., mid: None, fair: None, horizon: 5 },
+    ]);
+    r.report.pending_endpoints = 2;
+    r.mark(7, Some((5985.5, 8)), 1);
+    let row = &r.report.maker_by_horizon_ns[&5][0];
+    assert_eq!(row.fair_quantity_atoms, 0.);
+    assert_eq!(row.mid_quantity_atoms, 9.);
+    assert_eq!(r.report.receipt_stress(0, 5, -0.25), Some(0.75));
+    assert_eq!(r.report.receipt_stress(0, 5, 0.25), Some(1.25));
+    assert_eq!(r.report.receipt_stress(1, 5, 0.25), None);
 }
