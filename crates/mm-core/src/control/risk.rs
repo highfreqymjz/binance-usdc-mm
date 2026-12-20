@@ -1327,7 +1327,7 @@ pub(super) fn priced_lots(
     // both the spread contribution and released cost increase up to cap.
     if x >= 0 && b <= 0. { return 0; }
     let depth = outward_ticks(s, x, risk[s].touch_ticks, price);
-    let net = |n| sizing_credit(b, depth, minimum, n) - block_cost(risk, s, x, n, f);
+    let net = |n| sizing_credit(b, depth, x, minimum, n) - block_cost(risk, s, x, n, f);
     if cap == minimum || (x < 0 && b >= 0.) {
         let value = net(cap);
         return if value.is_finite() && value > 0. { cap } else { 0 };
@@ -1343,8 +1343,27 @@ fn outward_ticks(s: usize, x: i64, touch: i64, price: i64) -> f64 {
     delta.max(0) as f64
 }
 
-fn sizing_credit(edge: f64, depth: f64, minimum: i64, n: i64) -> f64 {
-    edge * minimum as f64 + (edge - depth) * (n - minimum) as f64
+fn sizing_credit(edge: f64, depth: f64, x: i64, minimum: i64, n: i64) -> f64 {
+    let first = (minimum - x.max(0)).clamp(0, n);
+    edge * first as f64 + (edge - depth) * (n - first) as f64
+}
+
+#[test]
+fn reentry_cannot_renew_the_first_blocks_depth_credit() {
+    // cd90a2ef SOLUSDC, sell 9 at 6113 with 25 lots already short.
+    let b = 6113. - 6111.5010032719065 - 0.3938909038685057 - 0.4580228404104436;
+    let rate = inventory_rate(0.6196568644242143, 347668799, 1., 1788362071);
+    let hold = 3.599907065734177;
+    let k = inventory_coefficient(rate, 2.3924500017909528e-6, 170., hold);
+    let cost = k * capital_cost(None, 1.788362071, Some(hold), 170., 25., 34.);
+    assert!(9. * b > cost);
+    assert!(sizing_credit(b, 1., 25, 9, 9) < cost);
+    for x in 1..=25 {
+        let split = sizing_credit(b, 1., 0, 9, x) + sizing_credit(b, 1., x, 9, 9);
+        assert!((split - sizing_credit(b, 1., 0, 9, x + 9)).abs() < 1e-12);
+    }
+    assert_eq!(sizing_credit(b, 0., -25, 9, 9), 9. * b);
+    assert_eq!(sizing_credit(b, 0., 25, 9, 9), 9. * b);
 }
 
 #[test]
@@ -1360,7 +1379,7 @@ fn passive_rounding_cannot_fund_incremental_opening_size() {
         for d in 1..=3 {
             let p = touch + d * (price - touch);
             let depth = outward_ticks(s, 0, touch, p);
-            let value = |n| sizing_credit(b + (d-1) as f64, depth, 9, n) - cost(n);
+            let value = |n| sizing_credit(b + (d-1) as f64, depth, 0, 9, n) - cost(n);
             assert_eq!(integer_block(9, 123, value), 9);
             assert!((10..=123).all(|n| value(n) < value(9)));
             assert_eq!(outward_ticks(s, -20, touch, p), 0.);
