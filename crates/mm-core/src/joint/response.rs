@@ -474,6 +474,9 @@ pub struct ConditionalImpact {
     pub second: f64,
     pub standard_error: f64,
     pub supported_mass: f64,
+    // Probability that two draws from the aligned conditional law
+    // belong to distinct exchange timestamps, including category ties.
+    pub distinct_time_mass: f64,
     pub ordinary_lots: f64,
 }
 
@@ -603,7 +606,8 @@ impl PriceResponse {
                 continue;
             }
             if !(*h>0. && 1.-*h>eps) {return Err(format!("invalid concentration for independent price clusters at row {i}: {h}"));}
-            *h=(1.-*h).sqrt();
+            moments[i].distinct_time_mass = 1. - *h;
+            *h=moments[i].distinct_time_mass.sqrt();
         }
         let mut terms=Vec::with_capacity(pairs.len());
         let mut scales=vec![0.;n];
@@ -1593,6 +1597,8 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     let partial = r.impact_cut(&[1.]).unwrap();
     assert_eq!(partial.moments[0].jump_ticks, 3.);
     assert_eq!(partial.moments[1].jump_ticks, 3.);
+    assert_eq!(partial.moments[0].distinct_time_mass, 0.5);
+    assert_eq!(partial.moments[2].distinct_time_mass, 0.);
     assert_eq!(partial.moments[2].supported_mass, 0.);
     assert_eq!(partial.moments[2].jump_ticks, 0.);
     assert_eq!(partial.moments[2].second, 36.);

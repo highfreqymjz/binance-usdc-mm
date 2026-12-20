@@ -104,6 +104,7 @@ pub struct Fair {
     pub price_mse: f64,
     pub fair_skill: Option<f64>,
     pub class_support: [f64; 2],
+    pub distinct_time_mass: [f64; 2],
     pub ordinary_lots: [f64; 2],
     pub error_rate: f64,
     pub lag_qv: f64,
@@ -749,6 +750,7 @@ impl<'a> Projection<'a> {
         let mut contribution = [0.; 2];
         let mut second = [0.; 2];
         let mut support = [0.; 2];
+        let mut diversity = [0.; 2];
         let mut ordinary_lots = [0.; 2];
         let mut class_adjustment_ticks = [0.; 2];
         // A latency atom at the forecast horizon already contracted
@@ -780,6 +782,7 @@ impl<'a> Projection<'a> {
                 *qv += terminal[j] * c.second;
             }
             support[k] += total[j] * c.supported_mass;
+            diversity[k] += total[j] * c.distinct_time_mass;
             ordinary_lots[1 - k] += active[j] * c.ordinary_lots;
             if c.supported_mass > 0. {
                 let measured = response.impacts[row].as_ref().ok_or("aligned mark lacks observed impact")?;
@@ -844,6 +847,7 @@ impl<'a> Projection<'a> {
             price_mse: 0.,
             fair_skill: None,
             class_support: channels.map(|j| support[j] / total[j]),
+            distinct_time_mass: channels.map(|j| diversity[j] / total[j]),
             ordinary_lots,
             error_rate: 0.,
             lag_qv,

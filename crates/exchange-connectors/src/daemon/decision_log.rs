@@ -85,6 +85,7 @@ pub(super) fn record_decisions(
                                 "fair_ticks": t.fair.price,
                                 "mid_ticks": t.fair.mid,
                                 "class_support": t.fair.class_support,
+                                "distinct_time_mass": t.fair.distinct_time_mass,
                                 "expected_marks": t.fair.marks,
                                 "jump_ticks": t.fair.jump_ticks,
                                 "opening_stress_ticks": t.risk.map(|r| r.opening_stress_ticks),
