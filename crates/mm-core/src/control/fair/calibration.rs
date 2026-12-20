@@ -55,6 +55,17 @@ pub(super) struct Scores {
 }
 
 impl Scores {
+    fn effective_windows(&self) -> f64 {
+        self.validation_mass.powi(2) / self.validation_square
+    }
+
+    // Equal gains (common for zero jumps) do not justify extending the
+    // forecast to the last BTreeMap key with a single mature label.
+    fn tie_break(&self, h: u64, other: &Self, other_h: u64) -> std::cmp::Ordering {
+        self.effective_windows().total_cmp(&other.effective_windows())
+            .then_with(|| other_h.cmp(&h))
+    }
+
     fn objective(&self, horizon: u64) -> Option<f64> {
         let score = self.gain_mean * 1e9 / horizon as f64;
         (self.validation_mass > 0. && score.is_finite()).then_some(score)
@@ -127,7 +138,7 @@ impl Scores {
         parameter_parts: [f64; 4],
     ) -> Result<()> {
         let parameter: f64 = parameter_parts.iter().sum();
-        let n = self.validation_mass.powi(2) / self.validation_square;
+        let n = self.effective_windows();
         let impact = f.impact_se_ticks.powi(2);
         let covariance = self.covariance;
         f.risk = PriceRisk {
@@ -257,7 +268,8 @@ impl Calibration {
                 }
                 Some((h, s, coverage, score))
             })
-            .max_by(|a,b| a.2.cmp(&b.2).then_with(|| a.3.total_cmp(&b.3)))
+            .max_by(|a,b| a.2.cmp(&b.2).then_with(|| a.3.total_cmp(&b.3))
+                .then_with(|| a.1.tie_break(a.0, b.1, b.0)))
             .map(|(h,s,_,_)| (h,s))
             .ok_or_else(|| {
                 if price_available {
@@ -431,7 +443,7 @@ impl Calibration {
             .scores
             .iter()
             .map(|(&ns, s)| serde_json::json!({
-                "horizon_ns":ns,"effective_windows":s.validation_mass.powi(2)/s.validation_square,
+                "horizon_ns":ns,"effective_windows":s.effective_windows(),
                 "paired_gain":s.gain_mean,"paired":s.validated,"gain_ticks2_per_second":s.objective(ns)
             }))
             .collect();
@@ -485,4 +497,14 @@ fn negative_skill_still_ranks_an_observed_horizon() {
     let s = Scores { validation_mass: 1., gain_mean: -0.25, ..Scores::default() };
     assert!(s.objective(10).is_some_and(|score| score < 0.));
     assert!(Scores::default().objective(10).is_none());
+}
+
+#[test]
+fn tied_forecasts_prefer_effective_evidence_then_shorter_clock() {
+    let few = Scores { validation_mass: 1., validation_square: 1., ..Scores::default() };
+    let many = Scores { validation_mass: 3., validation_square: 3., ..Scores::default() };
+    assert_eq!(few.objective(10), many.objective(20));
+    assert!(many.tie_break(20, &few, 10).is_gt());
+    assert!(many.tie_break(10, &few, 20).is_gt());
+    assert!(many.tie_break(10, &many, 20).is_gt());
 }
