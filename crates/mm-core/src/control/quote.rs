@@ -292,6 +292,20 @@ fn same_price_replacement_after_failed_retention_strictly_reduces() {
     }
 }
 
+fn crossed_targets(priced: [bool; 2], prices: [i64; 2]) -> bool {
+    priced == [true, true] && prices[0] >= prices[1]
+}
+
+#[test]
+fn unpriced_passive_bound_does_not_veto_a_live_peer() {
+    for prices in [[5983, 5983], [5984, 5982]] {
+        assert!(crossed_targets([true, true], prices));
+        assert!(!crossed_targets([false, true], prices));
+        assert!(!crossed_targets([true, false], prices));
+    }
+    assert!(!crossed_targets([true, true], [5982, 5983]));
+}
+
 pub(crate) fn target(
     i: &ControlInputs<'_>,
     c: &LocalContinuation,
@@ -354,8 +368,14 @@ pub(crate) fn target(
         passive[0] = passive[0].min((upper / unit).min(i128::from(i64::MAX)) as i64);
         passive[1] = passive[1].max(i64::try_from((lower+unit-1)/unit).map_err(|_|"ask band overflow")?);
     }
+    // A blocked side has no executable block to price. Keep its passive
+    // bound for the signed cut, never inject it into the peer's valuation.
+    let pending = [0, 1].map(|s| i.locked[s]
+        || old[s].is_some_and(|o| !o.resting || o.command_pending));
+    let priced = [0, 1].map(|s| !pending[s] && risk[s].risk_limit_lots > 0);
     let mut prices = passive;
     for s in 0..2 {
+        if !priced[s] { continue; }
         let sign = [1., -1.][s];
         let reference = passive[s].max(1).checked_mul(tick).ok_or("block price overflow")?;
         let m = i.contract.minimum_maker_lots(reference, closing[s])?;
@@ -376,7 +396,7 @@ pub(crate) fn target(
         prices[0] = prices[0].min(limit[0]);
         prices[1] = prices[1].max(limit[1]);
     }
-    if prices[0] >= prices[1] {
+    if crossed_targets(priced, prices) {
         return Err("crossed passive quotes".into());
     }
     let keep = super::risk::keep_risk(i, &fair, &risk);
@@ -384,7 +404,7 @@ pub(crate) fn target(
     let mut entry_lots = [None; 2];
     for s in 0..2 {
         let Some(o) = old[s] else { continue };
-        if i.locked[s] || !o.resting || o.command_pending { continue; }
+        if !priced[s] { continue; }
         let Some(price) = o.price_ticks.checked_mul(tick) else { continue };
         if !i.depth.permits(s, price, top) { continue; }
         renewal_lots[s] = Some(super::risk::renewal_capacity(
@@ -399,9 +419,7 @@ pub(crate) fn target(
     let mut sides = [Side::Hold; 2];
     let mut eligibility = [Eligibility::Ready; 2];
     for s in 0..2 {
-        if i.locked[s]
-            || old[s].is_some_and(|o| !o.resting || o.command_pending)
-        {
+        if pending[s] {
             eligibility[s] = Eligibility::Pending;
             continue;
         }
@@ -562,7 +580,9 @@ pub(crate) fn target(
     });
     let minimum = [0, 1].map(|s| minimum_lots[s].map_or(0, |m| (m - held[s]).max(0).min(add[s])));
     let release = [0, 1].map(|s| (closing[s] - held[s]).max(0).min(add[s]));
-    let preferred = if q != 0 { usize::from(q > 0) } else {
+    let preferred = if q != 0 { usize::from(q > 0) }
+    else if !priced[0] || !priced[1] { usize::from(priced[1]) }
+    else {
         let value = [0, 1].map(|s| super::risk::edge(&risk, s, before[s], prices[s], minimum[s] + held[s], &fair));
         usize::from(value[1] > value[0])
     };
