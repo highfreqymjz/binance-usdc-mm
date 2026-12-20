@@ -52,6 +52,7 @@ pub(super) struct Scores {
     fair_bias: f64,
     downside: [f64; 2],
     gain_mean: f64,
+    positive_gain_norm: f64,
     prediction_energy: f64,
 }
 
@@ -75,7 +76,11 @@ impl Scores {
     // When every frozen x was zero, gain is identically zero for any
     // outcome. That measures mid risk but cannot rank a directional fit.
     fn rank(&self, horizon: u64) -> Option<(bool, f64)> {
-        Some((self.prediction_energy > 0., self.objective(horizon)?))
+        // Discount concentration of favorable labels only. One lucky
+        // window contributes no repeatable gain, but losses count in full.
+        self.objective(horizon)?;
+        let repeatable = self.gain_mean - self.positive_gain_norm / self.validation_mass;
+        Some((self.prediction_energy > 0., repeatable * 1e9 / horizon as f64))
     }
 
     fn record(&mut self, o: &Origin) -> Result<()> {
@@ -93,6 +98,7 @@ impl Scores {
         self.validated = self.validated.saturating_add(1);
         self.validation_mass = self.validation_mass * decay + 1.;
         self.validation_square = self.validation_square * decay * decay + 1.;
+        self.positive_gain_norm = (self.positive_gain_norm * decay).hypot(gain.max(0.));
         for (mean, value) in [
             (&mut self.gain_mean, gain),
             (&mut self.prediction_energy, o.x*o.x),
@@ -452,7 +458,8 @@ impl Calibration {
             .iter()
             .map(|(&ns, s)| serde_json::json!({
                 "horizon_ns":ns,"effective_windows":s.effective_windows(),
-                "prediction_energy_ticks2":s.prediction_energy,"paired_gain":s.gain_mean,"paired":s.validated,"gain_ticks2_per_second":s.objective(ns)
+                "prediction_energy_ticks2":s.prediction_energy,"paired_gain":s.gain_mean,"paired":s.validated,"gain_ticks2_per_second":s.objective(ns),
+                "ranking_gain_ticks2_per_second":s.rank(ns).map(|(_,g)|g)
             }))
             .collect();
         serde_json::json!({"public_ns":self.public_ns,"support_ns":self.support_ns,"refresh_ns":self.refresh_ns,"next_refresh_ns":self.next_refresh_ns,
@@ -538,4 +545,25 @@ fn zero_prediction_does_not_win_by_never_departing_from_mid() {
     origin.x = 0.;
     tested.record(&origin).unwrap();
     assert!(tested.rank(10).unwrap().0);
+}
+
+#[test]
+fn horizon_rank_separates_isolated_gain_from_repeated_gain_and_keeps_losses() {
+    let mut s = Scores::default();
+    let mut o = Origin {
+        end: 1_000_000_000, valid_until: u64::MAX, start: 100., last: 101., x: 1., discount: 0.,
+        jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
+    };
+    s.record(&o).unwrap();
+    assert_eq!(s.objective(o.end), Some(1.));
+    assert_eq!(s.rank(o.end), Some((true, 0.)));
+    o.end += 1_000_000_000;
+    o.discount = std::f64::consts::LN_2;
+    s.record(&o).unwrap();
+    let gain = s.rank(1_000_000_000).unwrap().1;
+    assert!((gain - (1. - 1.25_f64.sqrt() / 1.5)).abs() < 1e-12);
+    o.end += 1_000_000_000;
+    o.last = o.start;
+    s.record(&o).unwrap();
+    assert!((s.rank(1_000_000_000).unwrap().1 - (0.75 * gain - 1.) / 1.75).abs() < 1e-12);
 }
