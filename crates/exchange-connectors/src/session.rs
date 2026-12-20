@@ -642,6 +642,10 @@ impl Session {
         self.refresh_health(engine, now_ns)
     }
 
+    pub(crate) fn review_after_pairing(event: &str) -> bool {
+        matches!(event, "TRADE_LITE" | "ACCOUNT_UPDATE" | "ORDER_TRADE_UPDATE")
+    }
+
     pub(crate) fn protect_private_cut(&self, engine: &mut Engine) -> Result<()> {
         let now = engine.state().clock_ns;
         self.observe_model(engine, None, now, Review::Protect)
@@ -805,9 +809,9 @@ impl Session {
         if self.defer_economic_review {
             // The live ingress driver closes this review immediately or
             // after the adjacent fee report, before any dispatch.
-            let lite = source.name == "private/TRADE_LITE";
+            let private_review = source.name.strip_prefix("private/").is_some_and(Self::review_after_pairing);
             self.pending_review_source = Some(source);
-            if !lite { self.observe_model(engine, None, apply_ns, Review::Protect)?; }
+            if !private_review { self.observe_model(engine, None, apply_ns, Review::Protect)?; }
         } else {
             self.observe_model(engine, Some(&source), apply_ns, Review::Evaluate)?;
         }

@@ -1090,6 +1090,7 @@ pub(crate) fn run_claimed(
             let draining = Instant::now();
             let mut drain_cut = false;
             let mut adjacent_fee = None;
+            let mut awaiting_fee: Option<crate::private::Fill> = None;
             loop {
                 if adjacent_fee.is_none() && crate::batch_due(draining, drained, maximum_drain) {
                     drain_cut = true;
@@ -1128,7 +1129,6 @@ pub(crate) fn run_claimed(
                 if overload_open.is_some() && !ingress.public_queued() {
                     declare_overload_gap!();
                 }
-                let completing_fee = adjacent_fee.is_some();
                 let Ok(received) = adjacent_fee.take().map_or_else(|| ingress.next(), Ok) else {
                     break;
                 };
@@ -1247,6 +1247,9 @@ pub(crate) fn run_claimed(
                                 }),
                             _ => None,
                         };
+                        let delta_trade = awaiting_fee.as_ref().and_then(|f|
+                            crate::private::native_trade_id(&f.external_id).ok());
+                        let mut fee_path = None;
                         let applying = Instant::now();
                         // A venue frame arrives decoded by its stream worker
                         // and is handed to the Core as it is.
@@ -1289,7 +1292,10 @@ pub(crate) fn run_claimed(
                                     [f] if !e.foreign && !e.unknown => Some(f.clone()),
                                     _ => None,
                                 });
-                                let is_lite = lite.is_some();
+                                let review = evidence.as_ref().as_ref().is_ok_and(|e|
+                                    crate::session::Session::review_after_pairing(e.event.trim_end_matches("_snapshot")));
+                                let after_delta = awaiting_fee.is_some();
+                                let fill = awaiting_fee.take().or(fill);
                                 let result = session
                                     .private_decoded_at(
                                         &mut engine,
@@ -1300,24 +1306,35 @@ pub(crate) fn run_claimed(
                                         Some(record.connection),
                                     )
                                     .map(|_| ());
-                                if is_lite {
+                                if let Some(fill) = fill {
                                     let state = engine.state();
                                     let position = state.ledger.position;
-                                    if result.is_ok() && shutdown.is_none() && !execution.emergency_only
-                                        && state.halted.is_empty() && state.position_confirmed
-                                        && state.ledger.missing_fees() == 1
-                                        && state.pending_commands().next().is_none()
-                                        && let Some(fill) = fill
-                                        && state.active_orders().len() == 1
-                                        && let Some((_, order)) = state.active_orders().next()
-                                        && order.order.side == -position.signum() && position != 0
-                                        && order.order.remaining_bound() <= position.saturating_abs()
-                                    {
-                                        adjacent_fee = ingress.take_fee(record.connection, &fill);
-                                    }
-                                    if adjacent_fee.is_none() { session.protect_private_cut(&mut engine)?; }
-                                } else if completing_fee && (result.is_err() || engine.state().ledger.missing_fees() != 0) {
-                                    // Duplicate or rejected frames can bypass apply_frame.
+                                    let mut active = state.active_orders();
+                                    let path = if result.is_err() || shutdown.is_some() || execution.emergency_only
+                                        || !state.halted.is_empty() || !state.position_confirmed { "locked" }
+                                    else if state.ledger.missing_fees() != 1 { "fee_count" }
+                                    else if state.pending_commands().next().is_some() { "pending" }
+                                    else if active.len() != 1 || position == 0 || !active.any(|(_, o)|
+                                        o.order.side == -position.signum()
+                                        && o.order.remaining_bound() <= position.saturating_abs()) { "exposure" }
+                                    else {
+                                        match ingress.take_fee_evidence(record.connection, &fill, |packet| {
+                                            !after_delta && !session.account_update_pending()
+                                                && crate::binance_account::check_order_delta(session.binding(), state, packet)
+                                                    == Ok(crate::binance_account::OrderDelta::AwaitingFees)
+                                        }) {
+                                            Ok((frame, delta)) => {
+                                                adjacent_fee = Some(frame);
+                                                if delta { awaiting_fee = Some(fill); "order_delta" } else { "fee" }
+                                            }
+                                            Err(reason) => reason,
+                                        }
+                                    };
+                                    fee_path = Some(path);
+                                }
+                                // Complete the account pairing before risk evaluation. No
+                                // worker tick or dispatch occurs between the chained frames.
+                                if review && adjacent_fee.is_none() {
                                     session.protect_private_cut(&mut engine)?;
                                 }
                                 result
@@ -1327,6 +1344,15 @@ pub(crate) fn run_claimed(
                         let elapsed_cpu = cpu_start.and_then(|start| {
                             crate::model_lifecycle::resource_pressure::thread_cpu_ns()?.checked_sub(start)
                         });
+                        if let Some(id) = delta_trade {
+                            runlog.emit(Log::new(Category::Operating, Reason::PrivateFillTiming)
+                                .state_sequence(engine.state().sequence)
+                                .diagnostic(serde_json::json!({
+                                    "order_delta_for": id, "fee_path": fee_path,
+                                    "receive_ns": record.receive_ns, "apply_elapsed_ns": apply_ns,
+                                    "applied": applied.is_ok(),
+                                })));
+                        }
                         if let Some((id, event_ms, transaction_ms, fee_reported)) = fill_timing {
                             runlog.emit(Log::new(Category::Operating, Reason::PrivateFillTiming)
                                 .state_sequence(engine.state().sequence)
@@ -1335,7 +1361,7 @@ pub(crate) fn run_claimed(
                                     "event_ms": event_ms, "transaction_ms": transaction_ms,
                                     "receive_ns": record.receive_ns, "apply_start_ns": now,
                                     "apply_elapsed_ns": apply_ns, "applied": applied.is_ok(),
-                                    "adjacent_fee": adjacent_fee.is_some(),
+                                    "adjacent_fee": fee_path == Some("fee"), "fee_path": fee_path,
                                     "fees_pending": engine.state().ledger.missing_fees(),
                                 })));
                         }

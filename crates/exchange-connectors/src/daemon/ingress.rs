@@ -133,19 +133,30 @@ impl Ingress {
 }
 
 impl Ingress {
-    /// Consume only the already-ready next frame. Never wait for a fee,
-    /// jump a public update or infer a fee from another execution.
-    pub(super) fn take_fee(&mut self, connection: u32, lite: &crate::private::Fill) -> Option<Handed> {
-        if self.ready()? != 1 { return None; }
-        let (record, _) = self.heads[1].as_ref()?.0.as_ref().ok()?;
-        if record.connection != connection { return None; }
-        let stream::Body::Private(packet) = &record.body else { return None };
-        let packet = packet.as_ref().as_ref().ok()?;
-        let [full] = packet.fills.as_slice() else { return None };
-        if packet.foreign || packet.unknown || packet.event != "ORDER_TRADE_UPDATE"
-            || !completes_fee(lite, full)
-        { return None; }
-        self.heads[1].take().map(|(frame, _)| frame)
+    /// At most one corroborating ORDER delta may precede the fee.
+    /// Each handoff must be the next record in global receive order.
+    pub(super) fn take_fee_evidence(&mut self, connection: u32, lite: &crate::private::Fill,
+        account: impl FnOnce(&crate::private::AccountUpdate) -> bool,
+    ) -> std::result::Result<(Handed, bool), &'static str> {
+        match self.ready() {
+            Some(1) => {}
+            Some(_) => return Err("public_first"),
+            None => return Err("not_ready"),
+        }
+        let (record, _) = self.heads[1].as_ref().ok_or("no_head")?.0.as_ref().map_err(|_| "worker")?;
+        if record.connection != connection { return Err("connection"); }
+        let stream::Body::Private(packet) = &record.body else { return Err("transport") };
+        let packet = packet.as_ref().as_ref().map_err(|_| "decode")?;
+        if packet.foreign || packet.unknown { return Err("scope"); }
+        let delta = match (packet.event.as_str(), packet.fills.as_slice()) {
+            ("ORDER_TRADE_UPDATE", [full]) if completes_fee(lite, full) => false,
+            ("ACCOUNT_UPDATE", []) if packet.transaction_ms == Some(lite.event_ms)
+                && packet.account.as_ref().is_some_and(account) => true,
+            ("ACCOUNT_UPDATE", _) => return Err("account_unpaired"),
+            ("ORDER_TRADE_UPDATE", _) => return Err("order_unpaired"),
+            _ => return Err("other_private"),
+        };
+        self.heads[1].take().map(|(frame, _)| (frame, delta)).ok_or("no_head")
     }
 }
 
