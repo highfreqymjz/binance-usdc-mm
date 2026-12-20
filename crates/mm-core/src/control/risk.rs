@@ -257,20 +257,27 @@ pub struct Selection {
     pub variance_weight: f64,
     pub premium_ticks: f64,
 }
-// Shrink the observed incremental cost once. A second regression on
-// earlier premiums cannot learn from the first informative fill pair.
-fn adverse_premium(mean: f64, information: f64, noise: f64) -> f64 {
-    let signal = mean.max(0.).powi(2) * information;
+// A frozen exposure baseline makes even one settled loss informative
+// about the mean. Use its raw second moment as a noise envelope so a
+// singleton never gets unit weight, even on a flat public price path.
+fn adverse_premium(mean: f64, variance: f64, public_mse: f64, n: f64, age: f64) -> f64 {
+    let square = mean.max(0.).powi(2);
+    let signal = square * n * age;
+    let noise = (variance + square).max(public_mse);
     if signal > 0. { mean / (1. + noise / signal) } else { 0. }
 }
 
 #[test]
-fn adverse_premium_uses_information_without_prior_deployment() {
-    assert_eq!(adverse_premium(1., 0., 0.), 0.);
-    assert_eq!(adverse_premium(-1., 2., 1.), 0.);
-    assert_eq!(adverse_premium(1., 1., 1.), 0.5);
-    assert_eq!(adverse_premium(1., 0.5, 1.), 1. / 3.);
-    assert_eq!(adverse_premium(1., 1., 0.), 1.);
+fn single_frozen_loss_informs_mean_without_claiming_zero_noise() {
+    assert_eq!(adverse_premium(1., 0., 0., 0., 1.), 0.);
+    assert_eq!(adverse_premium(-1., 0., 1., 2., 1.), 0.);
+    assert_eq!(adverse_premium(1., 0., 0., 1., 1.), 0.5);
+    assert_eq!(adverse_premium(1., 0., 1., 1., 0.5), 1. / 3.);
+    assert_eq!(adverse_premium(1., 2., 1., 1., 1.), 0.25);
+    assert_eq!(adverse_premium(1., 0., 3., 1., 1.), 0.25);
+    let loss = 1.116484006639439;
+    assert_eq!(adverse_premium(loss, 0., 0.7307364466425014, 1., 1.), loss / 2.);
+    assert_eq!(adverse_premium(loss, 0., 0., 1., 0.), 0.);
 }
 
 impl Selection {
@@ -845,7 +852,7 @@ impl Feedback {
             applied_variance_gain_ticks4: Some(v.variance_fit.deployed_gain),
             mean_adverse_ticks: Some(v.mean),
             variance_weight: v.variance_fit.coefficient(),
-            premium_ticks: adverse_premium(v.mean, information, v.variance.max(f.price_mse)),
+            premium_ticks: adverse_premium(v.mean, v.variance, f.price_mse, n, age),
         }
     }
 }
