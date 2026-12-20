@@ -91,6 +91,8 @@ pub(super) fn record_decisions(
                                 "opening_stress_ticks": t.risk.map(|r| r.opening_stress_ticks),
                                 "horizon_ns": t.fair.horizon_ns,
                                 "inventory_lots": t.inventory_lots,
+                                "inventory_horizon_ns": t.fair.inventory_horizon_ns,
+                                "observed_hold_seconds": t.risk.map(|r| r.observed_hold_seconds),
                                 "price_ticks": t.price_ticks,
                                 "risk_limit_lots": t.risk.map(|r| r.risk_limit_lots),
                                 "capital_lots": t.risk.map(|r| r.capital_lots),

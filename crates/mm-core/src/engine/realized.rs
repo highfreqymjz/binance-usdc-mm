@@ -186,6 +186,7 @@ impl Realized {
                 }
             }
         }
+        self.feedback.residence.transition(to, position, after);
         if position == 0 && after != 0 {
             self.started = Some(to);
         } else if position != 0 && after == 0 {

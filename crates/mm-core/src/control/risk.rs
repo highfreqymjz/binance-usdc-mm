@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Feedback {
+    pub(crate) residence: Residence,
     cohort_capacity: usize,
     basis: String,
     samples: Arc<BTreeMap<u64, [Estimate; 2]>>,
@@ -16,6 +17,59 @@ pub(crate) struct Feedback {
     renewal_samples: Arc<BTreeMap<u64, [Estimate; 2]>>,
     races: [Option<Race>; 2],
 }
+// Session-local inventory time, independent of the fitted Hawkes basis.
+// Integrate at ledger transitions only. Do not infer a start for recovered
+// positions, sign crossings or a cycle that is still open.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Residence {
+    active: Option<(u64, f64, f64)>,
+    closed: [(f64, f64); 2],
+}
+
+impl Residence {
+    pub(crate) fn transition(&mut self, now: u64, before: i64, after: i64) {
+        if before == after { return; }
+        if before == 0 {
+            self.active = Some((now, 0., after.unsigned_abs() as f64));
+            return;
+        }
+        let Some((last, area, opened)) = self.active.take() else { return };
+        let Some(dt) = now.checked_sub(last) else { return };
+        let quantity = before.unsigned_abs();
+        let area = area + quantity as f64 * dt as f64 * 1e-9;
+        if after == 0 {
+            let pair = &mut self.closed[usize::from(before < 0)];
+            pair.0 += area;
+            pair.1 += opened;
+        } else if before.signum() == after.signum() {
+            let added = after.unsigned_abs().saturating_sub(quantity);
+            self.active = Some((now, area, opened + added as f64));
+        }
+    }
+
+    fn seconds(self, side: usize) -> Option<f64> {
+        let (area, opened) = self.closed[side];
+        (opened > 0.).then(|| area / opened)
+    }
+}
+
+#[test]
+fn residence_uses_atom_seconds_and_only_closed_cycles() {
+    let mut r = Residence::default();
+    r.transition(1, 8, 0);
+    r.transition(2, 0, 4);
+    r.transition(1_000_000_002, 4, 2);
+    r.transition(2_000_000_002, 2, 4);
+    assert_eq!(r.seconds(0), None);
+    r.transition(4_000_000_002, 4, 0);
+    assert_eq!(r.seconds(0), Some(14. / 6.));
+    r.transition(5_000_000_002, 0, -3);
+    r.transition(6_000_000_002, -3, 1);
+    r.transition(7_000_000_002, 1, 0);
+    assert_eq!(r.seconds(1), None);
+    assert_eq!(r.seconds(0), Some(14. / 6.));
+}
+
 #[derive(Debug, Clone)]
 struct Race {
     sequence: u64,
@@ -210,13 +264,14 @@ impl Feedback {
         if self.basis == basis {
             // Pricing only reads completed statistics.
             Self {
+                residence: self.residence,
                 basis: self.basis.clone(),
                 samples: Arc::clone(&self.samples),
                 renewal_samples: Arc::clone(&self.renewal_samples),
                 ..Self::default()
             }
         } else {
-            Self::default()
+            Self { residence: self.residence, ..Self::default() }
         }
     }
     // A settled generation proves no further fills for that key. An
@@ -324,11 +379,12 @@ impl Feedback {
         live: [Option<OrderKey>; 2],
     ) {
         let Some(basis) = basis else {
-            *self = Self::default();
+            *self = Self { residence: self.residence, ..Self::default() };
             return;
         };
         if self.basis != basis {
             *self = Self {
+                residence: self.residence,
                 basis: basis.into(),
                 ..Default::default()
             };
@@ -784,6 +840,7 @@ pub struct SideRisk {
     pub capital_lots: f64,
     pub opening_stress_ticks: f64,
     pub inventory_qv: f64,
+    pub observed_hold_seconds: Option<f64>,
     release_curve: Option<Exit>,
     pub reverse_lots_per_second: Option<f64>,
     pub queue_seconds: Option<f64>,
@@ -1048,14 +1105,36 @@ pub(crate) fn keep_risk(
 // is proposed or already resting. One lot is the inventory lattice step.
 // Beyond the funded boundary continue the multiplier on its tangent,
 // so a forced reduction still releases positive marginal cost.
-fn capital_cost(curve: Option<Exit>, horizon: f64, bound: f64, lo: f64, hi: f64) -> f64 {
+fn capital_cost(curve: Option<Exit>, horizon: f64, observed: Option<f64>, bound: f64, lo: f64, hi: f64) -> f64 {
     let a = (bound - lo).max(0.) + 1.;
     let b = (bound - hi).max(0.) + 1.;
     let scale = (bound + 1.) * (1. / b + (hi - bound).max(0.));
     let change = (bound + 1.) * ((hi.min(bound) - lo.min(bound)) / (a*b)
         + (hi - lo.max(bound)).max(0.));
-    exposure_integral(curve, horizon, lo, hi) * scale
-        + exposure_integral(curve, horizon, 0., lo) * change
+    let integral = |a, b| holding_integral(curve, horizon, observed, a, b);
+    integral(lo, hi) * scale + integral(0., lo) * change
+}
+
+// Integrate z * max(observed, service(z)) without adding two estimates
+// of the same risk. The affine service curve crosses the floor at most once.
+fn holding_integral(curve: Option<Exit>, horizon: f64, observed: Option<f64>, lo: f64, hi: f64) -> f64 {
+    let Some(t) = observed else { return exposure_integral(curve, horizon, lo, hi) };
+    let Some(e) = curve else { return exposure_integral(None, horizon.max(t), lo, hi) };
+    if t >= e.through_ns as f64 * 1e-9 {
+        return exposure_integral(None, t, lo, hi);
+    }
+    let split = ((t - e.delay_ns as f64 * 1e-9) * e.rate() - e.ahead).clamp(lo, hi);
+    exposure_integral(None, t, lo, split) + e.integral(split, hi)
+}
+
+#[test]
+fn measured_holding_cost_respects_service_crossing_and_tail() {
+    let curve = Some(Exit { ahead: 0., available: 4., delay_ns: 0, through_ns: 4_000_000_000 });
+    let cost = |t| holding_integral(curve, 4., t, 0., 4.);
+    assert_eq!(cost(None), 64. / 3.);
+    assert_eq!(cost(Some(2.)), 4. + 56. / 3.);
+    assert_eq!(cost(Some(7.)), 56.);
+    assert_eq!(holding_integral(None, 4., Some(7.), 0., 4.), 56.);
 }
 
 fn inventory_rate(short_variance: f64, short_ns: u64, inventory_qv: f64, inventory_ns: u64) -> f64 {
@@ -1080,7 +1159,7 @@ fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair) -> f64 {
     let cost = |j: usize, lo: i64, hi: i64| {
         if lo == hi { return 0.; }
         let row = &risk[j];
-        coefficient(row, f) * capital_cost(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9, row.capital_lots,
+        coefficient(row, f) * capital_cost(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9, row.observed_hold_seconds, row.capital_lots,
             lo as f64, hi as f64)
     };
     let closing = x.saturating_neg().max(0);
@@ -1295,6 +1374,7 @@ pub(crate) fn assess(
             capital_lots,
             opening_stress_ticks,
             inventory_qv,
+            observed_hold_seconds: i.feedback.residence.seconds(s),
             release_curve: reverse,
             reverse_lots_per_second: reverse.map(Exit::rate),
             queue_seconds: queue_time,
@@ -1388,7 +1468,7 @@ fn integer_projection_compares_block_with_zero_and_respects_capacity() {
 fn capital_reservation_is_additive_and_convex_at_full_capacity() {
     let curve = Exit { ahead: 2., available: 10., delay_ns: 1_000_000_000, through_ns: 11_000_000_000 };
     for exit in [None, Some(curve)] {
-        let cost = |a, b| capital_cost(exit, 11., 180., a, b);
+        let cost = |a, b| capital_cost(exit, 11., None, 180., a, b);
         let mut last = 0.;
         for n in 1..=185 {
             let z = n as f64;
