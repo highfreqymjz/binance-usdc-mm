@@ -110,7 +110,11 @@ impl Driver {
         {
             return Ok(None);
         }
-        let urgent = terminal.is_some();
+        // A private terminal fill may retire the Reduce intent before the
+        // next scheduler turn. Only full reconciliation clears the ledger
+        // halt. Keep its burst eligibility independent of command lifetime.
+        let stopping = self.config.emergency_only || state.halted.contains("shutdown_requested");
+        let urgent = terminal.is_some() || (stopping && state.halted.contains("reconciliation_required"));
         // Count all starts, even expired/abandoned ones. Advancing may use
         // unused slots, never increase the validated load in any window.
         // Stop and sweep explicitly clear last_full_started_ns for a mandatory read.
