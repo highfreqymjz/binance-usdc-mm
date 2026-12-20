@@ -86,6 +86,7 @@ pub(super) fn record_decisions(
                                 "renewal_lots": t.renewal_lots,
                                 "renewal_premium_ticks": t.renewal_premium_ticks,
                                 "selected_premium_ticks": t.risk.map(|r| r.selection.premium_ticks),
+                                "selected_premium_information": t.risk.map(|r| r.selection.premium_information),
                                 "selected_effective_windows": t.risk.map(|r| r.selection.effective_windows),
                                 "fair_ticks": t.fair.price,
                                 "mid_ticks": t.fair.mid,

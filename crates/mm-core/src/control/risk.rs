@@ -251,6 +251,7 @@ pub struct Selection {
     pub variance_gain_ticks4: Option<f64>,
     pub applied_premium_gain_ticks2: Option<f64>,
     pub applied_variance_gain_ticks4: Option<f64>,
+    pub premium_information: f64,
     pub mean_adverse_ticks: Option<f64>,
     pub variance_weight: f64,
     pub premium_ticks: f64,
@@ -289,6 +290,53 @@ fn single_frozen_loss_informs_mean_without_claiming_zero_noise() {
     let loss = 1.116484006639439;
     assert_eq!(adverse_premium(loss, 0., 0.7307364466425014, 1., 1.), loss / 2.);
     assert_eq!(adverse_premium(loss, 0., 0., 1., 0.), 0.);
+}
+
+// Smooth only the conditional loss, never the frozen Fair label or
+// variance calibration. The triangle inequality bounds the weight norm
+// when overlap between different horizon cohorts is unobserved.
+fn loss_selection(samples: &BTreeMap<u64, [Estimate; 2]>, side: usize,
+    now: u64, horizon: u64, mse: f64) -> Selection {
+    let (mut total, mut mean, mut variance, mut norm) = (0., 0., 0., 0.);
+    for (&h, pair) in samples {
+        let v = &pair[side];
+        if v.mass2 <= 0. { continue; }
+        let overlap = h.min(horizon) as f64 / h.max(horizon) as f64;
+        let relevance = overlap * (-v.discount * now.saturating_sub(v.end) as f64 * 1e-9).exp();
+        let weight = relevance * v.mass;
+        if weight <= 0. { continue; }
+        total += weight;
+        let share = weight / total;
+        let delta = v.mean - mean;
+        variance = (1. - share) * (variance + share * delta * delta) + share * v.variance;
+        mean += share * delta;
+        norm += v.mass2.sqrt() * relevance.sqrt();
+    }
+    if norm == 0. { return Selection::default(); }
+    let information = (total / norm).powi(2);
+    Selection {
+        premium_information: information,
+        mean_adverse_ticks: Some(mean),
+        premium_ticks: adverse_premium(mean, variance, mse, information, 1.),
+        ..Selection::default()
+    }
+}
+
+#[test]
+fn premium_information_is_continuous_without_double_counting_neighbors() {
+    let mut samples = BTreeMap::new();
+    let row = || [Estimate { mass: 9., mass2: 81., mean: 1., end: 1,
+        discount: 1., ..Default::default() }, Estimate::default()];
+    samples.insert(100, row());
+    assert_eq!(loss_selection(&samples, 1, 1, 100, 0.).mean_adverse_ticks, None);
+    assert_eq!(loss_selection(&samples, 0, 1, 100, 0.).premium_ticks, 0.5);
+    let nearby = loss_selection(&samples, 0, 1, 101, 0.).premium_ticks;
+    assert!(nearby < 0.5 && nearby > 0.49);
+    assert!(loss_selection(&samples, 0, 1_000_000_001, 101, 0.).premium_ticks < nearby);
+    samples.insert(101, row());
+    assert!(loss_selection(&samples, 0, 1, 101, 0.).premium_information <= 1.);
+    samples.get_mut(&101).unwrap()[0].mean = -1.;
+    assert_eq!(loss_selection(&samples, 0, 1, 101, 0.).premium_ticks, 0.);
 }
 
 impl Selection {
@@ -831,15 +879,16 @@ impl Feedback {
         } else {
             &self.renewal_samples
         };
+        let loss = loss_selection(samples, s, now, f.horizon_ns, f.price_mse);
         let Some(rows) = samples.get(&f.horizon_ns) else {
-            return Selection::default();
+            return loss;
         };
         let v = &rows[s];
         let exposure_fair_skill = (v.mid_mse > 0.).then(|| 1. - v.fair_mse / v.mid_mse)
             .filter(|value| value.is_finite());
         let exposure_bias_ticks = (v.exposure_mass > 0.).then_some(v.exposure_bias);
         if v.mass2 <= 0. {
-            return Selection { exposure_fair_skill, exposure_bias_ticks, exposure_mass: v.exposure_mass, ..Default::default() };
+            return Selection { exposure_fair_skill, exposure_bias_ticks, exposure_mass: v.exposure_mass, ..loss };
         }
         let n = v.mass * v.mass / v.mass2;
         let age = (-v.discount * now.saturating_sub(v.end) as f64 * 1e-9).exp();
@@ -860,9 +909,8 @@ impl Feedback {
             variance_gain_ticks4: v.variance_fit.gain(),
             applied_premium_gain_ticks2: Some(v.applied_premium_gain),
             applied_variance_gain_ticks4: Some(v.variance_fit.deployed_gain),
-            mean_adverse_ticks: Some(v.mean),
             variance_weight: v.variance_fit.coefficient(),
-            premium_ticks: adverse_premium(v.mean, v.variance, f.price_mse, n, age),
+            ..loss
         }
     }
 }
