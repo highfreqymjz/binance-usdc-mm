@@ -256,6 +256,30 @@ fn shared_capital_preserves_minimums_and_prioritizes_release() {
     assert_eq!(allocate(9,[80,80],[10,10],[0,19],1), [0,0]);
 }
 
+// Intersect both positive-block price domains before projecting onto
+// the maker grid. The two widths refer to the same lots, never add them.
+fn sustainable_price(s: usize, fair: f64, entry: f64, renewal: f64, maker: i64) -> Result<i64> {
+    if !entry.is_finite() || !renewal.is_finite() {
+        return Err("nonfinite block width".into());
+    }
+    strict_passive(s, fair - [1., -1.][s] * entry.max(renewal), maker)
+}
+
+#[test]
+fn unwind_price_survives_renewal_before_quantity_projection() {
+    // 828d2422 short 9. An entry-only bid at 6004 lost its entire
+    // quantity to renewal even though the next tick cleared both costs.
+    let fair = 6004.4802557000585;
+    let entry = 0.21191480237499694 - 0.07126032289370104;
+    let renewal = 0.16775272904719335 + 0.5 - 0.07126032289370104;
+    assert_eq!(strict_passive(0, fair - entry, 6004).unwrap(), 6004);
+    assert_eq!(sustainable_price(0, fair, entry, renewal, 6004).unwrap(), 6003);
+    assert_eq!(sustainable_price(1, 12008. - fair, entry, renewal, 6004).unwrap(), 6005);
+    assert_eq!(sustainable_price(0, fair, renewal, entry, 6004).unwrap(), 6003);
+    assert_eq!(sustainable_price(0, 6004.5, 0.5, 0.5, 6004).unwrap(), 6003);
+    assert!(sustainable_price(0, fair, entry, f64::NAN, 6004).is_err());
+}
+
 pub(super) fn strict_passive(s: usize, boundary: f64, maker: i64) -> Result<i64> {
     if !boundary.is_finite() || boundary.abs() >= (1_u64 << 53) as f64 {
         return Err("quote grid out of range".into());
@@ -391,18 +415,27 @@ pub(crate) fn target(
     let pending = [0, 1].map(|s| i.locked[s]
         || old[s].is_some_and(|o| !o.resting || o.command_pending));
     let priced = [0, 1].map(|s| !pending[s] && risk[s].risk_limit_lots > 0);
+    let mut keep = super::risk::keep_risk(i, &fair, &risk);
     let mut prices = passive;
     for s in 0..2 {
         if !priced[s] { continue; }
-        let sign = [1., -1.][s];
         let reference = passive[s].max(1).checked_mul(tick).ok_or("block price overflow")?;
         let m = i.contract.minimum_maker_lots(reference, closing[s])?;
         let cost = super::risk::reservation_cost(&risk, s, before[s], m, &fair);
-        let row = &mut risk[s];
-        row.inventory_width = cost;
-        row.half_width = row.required_width() + row.inventory_width;
-        let boundary = fair.price - sign * row.half_width;
-        prices[s] = strict_passive(s, boundary, passive[s])?;
+        // Opening increases this side's inventory potential. Closing
+        // releases the opposite potential. Reuse the integral only when
+        // the relevant calibrated variance is unchanged.
+        let j = if before[s] < 0 { 1-s } else { s };
+        let renewal_cost = if risk[j].calibrated_variance == keep[j].calibrated_variance {
+            cost
+        } else {
+            super::risk::reservation_cost(&keep, s, before[s], m, &fair)
+        };
+        risk[s].inventory_width = cost;
+        risk[s].half_width = risk[s].required_width() + cost;
+        keep[s].inventory_width = renewal_cost;
+        keep[s].half_width = keep[s].required_width() + renewal_cost;
+        prices[s] = sustainable_price(s, fair.price, risk[s].half_width, keep[s].half_width, passive[s])?;
     }
     if let Some(o) = old[1] {
         prices[0] = prices[0].min(o.price_ticks - 1);
@@ -417,7 +450,6 @@ pub(crate) fn target(
     if crossed_targets(priced, prices) {
         return Err("crossed passive quotes".into());
     }
-    let keep = super::risk::keep_risk(i, &fair, &risk);
     let mut resting_room = keep.map(|r| r.risk_limit_lots);
     let mut renewal_lots = [None; 2];
     let mut entry_lots = [None; 2];
