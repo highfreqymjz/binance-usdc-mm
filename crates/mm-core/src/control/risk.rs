@@ -782,6 +782,7 @@ pub struct SideRisk {
     pub selection: Selection,
     pub curvature: f64,
     pub capital_lots: f64,
+    pub opening_stress_ticks: f64,
     pub inventory_qv: f64,
     release_curve: Option<Exit>,
     pub reverse_lots_per_second: Option<f64>,
@@ -1000,6 +1001,29 @@ fn market_risk(
     }))
 }
 
+// Stress a new exposure with one adverse same-side trade, net of
+// the expected count already priced in Fair. This is a scenario, not
+// a conditional fill probability or a claim of observed queue service.
+fn opening_stress(side: usize, expected: f64, jump: f64, reducing: bool) -> f64 {
+    if reducing { return 0.; }
+    (1. - expected).max(0.) * ([-1., 1.][side] * jump).max(0.)
+}
+
+impl SideRisk {
+    pub(super) fn required_width(&self) -> f64 {
+        (self.market_width + self.selection.premium_ticks).max(self.opening_stress_ticks)
+    }
+}
+
+#[test]
+fn adverse_mark_stress_only_charges_unpriced_opening_exposure() {
+    assert_eq!(opening_stress(0, 0.25, -1., false), 0.75);
+    assert_eq!(opening_stress(1, 0.25, 1., false), 0.75);
+    assert_eq!(opening_stress(0, 0.25, 1., false), 0.);
+    assert_eq!(opening_stress(1, 1.25, 1., false), 0.);
+    assert_eq!(opening_stress(0, 0.25, -1., true), 0.);
+}
+
 /// Renewal only changes timing and the decision-conditioned feedback.
 pub(crate) fn keep_risk(
     i: &ControlInputs<'_>, f: &Fair, risk: &[SideRisk; 2],
@@ -1014,7 +1038,7 @@ pub(crate) fn keep_risk(
         SideRisk {
             selection, market_width, latency_ticks, calibrated_variance,
             uncertainty_ticks: base.resting_uncertainty_ticks,
-            half_width: market_width + base.inventory_width + selection.premium_ticks,
+            half_width: (market_width + selection.premium_ticks).max(base.opening_stress_ticks) + base.inventory_width,
             ..base
         }
     })
@@ -1088,7 +1112,7 @@ pub(super) fn renewal_capacity(
 
 fn gross_edge(risk: &[SideRisk; 2], s: usize, price: i64, f: &Fair) -> f64 {
     [1., -1.][s] * (f.price - price as f64)
-        - risk[s].market_width - risk[s].selection.premium_ticks
+        - risk[s].required_width()
 }
 
 pub(super) fn edge(risk: &[SideRisk; 2], s: usize, x: i64, price: i64, n: i64, f: &Fair) -> f64 {
@@ -1236,12 +1260,14 @@ pub(crate) fn assess(
         let reducing = if s == 0 { q < 0 } else { q > 0 };
         let queue_time = reverse.map(|e| e.duration(e.ahead));
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
-        let half_width = market_width + selection.premium_ticks;
+        let opening_stress_ticks = opening_stress(s, f.marks[s], f.jump_ticks[s], reducing);
+        let half_width = (market_width + selection.premium_ticks).max(opening_stress_ticks);
         let risk_limit_lots = reachable_room(limits[s], before, reducing);
         SideRisk {
             selection,
             curvature,
             capital_lots,
+            opening_stress_ticks,
             inventory_qv,
             release_curve: reverse,
             reverse_lots_per_second: reverse.map(Exit::rate),

@@ -344,7 +344,7 @@ pub(crate) fn target(
         let cost = super::risk::reservation_cost(&risk, s, before[s], m, &fair);
         let row = &mut risk[s];
         row.inventory_width = cost;
-        row.half_width = row.market_width + row.inventory_width + row.selection.premium_ticks;
+        row.half_width = row.required_width() + row.inventory_width;
         let boundary = fair.price - sign * row.half_width;
         prices[s] = strict_passive(s, boundary, passive[s])?;
     }
@@ -464,8 +464,7 @@ pub(crate) fn target(
         // until it rests. Entry timing already covers cancel timing;
         // only a worse measured renewal premium or variance needs pricing.
         let economic_cap = if economic_cap > 0
-            && (keep[s].market_width + keep[s].selection.premium_ticks
-                > risk[s].market_width + risk[s].selection.premium_ticks
+            && (keep[s].required_width() > risk[s].required_width()
                 || (before[s] >= 0 && keep[s].calibrated_variance > risk[s].calibrated_variance)
                 || (before[s] < 0 && keep[1-s].calibrated_variance < risk[1-s].calibrated_variance))
         {
