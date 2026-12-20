@@ -251,7 +251,7 @@ P 覆盖风险标记与实际限价。整量通过即结束。资金不足时按
 
 成交归因用决策起点冻结的期限。风险学习按原窗口终点结算，诊断 Markout 按实时回报时间加同一时长采样，两个时间原点分开。无法关联的成交保留在账户账本和未匹配计数中。仅在回报前已有仍在期内的诊断时钟时按其期限独立评价 Markout。没有窗口归属的样本不加入 Fair 均值分母 fair_quantity_atoms，不训练风险补偿。
 
-诊断按侧和原期限分组。仅在已匹配且终点有效的同一批成交中，以成交原子量加权，买 s=1、卖 s=−1，冻结窗口公允价 F、成交价 P、回报后到期中价 M 均以 tick 计。mean_fair_edge_ticks = E[s(F−P)]，mean_signed_terminal_minus_fair_ticks = E[s(M−F)]，二者之和为匹配样本毛 Markout。mean_markout_ticks 另含未匹配样本，不参与此差分。入账时缓存的 Ticker 不替代到期端点。费用和实际净现金按账本另计。
+诊断按侧和原期限分组。成交价与到期中价足以计算毛 Markout。回报前中价缺失只排除该笔的中价变化统计，mean_mid_move_ticks 独立按 mid_quantity_atoms 加权，无样本时为空。仅在已匹配且终点有效的同一批成交中，以成交原子量加权，买 s=1、卖 s=−1，冻结窗口公允价 F、成交价 P、回报后到期中价 M 均以 tick 计。mean_fair_edge_ticks = E[s(F−P)]，mean_signed_terminal_minus_fair_ticks = E[s(M−F)]，二者之和为匹配样本毛 Markout。mean_markout_ticks 另含未匹配样本，不参与此差分。入账时缓存的 Ticker 不替代到期端点。费用和实际净现金按账本另计。
 
 按运行实例分开统计目标双侧、真实同时在簿、双侧分别在簿、真实 Maker 成交和主动退出。净损益需包含费用及资金费。跨重启逐个核对未结命令、账户差异和接管交接。未知责任未解决时不可宣称恢复或上线验收通过。
 

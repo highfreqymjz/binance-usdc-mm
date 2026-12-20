@@ -9,7 +9,8 @@ pub struct SideQuality {
     pub fills: u64,
     pub quantity_atoms: f64,
     pub mean_markout_ticks: f64,
-    pub mean_mid_move_ticks: f64,
+    pub mid_quantity_atoms: f64,
+    pub mean_mid_move_ticks: Option<f64>,
     pub fair_quantity_atoms: f64,
     pub mean_fair_edge_ticks: Option<f64>,
     /// Same matched quantity as fair edge. Their sum is matched gross markout.
@@ -53,7 +54,7 @@ struct FillOrigin {
     side: usize,
     price: f64,
     qty: f64,
-    mid: f64,
+    mid: Option<f64>,
     fair: Option<f64>,
     horizon: u64,
 }
@@ -135,8 +136,12 @@ impl Realized {
                 let w = r.qty / s.quantity_atoms;
                 s.mean_markout_ticks +=
                     w * (sign * (terminal - r.price) - s.mean_markout_ticks);
-                s.mean_mid_move_ticks +=
-                    w * (sign * (terminal - r.mid) - s.mean_mid_move_ticks);
+                if let Some(mid) = r.mid {
+                    s.mid_quantity_atoms += r.qty;
+                    let movement = sign * (terminal - mid);
+                    let mean = s.mean_mid_move_ticks.get_or_insert(movement);
+                    *mean += (r.qty / s.mid_quantity_atoms) * (movement - *mean);
+                }
                 if let Some(fair) = r.fair {
                     s.fair_quantity_atoms += r.qty;
                     let weight = r.qty / s.fair_quantity_atoms;
@@ -320,14 +325,14 @@ impl State {
                 {
                     // Measure from private receipt, not reducer scheduling.
                     // Never let queue delay push a missed endpoint forward.
-                    let Some((mid, end)) = pre_mid.zip(origin.checked_add(horizon))
-                        .filter(|&(_, end)| end > now && report.pending_endpoints < cap)
+                    let Some(end) = origin.checked_add(horizon)
+                        .filter(|&end| end > now && report.pending_endpoints < cap)
                     else {
                         report.censored_endpoints = report.censored_endpoints.saturating_add(1);
                         continue;
                     };
                     self.realized.pending.entry(end).or_default().push(FillOrigin {
-                        side, price, qty: t.quantity as f64, mid, fair, horizon,
+                        side, price, qty: t.quantity as f64, mid: pre_mid, fair, horizon,
                     });
                     report.pending_endpoints += 1;
                 }
@@ -393,7 +398,7 @@ fn markout_requires_exact_endpoint_coverage_only() {
     let mut r = Realized::default();
     for end in [3, 5, 7, 9] {
         r.pending.insert(end, vec![FillOrigin {
-            side: 0, price: 10., qty: 1., mid: 10., fair: Some(11.), horizon: end,
+            side: 0, price: 10., qty: 1., mid: Some(10.), fair: Some(11.), horizon: end,
         }]);
     }
     r.report.pending_endpoints = 4;
@@ -412,13 +417,15 @@ fn markout_requires_exact_endpoint_coverage_only() {
 fn unassigned_execution_does_not_dilute_fair_edge() {
     let mut r = Realized::default();
     r.pending.insert(7, [None, Some(11.)].into_iter().map(|fair| FillOrigin {
-        side: 0, price: 10., qty: 1., mid: 10., fair, horizon: 5,
+        side: 0, price: 10., qty: 1., mid: fair.map(|_| 10.), fair, horizon: 5,
     }).collect());
     r.report.pending_endpoints = 2;
     r.mark(7, Some((12., 8)), 1);
     let row = &r.report.maker_by_horizon_ns[&5][0];
     assert_eq!(row.fills, 2);
     assert_eq!(row.quantity_atoms, 2.);
+    assert_eq!(row.mid_quantity_atoms, 1.);
+    assert_eq!(row.mean_mid_move_ticks, Some(2.));
     assert_eq!(row.fair_quantity_atoms, 1.);
     assert_eq!(row.mean_markout_ticks, 2.);
     assert_eq!(row.mean_fair_edge_ticks, Some(1.));
@@ -430,7 +437,7 @@ fn signed_fair_decomposition_uses_only_paired_quantity_on_each_side() {
     for side in 0..2 {
         for (price, qty, fair) in [(10., 1., Some(11.)), (12., 3., Some(13.)), (20., 9., None)] {
             r.pending.entry(7).or_default().push(FillOrigin {
-                side, price, qty, mid: 11., fair, horizon: 5,
+                side, price, qty, mid: Some(11.), fair, horizon: 5,
             });
         }
     }
