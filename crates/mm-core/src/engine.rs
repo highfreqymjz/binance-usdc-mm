@@ -1620,6 +1620,7 @@ impl IdentityWatermarks {
 
 #[derive(Debug, Clone)]
 struct ExecutionInputs {
+    prepared_ticker: Option<Option<u64>>,
     continuous_prints: Option<(u64, u64)>,
     depth_ms: Option<u64>,
     commands: imbl::OrdMap<u64, Intent>,

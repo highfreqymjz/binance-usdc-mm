@@ -196,7 +196,9 @@ impl State {
     pub(super) fn refresh_execution(&mut self, public_advanced: bool) -> Result<()> {
         let units = *self.config.contract.units();
         if self.execution_inputs.as_ref().is_some_and(|inputs| {
-            inputs.continuous_prints == self.execution.continuous_prints
+            inputs.prepared_ticker.is_none_or(|seq| seq == self.public_sources
+                .get(crate::input::PublicStream::BookTicker.source()).and_then(|c| c.native_sequence))
+                && inputs.continuous_prints == self.execution.continuous_prints
                 && inputs.depth_ms == self.execution.depth_ms
                 && !self.execution.depth_rebased
                 && inputs.orders.ptr_eq(&self.orders)
@@ -227,11 +229,11 @@ impl State {
             } else {
                 managed.order.remaining_bound()
             };
-            let post_anchor = if managed.order.pending == Pending::Place
+            let unsent_post = managed.order.pending == Pending::Place
                 && self.pending_commands_for_order(id).any(|(_,intent)|
-                    intent.status == CommandStatus::Prepared && matches!(intent.command.action, Action::Post { .. }))
-                && !self.execution.orders.contains_key(&OrderKey { id, generation: managed.generation })
-            {
+                    intent.status == CommandStatus::Prepared && intent.attempted_ns.is_none()
+                        && matches!(intent.command.action, Action::Post { .. }));
+            let post_anchor = if unsent_post {
                 let side = usize::from(managed.order.side < 0);
                 let (top, evidence) = match anchors {
                     Some(pair) => pair,
@@ -246,7 +248,7 @@ impl State {
                     .and_then(|_| evidence.post_anchor(side))
             } else { None };
             facts.push(OrderFact {
-                post_anchor,
+                unsent_post, post_anchor,
                 service_through_ms: self.service_through_ms[usize::from(managed.order.side < 0)],
                 order_id: id,
                 generation: managed.generation,
@@ -268,9 +270,12 @@ impl State {
         // The installed model's admission of the FIFO expansions (none
         // before a measured one: queue laws Unknown).
         let budget = self.model.as_ref().and_then(|model| model.queue_filter_budget);
+        let prepared_ticker = anchors.map(|_| self.public_sources
+            .get(crate::input::PublicStream::BookTicker.source()).and_then(|c| c.native_sequence));
         self.execution
             .condition(facts, &self.book, units.tick, units.lot, removal_odds, budget, public_advanced)?;
         self.execution_inputs = Some(ExecutionInputs {
+            prepared_ticker,
             continuous_prints: self.execution.continuous_prints,
             depth_ms: self.execution.depth_ms,
             commands: self.commands.clone(),

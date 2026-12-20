@@ -253,6 +253,7 @@ pub struct PostAnchor {
 /// The authoritative order facts the belief is conditioned on, read from
 /// the Core's order and command tables by the engine.
 pub struct OrderFact {
+    pub unsent_post: bool,
     pub post_anchor: Option<PostAnchor>,
     /// Last ordinary print capable of serving this resting side.
     pub service_through_ms: Option<u64>,
@@ -437,6 +438,7 @@ impl ExecutionBelief {
             let others = level.map(|level| (level - own).max(0));
             let mut queue_ahead = prior.and_then(|prior| prior.queue_ahead.clone());
             let mut queue_entering = false;
+            let mut entry_loss = None;
             let mut queue_track = prior.filter(|_| !revised).and_then(|prior| prior.queue_track.clone());
             // A window whose conditional expansion is refused memory leaves
             // the queue law Unknown, never truncated.
@@ -453,10 +455,21 @@ impl ExecutionBelief {
                         own, removal_ahead_odds, &work)),
             };
             {
-                if prior.is_none() && own == 0 && !fact.resting && work.has_room(3)
-                    && let Some(entry) = queue_entry.as_mut()
-                {
-                    entry.post_anchor = fact.post_anchor;
+                // Before Attempt the venue cannot have inserted this Post.
+                // A fresh pre-send cut can replace a broken entry history.
+                // Never infer that from missing ACK or a transport timeout.
+                if fact.unsent_post && own == 0 && !fact.resting {
+                    if queue_entry.is_none() {
+                        queue_entry = QueueEntry::begin(self.depth_ms, entry_span,
+                            self.depth_rebased, level, own, removal_ahead_odds, &work);
+                    }
+                    if let (Some(entry), Some(anchor)) = (queue_entry.as_mut(), fact.post_anchor)
+                        && (entry.post_anchor.is_some() || entry.has_room(&work, false))
+                        && entry.post_anchor.is_none_or(|old| anchor.sequence > old.sequence
+                            && anchor.transaction_ms >= old.transaction_ms)
+                    {
+                        entry.post_anchor = Some(anchor);
+                    }
                 }
                 let had_history = queue_entry.is_some();
                 QueueEntry::follow(&mut queue_entry, self.depth_ms, self.depth_rebased, level,
@@ -687,7 +700,13 @@ impl ExecutionBelief {
                     }
                     // No level was recorded before it took effect: there is
                     // no entry depth and so no queue law (Unknown).
+                    QueueRest::Missing(reason) => {
+                        entry_loss = Some(reason);
+                        queue_ahead = None;
+                        queue_entry = None;
+                    }
                     QueueRest::Unknown => {
+                        entry_loss = Some("entry_distribution_unidentified");
                         queue_ahead = None;
                         queue_entry = None;
                     }
@@ -717,7 +736,7 @@ impl ExecutionBelief {
                         if refused { "resume_budget" } else { "resume_evidence_or_progress" }
                     } else if expansion_refused || prior.is_some_and(|p| p.queue_track.is_some()) {
                         if refused { "depth_budget" } else { "depth_evidence" }
-                    } else if refused { "entry_budget" } else { "entry_evidence" });
+                    } else if refused { "entry_budget" } else { entry_loss.unwrap_or("entry_history_missing") });
             }
             Arc::make_mut(&mut self.orders).insert(
                 key,
@@ -1169,6 +1188,7 @@ enum QueueRest {
     /// No depth update after the effect time yet, or neither an aggregate
     /// trade nor a second depth update after it (`continuous_prints`).
     Waiting,
+    Missing(&'static str),
     Unknown,
 }
 
@@ -1416,7 +1436,7 @@ impl QueueEntry {
         // Integrate across the nearest strictly bracketing frames. A tied
         // trade can change our fill and still requires private evidence.
         let Some(left) = self.updates.iter().rposition(|update| update.0 < effective_ms)
-            else { return Ok(QueueRest::Unknown) };
+            else { return Ok(QueueRest::Missing("entry_no_pre_effect_cut")) };
         let Some(index) = self.updates.iter().position(|update| update.0 > effective_ms)
             else { return Ok(QueueRest::Waiting) };
         // A prepared Post was not yet on the venue. Its observed BBO
@@ -1430,11 +1450,14 @@ impl QueueEntry {
             from = ms;
             before_level = lots;
         }
-        if self.collecting_since.is_none_or(|start| start > from) || self.prints.iter().any(|p| p.0 == effective_ms) {
-            return Ok(QueueRest::Unknown);
+        if self.collecting_since.is_none_or(|start| start > from) {
+            return Ok(QueueRest::Missing("entry_service_gap"));
         }
-        let Some((first, last)) = span else { return Ok(QueueRest::Unknown) };
-        if first >= from { return Ok(QueueRest::Unknown); }
+        if self.prints.iter().any(|p| p.0 == effective_ms) {
+            return Ok(QueueRest::Missing("entry_effect_print_tie"));
+        }
+        let Some((first, last)) = span else { return Ok(QueueRest::Missing("entry_tape_absent")) };
+        if first >= from { return Ok(QueueRest::Missing("entry_tape_start")); }
         if last <= to {
             if !self.updates.iter().any(|update| update.0 > to) { return Ok(QueueRest::Waiting); }
             *sealed = false;
@@ -1444,7 +1467,7 @@ impl QueueEntry {
         prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         // No current model parameter can stand in for a missing historical cut.
         let Some((_, &entry_odds)) = self.odds_by_cut.range(..=to).next_back() else {
-            return Ok(QueueRest::Unknown);
+            return Ok(QueueRest::Missing("entry_odds_cut_absent"));
         };
         let odds_at = |cut| self.odds_by_cut.range(to..=cut).next_back().map_or(entry_odds, |(_, v)| *v);
         let lots_in = |low: u64, high: u64| {
@@ -3162,7 +3185,7 @@ fn tied_depth_needs_strict_brackets_and_preserves_rank_mass() {
     assert_eq!(track.settled.mean(), 4.);
     assert_eq!(track.ahead_removals.expected_lots, 2.);
     entry.as_mut().unwrap().prints.push_back((15,1,1.));
-    assert!(matches!(rest(&entry,&mut work), QueueRest::Unknown));
+    assert!(matches!(rest(&entry,&mut work), QueueRest::Missing("entry_effect_print_tie")));
 }
 
 #[test]
@@ -3184,4 +3207,20 @@ fn queue_support_validation_distinguishes_empty_conditional_service() {
     belief.beyond.clear();
     belief.atoms.clear();
     assert!(belief.validate().is_err());
+}
+
+#[test]
+fn pre_send_anchor_must_cover_missing_service_without_an_effect_tie() {
+    let mut work = FilterWork::of(Some(super::model::QueueFilterBudget { states: 128, work: 256 }));
+    let mut saved = QueueEntry::begin(Some(10), Some((1,12)), false, Some(8), 0, None, &work);
+    QueueEntry::follow(&mut saved, Some(20), false, Some(5), 0, None, &work);
+    let mut entry = saved.unwrap();
+    let rest = |e: &QueueEntry, w: &mut FilterWork| e.rest(15,1,Some((1,21)),w).unwrap();
+    assert!(matches!(rest(&entry, &mut work), QueueRest::Missing("entry_service_gap")));
+    entry.post_anchor = Some(PostAnchor { sequence: 2, transaction_ms: 15, lots: 4 });
+    assert!(matches!(rest(&entry, &mut work), QueueRest::Missing("entry_service_gap")));
+    entry.post_anchor = Some(PostAnchor { sequence: 1, transaction_ms: 13, lots: 4 });
+    let QueueRest::Placed(track) = rest(&entry, &mut work) else { panic!() };
+    assert_eq!(track.entry_window_start_ms, Some(13));
+    assert_eq!(track.settled.mean(), 4.);
 }
