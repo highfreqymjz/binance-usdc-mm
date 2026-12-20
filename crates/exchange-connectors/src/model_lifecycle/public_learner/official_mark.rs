@@ -1895,6 +1895,11 @@ pub(super) struct Status<'a> {
     mark_update_weight: f64,
     censored_bbo_pairs: u64,
     trade_attribution: &'a AttributionCounts,
+    // Discounted observations actually entering each row, as opposed
+    // to the lifetime count of nodes that reached attribution.
+    aligned_weight_by_row: Vec<f64>,
+    aligned_jump_sum_by_row: Vec<f64>,
+    aligned_class_law_by_row: Vec<bool>,
 }
 
 impl Learning {
@@ -1987,6 +1992,11 @@ impl Learning {
             mark_update_bases: learned.as_ref().map_or(0, |statistics| statistics.bases.len()),
             mark_update_weight: learned.as_ref().map_or(0.0, |statistics| statistics.weight),
             trade_attribution: &self.trade_impacts.attribution,
+            aligned_weight_by_row: self.trade_impacts.sums.iter()
+                .map(|row| row.iter().map(|c| c[JUMP_WEIGHT]).sum()).collect(),
+            aligned_jump_sum_by_row: self.trade_impacts.sums.iter()
+                .map(|row| row.iter().map(|c| c[JUMP]).sum()).collect(),
+            aligned_class_law_by_row: self.trade_impacts.class_laws.iter().map(Option::is_some).collect(),
             through: &self.through, observed_updates: self.observed_updates,
             last_observation_sequence: self.last_observation_sequence,
             baseline_updates: self.baseline_updates,

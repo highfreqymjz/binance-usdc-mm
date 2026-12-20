@@ -61,6 +61,7 @@ pub enum Eligibility {
     EntryUnavailable,
     TimingUnavailable,
     DepthUnavailable,
+    ResponseUnavailable,
     RiskLimited,
     QueueLost,
     BelowMinimum,
@@ -413,7 +414,9 @@ pub(crate) fn target(
         if risk[s].risk_limit_lots == 0 {
             size[s] = 0;
             sides[s] = Side::Withdraw;
-            eligibility[s] = Eligibility::RiskLimited;
+            eligibility[s] = if closing[s] == 0 && !super::risk::response_identified(fair.class_support) {
+                Eligibility::ResponseUnavailable
+            } else { Eligibility::RiskLimited };
             continue;
         }
         // GTX reduce-only cannot change purpose through Modify. Keep the

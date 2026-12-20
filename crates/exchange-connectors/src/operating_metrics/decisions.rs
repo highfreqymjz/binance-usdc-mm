@@ -133,7 +133,7 @@ impl OperatingMetrics {
                     _ if target.deferred[i].is_some() => bit(Gap::PendingEntry),
                     Ready | RetainPriority => 0,
                     Pending | CancelBeforeRepost => bit(Gap::PendingEntry),
-                    EntryUnavailable | TimingUnavailable | QueueLost => bit(Gap::ConditionMissing),
+                    EntryUnavailable | TimingUnavailable | ResponseUnavailable | QueueLost => bit(Gap::ConditionMissing),
                     DepthUnavailable => bit(Gap::DepthMissing),
                     RiskLimited => bit(Gap::RiskLimited),
                     BelowMinimum => bit(Gap::BelowMinimum),
