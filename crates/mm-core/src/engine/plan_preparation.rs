@@ -85,12 +85,30 @@ impl State {
             .unwrap_or(0)
     }
 
-    /// Actual distinct order identities, plus one prospective quote per side.
+    /// Protect every live, pending or unsettled identity. A fresh Prepared
+    /// Post occupies its side's already reserved prospective slot. Attempt
+    /// turns it into a live liability and the next tick reserves a new slot
+    /// before admitting more work. Real footprint changes remain durable.
     pub fn protection_order_scope(&self) -> Result<u64> {
         let mut ids: std::collections::BTreeSet<_> = self.active_order_ids().iter().copied().collect();
-        ids.extend(self.pending_command_index().by_order.keys().copied());
         ids.extend(self.unsettled_terminal_ids().iter().copied());
-        u64::try_from(ids.len()).ok().and_then(|count| count.checked_add(2))
+        let mut prospective = [1u64; 2];
+        for (_, intent) in self.pending_commands() {
+            let id = Self::command_order_id(&intent.command);
+            ids.insert(id);
+            // activate_prechecked has already installed the local Place
+            // in orders and active_order_ids. It is still unsent.
+            if intent.status == CommandStatus::Prepared && intent.is_ordinary()
+                && intent.attempted_ns.is_none()
+                && let Action::Post { key, side, .. } = intent.command.action
+                && self.orders.get(&id).is_some_and(|m| m.generation == key.generation
+                    && m.order.pending == Pending::Place && !m.order.terminal
+                    && m.order.filled == 0 && m.order.side == i64::from(side))
+            {
+                prospective[usize::from(side < 0)] = 0;
+            }
+        }
+        u64::try_from(ids.len()).ok().and_then(|count| count.checked_add(prospective.iter().sum()))
             .ok_or_else(|| "protection order scope overflow".into())
     }
 

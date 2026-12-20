@@ -1070,6 +1070,20 @@ struct OpenTrade {
     trade_ids: Option<(u64, u64)>,
 }
 
+// The observed row is a function of trade size, its mark partition,
+// mark scale and pre-trade covariates. Neither Hawkes kernel decay nor
+// the mark law for a depth update enters that observation. Do not use
+// this identity to reuse Hawkes memory or official-mark regression fits.
+fn trade_response_basis(law: &MarketLaw) -> Result<String> {
+    let rows: Vec<_> = law.parameters.channels.iter().filter_map(|c| {
+        let row = c.kind.impact_index()?;
+        let bins: Vec<_> = c.marks.bins.iter()
+            .map(|b| (b.lower, b.upper, b.offset)).collect();
+        Some((row, c.kind, c.mark_scale, bins, c.marks.tail_start, c.marks.tail_offset))
+    }).collect();
+    fingerprint(&("trade-response-coordinates-v1", &law.instrument, &law.features, rows))
+}
+
 impl TradeImpacts {
     /// The identification stream since the previous call, in order; the
     /// buffer is emptied.
@@ -1357,7 +1371,7 @@ impl TradeImpacts {
                     &state.book, sign, trade.price, lot)?;
                 depth.checked_mul(lot)
             })();
-            Ok((model.market_basis_sha256()?, (OpenTrade { prior_level_atoms, row, side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
+            Ok((trade_response_basis(law)?, (OpenTrade { prior_level_atoms, row, side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
                 excess as f64, strength, categories)))
         })();
         let (basis, (mut current, lots, strength, categories)) = match observed {
@@ -1807,19 +1821,31 @@ impl TradeImpacts {
     /// The response inputs of `market` over `maximum_seconds`, in its
     /// canonical aggressor order. Retain empty rows to preserve Hawkes coordinates.
     pub(in crate::model_lifecycle) fn response(
-        &self, market: &MarketLaw, basis: &str, maximum_seconds: f64,
+        &self, market: &MarketLaw, maximum_seconds: f64,
     ) -> Result<mm_core::joint::response::PriceResponse> {
-        if self.market_basis_sha256.as_deref() != Some(basis) {
+        if self.market_basis_sha256.as_ref() != Some(&trade_response_basis(market)?) {
             return Err("no attributed price change observed under this market observation basis".into());
+        }
+        let observed = self.sums.len();
+        if self.joint_sums.len() != observed || self.class_laws.len() != observed
+            || self.class_scores.len() != observed {
+            return Err("inconsistent trade response coordinates".into());
         }
         let mut impacts = Vec::new();
         let mut classes = Vec::new();
         let mut joint_classes = Vec::new();
         for law in &market.parameters.channels {
             let Some(row) = law.kind.impact_index() else { continue };
-            if row != impacts.len() || row >= self.joint_sums.len() || row >= self.sums.len()
-                || row >= self.class_laws.len() || row >= self.class_scores.len() {
-                return Err(format!("missing observed price level {row}"));
+            if row != impacts.len() {
+                return Err(format!("noncanonical price response row {row}"));
+            }
+            // The vectors grow through the highest observed trade row.
+            // An unseen suffix has the same meaning as an empty interior row.
+            if row >= observed {
+                impacts.push(None);
+                classes.push(Vec::new());
+                joint_classes.push(Vec::new());
+                continue;
             }
             let (impact, quantities) = self.impact(row, &law.marks, market.features.len());
             impacts.push(impact);

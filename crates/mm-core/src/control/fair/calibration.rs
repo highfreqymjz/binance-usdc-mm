@@ -99,19 +99,30 @@ impl Scores {
             let flow = o.errors.iter().sum::<f64>();
             let liquidity = sensitivity * (terminal - o.imbalance);
             let v = [flow, liquidity, e - flow - liquidity];
-            let previous = self.joint_mass;
-            self.joint_mass += 1.;
-            let share = 1. / self.joint_mass;
-            let retained = previous / self.joint_mass;
+            // Keep the valid price label even when an optional component
+            // overflows. Publish the joint moments only as a complete set.
+            let mass = self.joint_mass + 1.;
+            let share = 1. / mass;
+            let retained = self.joint_mass / mass;
             let delta: [f64; 3] = std::array::from_fn(|i| v[i] - self.components[i]);
+            let mut components = self.components;
+            let mut covariance = self.covariance;
             for i in 0..3 {
-                self.components[i] += share * delta[i];
+                components[i] += share * delta[i];
                 for j in 0..3 {
-                    self.covariance[i][j] =
+                    covariance[i][j] =
                         retained * (self.covariance[i][j] + share * delta[i] * delta[j]);
                 }
             }
-            self.row_squares += (o.errors.iter().map(|x| x*x).sum::<f64>() - self.row_squares) * share;
+            let squares = self.row_squares
+                + (o.errors.iter().map(|x| x*x).sum::<f64>() - self.row_squares) * share;
+            if !squares.is_finite() || components.iter().chain(covariance.iter().flatten()).any(|x| !x.is_finite()) {
+                return Err("nonfinite forecast attribution".into());
+            }
+            self.joint_mass = mass;
+            self.components = components;
+            self.covariance = covariance;
+            self.row_squares = squares;
         }
         Ok(())
     }
@@ -226,10 +237,12 @@ impl Calibration {
             None
         };
         let regime = regime(base, rates);
+        // objective() already requires a matured, finite paired return.
+        // A measured zero mid move is evidence too.
         let mut price_available = false;
         self.scores[regime]
             .iter()
-            .filter(|(h, _)| **h > 0 && **h <= upper && self.public_ns.contains(h))
+            .filter(|(h, _)| **h > 0 && **h <= upper && self.public_ns.binary_search(h).is_ok())
             .filter_map(|(&h, s)| {
                 let score = s.objective(h)?;
                 price_available = true;
@@ -253,7 +266,7 @@ impl Calibration {
                 } else {
                     let mut reasons = BTreeMap::new();
                     for (&h, s) in &self.scores[regime] {
-                        let reason = if h > upper || !self.public_ns.contains(&h) {
+                        let reason = if h > upper || self.public_ns.binary_search(&h).is_err() {
                             "outside_current_support"
                         } else if s.objective(h).is_none() {
                             "missing_realized_loss"
@@ -278,7 +291,7 @@ impl Calibration {
         until: u64,
         features: &[f64],
         memory: impl FnOnce() -> Result<&'a [Vec<f64>]>,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::control::evaluation::LiveForecast>> {
         let basis = model.market_basis_sha256()?;
         let response = model.public_response.as_deref().map_err(Clone::clone)?;
         if self.basis != basis {
@@ -356,18 +369,18 @@ impl Calibration {
         scales.dedup();
         self.support_ns = support;
         self.public_ns = scales;
-        let horizons = self.public_ns.clone();
+        let horizons = &self.public_ns;
         for scores in &mut self.scores {
-            scores.retain(|h, score| horizons.contains(h) || score.last_end == now);
+            scores.retain(|h, score| horizons.binary_search(h).is_ok() || score.last_end == now);
         }
-        for h in horizons {
+        for &h in horizons {
             if self.pending.contains_key(&h) { continue; }
             if h as f64 * 1e-9 <= response.maximum_seconds {
                 due.push(h);
             }
         }
         if due.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let law = &model.market;
         if !law.adaptive_joint() {
@@ -382,6 +395,10 @@ impl Calibration {
         op.numerical_check(memory, &base, marks)?;
         let jumps: Vec<_> = marks.iter().map(|c| c.jump_ticks).collect();
 
+        // Selection reads matured scores only. Pass the counts of the
+        // selected origin directly to evaluation, never across cuts.
+        let selected = self.select(model, &base, &rates, support, None).ok().map(|(h, _)| h);
+        let mut live = None;
         for h in due {
             let counts = match op.conditional_marks(memory, &base, h) {
                 Ok(counts) => counts,
@@ -390,7 +407,7 @@ impl Calibration {
             let mut errors = vec![0.; jumps.len()];
             let mut mix_sensitivity = 0.;
             let mut contribution = [0.; 2];
-            for (channel, n) in law.parameters.channels.iter().zip(counts) {
+            for (channel, n) in law.parameters.channels.iter().zip(counts.iter().copied()) {
                 if let Some(j) = channel.kind.impact_index() {
                     errors[j] = -n * jumps[j];
                     contribution[j % 2] -= errors[j];
@@ -402,6 +419,11 @@ impl Calibration {
                 Ok(slope) => Some(mix_sensitivity + slope),
                 Err(error) => { self.window_failure = Some((h, error)); None }
             };
+            if selected == Some(h) {
+                live = Some(crate::control::evaluation::LiveForecast {
+                    horizon: h, change: x, moments: op.moments_from_counts(&counts, marks)?,
+                });
+            }
             self.pending.insert(
                 h,
                 Origin {
@@ -420,15 +442,8 @@ impl Calibration {
                 },
             );
         }
-        // Report only a forecast opened on this cut.
-        if let Ok((h, _)) = self.select(model, &base, &rates, support, None)
-            && let Some(o) = self.pending.get(&h)
-            && o.end.checked_sub(h) == Some(now)
-            && o.regime == regime
-        {
-            self.opened = Some((now, h, o.start, o.x));
-        }
-        Ok(())
+        self.opened = live.as_ref().map(|f| (now, f.horizon, mid, f.change));
+        Ok(live)
     }
 
     pub(crate) fn refuse(&mut self, reason: String) {
@@ -456,11 +471,6 @@ impl Calibration {
     }
     pub(crate) fn horizons(&self) -> &[u64] { &self.public_ns }
 
-    pub(crate) fn opened(&self, now: u64) -> Option<(u64, u64, f64)> {
-        self.opened
-            .filter(|o| o.0 == now)
-            .map(|(_, h, _, change)| (0, h, change))
-    }
     pub(crate) fn paired(&self, basis: &str) -> u64 {
         if self.basis != basis {
             return 0;
@@ -477,15 +487,15 @@ impl Calibration {
     pub(crate) fn advance_labels(&mut self, now: u64, mid: f64, until: u64, imbalance: Option<f64>) {
         self.opened = None;
         self.pending.retain(|&h, o| {
-            if o.valid_until <= now.min(o.end) {
-                return false;
-            }
+            // A quote can meet the previous expiry but cannot bridge a gap.
             if now <= o.end {
+                if o.valid_until < now { return false; }
                 o.last = mid;
                 o.last_imbalance = imbalance;
                 o.valid_until = until;
             }
             if now >= o.end {
+                if o.valid_until <= o.end { return false; }
                 let score = self.scores[o.regime].entry(h).or_default();
                 if let Err(error) = score.record(o) { self.window_failure = Some((h, error)); }
                 return false;

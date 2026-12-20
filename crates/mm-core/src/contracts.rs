@@ -119,7 +119,7 @@ impl Contract {
             || self.capabilities.amend_loses_priority || self.capabilities.reduce_only_limit
             || self.capabilities.reduce_only_market
         {
-            crate::risk::maintenance(0, &self.maintenance)?;
+            crate::risk::validate_maintenance(&self.maintenance)?;
         }
         Ok(())
     }

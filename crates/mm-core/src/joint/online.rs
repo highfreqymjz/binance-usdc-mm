@@ -445,19 +445,24 @@ impl ProjectedNaturalGradient {
             let scale = rho.sqrt();
             r.iter_mut().for_each(|value| *value *= scale);
             let prior = (1.0 - rho).sqrt();
+            row.resize(n, 0.);
             for i in 0..n {
-                row.clear();
-                row.resize(n, 0.0);
+                // The stacked identity row starts at i. Earlier rotations
+                // have zero input, so their scratch prefix is never read.
                 row[i] = prior;
-                Self::rank_one(r, row);
+                row[i+1..].fill(0.);
+                Self::rank_one_from(r, row, i);
             }
         }
     }
     /// Stack a row below R and restore the triangle by plane rotations:
     /// RᵀR gains rowᵀrow.
     pub(super) fn rank_one(r: &mut [f64], row: &mut [f64]) {
+        Self::rank_one_from(r, row, 0);
+    }
+    fn rank_one_from(r: &mut [f64], row: &mut [f64], first: usize) {
         let n = row.len();
-        for i in 0..n {
+        for i in first..n {
             if row[i] == 0.0 {
                 continue;
             }
@@ -465,10 +470,10 @@ impl ProjectedNaturalGradient {
             let cosine = r[i * n + i] / pivot;
             let sine = row[i] / pivot;
             r[i * n + i] = pivot;
-            for j in i + 1..n {
-                let old = r[i * n + j];
-                r[i * n + j] = cosine * old + sine * row[j];
-                row[j] = cosine * row[j] - sine * old;
+            for (entry, tail) in r[i*n+i+1..(i+1)*n].iter_mut().zip(&mut row[i+1..]) {
+                let old = *entry;
+                *entry = cosine * old + sine * *tail;
+                *tail = cosine * *tail - sine * old;
             }
         }
     }
@@ -489,6 +494,9 @@ impl ProjectedNaturalGradient {
         offset: &mut Vec<f64>,
     ) -> Result<()> {
         let n = y.len();
+        if y.iter().any(|v| !v.is_finite()) {
+            return Err("online estimator: nonfinite projection input".into());
+        }
         x.clear();
         x.extend(y.iter().enumerate().map(|(j, value)| if j >= unconstrained { value.max(0.0) } else { *value }));
         held.clear();
@@ -504,15 +512,25 @@ impl ProjectedNaturalGradient {
             Self::factor_free(r, held, factor, free)?;
             offset.clear();
             offset.resize(n, 0.0);
-            Self::solve_free(factor, held, free, offset, |k| y[k])?;
+            // The projection has zero information RHS. T⁻ᵀ0 is already
+            // in offset; only the tangent requires forward substitution.
+            Self::backsolve_free(factor, held, free, offset, |k| y[k])?;
             // The first bound the segment x → z meets.
             let mut step = 1.0;
             let mut blocking = None;
             for j in unconstrained..n {
                 let target = y[j] + offset[j];
                 if !held[j] && target < 0.0 {
-                    let fraction = x[j] / (x[j] - target);
-                    if fraction < step {
+                    // A strictly negative target can hit the bound even
+                    // when rounding makes the blocking fraction exactly one.
+                    let distance = x[j] - target;
+                    let fraction = if distance.is_finite() {
+                        x[j] / distance
+                    } else {
+                        1. / (1. - target / x[j])
+                    };
+                    if !fraction.is_finite() { return Err("invalid projection step".into()); }
+                    if fraction < step || (fraction == step && blocking.is_none()) {
                         step = fraction;
                         blocking = Some(j);
                     }
@@ -521,7 +539,13 @@ impl ProjectedNaturalGradient {
             for j in 0..n {
                 if !held[j] {
                     let target = y[j] + offset[j];
-                    x[j] = if blocking.is_some() { x[j] + step * (target - x[j]) } else { target };
+                    if !target.is_finite() { return Err("nonfinite projection target".into()); }
+                    let delta = target - x[j];
+                    let point = if blocking.is_none() || step == 1. { target }
+                        else if delta.is_finite() { x[j] + step * delta }
+                        else { (1. - step) * x[j] + step * target };
+                    if !point.is_finite() { return Err("nonfinite projection point".into()); }
+                    x[j] = if j >= unconstrained { point.max(0.) } else { point };
                 }
             }
             if let Some(j) = blocking {
@@ -541,11 +565,20 @@ impl ProjectedNaturalGradient {
             if !value.is_finite() {
                 return Err("online estimator: nonfinite information projection".into());
             }
-            let release = (0..n).filter(|a| held[*a]).map(|a| (a, gradient(a)))
-                .filter(|(_, multiplier)| *multiplier < 0.0)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let mut release = None;
+            let mut lowest = 0.0;
+            for a in (0..n).filter(|&a| held[a]) {
+                let multiplier = gradient(a);
+                if !multiplier.is_finite() {
+                    return Err("online estimator: nonfinite projection multiplier".into());
+                }
+                if multiplier < lowest {
+                    lowest = multiplier;
+                    release = Some(a);
+                }
+            }
             match release {
-                Some((a, _)) if value < released_at => {
+                Some(a) if value < released_at => {
                     released_at = value;
                     held[a] = false;
                 }
@@ -597,6 +630,13 @@ impl ProjectedNaturalGradient {
             let cross = (0..i).map(|k| factor[k*n+f] * b[free[k]]).sum::<f64>();
             b[f] = (b[f] - cross) / factor[i*n+f];
         }
+        Self::backsolve_free(factor, held, free, b, z)
+    }
+    fn backsolve_free(
+        factor: &[f64], held: &[bool], free: &[usize], b: &mut [f64],
+        z: impl Fn(usize) -> f64,
+    ) -> Result<()> {
+        let n = held.len();
         for (i, &f) in free.iter().enumerate().rev() {
             let rhs = (0..n).filter(|&k| held[k]).map(|k| factor[i*n+k] * z(k)).sum::<f64>();
             let cross = free[i+1..].iter().map(|&k| factor[i*n+k] * b[k]).sum::<f64>();
@@ -610,16 +650,24 @@ impl ProjectedNaturalGradient {
     #[inline]
     pub(super) fn solve(r: &[f64], b: &mut [f64]) -> Result<f64> {
         let n = b.len();
+        if n.checked_mul(n) != Some(r.len()) || r.iter().any(|v| !v.is_finite())
+            || (0..n).any(|i| r[i*n+i] <= 0.) {
+            return Err("online estimator: invalid information factor".into());
+        }
+        Self::solve_validated(r, b)
+    }
+    fn solve_validated(r: &[f64], b: &mut [f64]) -> Result<f64> {
+        let n = b.len();
         for i in 0..n {
             let cross = (0..i).map(|j| r[j * n + i] * b[j]).sum::<f64>();
             b[i] = (b[i] - cross) / r[i * n + i];
         }
-        let metric = b.iter().map(|x| x*x).sum();
+        let metric = b.iter().map(|x| x*x).sum::<f64>();
         for i in (0..n).rev() {
             let cross = (i + 1..n).map(|j| r[i * n + j] * b[j]).sum::<f64>();
             b[i] = (b[i] - cross) / r[i * n + i];
         }
-        if b.iter().chain(r.iter()).any(|v| !v.is_finite()) {
+        if !metric.is_finite() || b.iter().any(|v| !v.is_finite()) {
             return Err("online estimator: nonfinite information solve".into());
         }
         Ok(metric)
@@ -875,7 +923,8 @@ impl ProjectedNaturalGradient {
                 fisher_tangent[i]
                     - (0..n).map(|j| sensitivity[i * n + j] * direction[j]).sum::<f64>()
             }));
-            Self::solve(r, correction)?;
+            // Same immutable factor and dimension as the gradient above.
+            Self::solve_validated(r, correction)?;
             // y = θ + A, then its projection in the information metric.
             proposal.clear();
             proposal.extend(
@@ -1218,7 +1267,7 @@ impl ConditionalClassLaw {
     }
 
     pub fn valid(&self) -> bool {
-        let n = self.categories * self.features;
+        let Some(n) = self.categories.checked_mul(self.features) else { return false };
         n > 0 && self.coefficients.len() == n
             && n.checked_mul(n) == Some(self.information_factor.len())
             && self.coefficients.iter().chain(&self.information_factor).all(|value| value.is_finite())
@@ -1269,20 +1318,22 @@ impl ConditionalClassLaw {
         row.clear();
         ProjectedNaturalGradient::discount_information(&mut self.information_factor, n, self.pending_discount, &mut row);
         self.pending_discount = 1.0;
-        for j in (0..k).filter(|j| p[*j] > 0.0) {
-            let root = p[j].sqrt();
-            row.clear();
-            row.extend((0..n).map(|index| {
-                let (category, feature) = (index / d, index % d);
-                root * (f64::from(u8::from(category == j)) - p[category]) * z[feature]
-            }));
+        // Form each Kronecker row in category order. Compute the
+        // categorical coefficient once, retaining the original product order.
+        row.resize(n, 0.);
+        let fill_row = |row: &mut [f64], j: usize, root: f64| {
+            for (category, block) in row.chunks_exact_mut(d).enumerate() {
+                let scale = root * (f64::from(u8::from(category == j)) - p[category]);
+                for (out, feature) in block.iter_mut().zip(z) {
+                    *out = scale * *feature;
+                }
+            }
+        };
+        for (j, &probability) in p.iter().enumerate().filter(|(_, probability)| **probability > 0.) {
+            fill_row(&mut row, j, probability.sqrt());
             ProjectedNaturalGradient::rank_one(&mut self.information_factor, &mut row);
         }
-        row.clear();
-        row.extend((0..n).map(|index| {
-            let (category, feature) = (index / d, index % d);
-            (f64::from(u8::from(category == observed)) - p[category]) * z[feature]
-        }));
+        fill_row(&mut row, observed, 1.);
         ProjectedNaturalGradient::solve(&self.information_factor, &mut row)?;
         for (coefficient, delta) in self.coefficients.iter_mut().zip(&row) {
             *coefficient += delta;

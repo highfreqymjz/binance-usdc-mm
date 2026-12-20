@@ -102,6 +102,10 @@ fn priority(
 // Pre-reserve each feasible minimum. Closing demand beyond that minimum
 // also consumes gross resources, but precedes every discretionary increase.
 fn allocate(free: i64, demand: [i64;2], minimum: [i64;2], release: [i64;2], first: usize) -> [i64;2] {
+    // When the entire incremental demand fits, projection is the identity.
+    if i128::from(demand[0]) + i128::from(demand[1]) <= i128::from(free) {
+        return demand;
+    }
     let mut left = free;
     let mut amount = [0;2];
     let mut eligible = demand;
@@ -131,8 +135,17 @@ fn allocate(free: i64, demand: [i64;2], minimum: [i64;2], release: [i64;2], firs
 // Project a fixed pair of prices, never search individual prices or scan
 // lot pairs. Reserve legal blocks before allocating discretionary lots.
 // For fixed active legs, grow both discretionary tails on one integer ray.
+#[cfg(test)]
 fn project_capital(
     demand: [i64; 2], minimum: [i64; 2], closing: [i64; 2], first: usize,
+    fits: impl Fn([i64; 2]) -> Result<bool>,
+) -> Result<[i64; 2]> {
+    project_bounded(demand, minimum, closing, first, |_, _| None, fits)
+}
+
+fn project_bounded(
+    demand: [i64; 2], minimum: [i64; 2], closing: [i64; 2], first: usize,
+    limit: impl Fn([i64; 2], [i64; 2]) -> Option<i64>,
     fits: impl Fn([i64; 2]) -> Result<bool>,
 ) -> Result<[i64; 2]> {
     if fits(demand)? { return Ok(demand); }
@@ -144,7 +157,13 @@ fn project_capital(
         let span = delta[0].max(delta[1]);
         let point = |step: i64| [0,1].map(|s| base[s] +
             (i128::from(delta[s]) * i128::from(step) / i128::from(span)) as i64);
-        let (mut lo, mut hi) = (0, span);
+        let bound = limit(base, delta).unwrap_or(span);
+        if bound == 0 { return Ok(base); }
+        if bound < span {
+            let candidate = point(bound);
+            if fits(candidate)? { return Ok(candidate); }
+        }
+        let (mut lo, mut hi) = (0, bound);
         while hi - lo > 1 {
             let mid = lo + (hi-lo)/2;
             if fits(point(mid))? { lo = mid; } else { hi = mid; }
@@ -339,20 +358,13 @@ pub(crate) fn target(
     let closing = before.map(|x| x.saturating_neg().max(0));
     let mut renewal_lots = [None; 2];
     let mut entry_lots = [None; 2];
-    let mut renewal_min = [1; 2];
     for s in 0..2 {
         let Some(o) = old[s] else { continue };
         if i.locked[s] || !o.resting || o.command_pending { continue; }
         let Some(price) = o.price_ticks.checked_mul(tick) else { continue };
         if !i.depth.permits(s, price, top) { continue; }
-        // An indivisible close that crossed zero at entry is still the
-        // same block on renewal. Never require topping up a partial fill.
-        if closing[s] > 0 && held[s] > closing[s] {
-            let Ok(min) = i.contract.minimum_post_lots(price) else { continue };
-            renewal_min[s] = min.min(held[s]);
-        }
-        renewal_lots[s] = Some(super::risk::priced_lots(
-            &keep, s, before[s], o.price_ticks, renewal_min[s], &fair,
+        renewal_lots[s] = Some(super::risk::renewal_capacity(
+            &keep, s, before[s], o.price_ticks, held[s], &fair,
         ));
     }
     let can_keep = [0, 1].map(|s| held[s] > 0 && renewal_lots[s].is_some_and(|limit| held[s] <= limit));
@@ -537,7 +549,8 @@ pub(crate) fn target(
     if demand != [0,0] {
         let floor = [0,1].map(|s| if demand[s] == 0 { 0 }
             else { minimum_lots[s].expect("quoted minimum") });
-        let funded = project_capital(demand, floor, closing, preferred,
+        let funded = project_bounded(demand, floor, closing, preferred,
+            |base, delta| i.funding.ray_limit(prices, base, delta),
             i.funding.capacity(i.now_ns, i.next_order_id, prices,
                 old.map(|o| o.map(|o| o.order_id)))?)?;
         for s in 0..2 {
@@ -579,8 +592,8 @@ pub(crate) fn target(
             Side::Withdraw => return base,
         };
         let minimum = match original[s] {
-            Side::Quote { .. } => minimum_lots[s].expect("quoted minimum"),
-            _ => renewal_min[s],
+            Side::Quote { .. } => Some(minimum_lots[s].expect("quoted minimum")),
+            _ => None,
         };
         super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, minimum, peer)
     };
@@ -659,16 +672,36 @@ pub(crate) fn target(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Holding {
     opened: [Option<u64>; 2],
+    #[serde(default = "Holding::unknown_release")]
+    released_atoms: u64,
     durations: [imbl::OrdMap<u64, u64>; 2],
 }
 impl Holding {
+    // Missing history must not create replenishment capacity before flat.
+    fn unknown_release() -> u64 { u64::MAX }
+
+    pub(crate) fn reset_clock(&mut self) {
+        // A time discontinuity invalidates durations, not booked quantities.
+        *self = Self { released_atoms: self.released_atoms, ..Self::default() };
+    }
+
     pub(crate) fn age_ns(&self, position: i64, now: u64) -> Option<u64> {
         if position == 0 { return None; }
         let start = self.opened[usize::from(position > 0)]?;
         now.checked_sub(start)
     }
 
+    pub(crate) fn released_lots(&self, lot: i64) -> i64 {
+        self.released_atoms.div_ceil(lot as u64).min(i64::MAX as u64) as i64
+    }
+
     pub(crate) fn record(&mut self, before: i64, after: i64, now: u64) {
+        if before == 0 || after == 0 {
+            self.released_atoms = 0;
+        } else {
+            let retained = if before.signum() == after.signum() { after.unsigned_abs() } else { 0 };
+            self.released_atoms = self.released_atoms.saturating_add(before.unsigned_abs().saturating_sub(retained));
+        }
         if before.signum() == after.signum() {
             return;
         }
@@ -725,9 +758,11 @@ fn live_holding_floor_does_not_complete_a_censored_episode() {
     assert_eq!(h.seconds(-1, -3, 7), None);
     h.record(0, -3, 1);
     h.record(-3, -2, 1_000_000_001);
+    assert_eq!(h.released_lots(1), 1);
     assert_eq!(h.seconds(-1, -2, 2_000_000_001), Some(2.));
     assert_eq!(h.seconds(1, -2, 2_000_000_001), None);
     h.record(-2, 0, 3_000_000_001);
+    assert_eq!(h.released_lots(1), 0);
     assert_eq!(h.seconds(-1, 0, 3_000_000_001), Some(3.));
 }
 

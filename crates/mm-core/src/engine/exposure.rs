@@ -127,7 +127,7 @@ impl State {
         let marks = self.risk_marks(health)?;
         let price = *price;
         let position = self.ledger.position;
-        // Search additional lots. The current endpoints already contain
+        // Bound additional lots. The current endpoints already contain
         // existing same-side orders, so never append their residual twice.
         let gross_base = (i128::from(high) - i128::from(low) + i128::from(position).abs())
             / i128::from(lot);
@@ -147,39 +147,72 @@ impl State {
         // realized, and the larger one is what the account must carry.
         let extremes = [low.min(0), high.max(0)];
         let extreme_exit = extremes.map(|q| if q == position { held_exit.clone() } else { liability(q) });
+        let existing = extreme_exit.iter().filter_map(|v| v.as_ref().ok()).copied().max();
+        let shared = existing.zip(held_exit.ok()).and_then(|(exit, held)| {
+            margin.reserve_limit(contract, price, exit, held).map(|limit| (exit, held, limit))
+        });
+        let reducing = only_unwinds(position, low, high);
         let funded_in = |direction: i64| -> i64 {
             if !mandate.allows_side(direction) { return 0; }
-            let Ok(held) = held_exit.as_ref() else { return 0 };
             let side = usize::from(direction > 0);
-            let Ok(same) = extreme_exit[side].as_ref() else { return 0 };
-            let existing = extreme_exit[1 - side].as_ref().map_or(*same, |other| (*same).max(*other));
-            let can_fund = |lots: i64| -> bool {
+            if extreme_exit[side].is_err() { return 0; }
+            let Some((existing, held, limit)) = shared else { return 0 };
+            let start = if direction > 0 { high / lot } else { -(low / lot) };
+            let endpoint = |lots: i64| (start + lots).max(0) * lot * direction;
+            let exit_at = |lots: i64| -> Result<i128> {
+                let signed = endpoint(lots);
+                if signed == extremes[side] { Ok(existing) }
+                else { liability(signed).map(|exit| exit.max(existing)) }
+            };
+            let can_fund = |lots: i64, exit: i128| -> bool {
                 let gross = (gross_base + lots) * lot;
                 let endpoints = if direction > 0 { (low, high + lots * lot) } else { (low - lots * lot, high) };
                 let Some(reserved) = margin_reserve_atoms(gross, position, endpoints.0, endpoints.1) else { return false };
-                let signed = if direction > 0 { endpoints.1.max(0) } else { endpoints.0.min(0) };
-                let net = signed.abs().max(low.abs()).max(high.abs());
-                contract.notional(price, net)
-                    .and_then(|notional| crate::risk::maintenance(notional, &contract.maintenance))
-                    .and_then(|_| if signed == extremes[side] { Ok(*same) } else { liability(signed) })
-                    .and_then(|exit| margin.check_obligations(contract, price, reserved, [exit.max(existing), *held]))
-                    .and_then(Funding::require)
-                    .is_ok()
+                // Reserved principal dominates both absolute endpoints.
+                // check_obligations already checks its full margin schedule.
+                matches!(margin.check_obligations(contract, price, reserved, [exit, held]),
+                    Ok(Funding::Funded(())))
             };
-            // Bracket the funded size before bisecting the arithmetic ceiling.
-            let mut funded = 0;
-            let mut upper = capacity.min(1);
-            while upper > funded {
-                if !can_fund(upper) {
-                    upper -= 1;
-                    break;
-                }
-                funded = upper;
-                upper = upper.saturating_mul(2).min(capacity);
+            // Invert the initial-margin inequalities at the minimum known
+            // exit cost. Expansion requires R >= gross and R >= 2|endpoint|.
+            // A pure unwind can share held principal up to flat.
+            if low.abs().max(high.abs()) / lot > limit / 2 && !reducing {
+                return 0;
             }
+            let expand = (limit - gross_base).max(0).min((limit / 2).saturating_sub(start).max(0));
+            let unwind = if reducing { start.saturating_neg().max(0) } else { 0 };
+            let mut upper = capacity.min(expand.max(unwind));
+            if upper == 0 { return 0; }
+            let mut cost = exit_at(upper);
+            if cost.is_err() && let Some(depth) = account.depth.exhausted_at(endpoint(upper)) {
+                upper = (depth / lot).saturating_sub(start).max(0).min(upper);
+                if upper == 0 { return 0; }
+                cost = exit_at(upper);
+            }
+            if let Ok(exit) = cost {
+                if can_fund(upper, exit) { return upper; }
+                if upper <= unwind { return 0; }
+                // The last one-lot increment supports convex exit cost from
+                // below. Intersect it with the active initial-margin line.
+                // A candidate crossing a book kink is still an upper bound.
+                if exit > existing && let Ok(previous) = exit_at(upper - 1)
+                    && let Some(drop) = margin.principal_drop(contract, price,
+                        gross_base + upper, start + upper, exit, previous, held)
+                    && drop > 1
+                {
+                    upper = (upper - drop).max(unwind);
+                    if upper == 0 || exit_at(upper).is_ok_and(|v| can_fund(upper, v)) {
+                        return upper;
+                    }
+                }
+            }
+            // Nonlinear residual or unavailable arithmetic. Only a checked
+            // positive candidate may become the funded endpoint.
+            upper -= 1;
+            let mut funded = 0;
             while funded < upper {
                 let middle = upper - (upper - funded) / 2;
-                if can_fund(middle) {
+                if exit_at(middle).is_ok_and(|v| can_fund(middle, v)) {
                     funded = middle;
                 } else {
                     upper = middle - 1;

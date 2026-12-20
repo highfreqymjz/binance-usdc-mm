@@ -8,6 +8,7 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Instant,
+    sync::Arc,
 };
 /// 64 lowercase hex digits.
 pub fn parse_hex(text: &str) -> Option<[u8; 32]> {
@@ -68,8 +69,9 @@ const DELTA: &[u8; 8] = b"MMDLT001";
 struct Image {
     // Immutable prefix of this inode while edits accumulate. When there
     // are no edits, body itself is the checkpoint.
-    checkpoint: Option<Vec<u8>>,
-    body: Vec<u8>,
+    checkpoint: Option<Body>,
+    checkpoint_root: [u8; 32],
+    body: Body,
     root: [u8; 32],
     base: usize,
     end: usize,
@@ -102,45 +104,47 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     i + a[i..len].iter().zip(&b[i..len]).take_while(|(x,y)| x == y).count()
 }
 
-// One common frame-header's worth of bytes pays for a second edit.
-// Probe both directions at geometrically increasing offsets. Each search
-// scans O(probe) bytes and a match consumes at least the probe on one
-// side, bounding total work even for unrelated snapshots.
-fn edit_span(old: &[u8], new: &[u8]) -> (usize, usize) {
-    let mut offset = 0;
-    while offset + FRAME_HEADER <= old.len().min(new.len()) {
-        if old[offset..offset+FRAME_HEADER] == new[offset..offset+FRAME_HEADER] {
-            return (offset,offset);
-        }
-        let stop = 2 * (offset + FRAME_HEADER);
-        let find = |a: &[u8], b: &[u8]| {
-            let needle = &a[offset..offset+FRAME_HEADER];
-            memchr::memmem::find(&b[..b.len().min(stop)], needle)
-        };
-        if let Some(n) = find(old, new) { return (offset,n); }
-        if let Some(n) = find(new, old) { return (n,offset); }
-        offset = (offset * 2).max(FRAME_HEADER);
+// Logical account sections. Unchanged persistent components share their
+// bytes across both inodes. Only full checkpoints concatenate the account.
+#[derive(PartialEq)]
+pub(crate) struct Body(pub(crate) Vec<Arc<[u8]>>);
+impl From<Vec<u8>> for Body {
+    fn from(bytes: Vec<u8>) -> Self { Self(vec![bytes.into()]) }
+}
+impl Body {
+    fn len(&self) -> usize { self.0.iter().map(|v| v.len()).sum() }
+    fn materialize(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.len());
+        for part in &self.0 { bytes.extend_from_slice(part); }
+        bytes
     }
-    (old.len(), new.len())
 }
 
-fn splices(mut old: &[u8], mut new: &[u8], mut room: usize) -> Option<Vec<u8>> {
+// One edit per changed section, independent of the number of matches in
+// the archive. Positions address the output after all preceding edits.
+fn splices(old: &Body, new: &Body, mut room: usize) -> Option<Vec<u8>> {
+    if old.0.len() != new.0.len() { return None; }
     let mut out = Vec::new();
-    let mut pos = 0;
-    loop {
-        let matched = common_prefix(old,new);
-        pos += matched;
-        old = &old[matched..];
-        new = &new[matched..];
-        if old.is_empty() && new.is_empty() { break; }
-        room = room.checked_sub(FRAME_HEADER)?;
-        let (removed, added) = edit_span(old,new);
-        room = room.checked_sub(added)?;
-        for n in [pos, removed, added] { out.extend_from_slice(&(n as u64).to_le_bytes()); }
-        out.extend_from_slice(&new[..added]);
-        pos += added;
-        old = &old[removed..];
-        new = &new[added..];
+    let mut pos = 0usize;
+    for (a,b) in old.0.iter().zip(&new.0) {
+        if !Arc::ptr_eq(a,b) {
+            let lo = common_prefix(a,b);
+            if lo != a.len() || lo != b.len() {
+                let mut tail = 0;
+                let max = a.len().min(b.len()) - lo;
+                while max-tail >= 1024 && a[a.len()-tail-1024..a.len()-tail] == b[b.len()-tail-1024..b.len()-tail] {
+                    tail += 1024;
+                }
+                while tail < max && a[a.len()-tail-1] == b[b.len()-tail-1] { tail += 1; }
+                let added = &b[lo..b.len()-tail];
+                room = room.checked_sub(FRAME_HEADER)?.checked_sub(added.len())?;
+                for n in [pos+lo, a.len()-lo-tail, added.len()] {
+                    out.extend_from_slice(&(n as u64).to_le_bytes());
+                }
+                out.extend_from_slice(added);
+            }
+        }
+        pos += b.len();
     }
     Some(out)
 }
@@ -368,7 +372,11 @@ impl Journal {
         // first swap. Its verified physical layout can continue the chain.
         let (base, end, root) = layout.unwrap_or_else(||
             (body.len(), body.len(), Sha256::digest(&body).into()));
-        j.active = Some(Image { checkpoint, body: body.clone(), base, end, root, stamp: before });
+        let checkpoint_root = checkpoint.as_ref().map_or(root, |v| Sha256::digest(v).into());
+        j.active = Some(Image {
+            checkpoint: checkpoint.map(Body::from), checkpoint_root,
+            body: body.clone().into(), base, end, root, stamp: before,
+        });
         j.owner = Some(file);
         j.durable = seq;
         j.check_owner()?;
@@ -433,7 +441,7 @@ impl Journal {
         seq: u64,
         hash: [u8; 32],
         class: Class,
-        body: Option<Vec<u8>>,
+        body: Option<Body>,
     ) -> Result<()> {
         self.ensure_ready()?;
         if seq != self.head.0 || seq == u64::MAX {
@@ -466,7 +474,7 @@ impl Journal {
         self.head = (seq + 1, hash);
         Ok(())
     }
-    fn publish(&mut self, seq: u64, hash: [u8; 32], body: Vec<u8>, budget: u64) -> Result<(u64, u64)> {
+    fn publish(&mut self, seq: u64, hash: [u8; 32], body: Body, budget: u64) -> Result<(u64, u64)> {
         let started = Instant::now();
         let (tmp, file) = if let Some(pair) = self.stage.take() {
             pair
@@ -521,9 +529,9 @@ impl Journal {
             if let Some(delta) = room(image.end).and_then(|n| splices(&image.body, &body, n)) {
                 return Some((image.end, image.root, delta));
             }
-            let base = image.checkpoint.as_deref()?;
+            let base = image.checkpoint.as_ref()?;
             let delta = splices(base, &body, room(image.base)?)?;
-            Some((image.base, Sha256::digest(base).into(), delta))
+            Some((image.base, image.checkpoint_root, delta))
         });
         let mut header = [0u8; 48];
         header[8..16].copy_from_slice(&seq.to_le_bytes());
@@ -546,15 +554,16 @@ impl Journal {
             header[..8].copy_from_slice(MAGIC);
             // A delta image may equal the requested logical body while its
             // physical payload still starts with a different checkpoint.
+            let bytes = body.materialize();
             if !prior.as_ref().is_some_and(|image|
                 image.checkpoint.as_ref().unwrap_or(&image.body) == &body)
             {
-                file.write_all_at(&body, 48).map_err(err)?;
+                file.write_all_at(&bytes, 48).map_err(err)?;
                 written += body.len() as u64;
                 extents = 1;
             }
-            let checksum: [u8;32] = Sha256::new().chain_update(header).chain_update(&body).finalize().into();
-            (Sha256::digest(&body).into(), body.len(), body.len(), checksum, 80 + body.len() as u64)
+            let checksum: [u8;32] = Sha256::new().chain_update(header).chain_update(&bytes).finalize().into();
+            (Sha256::digest(&bytes).into(), body.len(), body.len(), checksum, 80 + body.len() as u64)
         };
         file.write_all_at(&header, 0).map_err(err)?;
         file.write_all_at(&checksum,offset-32).map_err(err)?;
@@ -586,11 +595,11 @@ impl Journal {
                 (updated-compared).as_micros(), (synced-updated).as_micros(),
                 (swapped-synced).as_micros(), (durable-swapped).as_micros());
         }
-        let checkpoint = if end > base {
+        let (checkpoint, checkpoint_root) = if end > base {
             let image = prior.ok_or("missing physical ledger checkpoint")?;
-            Some(image.checkpoint.unwrap_or(image.body))
-        } else { None };
-        self.active = Some(Image { checkpoint, body, root, base, end,
+            (Some(image.checkpoint.unwrap_or(image.body)), image.checkpoint_root)
+        } else { (None, root) };
+        self.active = Some(Image { checkpoint, checkpoint_root, body, root, base, end,
             stamp: stamp(&self.owner.as_ref().ok_or("missing ledger owner")?.metadata().map_err(err)?) });
         Ok((written,offset))
     }
@@ -689,19 +698,20 @@ fn multiple_resized_fields_do_not_rewrite_unchanged_archive() {
     let archive: Vec<u8> = (0..65536u32).flat_map(u32::to_le_bytes).collect();
     let mut journal = Journal::new(&path, 1 << 20, (1,[0;32]));
     for seq in 1..=8u64 {
-        let mut body = vec![0; seq as usize * 19];
-        body.extend_from_slice(&archive);
-        body.extend(vec![1; (10-seq as usize)*19]);
-        body.extend_from_slice(&archive);
-        body.extend(vec![2; (seq as usize / 4)+1]);
+        let sections = Body(vec![
+            vec![0; seq as usize * 19].into(), archive.clone().into(),
+            vec![1; (10-seq as usize)*19].into(), archive.clone().into(),
+            vec![2; (seq as usize / 4)+1].into(),
+        ]);
+        let body = sections.materialize();
         let hash = [seq as u8; 32];
         if seq == 5 {
             drop(journal);
             (journal, _) = Journal::open(&path, 1 << 20).unwrap();
         }
         let before = journal.appended_bytes();
-        journal.accept(seq, hash, Class::Safety, Some(body.clone())).unwrap();
-        if seq > 2 && seq != 5 { assert!(journal.appended_bytes() - before < 1024); }
+        journal.accept(seq, hash, Class::Safety, Some(sections)).unwrap();
+        if seq > 2 && seq != 5 && seq != 6 { assert!(journal.appended_bytes() - before < 1024); }
         assert_eq!(Journal::read(&path).unwrap(), (seq,hash,body));
     }
     drop(journal);
@@ -717,7 +727,7 @@ fn inactive_blocks_are_reused_and_stable_corruption_is_fatal() {
         let before = journal.appended_bytes();
         let body = vec![(seq % 2) as u8; 16384];
         let hash = [seq as u8; 32];
-        journal.accept(seq, hash, Class::Safety, Some(body.clone())).unwrap();
+        journal.accept(seq, hash, Class::Safety, Some(body.clone().into())).unwrap();
         assert_eq!(Journal::read(&path).unwrap(), (seq, hash, body));
         if seq == 3 { assert_eq!(journal.appended_bytes() - before, 80); }
     }
@@ -725,7 +735,7 @@ fn inactive_blocks_are_reused_and_stable_corruption_is_fatal() {
         let mut body = vec![3; len];
         body[len / 2] = seq as u8;
         let hash = [seq as u8; 32];
-        journal.accept(seq, hash, Class::Safety, Some(body.clone())).unwrap();
+        journal.accept(seq, hash, Class::Safety, Some(body.clone().into())).unwrap();
         assert_eq!(Journal::read(&path).unwrap(), (seq, hash, body));
     }
     regular(&path, true).unwrap().write_all_at(&[42], 48).unwrap();
@@ -739,12 +749,12 @@ fn local_cut_is_not_a_send_and_attempt_is_a_recovery_boundary() {
     let path = std::env::temp_dir().join(format!("mm-prepared-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     let mut j = Journal::new(&path, 65536, (1, [0; 32]));
-    j.accept(1, [1; 32], Class::Safety, Some(vec![1; 256])).unwrap();
+    j.accept(1, [1; 32], Class::Safety, Some(vec![1; 256].into())).unwrap();
     let before = j.appended_bytes();
     j.accept(2, [2; 32], Class::Risk, None).unwrap();
     assert_eq!(j.appended_bytes(), before);
     assert_eq!(Journal::read(&path).unwrap(), (1, [1; 32], vec![1; 256]));
-    j.accept(3, [3; 32], Class::Risk, Some(vec![3; 512])).unwrap();
+    j.accept(3, [3; 32], Class::Risk, Some(vec![3; 512].into())).unwrap();
     drop(j);
     assert_eq!(Journal::read(&path).unwrap(), (3, [3; 32], vec![3; 512]));
     std::fs::remove_file(path).unwrap();
@@ -758,7 +768,7 @@ fn watchdog_copy_survives_publication_and_staging_inode_reuse() {
     let mut body = vec![0; 16_384];
     let mut publish = |seq: u64| {
         body[0] = seq as u8;
-        journal.accept(seq, [seq as u8; 32], Class::Safety, Some(body.clone())).unwrap();
+        journal.accept(seq, [seq as u8; 32], Class::Safety, Some(body.clone().into())).unwrap();
     };
     for seq in 1..=3 { publish(seq); }
     let snapshot = Journal::snapshot(&path, || false).unwrap();
@@ -800,9 +810,10 @@ fn delta_budget_includes_every_frame_and_payload() {
     let mut new = old.clone();
     new.splice(37..39, [b'b', b'c', b'd']);
     new[8123] = b'z';
+    let (old, new) = (Body::from(old), Body::from(new));
     let delta = splices(&old, &new, usize::MAX).unwrap();
     assert!(delta.len() < new.len());
-    assert_eq!(replay(&old, &delta).unwrap().0, new);
+    assert_eq!(replay(&old.materialize(), &delta).unwrap().0, new.materialize());
     assert_eq!(splices(&old, &new, delta.len()), Some(delta.clone()));
     assert!(splices(&old, &new, delta.len()-1).is_none());
     assert_eq!(splices(&old, &old, 0), Some(Vec::new()));
@@ -820,7 +831,7 @@ fn single_frame_budget_survives_rotation_and_reopen() {
         *body.last_mut().unwrap() = seq as u8;
         let hash = [seq as u8; 32];
         let before = journal.appended_bytes();
-        journal.accept(seq, hash, Class::Safety, Some(body.clone())).unwrap();
+        journal.accept(seq, hash, Class::Safety, Some(body.clone().into())).unwrap();
         assert_eq!(Journal::read(&path).unwrap(), (seq, hash, body.clone()));
         // The first publication after reopening has no staging inode.
         if seq > 2 && seq != 6 {

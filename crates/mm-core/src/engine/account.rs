@@ -4,7 +4,7 @@ use super::*;
 type Services = imbl::OrdMap<u64, crate::service::Record>;
 type Terminals = imbl::OrdMap<u64, TerminalReport>;
 type Settled = crate::ledger::cold::Index<u64, TerminalReport>;
-type Cached<T> = Option<(T, Box<serde_json::value::RawValue>)>;
+type Cached<T> = Option<(T, Arc<[u8]>)>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,20 +117,20 @@ struct Encoded {
 
 // Reuse only an exact typed match. Keep one immutable generation per
 // component, so memory usage does not grow with the number of snapshots.
-fn component<'a, T: Serialize + Clone>(
-    slot: &'a mut Cached<T>,
+fn component<T: Serialize + Clone>(
+    slot: &mut Cached<T>,
     value: &T,
     equal: impl FnOnce(&T, &T) -> bool,
-) -> Result<&'a serde_json::value::RawValue> {
+) -> Result<Arc<[u8]>> {
     if !slot.as_ref().is_some_and(|(v, _)| equal(v, value)) {
         crate::finite::check(value)?;
         *slot = Some((
             value.clone(),
-            serde_json::value::to_raw_value(value).map_err(crate::journal::err)?,
+            serde_json::to_vec(value).map_err(crate::journal::err)?.into(),
         ));
     }
     slot.as_ref()
-        .map(|(_, json)| json.as_ref())
+        .map(|(_, json)| Arc::clone(json))
         .ok_or_else(|| "missing account component".into())
 }
 
@@ -177,7 +177,7 @@ pub(super) fn encode(
     s: &State,
     cache: &mut CommandEncoding,
     handback: Option<&crate::control::model::Watermark>,
-) -> Result<Vec<u8>> {
+) -> Result<crate::journal::Body> {
     cache.refresh(s)?;
     let ledger = component(&mut cache.ledger, &s.ledger, |a, b| a == b)?;
     let orders = component(&mut cache.orders, &s.orders, |a, b| a.ptr_eq(b))?;
@@ -243,8 +243,49 @@ pub(super) fn encode(
         reduce_halts: s.reduce_halts.clone(),
         last_reduce_refusal: s.last_reduce_refusal.clone(),
     };
-    crate::finite::check(&account)?;
-    serde_json::to_vec(&account).map_err(crate::journal::err)
+    // Exhaustive destructuring keeps the durable field list in lockstep
+    // with recovery. Cached components already contain checked JSON.
+    macro_rules! sections {
+        ($($name:ident),+ $(,)?) => {{
+            let Account { $($name),+ } = account;
+            let mut parts = Vec::new();
+            let mut buf = vec![b'{'];
+            macro_rules! emit {
+                (config, $value:expr) => { shared(&mut parts, &mut buf, $value) };
+                (services, $value:expr) => { shared(&mut parts, &mut buf, $value) };
+                (ledger, $value:expr) => { shared(&mut parts, &mut buf, $value) };
+                (orders, $value:expr) => { shared(&mut parts, &mut buf, $value) };
+                (terminal_reports, $value:expr) => { shared(&mut parts, &mut buf, $value) };
+                (settled_reports, $value:expr) => { shared(&mut parts, &mut buf, $value) };
+                ($field:ident, $value:expr) => {{
+                    crate::finite::check(&$value)?;
+                    serde_json::to_writer(&mut buf, &$value).map_err(crate::journal::err)?;
+                    parts.push(std::mem::take(&mut buf).into());
+                }};
+            }
+            $(
+                buf.extend_from_slice(concat!('"', stringify!($name), "\":").as_bytes());
+                emit!($name, $name);
+                buf.push(b',');
+            )+
+            buf[0] = b'}';
+            parts.push(buf.into());
+            crate::journal::Body(parts)
+        }};
+    }
+    fn shared(parts: &mut Vec<Arc<[u8]>>, buf: &mut Vec<u8>, value: Arc<[u8]>) {
+        parts.push(std::mem::take(buf).into());
+        parts.push(value);
+    }
+    Ok(sections!(
+        config, config_ready, handback, service_stop, previous_service_stop, service_identity,
+        previous_source_commit, private_cursors, source_epochs, funding_history,
+        last_service_id, services, adapter_binding, ledger, orders, terminal_reports,
+        settled_reports, commands, identity_watermarks, protective_cancel_ttl_ns,
+        consumed_loss, renewal_generation, emergency_reason, venue_sweep, halted, sequence,
+        clock_ns, recovery, handback_sequence, operating_opening, operating_ledger,
+        transport_evidence, requests, reduce_halts, last_reduce_refusal
+    ))
 }
 
 pub(super) fn open(

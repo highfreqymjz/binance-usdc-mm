@@ -86,8 +86,8 @@ impl Clock {
         self.out.released_quantity_atoms += u128::from(prior - retained);
         self.out.added_quantity_atoms += u128::from(after - retained);
         self.out.peak_absolute_quantity_atoms = self.out.peak_absolute_quantity_atoms.max(after);
-        if changed && prior > 0 {
-            self.out.sign_reversals += usize::from(after != 0);
+        self.out.sign_reversals += usize::from(changed && prior > 0 && after > 0);
+        if prior > 0 && after == 0 {
             let ns = now - self.onset;
             if self.inherited {
                 self.out.inherited_observed_ns = Some(ns);
@@ -100,7 +100,7 @@ impl Clock {
                 self.squared += u128::from(ns) * u128::from(ns);
             }
         }
-        if changed && after > 0 {
+        if prior == 0 && after > 0 {
             self.onset = now;
         }
         self.position = next;

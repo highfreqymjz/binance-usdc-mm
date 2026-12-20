@@ -246,6 +246,14 @@ impl State {
         }
         Ok(())
     }
+    // Native cumulative evidence may outrun individual fills. Never free
+    // responsibility here, just avoid preparing or sending a stale cancel.
+    pub(super) fn reported_full(&self, key: &OrderKey, total: i64) -> bool {
+        self.terminal_reports.get(&key.id).is_some_and(|report|
+            report.order == *key && report.total == total
+                && report.filled == total && report.status == "FILLED")
+    }
+
     fn check_cancel_target(&self, command: &Command) -> Result<&ManagedOrder> {
         let Action::Cancel { key } = &command.action else {
             return Err("cancel validation requires a pure cancel".into());
@@ -254,11 +262,7 @@ impl State {
         if order.generation != key.generation
             || order.order.pending != Pending::Cancel
             || order.order.terminal
-            // Native cumulative evidence can outrun the individual fills.
-            // Block handoff without marking a single lot booked or free.
-            || self.terminal_reports.get(&key.id).is_some_and(|report|
-                report.order == *key && report.total == order.order.total
-                    && report.filled == report.total && report.status == "FILLED")
+            || self.reported_full(key, order.order.total)
         {
             return Err("cancel target no longer matches its live generation".into());
         }

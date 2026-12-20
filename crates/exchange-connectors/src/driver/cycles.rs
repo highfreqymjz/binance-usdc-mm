@@ -37,7 +37,7 @@ impl Driver {
         Ok(false)
     }
     /// A due light refresh runs if `auto_recovery::refresh_refusal` allows it;
-    /// otherwise a full cycle, once the backoff and `full_spacing_ms` allow.
+    /// otherwise a full cycle within the validated load and backoff.
     /// A full cycle that is needed but not yet allowed waits: meanwhile
     /// health is not renewed and runs out, the safe direction.
     pub(super) fn next_cycle(
@@ -52,10 +52,43 @@ impl Driver {
             .full_spacing_ms
             .checked_mul(1_000_000)
             .ok_or("full spacing overflow")?;
-        let full_ready = self
-            .last_full_started_ns
-            .is_none_or(|started| now.saturating_sub(started) >= spacing)
-            && self.backoff.ready(now);
+        let state = engine.state();
+        // Only advance a full read for fresh, fully booked crossed fills.
+        // This changes scheduling only. No local evidence resolves a request.
+        let scheduled = self.last_full_started_ns.is_none_or(|started|
+            now.saturating_sub(started) >= spacing);
+        let urgent = !scheduled && state.outstanding_attempts().any(|(_, intent)| {
+            use mm_core::engine::{CommandOrigin, CommandStatus};
+            let mm_core::joint::control::Action::Cancel { key } = intent.command.action else {
+                return false;
+            };
+            intent.origin == CommandOrigin::CrossedBook && intent.status == CommandStatus::Unknown
+                && intent.attempted_ns > self.last_full_started_ns
+                && state.orders.get(&key.id).is_some_and(|m| m.generation == key.generation
+                    && m.order.terminal && m.order.filled == m.order.total)
+        });
+        // Count all starts, even expired/abandoned ones. Advancing may use
+        // unused slots, never increase the validated load in any window.
+        // Stop and sweep explicitly clear last_full_started_ns for a mandatory read.
+        let mut full_ready = (scheduled || urgent) && self.backoff.ready(now);
+        if full_ready && self.last_full_started_ns.is_some() {
+            let query = state.requests.command_costs.get("query").ok_or("missing query costs")?;
+            for (name, limit) in &state.requests.budget.limits {
+                if !name.starts_with("x-mbx-used-weight-") && !query.get(name).is_some_and(|&n| n > 0) {
+                    continue;
+                }
+                let window = limit.window_ms.checked_mul(1_000_000).ok_or("request window overflow")?;
+                let bound = crate::binance_request_load::scheduled_starts(
+                    crate::binance_request_load::Work::Full, limit.window_ms, light.full_spacing_ms)?;
+                if let Ok(index) = usize::try_from(bound - 1)
+                    && self.full_starts.iter().rev().nth(index)
+                        .is_some_and(|&at| now.saturating_sub(at) <= window)
+                {
+                    full_ready = false;
+                    break;
+                }
+            }
+        }
         if !full_ready && (!due || self.full_required) {
             return Ok(None);
         }

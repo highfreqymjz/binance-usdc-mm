@@ -593,6 +593,10 @@ struct SweepLevel {
 }
 
 impl SweepPrefix {
+    pub(crate) fn covered_quantity(&self) -> i64 {
+        self.levels.last().map_or(0, |level| level.cumulative_quantity)
+    }
+
     /// Only adverse levels contribute to the sweep loss.
     pub(crate) fn adverse_product(&self, side: i8, reference: i64, quantity: i64) -> Result<i128> {
         // A positive sub-atom Mark can have a zero lower endpoint.

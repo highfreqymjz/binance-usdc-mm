@@ -373,13 +373,12 @@ impl AccountMargin {
     ) -> Result<Funding<()>> {
         let [reachable_exit, held_exit] = exit;
         let added_exit = reachable_exit.checked_sub(held_exit).ok_or("exit liability overflow")?.max(0);
-        let required = |gross, exit: i128| -> Result<i128> {
-            contract.margin_requirement(contract.notional(margin_price, gross)?)?
-                .checked_add(exit)
-                .ok_or_else(|| "margin reserve overflow".into())
-        };
-        let margin = required(reserved_atoms, reachable_exit)?;
-        let principal = required(reserved_atoms.saturating_sub(self.held_atoms).max(0), 0)?;
+        let required = |gross| contract.margin_requirement(contract.notional(margin_price, gross)?);
+        let total = required(reserved_atoms)?;
+        let margin = total.checked_add(reachable_exit).ok_or("margin reserve overflow")?;
+        let principal = if self.held_atoms == 0 { total }
+            else if reserved_atoms <= self.held_atoms { 0 }
+            else { required(reserved_atoms - self.held_atoms)? };
         let unpaid = principal - self.prepaid.min(principal);
         let added_margin = unpaid
             .checked_add(added_exit).ok_or("incremental margin overflow")?;
@@ -3268,10 +3267,12 @@ impl Engine {
                 {
                     continue;
                 }
+                let key = OrderKey { id, generation: managed.generation };
+                if self.state.reported_full(&key, order.total) { continue; }
                 commands.push(Command {
                     id: self.state.next_command_id()?.checked_add(commands.len() as u64)
                         .ok_or("crossed cancel identity overflow")?,
-                    action: Action::Cancel { key: OrderKey { id, generation: managed.generation } },
+                    action: Action::Cancel { key },
                 });
             }
         }
@@ -3656,6 +3657,15 @@ struct ExitDepth {
 }
 
 impl ExitDepth {
+    // Only a prefix that reached the requested limit or exhausted the
+    // book can certify a size boundary. Never infer one from a failed build.
+    fn exhausted_at(&self, position: i64) -> Option<i64> {
+        let cache = self.sides[usize::from(position < 0)].borrow();
+        let (limit, prefix) = cache.as_ref()?;
+        let covered = prefix.covered_quantity();
+        (*limit >= position.checked_abs()? && covered < *limit).then_some(covered)
+    }
+
     fn exit_cost(&self, state: &State, position: i64, reference: i64) -> Result<i128> {
         if position == 0 { return Ok(0); }
         let side = if position > 0 { -1 } else { 1 };
@@ -3700,19 +3710,109 @@ struct FundedExposureBase {
     held: i64,
     /// Worst adverse fill loss against the mark across all obligations.
     fill_loss: i128,
+    // Lowest transfer price among executable generations on each side.
+    transfer_price: [i64; 2],
+    fill_loss_per_atom: [i128; 2],
 }
 
 impl FundedExposureBase {
+    // Within a maintenance tier on either side of |held|, the requirement less the
+    // transferred initial margin is affine plus convex sweep slippage.
+    // Check the first and last reachable lot of each tier. Comparing
+    // before rounding is sufficient since ceil is monotone and all
+    // other cash flows are integral. Never pool opposite-side transfers.
+    fn isolated_prefixes(&self, state: &State, cut: &RiskCut, own: i128,
+        endpoints: [i64; 2], exits: [i128; 2]) -> Result<bool> {
+        let contract = &state.config.contract;
+        let lot = contract.units().lot;
+        let unit = contract.notional(self.marks[1], lot)?;
+        let (_, leverage) = contract.initial_margin_rate();
+        if unit <= 0 || leverage <= 0 || self.held % lot != 0 {
+            return Err("invalid isolated margin grid".into());
+        }
+        let held_lots = i128::from(self.held / lot);
+        // For a given final position the most adverse fill pair exhausts
+        // at least one order. The active constraint changes at all_filled.
+        let [high, low] = endpoints;
+        if low % lot != 0 || high % lot != 0 { return Err("off-grid isolated exposure".into()); }
+        let buys = high.checked_sub(self.position).ok_or("buy quantity overflow")?;
+        let sells = self.position.checked_sub(low).ok_or("sell quantity overflow")?;
+        let all_filled = high.checked_sub(sells).ok_or("net quantity overflow")?;
+        for (side, signed) in [high.max(0), low.min(0)].into_iter().enumerate() {
+            if signed == 0 { continue; }
+            let size = signed.checked_abs().ok_or("stress inventory overflow")?;
+            let minimum = if side == 0 { low.max(lot) } else { (-high).max(lot) };
+            let first_reachable = i128::from(minimum / lot);
+            let end = contract.notional(self.marks[1], size)?;
+            let transfer = self.transfer_price[side].min(self.marks[0]);
+            let reference = self.marks[usize::from(signed > 0)];
+            let kink = i128::from(all_filled / lot) * i128::from(signed.signum());
+            let mut covered = false;
+            for tier in &contract.maintenance {
+                if tier.floor > end { break; }
+                let first = (tier.floor / unit + i128::from(tier.floor % unit != 0)).max(first_reachable);
+                let last = ((tier.cap - 1).min(end)) / unit;
+                if first > last { continue; }
+                let check = |lots: i128| -> Result<bool> {
+                    let q = i64::try_from(lots).map_err(|_| "isolated lots overflow")? * lot;
+                    let exit = if q == size { exits[side] } else {
+                        cut.depth.exit_cost(state, q * signed.signum(), reference)?
+                    };
+                    let product = (lots * unit).checked_mul(tier.rate_numerator).ok_or("margin overflow")?;
+                    let posted = if transfer == 0 || q <= self.held { 0 }
+                        else { contract.notional(transfer, q - self.held)? };
+                    let target = q * signed.signum();
+                    let bought = buys.min(target.checked_sub(low).ok_or("buy prefix overflow")?);
+                    let sold = sells.min(high.checked_sub(target).ok_or("sell prefix overflow")?);
+                    let loss = self.fill_loss_per_atom[0] * i128::from(bought)
+                        + self.fill_loss_per_atom[1] * i128::from(sold);
+                    let left = own.checked_sub(loss).and_then(|x| x.checked_add(posted / leverage))
+                        .ok_or("isolated equity overflow")?;
+                    let right = (product / tier.rate_denominator).checked_sub(tier.cumulative)
+                        .and_then(|x| x.checked_add(exit)).ok_or("isolated requirement overflow")?;
+                    // With no unchecked interior lot, compare the two
+                    // venue ceilings exactly. On longer intervals retain
+                    // the affine bound so rounding cannot hide a deficit.
+                    if last - first <= 1 {
+                        let credit = left.checked_add(i128::from(posted % leverage != 0))
+                            .ok_or("isolated equity overflow")?;
+                        let debit = right.checked_add(i128::from(product % tier.rate_denominator != 0))
+                            .ok_or("isolated requirement overflow")?;
+                        return Ok(credit >= debit);
+                    }
+                    if left != right { return Ok(left > right); }
+                    let credit = (posted % leverage).checked_mul(tier.rate_denominator);
+                    let debit = (product % tier.rate_denominator).checked_mul(leverage);
+                    Ok(credit.ok_or("transfer fraction overflow")? >= debit.ok_or("maintenance fraction overflow")?)
+                };
+                // Split at the transfer threshold and at the fill-loss
+                // kink. Between them loss is affine and exit is convex.
+                if !check(last)? || (first < last && !check(first)?) { return Ok(false); }
+                if first < held_lots && held_lots < last && !check(held_lots)? { return Ok(false); }
+                if kink != held_lots && first < kink && kink < last && !check(kink)? { return Ok(false); }
+                if end < tier.cap { covered = true; break; }
+            }
+            if !covered { return Err("unsupported margin bracket".into()); }
+        }
+        Ok(true)
+    }
+
     fn add_obligation(&mut self, state: &State, display: &OwnDisplay, quantity: i64) -> Result<()> {
         let contract = &state.config.contract;
-        let mark = self.marks[usize::from(display.side < 0)];
-        let mut order_loss = 0;
+        let side = usize::from(display.side < 0);
+        let mark = self.marks[side];
+        let mut worst_gap = 0;
         for order_price in display.prices.iter() {
+            self.transfer_price[side] = self.transfer_price[side].min(order_price);
             let adverse = if display.side > 0 { order_price.saturating_sub(mark) } else { mark.saturating_sub(order_price) };
-            let price_loss = if adverse > 0 { contract.notional(adverse, quantity)? } else { 0 };
-            order_loss = order_loss.max(price_loss);
+            worst_gap = worst_gap.max(adverse);
         }
-        self.fill_loss = self.fill_loss.checked_add(order_loss).ok_or("fill loss overflow")?;
+        if worst_gap > 0 && quantity > 0 {
+            let unit = contract.notional(worst_gap, 1)?;
+            self.fill_loss_per_atom[side] = unit;
+            self.fill_loss = unit.checked_mul(i128::from(quantity))
+                .and_then(|loss| self.fill_loss.checked_add(loss)).ok_or("fill loss overflow")?;
+        }
         Ok(())
     }
 
@@ -3724,10 +3824,8 @@ impl FundedExposureBase {
         let contract = &state.config.contract;
         let health = &cut.health;
         let [lower_mark, upper_mark] = self.marks;
-        let (wealth, held) = (self.wealth, self.held);
+        let held = self.held;
         let margin_price = upper_mark.max(price);
-        let maximum_inventory = low.checked_abs().ok_or("stress inventory overflow")?
-            .max(high.checked_abs().ok_or("stress inventory overflow")?);
         let short = cut.depth.exit_cost(state, low.min(0), lower_mark)?;
         let long = cut.depth.exit_cost(state, high.max(0), upper_mark)?;
         let exit = short.max(long);
@@ -3735,29 +3833,23 @@ impl FundedExposureBase {
             else if self.position == high.max(0) { long }
             else { cut.depth.exit_cost(state, self.position, self.marks[usize::from(self.position >= 0)])? };
         let loss = self.fill_loss.checked_add(exit).ok_or("contingent loss overflow")?;
-        let stressed_wealth = wealth.checked_sub(loss).ok_or("contingent wealth overflow")?;
-        let held_notional = contract.notional(upper_mark, held)?;
-        let (equity, required, covered_exit) = if let Some(own) = health.position_equity {
-            // Isolated: filling the obligations moves their initial margin
-            // from free margin (checked below by `check_obligations`) into
-            // the position's own wallet, which must then cover maintenance
-            // and the exit of the whole reachable inventory. Flat, the
-            // position's own equity is zero until that first margin arrives.
-            let added = maximum_inventory.saturating_sub(held);
-            let posted = if lower_mark == 0 { 0 } else {
-                contract.margin_requirement(contract.notional(price.min(lower_mark), added)?)?
-            };
-            let reachable_notional = contract.notional(upper_mark, maximum_inventory)?;
-            (
-                own.checked_add(posted).ok_or("isolated equity overflow")?,
-                crate::risk::maintenance(reachable_notional, &contract.maintenance)?
-                    .checked_add(exit).ok_or("margin reserve overflow")?,
-                exit,
-            )
+        if loss > self.wealth {
+            return Ok(Funding::Limited("contingent loss exceeds authorized resources".into()));
+        }
+        let reducing = only_unwinds(self.position, low, high);
+        let covered = if reducing {
+            true
+        } else if let Some(own) = health.position_equity {
+            // Each wallet test must combine fills, transfers and liquidation
+            // at the SAME reachable inventory. Charging both full orders at
+            // the largest |inventory| invents an unreachable combination and
+            // can make a larger request pass after a smaller one failed.
+            // Whole-account loss and principal remain reserved below.
+            self.isolated_prefixes(state, cut, own, [high, low], [long, short])?
         } else {
-            let required = contract.margin_requirement(held_notional)?
+            let required = contract.margin_requirement(contract.notional(upper_mark, held)?)?
                 .checked_add(held_exit).ok_or("margin reserve overflow")?;
-            (health.equity, required, held_exit)
+            health.equity.checked_sub(loss - held_exit).is_some_and(|left| left >= required)
         };
         // The obligations check charges the exit slippage; the price loss of
         // filled orders are reserved here.
@@ -3770,10 +3862,7 @@ impl FundedExposureBase {
         // only move the account back inside it. Tokyo 00:33 UTC: short 116
         // lots at the 5 USDC stress bound, every buy refused, the position
         // held until the price came back.
-        let reducing = only_unwinds(self.position, low, high);
-        if stressed_wealth < 0
-            || (!reducing && equity.checked_sub(loss - covered_exit).is_none_or(|left| left < required))
-        {
+        if !covered {
             return Ok(Funding::Limited("contingent loss exceeds authorized resources".into()));
         }
         let reserved = margin_reserve_atoms(gross, self.position, low, high)

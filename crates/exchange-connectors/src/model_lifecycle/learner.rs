@@ -2676,7 +2676,7 @@ fn public_response(
     // Do not extrapolate beyond the measured public exposure. The actual
     // quote horizon is selected by out-of-sample error within this coverage.
     let mut response=learner.trade_impacts().response(
-        market,&market.basis_sha256()?,market.parameters.book_exposure_seconds)?;
+        market,market.parameters.book_exposure_seconds)?;
     if let Some(previous) = prior {
         response.reuse_integrals(previous);
         // Receipt-clock scores alone must not force an economic revision.

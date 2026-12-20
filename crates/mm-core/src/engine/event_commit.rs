@@ -27,13 +27,13 @@ impl State {
             _ => None,
         };
         let from=self.clock_ns;
-        let mut resting=[false;2];
+        let mut resting=[0i64;2];
         let tick=self.config.contract.units().tick;
         let top=self.current_book_ticker(from).ok().flatten().filter(|_|tick>0).map(|b|[b.bid,b.ask]);
         let mut distance=[None;2];
         for o in self.execution.orders.values().filter(|o|o.resting && !o.reduce_only && o.remaining_lots>0) {
             let s=usize::from(o.side<0);
-            resting[s]=true;
+            resting[s]=resting[s].saturating_add(o.remaining_lots);
             if let Some(b)=top {
                 distance[s]=Some([1.,-1.][s]*(b[s] as f64/tick as f64-o.price_ticks as f64));
             }
@@ -55,7 +55,7 @@ impl State {
         self.reduce_inner(event, withdraw)?;
         if matches!(event,Event::ClockDiscontinuity {..}) {
             self.maker_valid_until_ns=[None;2];
-            self.holding=Default::default();
+            self.holding.reset_clock();
             self.realized=Default::default();
         } else {
             self.holding.record(before,self.ledger.position,self.clock_ns);

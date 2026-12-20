@@ -129,9 +129,9 @@ pub struct Driver {
     /// refresh (start of the run, a light refresh's escalation, a failed or
     /// unconverged cycle). Cleared by a recovered full cycle.
     full_required: bool,
-    /// Start of the last full cycle: full cycles start at most once per
-    /// `full_spacing_ms`.
+    /// Regular cadence and actual starts charged to recovery request windows.
     last_full_started_ns: Option<u64>,
+    full_starts: std::collections::VecDeque<u64>,
     last_light: Option<LightStart>,
     last_recovery_ns: u64,
     /// The health observation (`observed_ns`) for which a skipped deadman
@@ -348,6 +348,7 @@ impl Driver {
             refresh: None,
             full_required: true,
             last_full_started_ns: None,
+            full_starts: std::collections::VecDeque::new(),
             last_light: None,
             last_recovery_ns: 0,
             refresh_forced_for: None,

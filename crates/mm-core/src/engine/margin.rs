@@ -389,6 +389,8 @@ impl State {
             position,
             held,
             fill_loss: 0,
+            transfer_price: [health.mark_price; 2],
+            fill_loss_per_atom: [0; 2],
         })
     }
 
@@ -434,17 +436,139 @@ impl State {
 }
 
 
+impl AccountMargin {
+    // Lower bound on the number of lots a rejected expansion must lose.
+    // At distance d, R >= r - k*d and exit >= e - slope*d. Invert both
+    // principal inequalities in money atoms, without rounding the slope.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn principal_drop(&self, contract: &Contract, price: i64,
+        gross: i64, endpoint: i64, exit: i128, previous: i128, held_exit: i128) -> Option<i64> {
+        let lot = contract.units().lot;
+        let unit = contract.notional(price, lot).ok()?;
+        let (num, leverage) = contract.initial_margin_rate();
+        let slope = exit.checked_sub(previous)?;
+        if num != 1 || leverage <= 0 || slope < 0 { return None; }
+        let double = i128::from(endpoint) * 2;
+        let (r, k) = if double > i128::from(gross) { (double, 2) } else { (i128::from(gross), 1) };
+        let marginal = unit.checked_mul(k)?.checked_add(slope.checked_mul(leverage)?)?;
+        let deficit = |lots: i128, cash: i128| {
+            let budget = cash.checked_sub(exit)?.checked_mul(leverage)?;
+            lots.checked_mul(unit)?.checked_sub(budget)
+        };
+        let total = deficit(r, self.equity)?;
+        let free = self.free_margin.checked_add(self.prepaid)?.checked_add(held_exit)?;
+        let incremental = deficit(r - i128::from(self.held_atoms / lot), free)?;
+        let gap = total.max(incremental).max(0);
+        i64::try_from(gap / marginal + i128::from(gap % marginal != 0)).ok()
+    }
+
+    // Necessary bound on reserved lots. Invert ceil(notional/leverage)
+    // and the exclusive venue tier cap, never round money through f64.
+    pub(super) fn reserve_limit(&self, contract: &Contract, price: i64, exit: i128, held_exit: i128) -> Option<i64> {
+        let lot = contract.units().lot;
+        let unit = contract.notional(price, lot).ok()?;
+        let (num, leverage) = contract.initial_margin_rate();
+        if unit <= 0 || num != 1 || leverage <= 0 { return None; }
+        let ceiling = i128::from(i64::MAX / lot).min(
+            contract.maintenance.last()?.cap.checked_sub(1)? / unit);
+        let lots = |cash: i128| {
+            let notional = cash.max(0).saturating_mul(leverage);
+            // In tier b, ceil(N*r/d) - cumulative <= cash iff
+            // N*r <= (cash+cumulative)*d. Saturation only relaxes
+            // this inverse when the forward product overflows.
+            for b in contract.maintenance.iter().rev() {
+                if b.floor > notional { continue; }
+                let mut cap = notional.min(b.cap - 1);
+                if b.rate_numerator > 0 {
+                    let budget = cash.saturating_add(b.cumulative).saturating_mul(b.rate_denominator);
+                    cap = cap.min(budget / b.rate_numerator);
+                }
+                if cap >= b.floor { return cap / unit; }
+            }
+            0
+        };
+        let free = self.free_margin.checked_sub((exit - held_exit).max(0))?;
+        if free < 0 || self.equity < exit { return None; }
+        let equity = self.equity - exit;
+        let credit = free.saturating_add(self.prepaid);
+        let total = ceiling.min(lots(equity));
+        if credit >= equity { return i64::try_from(total).ok(); }
+        let paid = lots(credit).saturating_add(i128::from(self.held_atoms / lot));
+        i64::try_from(total.min(paid)).ok()
+    }
+}
+
 // Fixed prices and generations. Reuse one sweep prefix across the entire
 // integer projection. A cancel never frees principal before acknowledgement.
 impl QuoteFunding<'_> {
+    // Necessary principal bound for a fixed set of active sides. Ignore
+    // fill/exit losses and allow all confirmed credit here. The full
+    // admission check still prices amendments and verifies that credit.
+    pub(crate) fn ray_limit(&self, prices: [i64; 2], base: [i64; 2], delta: [i64; 2]) -> Option<i64> {
+        let health = self.health.as_ref()?;
+        let contract = &self.state.config.contract;
+        let position = self.state.ledger.position;
+        let mut margin = AccountMargin::at_position(health, position);
+        margin.prepaid = health.reserved_orders.as_ref().map_or(0, |proof| proof.amount);
+        let lot = contract.units().lot;
+        if position % lot != 0 { return None; }
+        let mut price = health.mark_price.max(self.state.risk_marks(health).ok()?[1]);
+        let mut old = [0i64; 2];
+        for display in self.obligations.values() {
+            let side = usize::from(display.side < 0);
+            let size = i64::try_from(display.size).ok()?;
+            if size < 0 || size % lot != 0 { return None; }
+            old[side] = old[side].checked_add(size / lot)?;
+            price = price.max(display.prices.iter().max()?);
+        }
+        for s in 0..2 {
+            if base[s] > 0 { price = price.max(self.state.units(prices[s], 0).ok()?.0); }
+        }
+        let limit = margin.reserve_limit(contract, price, 0, 0)?;
+        let held = position / lot;
+        let held_abs = held.checked_abs()?;
+        let span = delta[0].max(delta[1]);
+        // One component advances by exactly step. Thus their sum grows
+        // by floor(step * (d0+d1) / span), with no rounding ambiguity.
+        let last = |room: i64, slope: i128| {
+            if room < 0 { return 0; }
+            if slope == 0 { return span; }
+            (((i128::from(room)+1)*i128::from(span)-1)/slope).min(i128::from(span)) as i64
+        };
+        let room = limit.saturating_sub(held_abs).saturating_sub(base[0]).saturating_sub(base[1]);
+        let mut bound = last(room, i128::from(delta[0])+i128::from(delta[1]));
+        for s in 0..2 {
+            let start = if s == 0 { held } else { -held };
+            // An amendment reserves max(old, requested). The sum of
+            // two maxima is the maximum of the four pairwise sums.
+            // The old/old term is constant, the new/new term is above.
+            let mixed = limit.saturating_sub(held_abs).saturating_sub(old[1-s])
+                .saturating_sub(base[s]);
+            let cap = (limit/2).saturating_sub(start).saturating_sub(base[s]);
+            bound = bound.min(last(cap.min(mixed), i128::from(delta[s])));
+        }
+        // The gross and doubled endpoint inequalities apply only to
+        // expanding paths. Preserve the entire single-side path to flat.
+        let close = usize::from(held > 0);
+        if base[1-close] == 0 && delta[1-close] == 0 && old[1-close] == 0
+            && old[close] <= held_abs {
+            bound = bound.max(last(held_abs-base[close], i128::from(delta[close])));
+        }
+        Some(bound)
+    }
+
     pub(crate) fn capacity(&self, now: u64, first_id: u64, prices: [i64; 2],
         ids: [Option<u64>; 2]) -> Result<impl Fn([i64; 2]) -> Result<bool> + '_> {
         let state = self.state;
         let cut = state.risk_at_mark(self.depth.clone(),
             self.health.clone().ok_or("Unknown: missing reconciled account facts")?)?;
         let count = state.active_orders().len();
+        let order_limit = state.venue_order_limit(now);
         Ok(move |lots: [i64; 2]| {
-            let mut overlay = Vec::with_capacity(2);
+            // At most one executable target per side. Only the populated
+            // prefix is visible to the account and risk checks.
+            let mut overlay = [(0u64, OwnDisplay { side: 1, prices: OwnPrices::one(0), size: 0 }); 2];
+            let mut used = 0;
             let mut posts = 0;
             for s in 0..2 {
                 if lots[s] == 0 { continue; }
@@ -458,11 +582,12 @@ impl QuoteFunding<'_> {
                 };
                 display.size = display.size.max(i128::from(quantity));
                 display.prices.insert(price)?;
-                overlay.push((id, display));
+                overlay[used] = (id, display);
+                used += 1;
             }
             let active = count + posts as usize;
-            let obligations = Obligations { base: &self.obligations, overlay: &overlay };
-            if active.max(obligations.len()) > state.venue_order_limit(now) { return Ok(false); }
+            let obligations = Obligations { base: &self.obligations, overlay: &overlay[..used] };
+            if active.max(obligations.len()) > order_limit { return Ok(false); }
             Ok(matches!(state.funding_at(&cut, now, obligations, active)?, Funding::Funded(_)))
         })
     }

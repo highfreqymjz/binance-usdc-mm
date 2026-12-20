@@ -534,10 +534,11 @@ impl ImpactCut {
 impl PriceResponse {
     pub(crate) fn impact_cut(&self,features:&[f64])->Result<ImpactCut>{
         if self.classes.is_empty() || self.classes.len()!=self.impacts.len(){return Err("missing per-level impacts".into());}
-        for direction in 0..2 {
-            if !self.impacts.iter().skip(direction).step_by(2).any(Option::is_some) {
-                return Err(format!("no observed price risk for trade direction {direction}"));
-            }
+        // Project only observed rows. An omitted regressor contributes
+        // no signed forecast, not an observation of a zero price jump.
+        // The live risk calculation also uses realized whole-market moves.
+        if !self.impacts.iter().any(Option::is_some) {
+            return Err("no observed price response".into());
         }
         let mut moments=Vec::new();
         let mut ordinary_probabilities=Vec::new();
@@ -871,7 +872,7 @@ pub struct ResponseOperator {
 
 /// e^{Dv} and Φ(v) = ∫₀ᵛ e^{Ds}ds at v = step·2^m, m = 0..=doublings, with
 /// the defect max |DΦ − e^{Dv} + I| over the nodes.
-fn dyadic(drift: &[f64], n: usize, step_seconds: f64, doublings: usize) -> Result<(Vec<(Vec<f64>, Vec<f64>)>, f64)> {
+fn dyadic(drift: &[f64], n: usize, step_seconds: f64, doublings: usize, keep_levels: bool) -> Result<(Vec<(Vec<f64>, Vec<f64>)>, f64)> {
     // Taylor sums at the base step: E = Σ (Dv₀)^r/r!, Φ = v₀ Σ (Dv₀)^r/(r+1)!.
     let scaled: Vec<f64> = drift.iter().map(|value| value * step_seconds).collect();
     let mut identity = vec![0.0; n * n];
@@ -882,8 +883,10 @@ fn dyadic(drift: &[f64], n: usize, step_seconds: f64, doublings: usize) -> Resul
     let mut propagator = identity.clone();
     let mut integral = identity.clone();
     let mut converged = false;
+    let mut scratch = vec![0.; n * n];
     for order in 1..=64u32 {
-        term = multiply(&term, &scaled, n);
+        multiply_into(&term, &scaled, n, &mut scratch);
+        std::mem::swap(&mut term, &mut scratch);
         let inverse = 1.0 / f64::from(order);
         term.iter_mut().for_each(|value| *value *= inverse);
         let mut changed = false;
@@ -902,21 +905,31 @@ fn dyadic(drift: &[f64], n: usize, step_seconds: f64, doublings: usize) -> Resul
         return Err("conditional price response Taylor series did not converge".into());
     }
     integral.iter_mut().for_each(|value| *value *= step_seconds);
-    let mut nodes = Vec::with_capacity(doublings + 1);
+    let mut nodes = Vec::with_capacity(if keep_levels { doublings + 1 } else { 1 });
     let mut defect = 0.0_f64;
     for level in 0..=doublings {
-        let product = multiply(drift, &integral, n);
+        multiply_into(drift, &integral, n, &mut scratch);
         for index in 0..n * n {
-            defect = defect.max((product[index] - propagator[index] + identity[index]).abs());
+            let residual = scratch[index] - propagator[index] + identity[index];
+            if !residual.is_finite() { return Err("nonfinite conditional response defect".into()); }
+            defect = defect.max(residual.abs());
         }
         if propagator.iter().chain(&integral).any(|value| !value.is_finite()) || !defect.is_finite() {
             return Err("conditional price response overflow".into());
         }
         if level < doublings {
-            let carried = multiply(&propagator, &integral, n);
-            let next: Vec<f64> = integral.iter().zip(carried).map(|(value, add)| value + add).collect();
-            let squared = multiply(&propagator, &propagator, n);
-            nodes.push((std::mem::replace(&mut propagator, squared), std::mem::replace(&mut integral, next)));
+            // The half-step refinement needs only its endpoint. Still check
+            // every level, recycling the two buffers after each doubling.
+            multiply_into(&propagator, &integral, n, &mut scratch);
+            for (add, value) in scratch.iter_mut().zip(&integral) { *add = *value + *add; }
+            multiply_into(&propagator, &propagator, n, &mut term);
+            std::mem::swap(&mut propagator, &mut term);
+            std::mem::swap(&mut integral, &mut scratch);
+            if keep_levels {
+                nodes.push((term, scratch));
+                term = vec![0.; n * n];
+                scratch = vec![0.; n * n];
+            }
         } else {
             nodes.push((std::mem::take(&mut propagator), std::mem::take(&mut integral)));
         }
@@ -928,7 +941,7 @@ struct Adjoint {
     ns:u64,
     jumps:Vec<u64>,
     state:Vec<f64>,
-    exponential:Vec<f64>,
+    baseline_gradient:Vec<f64>,
     derivative:Vec<f64>,
 }
 
@@ -941,11 +954,6 @@ fn multiply_into(a:&[f64],b:&[f64],n:usize,out:&mut [f64]){
         }
     }
 }
-fn multiply(a:&[f64],b:&[f64],n:usize)->Vec<f64>{
-    let mut out=vec![0.;n*n];
-    multiply_into(a,b,n,&mut out);
-    out
-}
 
 /// xᵀM for a row vector x.
 fn row_times(x: &[f64], matrix: &[f64], n: usize, out: &mut [f64]) {
@@ -954,20 +962,30 @@ fn row_times(x: &[f64], matrix: &[f64], n: usize, out: &mut [f64]) {
         if value == 0.0 {
             continue;
         }
-        for j in 0..n {
-            out[j] += value * matrix[i * n + j];
+        for (dst, &entry) in out.iter_mut().zip(&matrix[i*n..(i+1)*n]) {
+            *dst += value * entry;
         }
     }
+}
+
+// Correlated shape parameters can nearly cancel. Retain product and
+// addition residuals for both contractions of the covariance matrix.
+fn compensated_dot(a: &[f64], b: &[f64]) -> f64 {
+    let (mut sum, mut residual) = (0., 0.);
+    for (&x, &y) in a.iter().zip(b) {
+        let product = x*y;
+        let next = sum + product;
+        let part = next - sum;
+        residual += ((sum - (next - part)) + (product - part)) + x.mul_add(y, -product);
+        sum = next;
+    }
+    sum + residual
 }
 
 // Online information has the form RᵀR = Id + Σ w score scoreᵀ.
 // Split the response to observed score perturbations from the solver
 // metric. The latter measures unresolved sensitivity, not sampling error.
 fn score_risk(r: &[f64], z: &mut [f64]) -> Result<(f64, f64)> {
-    let n = z.len();
-    if (0..n).any(|j| r[j*n+j] <= 0.) {
-        return Err("singular Hawkes information".into());
-    }
     let metric = super::online::ProjectedNaturalGradient::solve(r, z)?;
     let unresolved = z.iter().map(|x| x*x).sum::<f64>();
     if !metric.is_finite() || !unresolved.is_finite() {
@@ -1024,12 +1042,15 @@ impl ResponseOperator {
             return Err("incomplete Hawkes sensitivity coordinates".into());
         }
         let jump = |i:usize| self.directions[i].map_or(0., |k| impacts[k].jump_ticks);
-        let x: Vec<_> = memory.iter().flatten().chain(base).copied().chain([1.]).collect();
-        let jumps:Vec<_>=impacts.iter().map(|c|c.jump_ticks.to_bits()).collect();
-        let hit=self.adjoint.try_lock().ok().and_then(|cache|cache.as_ref().filter(|a|
-            a.ns==ns && a.jumps==jumps && a.state.len()==x.len() &&
-            a.state.iter().zip(&x).all(|(v,w)|v.to_bits()==w.to_bits())).cloned());
+        let coordinates = || memory.iter().flatten().chain(base).copied().chain([1.]);
+        let jump_bits = || impacts.iter().map(|c| c.jump_ticks.to_bits());
+        let hit = self.adjoint.try_lock().ok().and_then(|cache| cache.as_ref().filter(|a|
+            a.ns == ns && a.jumps.iter().copied().eq(jump_bits()) &&
+            a.state.iter().copied().map(f64::to_bits).eq(coordinates().map(f64::to_bits))
+        ).cloned());
         let adjoint=if let Some(hit)=hit {hit} else {
+            let x: Vec<_> = coordinates().collect();
+            let jumps = jump_bits().collect();
             let mut a = vec![0.; m*m];
             for i in 0..n {
                 for j in 0..n { a[j*m+i] = self.drift[i*n+j]; }
@@ -1037,12 +1058,36 @@ impl ResponseOperator {
             for (i,row) in self.rates.iter().enumerate() {
                 for j in 0..n { a[j*m+n] += jump(i)*row[j]; }
             }
+            if a.iter().chain(&x).any(|v| !v.is_finite()) {
+                return Err("nonfinite Hawkes sensitivity input".into());
+            }
             let mut dt = ns as f64 * 1e-9;
             let norm = a.chunks_exact(m).map(|r| r.iter().map(|x| x.abs()).sum::<f64>()).fold(0.,f64::max);
             if !norm.is_finite() || dt<=0. { return Err("invalid sensitivity horizon".into()); }
             let mut steps = 0;
             while dt*norm > 0.5 { dt *= 0.5; steps+=1; }
             for v in &mut a { *v *= dt; }
+            // Both Taylor recurrences right-multiply by the same scaled
+            // transpose. Separate its price column so it cannot widen every
+            // row. Trim exact zeros only, preserving ascending source order.
+            let rows: Vec<_> = a.chunks_exact(m).map(|row| {
+                let body = &row[..n];
+                let start = body.iter().position(|&v| v != 0.).unwrap_or(0);
+                let end = body.iter().rposition(|&v| v != 0.).map_or(0, |i| i + 1);
+                (start, &body[start..end], row[n])
+            }).collect();
+            let right_product = |src: &[f64], out: &mut [f64]| {
+                for (source, dest) in src.chunks_exact(m).zip(out.chunks_exact_mut(m)) {
+                    dest.fill(0.);
+                    for (&scale, &(start, row, price)) in source.iter().zip(&rows) {
+                        if scale == 0. { continue; }
+                        for (d, &value) in dest[start..start + row.len()].iter_mut().zip(row) {
+                            *d += scale * value;
+                        }
+                        dest[n] += scale * price;
+                    }
+                }
+            };
             let mut e = vec![0.; m*m];
             for i in 0..m { e[i*m+i]=1.; }
             let mut u = e.clone();
@@ -1052,11 +1097,11 @@ impl ResponseOperator {
             let mut other=vec![0.;m*m];
             let mut converged = false;
             for k in 1..=64 {
-                multiply_into(&v,&a,m,&mut next);
+                right_product(&v, &mut next);
                 for i in 0..m {
                     for j in 0..n { next[i*m+j] += u[i*m+n]*x[j]*dt; }
                 }
-                multiply_into(&u,&a,m,&mut other);
+                right_product(&u, &mut other);
                 std::mem::swap(&mut u,&mut other);
                 std::mem::swap(&mut v,&mut next);
                 let mut changed=false;
@@ -1077,11 +1122,18 @@ impl ResponseOperator {
                 multiply_into(&e,&e,m,&mut next);
                 std::mem::swap(&mut e,&mut next);
             }
-            let computed=Arc::new(Adjoint{ns,jumps,state:x,exponential:e,derivative:g});
+            // A downstream projection may not touch every coordinate.
+            // Never publish a partially nonfinite derivative to other readers.
+            if e.iter().chain(&g).any(|v| !v.is_finite()) {
+                return Err("nonfinite Hawkes sensitivity propagation".into());
+            }
+            // Only the price column at baseline coordinates is needed after squaring.
+            let baseline_gradient = e.chunks_exact(m).skip(h).take(self.rates.len())
+                .map(|row| row[n]).collect();
+            let computed=Arc::new(Adjoint{ns,jumps,state:x,baseline_gradient,derivative:g});
             if let Ok(mut slot)=self.adjoint.try_lock(){*slot=Some(computed.clone());}
             computed
         };
-        let e=&adjoint.exponential;
         let g=&adjoint.derivative;
         let channels=self.rates.len();
         let mut shape=vec![0.;2*channels+self.beta.len()];
@@ -1089,16 +1141,22 @@ impl ResponseOperator {
         let mut unresolved=0.;
         let mut marks=0.;
         let mut packet_grad=0.;
+        let dim=features.len()+h;
+        let mut z=Vec::with_capacity(dim);
         for (i,r) in law.information.iter().enumerate() {
             let c=&law.parameters.channels[i];
-            let dim=features.len()+h;
             if r.len()!=dim*dim || c.weights.len()!=features.len() {
                 return Err("Hawkes information dimension mismatch".into());
             }
-            let mut z=Vec::with_capacity(dim);
+            z.clear();
             let (p,q)=c.baseline_fractions(features)?;
-            let slope=e[(h+i)*m+n]*c.cap*p*q;
-            let dot=|row:usize,v:&[f64]|g[row*m..row*m+n].iter().zip(v).map(|(x,y)|x*y).sum::<f64>();
+            let slope=adjoint.baseline_gradient[i]*c.cap*p*q;
+            // Rate and memory drift rows use memory and their own baseline only.
+            let dot = |row: usize, v: &[f64]| {
+                let gradient = &g[row*m..row*m+n];
+                gradient[..h].iter().zip(v).map(|(x,y)| x*y).sum::<f64>()
+                    + gradient[h+i]*v[h+i]
+            };
             let mut strength_grad=0.;
             for (k,b) in self.beta.iter().enumerate() {
                 let row=i*self.beta.len()+k;
@@ -1108,16 +1166,19 @@ impl ResponseOperator {
             let (var,derivative)=c.marks.strength_risk(c.mark_scale)?;
             marks+=strength_grad.powi(2)*var;
             shape[i]=strength_grad*derivative;
-            shape[channels+i]=e[(h+i)*m+n]*base[i];
+            shape[channels+i]=adjoint.baseline_gradient[i]*base[i];
             packet_grad+=(jump(i)*dot(n,&self.rates[i])+strength_grad*self.strengths[i])/self.multiplicity;
             z.extend(features.iter().map(|f| slope*f));
-            for j in 0..h {
-                let mut derivative=jump(i)*g[n*m+j];
-                for (k,b) in self.beta.iter().enumerate() {
-                    derivative += b*self.strengths[i]*g[(i*self.beta.len()+k)*m+j];
+            z.extend(g[n*m..n*m+h].iter().map(|value| jump(i)*value));
+            let excitation = &mut z[features.len()..];
+            for (k,b) in self.beta.iter().enumerate() {
+                let gain = b*self.strengths[i];
+                let start = (i*self.beta.len()+k)*m;
+                for (d, value) in excitation.iter_mut().zip(&g[start..start+h]) {
+                    *d += gain*value;
                 }
-                z.push(self.multiplicity*derivative);
             }
+            for d in excitation { *d *= self.multiplicity; }
             let (observed, damping) = score_risk(r, &mut z)?;
             variance += observed;
             unresolved += damping;
@@ -1129,8 +1190,9 @@ impl ResponseOperator {
         if law.shape_covariance.len()!=shape.len() || law.shape_covariance.iter().any(|r|r.len()!=shape.len()) {
             return Err("missing shape covariance".into());
         }
-        let fixed=shape.iter().zip(&law.shape_covariance).map(|(x,row)|
-            x*shape.iter().zip(row).map(|(y,c)|y*c).sum::<f64>()).sum::<f64>();
+        z.clear();
+        z.extend(law.shape_covariance.iter().map(|row| compensated_dot(&shape, row)));
+        let fixed = compensated_dot(&shape, &z);
         let parts=[variance,marks,packet,fixed];
         if !unresolved.is_finite() || parts.iter().any(|v|!v.is_finite() || *v<0.) {return Err("invalid Hawkes uncertainty".into());}
         Ok((parts, unresolved))
@@ -1215,9 +1277,18 @@ impl ResponseOperator {
                 return Err("conditional price response horizon exceeds the dyadic refinement".into());
             }
         }
-        let (dyadic_nodes, defect) = dyadic(&drift, n, step_seconds, doublings)?;
-        let (_, horizon) = dyadic_nodes.last().ok_or("conditional price response has no node")?;
-        let (refined, _) = dyadic(&drift, n, step_seconds / 2.0, doublings + 1)?;
+        let (mut dyadic_nodes, defect) = dyadic(&drift, n, step_seconds, doublings, true)?;
+        let integrate = |integral: &[f64]| rates.iter().map(|rate| {
+            let mut row = vec![0.; n];
+            row_times(rate, integral, n, &mut row);
+            row
+        }).collect::<Vec<_>>();
+        // The coarse contraction used by the refinement bound is the
+        // final dyadic node's count matrix. Compute and retain it once.
+        let (propagator, horizon) = dyadic_nodes.pop().ok_or("conditional price response has no node")?;
+        let terminal = Node { propagator, counts: integrate(&horizon) };
+        drop(horizon);
+        let (refined, _) = dyadic(&drift, n, step_seconds / 2.0, doublings + 1, false)?;
         let (_, refined_horizon) = refined.last().ok_or("conditional price response has no node")?;
         let u = f64::EPSILON / 2.;
         let gamma = n as f64 * u / (1. - n as f64 * u);
@@ -1226,11 +1297,9 @@ impl ResponseOperator {
         let mut horizon_error = vec![vec![0.;n];rows];
         let mut horizon_rounding = vec![vec![0.;n];rows];
         let mut channel_rows = vec![vec![0.;n];rows];
-        for (rate, direction) in rates.iter().zip(&directions) {
+        let mut fine = vec![0.;n];
+        for ((rate, direction), coarse) in rates.iter().zip(&directions).zip(&terminal.counts) {
             let Some(side) = *direction else { continue };
-            let mut coarse = vec![0.;n];
-            let mut fine = vec![0.;n];
-            row_times(rate, horizon, n, &mut coarse);
             row_times(rate, refined_horizon, n, &mut fine);
             for k in 0..n {
                 channel_rows[side][k] += coarse[k];
@@ -1238,17 +1307,14 @@ impl ResponseOperator {
                 horizon_rounding[side][k] += gamma*(coarse[k].abs()+fine[k].abs());
             }
         }
-        let integrate = |integral: &[f64]| rates.iter().map(|rate| {
-            let mut row = vec![0.; n];
-            row_times(rate, integral, n, &mut row);
-            row
-        }).collect::<Vec<_>>();
+        // Only the contracted error rows survive refinement.
+        drop(refined);
         if horizon_error.iter().chain(&horizon_rounding).chain(&channel_rows).flatten().any(|v| !v.is_finite()) {
             return Err("conditional price response overflow".into());
         }
         let nodes = dyadic_nodes.into_iter().map(|(propagator, integral)| Node {
             propagator, counts: integrate(&integral),
-        }).collect();
+        }).chain(std::iter::once(terminal)).collect();
         let op = Self {
             adjoint:Default::default(),
             directions,
@@ -1263,10 +1329,17 @@ impl ResponseOperator {
 
     pub(crate) fn forecast_moments(&self,memory:&[Vec<f64>],base:&[f64],ns:u64,marks:&[ConditionalImpact])
         ->Result<([f64;2],f64,f64)> {
-        if marks.len()!=self.channel_rows.len(){return Err("impact ladder changed".into())}
+        self.moments_from_counts(&self.conditional_marks(memory, base, ns)?, marks)
+    }
+
+    pub(crate) fn moments_from_counts(&self, counts: &[f64], marks: &[ConditionalImpact])
+        -> Result<([f64; 2], f64, f64)> {
+        if marks.len()!=self.channel_rows.len() || counts.len()!=self.directions.len() {
+            return Err("impact ladder changed".into());
+        }
         let mut count=[0.;2];
         let (mut shift,mut qv)=(0.,0.);
-        for (n,i) in self.conditional_marks(memory,base,ns)?.into_iter().zip(&self.directions){
+        for (&n,i) in counts.iter().zip(&self.directions){
             let Some(i)=*i else{continue};
             let m=marks.get(i).ok_or("missing forecast impact")?;
             count[i%2]+=n;shift+=n*m.jump_ticks;qv+=n*m.second;
@@ -1282,11 +1355,21 @@ impl ResponseOperator {
         let largest = 1u128 << (self.nodes.len() - 1);
         let whole = ((seconds / self.step_seconds).floor() as u128).min(largest);
         let remainder = (seconds - whole as f64 * self.step_seconds).clamp(0.0, self.step_seconds);
+        // A single dyadic node already contains the exact row used by
+        // the composition below, with no remainder or preceding offset.
+        if remainder == 0. && whole.is_power_of_two() {
+            let row = &self.nodes[whole.trailing_zeros() as usize].counts[side];
+            if row.iter().any(|value| !value.is_finite()) {
+                return Err("conditional price response overflow".into());
+            }
+            return Ok(row.clone());
+        }
         // cᵀΦ(r) = Σ_{m≥0} r^{m+1} cᵀD^m/(m+1)!, with ‖D‖r ≤ 1/2.
         let mut term: Vec<f64> = self.rates[side].iter().map(|value| value * remainder).collect();
         let mut out = term.clone();
         let mut next = vec![0.0; n];
         if remainder > 0.0 {
+            let mut converged = false;
             for order in 1..=64u32 {
                 row_times(&term, &self.drift, n, &mut next);
                 let scale = remainder / f64::from(order + 1);
@@ -1298,9 +1381,11 @@ impl ResponseOperator {
                     changed |= before != out[index];
                 }
                 if !changed {
+                    converged = true;
                     break;
                 }
             }
+            if !converged { return Err("unresolved response row integral".into()); }
         }
         // Φ(a + b) = Φ(b) + Φ(a)e^{Db} over the binary digits of `whole`.
         for (level, node) in self.nodes.iter().enumerate() {
@@ -1347,18 +1432,41 @@ impl ResponseOperator {
             for (bit,node) in self.nodes.iter().enumerate() {
                 if whole>>bit&1==0 {continue;}
                 for (s,row) in sums.iter_mut().zip(&node.counts){*s+=dot(row,&state);}
+                // No state propagation after the last complete step if
+                // there is no fractional integral left to evaluate.
+                if dt == 0. && (whole >> bit) == 1 { break; }
                 for (v,row) in next.iter_mut().zip(node.propagator.chunks_exact(n)){*v=dot(row,&state);}
                 std::mem::swap(&mut next,&mut state);
             }
             if dt>0. {
-                let mut term:Vec<_>=state.iter().map(|v|v*dt).collect();
+                if state.iter().any(|x| !x.is_finite()) {
+                    return Err("nonfinite conditional mark state".into());
+                }
+                let mut term = state;
+                for x in &mut term { *x *= dt; }
                 let mut integral=term.clone();
+                let decays = self.beta.len();
+                let h = self.rates.len() * decays;
                 let mut converged=false;
                 for order in 2..=65 {
                     let mut changed=false;
-                    for (v,row) in next.iter_mut().zip(self.drift.chunks_exact(n)){
-                        *v=dot(row,&term)*dt/order as f64;
+                    // In [memory, baselines, 1] coordinates the memory
+                    // rows use all memories and just their own baseline.
+                    // Keep the original order of nonzero products.
+                    let (memory_out, tail) = next.split_at_mut(h);
+                    for (j, block) in memory_out.chunks_exact_mut(decays).enumerate() {
+                        let baseline = h + j;
+                        for (k, v) in block.iter_mut().enumerate() {
+                            let start = (j * decays + k) * n;
+                            let row = &self.drift[start..start+n];
+                            *v = (dot(&row[..h], &term[..h]) + row[baseline] * term[baseline])
+                                * dt / order as f64;
+                        }
+                        let row = &self.drift[baseline*n..(baseline+1)*n];
+                        tail[j] = (row[baseline]*term[baseline] + row[n-1]*term[n-1])
+                            * dt / order as f64;
                     }
+                    next[n-1] = 0.;
                     for (sum,v) in integral.iter_mut().zip(&next) {
                         let old=*sum; *sum+=v; changed|=old!=*sum;
                     }
@@ -1502,7 +1610,12 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     assert_eq!(cut.moments[2].second, 36.);
     sparse.impacts[2] = None;
     sparse.classes[2].clear();
-    assert!(sparse.impact_cut(&[1.]).is_err());
+    let partial = sparse.impact_cut(&[1.]).unwrap();
+    assert_eq!(partial.moments[0].supported_mass, 0.);
+    assert_eq!(partial.moments[1].jump_ticks, 3.);
+    let mut empty = sparse.clone();
+    empty.impacts.fill(None);
+    assert!(empty.impact_cut(&[1.]).is_err());
     sparse.impacts[0] = Some(impact);
     let cut = sparse.impact_cut(&[1.]).unwrap();
     assert_eq!(cut.moments[0].second, 10.);

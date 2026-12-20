@@ -87,6 +87,31 @@ pub struct Bracket {
     pub rate_denominator: i128,
     pub cumulative: i128,
 }
+/// A larger exposure must never require less margin, even at a tier
+/// transition. Check once when admitting a contract or decoding a ladder.
+pub fn validate_maintenance(brackets: &[Bracket]) -> Result<()> {
+    maintenance(0, brackets)?;
+    if brackets[0].cumulative != 0 {
+        return Err("invalid first maintenance deduction".into());
+    }
+    for pair in brackets.windows(2) {
+        let floor = pair[1].floor;
+        if pair[1].requirement(floor)? < pair[0].requirement(floor - 1)? {
+            return Err("decreasing maintenance at tier boundary".into());
+        }
+    }
+    Ok(())
+}
+
+impl Bracket {
+    fn requirement(&self, notional: i128) -> Result<i128> {
+        crate::contracts::ratio_ceil(notional, self.rate_numerator, self.rate_denominator)?
+            .checked_sub(self.cumulative)
+            .filter(|x| *x >= 0)
+            .ok_or_else(|| "invalid maintenance amount".into())
+    }
+}
+
 /// Inputs already include account-specific notional scaling. Round required margin upward.
 pub fn maintenance(notional: i128, brackets: &[Bracket]) -> Result<i128> {
     if notional < 0 || brackets.is_empty() {
@@ -111,11 +136,5 @@ pub fn maintenance(notional: i128, brackets: &[Bracket]) -> Result<i128> {
         return Ok(0);
     }
     let b = selected.ok_or("unsupported margin bracket")?;
-    let product = notional
-        .checked_mul(b.rate_numerator)
-        .ok_or("margin overflow")?;
-    let raw = product / b.rate_denominator + i128::from(product % b.rate_denominator != 0);
-    raw.checked_sub(b.cumulative)
-        .filter(|x| *x >= 0)
-        .ok_or("invalid maintenance amount".into())
+    b.requirement(notional)
 }

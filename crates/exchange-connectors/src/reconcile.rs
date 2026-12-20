@@ -450,21 +450,9 @@ pub fn brackets_for_symbol(symbol: &str, decimals: u8, bytes: &[u8]) -> Result<V
             rate_denominator: 10_i128.pow(u32::from(RATIO_DECIMALS)),
             cumulative: mm_core::decimal::scaled_wide(&text(&b["cum"])?, decimals)?,
         };
-        if bracket.floor < 0
-            || bracket.cap <= bracket.floor
-            || bracket.rate_numerator < 0
-            || bracket.cumulative < 0
-        {
-            return Err("invalid leverage bracket interval or margin ratio".into());
-        }
-        if bracket.floor != out.last().map_or(0, |previous| previous.cap) {
-            return Err("unordered, overlapping or incomplete leverage brackets".into());
-        }
         out.push(bracket);
     }
-    if out.is_empty() {
-        return Err("empty leverage brackets".into());
-    }
+    mm_core::risk::validate_maintenance(&out)?;
     Ok(out)
 }
 /// Whether two bracket ladders are the same (ratios compared exactly).

@@ -229,14 +229,17 @@ impl State {
             if current_forecast {
                 self.realized.diagnostic_clock = Some((evaluated_ns, now_ns, t.fair.horizon_ns));
             }
-            if deadline>now_ns && current_forecast && point_identified && !t.fair.partial_depth
+            // The withdrawal deadline limits writes and lease extension.
+            // It cannot erase the remaining forecast on an order still
+            // confirmed resting while protection arranges withdrawal.
+            if current_forecast && point_identified && !t.fair.partial_depth
                 && let (Ok(basis),Ok(response),Some(ms),Ok(view))=(model.market_basis_sha256(),
                     model.public_response.as_deref(),self.execution.depth_ms,self.public_mid(now_ns)) {
                 let live=self.live_quality_keys();
                 self.realized.feedback.advance(Some(&basis),now_ns,Some(view),live);
                 let budget = self.calibration_index_budget_bytes() as usize;
                 self.realized.feedback.observe_decision(&record.decision,record.sequence,now_ns,ms,
-                    view.1,response.forgetting_per_second,budget);
+                    view.1,response.forgetting_per_second,budget,live);
             }
             for s in 0..2 {
                 if deadline>now_ns && current_forecast && t.deferred[s].is_none() && (matches!(t.sides[s], Side::Quote{..})

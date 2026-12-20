@@ -119,7 +119,7 @@ pub struct Fair {
     /// already included in these numbers, never added to the price again.
     pub raw_contribution_ticks: [f64; 2],
     pub class_adjustment_ticks: [f64; 2],
-    pub jump_second_moment: [f64; 2],
+    pub jump_second_moment: [Option<f64>; 2],
     pub flow_lots: [f64; 2],
     pub ordinary_fraction: [Option<f64>; 2],
 }
@@ -244,14 +244,13 @@ impl<'a> ServiceClock<'a> {
 
     pub(super) fn count(&self, j: usize, t: u64) -> Option<f64> {
         let mut cache = self.counts.borrow_mut();
-        if let std::collections::btree_map::Entry::Vacant(slot) = cache.entry(t) {
-            slot.insert(
-                self.operator
-                    .conditional_marks(self.memory, &self.base, t)
-                    .ok()?.into(),
-            );
-        }
-        cache.get(&t)?.get(j).copied()
+        let counts = match cache.entry(t) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => slot.insert(
+                self.operator.conditional_marks(self.memory, &self.base, t).ok()?.into(),
+            ),
+        };
+        counts.get(j).copied()
     }
     pub fn new(i: &'a ControlInputs<'_>, model: &'a Model, f: &Fair, integrals: Integrals) -> Result<Self> {
         let Integrals { operator, base, counts } = integrals;
@@ -486,20 +485,20 @@ impl<'a> Projection<'a> {
         // Economic clocks use the empirical law. Bounds on actual writes stay separate.
         // Cancel exposure has its own measured distribution and hard lifetime.
         let (horizon_ns, scores) = calibration.select(model, &base, &rates, upper,amend)?;
-        let mut integrals = std::collections::BTreeMap::new();
+        let mut integrals = Counts::new();
         let mut integrate = |ns| -> Result<std::sync::Arc<[f64]>> {
-            if let std::collections::btree_map::Entry::Vacant(slot) = integrals.entry(ns) {
-                slot.insert(std::sync::Arc::<[f64]>::from(op.conditional_marks(memory, &base, ns)?));
-            }
-            Ok(std::sync::Arc::clone(&integrals[&ns]))
+            let counts = match integrals.entry(ns) {
+                std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+                std::collections::btree_map::Entry::Vacant(slot) =>
+                    slot.insert(op.conditional_marks(memory, &base, ns)?.into()),
+            };
+            Ok(std::sync::Arc::clone(counts))
         };
         // Public flow has one support, independent of our order lifetime.
         let service_ns = if amend.is_some() { horizon_ns } else { 0 };
-        let public = if service_ns > 0 {
-            integrate(service_ns)?
-        } else {
-            vec![0.; base.len()].into()
-        };
+        let total = integrate(horizon_ns)?;
+        let mut horizon_impact = None;
+        let mut horizon_variance = None;
         let mut entry_ns = [0; 2];
         let mut active = vec![0.; base.len()];
         let mut entry_clock_supported = [false; 2];
@@ -566,6 +565,9 @@ impl<'a> Projection<'a> {
                         std::collections::btree_map::Entry::Occupied(e) => *e.get(),
                         std::collections::btree_map::Entry::Vacant(e) => {
                             let (diag, cross, side) = cut.variance(&exposure)?;
+                            if supported == horizon_ns {
+                                horizon_impact = Some((diag, cross, side));
+                            }
                             *e.insert(side.map(|sigma| (diag + cross).max(sigma * sigma)))
                         }
                     };
@@ -575,7 +577,7 @@ impl<'a> Projection<'a> {
                     if operation != 1 && ns < horizon_ns {
                         duration += probability * (horizon_ns - ns) as f64;
                         for j in 0..counts.len() {
-                            let n = public[j] - counts[j];
+                            let n = total[j] - counts[j];
                             if !n.is_finite() || n < 0. {
                                 return Err("invalid service integral".into());
                             }
@@ -604,6 +606,11 @@ impl<'a> Projection<'a> {
                     std::collections::btree_map::Entry::Vacant(e) => {
                         let (mut parts, unresolved) = op.parameter_variance(
                             law, memory, features, &base, sensitivity_ns, conditional)?;
+                        // Reuse the unmerged components only within this exact
+                        // cut when the forecast and action clocks coincide.
+                        if sensitivity_ns == horizon_ns {
+                            horizon_variance = Some((parts, unresolved));
+                        }
                         // The observed and damping terms partition one metric.
                         parts[0] += unresolved;
                         e.insert(parts.into_iter().map(f64::sqrt).sum::<f64>())
@@ -650,12 +657,13 @@ impl<'a> Projection<'a> {
                 }
             }
         }
-        let total = integrate(horizon_ns)?;
         if amend.is_none() {
             active.copy_from_slice(&total);
         }
-        let (parameter, unresolved) =
-            op.parameter_variance(law, memory, features, &base, horizon_ns, &conditional)?;
+        let (parameter, unresolved) = match horizon_variance {
+            Some(value) => value,
+            None => op.parameter_variance(law, memory, features, &base, horizon_ns, conditional)?,
+        };
         let excitation_dominant = rates.iter().sum::<f64>() > 2. * base.iter().sum::<f64>();
         let aggregate = |n: &[f64]| {
             let mut sums = [0.; 2];
@@ -707,7 +715,7 @@ impl<'a> Projection<'a> {
                     let (fractions, coverage) = self.level_service(&cut, level, s)?;
                     row.service_coverage[s] = coverage;
 
-                    if let Some((per_event, ordinary, total)) = fractions {
+                    if let Some((per_event, ordinary, total_lots)) = fractions {
                         let j = (level * 6..level * 6 + 6)
                             .find(|&j| law.parameters.channels[j].kind.trade_direction() == Some(1 - s))
                             .ok_or("missing trade direction")?;
@@ -726,9 +734,9 @@ impl<'a> Projection<'a> {
                             row.entry_cost[s] = Some(early[j] * per_event);
                             row.service[s] = Some(active[j] * per_event);
                         }
-                        row.public_service[s] = Some(public[j] * per_event);
+                        row.public_service[s] = Some(total[j] * per_event);
                         if level == 0 {
-                            ordinary_fraction[s] = Some(ordinary / total);
+                            ordinary_fraction[s] = Some(ordinary / total_lots);
                         }
                     }
                 }
@@ -741,15 +749,20 @@ impl<'a> Projection<'a> {
         let mut support = [0.; 2];
         let mut ordinary_lots = [0.; 2];
         let mut class_adjustment_ticks = [0.; 2];
-        let impact_counts: Vec<_> = law
-            .parameters
-            .channels
-            .iter()
-            .zip(total.iter())
-            .filter_map(|(c, n)| c.kind.impact_index().map(|_| *n))
-            .collect();
-        let (impact_diagonal, impact_cross, side_impact_se_ticks) =
-            cut.variance(&impact_counts)?;
+        // A latency atom at the forecast horizon already contracted
+        // this exact count vector with the same impact covariance.
+        let (impact_diagonal, impact_cross, side_impact_se_ticks) = match horizon_impact {
+            Some(impact) => impact,
+            None => {
+                let mut counts = vec![0.; conditional.len()];
+                for (channel, &n) in law.parameters.channels.iter().zip(total.iter()) {
+                    if let Some(row) = channel.kind.impact_index() {
+                        counts[row] = n;
+                    }
+                }
+                cut.variance(&counts)?
+            }
+        };
         let impact_se_ticks = (impact_diagonal + impact_cross).max(0.).sqrt();
         let mut side_lag_qv = [0.; 2];
         for (j, channel) in law.parameters.channels.iter().enumerate() {
@@ -833,11 +846,22 @@ impl<'a> Projection<'a> {
             jump_ticks: channels.map(|j| contribution[j] / total[j]),
             raw_contribution_ticks: channels.map(|j| contribution[j]),
             class_adjustment_ticks,
-            jump_second_moment: channels.map(|j| second[j] / total[j]),
+            jump_second_moment: channels.map(|j| {
+                response.impacts.iter().skip(j).step_by(2).any(Option::is_some)
+                    .then(|| second[j] / total[j])
+            }),
             flow_lots,
             ordinary_fraction,
         };
         scores.apply(&mut f, parameter)?;
+        if f.jump_second_moment.contains(&None) {
+            // A partial signed projection still has to carry whole-book
+            // risk. The paired mid return is observed over this same clock
+            // and regime, including moves with no identified trade parent.
+            // Never copy one direction's mark to the other or add the
+            // overlapping risks twice.
+            f.horizon_qv = f.horizon_qv.max(f.mid_mse);
+        }
         f.risk.unresolved_sensitivity_ticks = unresolved.sqrt();
         f.risk.impact_diagonal = impact_diagonal;
         f.risk.impact_cross = impact_cross;

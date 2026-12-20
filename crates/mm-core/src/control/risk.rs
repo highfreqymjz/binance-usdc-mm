@@ -493,6 +493,7 @@ impl Feedback {
         until: u64,
         discount: f64,
         budget: usize,
+        live: [Option<OrderKey>; 2],
     ) {
         self.cohort_capacity = budget / (4 * std::mem::size_of::<[Estimate; 2]>());
         let (Some(t), Some(desired)) = (d.target.as_deref(), d.desired_state.as_ref()) else {
@@ -510,7 +511,7 @@ impl Feedback {
                 continue;
             };
             let retained = t.eligibility[s] == super::quote::Eligibility::RetainPriority;
-            if t.deferred[s].is_some()
+            if t.deferred[s].is_some() || (retained && live[s] != Some(key))
                 || !(retained || matches!(t.sides[s], super::quote::Side::Quote { .. }))
             {
                 continue;
@@ -521,11 +522,13 @@ impl Feedback {
             let latest = [&self.pending[s], &self.renewals[s]].into_iter()
                 .filter_map(|pool| pool.range((key, 0)..=(key, u64::MAX)).next_back())
                 .max_by_key(|(_, o)| o.end);
-            let mut after_ns = d.now_ns;
+            // A deferred review cannot claim fills already observed by
+            // commit. Preserve its original forecast origin and expiry.
+            let mut after_ns = now;
             let mut replace = None;
             if let Some((index, prior)) = latest {
                 if prior.start >= d.now_ns { continue; }
-                if prior.end > d.now_ns {
+                if prior.end > now {
                     if !retained { continue; }
                     if prior.after_ns > now {
                         if !prior.retained || end < prior.end { continue; }
@@ -897,7 +900,7 @@ fn rejoin(
 // changed exit. The original cap still applies until the peer is confirmed.
 pub(super) fn peer_limit(
     i: &ControlInputs<'_>, f: &Fair, clock: &super::fair::ServiceClock<'_>,
-    risk: &[SideRisk; 2], s: usize, held: i64, price: i64, minimum: i64, peer: super::quote::Side,
+    risk: &[SideRisk; 2], s: usize, held: i64, price: i64, minimum: Option<i64>, peer: super::quote::Side,
 ) -> i64 {
     let r = 1 - s;
     let reverse = match peer {
@@ -912,7 +915,10 @@ pub(super) fn peer_limit(
     projected[s].release_curve = reverse;
     let [low, high] = i.reachable_inventory_lots;
     let x = if s == 0 { high } else { low.saturating_neg() }.saturating_sub(held);
-    priced_lots(&projected, s, x, price, minimum, f)
+    match minimum {
+        Some(m) => priced_lots(&projected, s, x, price, m, f),
+        None => renewal_capacity(&projected, s, x, price, held, f),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -972,12 +978,12 @@ fn market_risk(
         let selection = feedback.at(s, now, f, true);
         let tail_rate = f.downside_mse[s] * 2. / horizon;
         let variance = rate.max(tail_rate);
-        let directional = (2. * f.side_lag_qv[s])
-            .max(variance * f.side_lag_ns[s] as f64 * 1e-9)
-            .sqrt();
+        // Compare variances in tick² before the single conversion to ticks.
+        let directional_var = (2. * f.side_lag_qv[s])
+            .max(variance * f.side_lag_ns[s] as f64 * 1e-9);
         let resting_uncertainty_ticks = cancel.uncertainty_ticks[s].max(center_error);
         let uncertainty = uncertainty_by_side[s].max(center_error);
-        let entry_var = directional.powi(2).max(timing_risk[s]);
+        let entry_var = directional_var.max(timing_risk[s]);
         let cancel_var = cancel_variance.max(variance * cancel.mean_ns as f64 * 1e-9);
         let latency_ticks = entry_var.max(cancel_var).sqrt();
         let market_width = uncertainty.max(latency_ticks);
@@ -1054,22 +1060,35 @@ fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair) -> f64 {
     cost(s, x.max(0), filled.max(0)) - cost(1-s, filled.saturating_neg().max(0), closing)
 }
 
-// A compulsory cross-zero block must pay for its opening tail by itself.
-// For a pure unwind the released inventory cost still improves the price.
+// Price only the reachable closing prefix. A new ordinary order still
+// has to meet the actual venue minimum after passive rounding.
 pub(super) fn reservation_cost(
     risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair,
 ) -> f64 {
-    if x < 0 && x + n > 0 {
-        let opening = x + n;
-        block_cost(risk, s, 0, opening, f) / opening as f64
-    } else {
-        block_cost(risk, s, x, n, f) / n as f64
+    let block = unwind_capacity(x, n);
+    block_cost(risk, s, x, block, f) / block as f64
+}
+
+// A safe outstanding block need not be the optimizer for a fresh order.
+// For concave U with U(0)=0, U(held)>0 also covers each shorter prefix.
+pub(super) fn renewal_capacity(
+    risk: &[SideRisk; 2], s: usize, x: i64, price: i64, held: i64, f: &Fair,
+) -> i64 {
+    let cap = unwind_capacity(x, risk[s].risk_limit_lots);
+    if held > 0 && held <= cap {
+        let net = edge(risk,s,x,price,held,f);
+        if net.is_finite() && net > 0. { return held; }
     }
+    priced_lots(risk,s,x,price,1,f)
+}
+
+fn gross_edge(risk: &[SideRisk; 2], s: usize, price: i64, f: &Fair) -> f64 {
+    [1., -1.][s] * (f.price - price as f64)
+        - risk[s].market_width - risk[s].selection.premium_ticks
 }
 
 pub(super) fn edge(risk: &[SideRisk; 2], s: usize, x: i64, price: i64, n: i64, f: &Fair) -> f64 {
-    let b = [1., -1.][s] * (f.price - price as f64)
-        - risk[s].market_width - risk[s].selection.premium_ticks;
+    let b = gross_edge(risk, s, price, f);
     b * n as f64 - block_cost(risk, s, x, n, f)
 }
 
@@ -1078,48 +1097,38 @@ pub(super) fn edge(risk: &[SideRisk; 2], s: usize, x: i64, price: i64, n: i64, f
 pub(super) fn priced_lots(
     risk: &[SideRisk; 2], s: usize, x: i64, price: i64, minimum: i64, f: &Fair,
 ) -> i64 {
-    let cap = risk[s].risk_limit_lots;
-    let b = [1., -1.][s] * (f.price - price as f64)
-        - risk[s].market_width - risk[s].selection.premium_ticks;
-    // Reprice at flat. A single passive order cannot observe the new
-    // inventory state between fills. If the venue minimum forces a tail,
-    // quote only that minimum, and charge the tail its own opening cost.
-    let cap = unwind_capacity(x, minimum, cap, |tail| {
-        b * tail as f64 - block_cost(risk, s, 0, tail, f)
-    });
+    let cap = unwind_capacity(x, risk[s].risk_limit_lots);
+    let b = gross_edge(risk, s, price, f);
     if cap < minimum { return 0; }
-    if cap == minimum {
-        let net = edge(risk, s, x, price, minimum, f);
-        return if net.is_finite() && net > 0. { minimum } else { 0 };
+    // An opening block with nonpositive gross edge cannot pay its
+    // nonnegative cost. On a pure unwind with nonnegative gross edge,
+    // both the spread contribution and released cost increase up to cap.
+    if x >= 0 && b <= 0. { return 0; }
+    let net = |n| b * n as f64 - block_cost(risk, s, x, n, f);
+    if cap == minimum || (x < 0 && b >= 0.) {
+        let value = net(cap);
+        return if value.is_finite() && value > 0. { cap } else { 0 };
     }
     let row = &risk[if b < 0. { 1-s } else { s }];
     let k = coefficient(row, f);
-    let z = if b == 0. { 0. } else if k == 0. { f64::INFINITY } else {
+    let z = if k == 0. { f64::INFINITY } else {
         inverse_time(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9, row.holding_seconds, b.abs()/k)
     };
     let optimum = z.copysign(b) - x as f64;
-    integer_block(optimum, minimum, cap, |n| edge(risk, s, x, price, n, f))
+    integer_block(optimum, minimum, cap, net)
 }
 
-fn unwind_capacity(x: i64, minimum: i64, cap: i64, surplus: impl FnOnce(i64) -> f64) -> i64 {
-    if x >= 0 { return cap; }
-    let close = x.saturating_neg();
-    if close >= minimum { return cap.min(close); }
-    if cap < minimum { return 0; }
-    let net = surplus(minimum - close);
-    if net.is_finite() && net > 0. { minimum } else { 0 }
+fn unwind_capacity(x: i64, cap: i64) -> i64 {
+    if x < 0 { cap.min(x.saturating_neg()) } else { cap }
 }
 
 #[test]
-fn unwind_reprices_at_flat_except_independently_profitable_venue_dust() {
-    assert_eq!(unwind_capacity(-20, 5, 150, |_| unreachable!()), 20);
-    assert_eq!(unwind_capacity(-20, 5, 10, |_| unreachable!()), 10);
-    assert_eq!(unwind_capacity(0, 5, 150, |_| unreachable!()), 150);
-    assert_eq!(unwind_capacity(-2, 5, 150, |tail| { assert_eq!(tail, 3); 1. }), 5);
-    assert_eq!(unwind_capacity(-2, 5, 4, |_| unreachable!()), 0);
-    for net in [0., -1., f64::NAN] {
-        assert_eq!(unwind_capacity(-2, 5, 150, |_| net), 0);
+fn ordinary_order_never_rounds_a_close_through_flat() {
+    for close in [1, 8, 9, 20] {
+        assert_eq!(unwind_capacity(-close, 150), close);
     }
+    assert_eq!(unwind_capacity(-20, 10), 10);
+    assert_eq!(unwind_capacity(0, 150), 150);
 }
 
 fn integer_block(optimum: f64, minimum: i64, cap: i64, value: impl Fn(i64) -> f64) -> i64 {
@@ -1223,8 +1232,13 @@ pub(crate) fn assess(
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
         let half_width = market_width + inventory_width + selection.premium_ticks;
         let cap = limits[s].saturating_sub(before).max(0);
-        let risk_limit_lots = if reducing || q == 0 { cap } else {
-            replenishment_limit(cap, held, i.holding_age_ns, f.inventory_horizon_ns)
+        let risk_limit_lots = if reducing {
+            cap.min(before.saturating_neg().max(0))
+        } else if q == 0 { cap } else {
+            // Capacity already charges current exposure. Subtract released
+            // lots once so partial closes do not finance fresh additions.
+            let remaining = cap.saturating_sub(i.released_lots).max(0);
+            replenishment_limit(remaining, held, i.holding_age_ns, f.inventory_horizon_ns)
         };
         SideRisk {
             selection,

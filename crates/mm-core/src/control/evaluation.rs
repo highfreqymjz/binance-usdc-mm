@@ -54,7 +54,13 @@ impl Series {
         let Some(mut o) = self.open.take() else {
             return;
         };
-        if o.until <= now.min(o.end) || now < o.start {
+        // A fresh endpoint observed no later than the deadline replaces
+        // the previous quote. A later observation can never backfill it.
+        if now < o.start
+            || (now <= o.end && o.until < now)
+            || (now > o.end && o.until <= o.end)
+            || (now == o.end && until <= o.end)
+        {
             self.m.interrupted = self.m.interrupted.saturating_add(1);
             return;
         }
@@ -132,6 +138,13 @@ pub struct Report {
     pub production_by_lag_and_horizon_ns: BTreeMap<u64, BTreeMap<u64, Metrics>>,
     pub unavailable: Option<String>,
 }
+/// This cut only. Production groups by side, raw moments retain channel order.
+pub(crate) struct LiveForecast {
+    pub horizon: u64,
+    pub change: f64,
+    pub moments: ([f64; 2], f64, f64),
+}
+
 impl Evaluation {
     pub(crate) fn report(&self) -> Report {
         let map = |b: &BTreeMap<u64, Series>| b.iter().map(|(&k, v)| (k, v.m.clone())).collect();
@@ -192,7 +205,7 @@ impl Evaluation {
         now: u64,
         mid: f64,
         until: u64,
-        production: Option<(u64, u64, f64)>,
+        production: Option<LiveForecast>,
         inputs: impl FnOnce() -> Result<(&'a [Vec<f64>], &'a [f64])>,
     ) {
         self.advance_labels(now, mid, until);
@@ -207,7 +220,8 @@ impl Evaluation {
         {
             return;
         }
-        let Some((lag,t,change)) = production else { return };
+        let Some(LiveForecast { horizon: t, change, moments: (current, delta, qv) }) = production else { return };
+        let lag = 0;
         let Some(end) = now.checked_add(t) else { return };
         let first = self.reference.is_none();
         let reference = self.reference.get_or_insert_with(|| {
@@ -218,33 +232,31 @@ impl Evaluation {
             })
         });
         let run = || -> Result<()> {
-            let (memory, z) = inputs()?;
-            let live = p.baseline(z)?;
-            let op = r.operator(p)?;
-            let d = r.conditioned(z)?;
-            op.numerical_check(memory, &live, &d)?;
-            let baseline = (|| -> Result<_> {
-                let old = reference.law.baseline(z)?;
-                let fixed = reference.response.operator(&reference.law)?;
-                let frozen = reference.response.conditioned(z)?;
-                fixed.numerical_check(memory, &old, &frozen)?;
-                Ok((old, fixed, frozen))
-            })();
-            let mut issue = baseline.as_ref().err().cloned();
-            let (current, delta, qv) = op.forecast_moments(memory, &live, t, &d)?;
-            if !delta.is_finite() || !qv.is_finite() {
+            if !delta.is_finite() || !qv.is_finite() || !change.is_finite() {
                 return Err("invalid forecast moments".into());
             }
-            let mut shadow = None;
-            if t as f64 * 1e-9 <= reference.response.maximum_seconds
-                && let Ok((old, fixed, frozen)) = &baseline
-            {
-                match fixed.forecast_moments(memory, old, t, frozen) {
-                    Ok((_, x, v)) if x.is_finite() && v.is_finite() => shadow = Some((x, v)),
-                    Ok(_) => issue = Some("invalid frozen forecast".into()),
-                    Err(e) => issue = Some(e),
+            let mut issue = None;
+            let shadow = if t as f64 * 1e-9 > reference.response.maximum_seconds {
+                None
+            } else if epoch == reference.epoch {
+                // The reference is this exact installed law. Calibration
+                // already evaluated these raw moments on this memory cut.
+                Some((delta, qv))
+            } else {
+                let frozen = (|| -> Result<_> {
+                    let (memory, z) = inputs()?;
+                    let old = reference.law.baseline(z)?;
+                    let fixed = reference.response.operator(&reference.law)?;
+                    let marks = reference.response.conditioned(z)?;
+                    fixed.numerical_check(memory, &old, &marks)?;
+                    fixed.forecast_moments(memory, &old, t, &marks)
+                })();
+                match frozen {
+                    Ok((_, x, v)) if x.is_finite() && v.is_finite() => Some((x, v)),
+                    Ok(_) => { issue = Some("invalid frozen forecast".into()); None }
+                    Err(error) => { issue = Some(error); None }
                 }
-            }
+            };
             let window = Window {
                 start: now, end, epoch, mid, last: mid, until, counts: self.counts,
                 raw: delta, predicted_change: change, frozen: shadow,

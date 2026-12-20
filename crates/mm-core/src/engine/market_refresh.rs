@@ -68,7 +68,11 @@ impl State {
                     return Err("ambiguous external ticker mid".into());
                 }
             }
-            let mid = (ticker.bid as f64 + ticker.ask as f64) / (2. * units.tick as f64);
+            if ticker.bid % units.tick != 0 || ticker.ask % units.tick != 0 {
+                return Err("invalid external ticker grid".into());
+            }
+            // Use identical tick coordinates on both ticker and L2 cuts.
+            let mid = ((ticker.bid / units.tick) as f64 + (ticker.ask / units.tick) as f64) * 0.5;
             return Ok((mid, until, ticker, evidence));
         }
         let coverage = self.book.coverage.as_ref().ok_or("no public coverage")?;
@@ -111,7 +115,6 @@ impl State {
         let market = Arc::make_mut(m);
         let mut evaluation = std::mem::take(&mut market.evaluation);
         let mut calibration = std::mem::take(&mut market.calibration);
-        let previous = calibration.horizons().to_vec();
         if let (Some(model), Some(m)) = (self.model.as_deref(), self.market.as_deref())
             && m.degraded.is_none()
             && let Ok((mid, until, ticker, scope)) = self.public_cut(now)
@@ -126,14 +129,17 @@ impl State {
             calibration.advance_labels(now, mid, until, features.and_then(|z| z.get(1)).copied());
             let update = observed.as_ref().map_err(Clone::clone).and_then(|v| v.as_deref().ok_or_else(|| "missing market features".to_owned()))
                 .and_then(|z| calibration.observe(model, now, mid, until, z, &memory));
-            if let Err(reason) = update { calibration.refuse(reason); }
-            evaluation.observe(model, self.model_epoch, now, mid, until, calibration.opened(now), || {
+            let live = match update {
+                Ok(live) => live,
+                Err(reason) => { calibration.refuse(reason); None }
+            };
+            evaluation.observe(model, self.model_epoch, now, mid, until, live, || {
                 Ok((memory()?, features.ok_or("missing evaluation features")?))
             });
         } else {calibration.interrupt(); evaluation.interrupt();}
-        if previous.as_slice() != calibration.horizons() {
-            evaluation.retain_horizons(calibration.horizons());
-        }
+        // A retired horizon may have had an open window when the grid
+        // changed. Drop it once that window matures, even on a stable grid.
+        evaluation.retain_horizons(calibration.horizons());
         if let Some(m)=self.market.as_mut() {
             let m=Arc::make_mut(m);
             m.calibration=calibration;

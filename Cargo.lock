@@ -580,7 +580,6 @@ dependencies = [
  "flate2",
  "imbl",
  "libc",
- "memchr",
  "serde",
  "serde_json",
  "sha2",

@@ -21,6 +21,8 @@ pub struct Quality {
     pub bbo_seconds: f64,
     pub both_best_fraction: Option<f64>,
     pub resting_seconds: [f64; 2],
+    pub resting_lot_seconds: [f64; 2],
+    pub maker_lots_per_resting_lot_second: [Option<f64>; 2],
     pub mean_distance_ticks: [Option<f64>; 2],
     pub maker_lots_per_resting_second: [Option<f64>; 2],
     pub hold_p95_ns_upper: Option<u64>,
@@ -149,14 +151,15 @@ impl Realized {
         position: i64,
         after: i64,
         lot: i64,
-        resting: [bool; 2],
+        resting: [i64; 2],
         bbo: Option<[Option<f64>; 2]>,
     ) {
         if let Some((_, until, _)) = self.last {
             let seconds = until.min(to).saturating_sub(from) as f64 * 1e-9;
             self.report.covered_seconds += seconds;
             for s in 0..2 {
-                if resting[s] {
+                if resting[s] > 0 {
+                    self.report.resting_lot_seconds[s] += seconds * resting[s] as f64;
                     self.report.resting_seconds[s] += seconds;
                 }
             }
@@ -172,13 +175,13 @@ impl Realized {
                     }
                 }
             }
-            if resting == [true, true] {
+            if resting.iter().all(|&n| n > 0) {
                 self.both += seconds;
             }
             if position != 0 && lot > 0 {
                 self.report.inventory_seconds += seconds;
                 self.inventory += seconds * (position as f64 / lot as f64).abs();
-                if resting[usize::from(position > 0)] {
+                if resting[usize::from(position > 0)] > 0 {
                     self.reverse += seconds;
                 }
             }
@@ -342,6 +345,9 @@ impl State {
             if q.dist_seconds[s] > 0. {
                 r.mean_distance_ticks[s] = Some(q.dist[s] / q.dist_seconds[s]);
             }
+            if r.resting_lot_seconds[s] > 0. {
+                r.maker_lots_per_resting_lot_second[s] = Some(q.lots[s] / r.resting_lot_seconds[s]);
+            }
             if r.resting_seconds[s] > 0. {
                 r.maker_lots_per_resting_second[s] = Some(q.lots[s] / r.resting_seconds[s]);
             }
@@ -412,11 +418,11 @@ fn unassigned_execution_does_not_dilute_fair_edge() {
 #[test]
 fn reversal_is_not_a_completed_flat_excursion() {
     let mut r = Realized::default();
-    r.interval(0, 1, 0, 3, 1, [false; 2], None);
-    r.interval(1, 3, 3, -4, 1, [false; 2], None);
+    r.interval(0, 1, 0, 3, 1, [0; 2], None);
+    r.interval(1, 3, 3, -4, 1, [0; 2], None);
     assert_eq!(r.report.holds_through_zero, 1);
     assert_eq!(r.report.completed_holds, 0);
-    r.interval(3, 9, -4, 0, 1, [false; 2], None);
+    r.interval(3, 9, -4, 0, 1, [0; 2], None);
     assert_eq!(r.durations.get(&8), Some(&1));
     assert_eq!(r.report.completed_holds, 1);
 }

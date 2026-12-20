@@ -18,6 +18,7 @@ pub struct ControlInputs<'a> {
     pub(crate) memory: Vec<Vec<f64>>,
     pub(crate) features: Option<Vec<f64>>,
     pub(crate) joint_extra_lots: i64,
+    pub(crate) released_lots: i64,
     pub(crate) holding_age_ns: Option<u64>,
     pub(crate) holding_by_side: [Option<f64>; 2],
     pub(crate) feedback: super::risk::Feedback,

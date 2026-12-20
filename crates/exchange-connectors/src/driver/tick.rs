@@ -404,6 +404,13 @@ impl Driver {
                             read_rules,
                         )?);
                         self.last_full_started_ns = Some(now);
+                        let longest = engine.state().requests.budget.limits.values()
+                            .map(|l| l.window_ms).max().ok_or("missing request limits")?
+                            .checked_mul(1_000_000).ok_or("request window overflow")?;
+                        while self.full_starts.front().is_some_and(|&at| now.saturating_sub(at) > longest) {
+                            self.full_starts.pop_front();
+                        }
+                        self.full_starts.push_back(now);
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
                     }
                     Some(Cycle::Light(start)) => {

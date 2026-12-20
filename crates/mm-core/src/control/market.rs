@@ -433,25 +433,42 @@ fn prefix_bounds(book: &Book, side: i64, levels: usize, upper: &Display, lower: 
     let tree = if descending { &book.bids } else { &book.asks };
     let coverage = book.coverage.as_ref().ok_or("uncovered external book")?;
     let covered = |p| if descending { p >= coverage.bid_floor } else { p <= coverage.ask_ceiling };
-    let (last, raw) = tree.prefix(levels, descending)
-        .filter(|(p,_)| covered(*p)).ok_or("uncovered depth prefix")?;
-    let mut removed = [0i128;2];
-    let mut skips = 0;
-    for (&key,&hi) in upper.range((side,i64::MIN)..=(side,i64::MAX)) {
+    // Advance each prefix only when a price already inside it can
+    // disappear. Deep own orders cannot pull unrelated raw levels into
+    // this feature. Visit prices, never individual displayed lots.
+    let mut ranks = [levels; 2];
+    let mut removed = [0i128; 2];
+    let mut prices = upper.range((side, i64::MIN)..=(side, i64::MAX));
+    while let Some((&key, &hi)) = if descending { prices.next_back() } else { prices.next() } {
+        if !covered(key.1) { break; }
+        let (rank, quantity) = tree.rank(key.1, descending)
+            .unwrap_or_else(|| (tree.insertion_rank(key.1, descending), 0));
+        if rank > ranks[1] { break; }
         let lo = lower.get(&key).copied().unwrap_or(0);
-        let d = i128::from(tree.get(&key.1).copied().unwrap_or(0));
+        let d = i128::from(quantity);
         if lo < 0 || hi < lo || d < lo {
             return Err("contradictory displayed depth".into());
         }
-        if d > 0 && hi >= d { skips += 1; }
-        if (descending && key.1 >= last) || (!descending && key.1 <= last) {
-            removed[0] += lo;
-            removed[1] += hi.min(d);
+        if d == 0 { continue; }
+        // Mandatory skips define the shortest prefix; possible skips
+        // define the longest. All additional external sizes are nonnegative.
+        if rank <= ranks[0] {
+            removed[0] += hi.min(d);
+            if lo == d { ranks[0] = ranks[0].checked_add(1).ok_or("rank overflow")?; }
         }
+        removed[1] += lo;
+        if hi >= d { ranks[1] = ranks[1].checked_add(1).ok_or("rank overflow")?; }
     }
-    let (_, extended) = tree.prefix(levels.checked_add(skips).ok_or("rank overflow")?, descending)
-        .filter(|(p,_)| covered(*p)).ok_or("uncertain depth outside coverage")?;
-    Ok([raw-removed[1], extended-removed[0]])
+    let prefix = |rank| tree.prefix(rank, descending)
+        .filter(|(p,_)| covered(*p)).ok_or("uncertain depth outside coverage");
+    let (last, extended) = prefix(ranks[1])?;
+    let covered_prices = if descending { (side, last)..=(side, i64::MAX) }
+        else { (side, i64::MIN)..=(side, last) };
+    if lower.range(covered_prices).any(|(key, &lo)| lo != 0 && !upper.contains_key(key)) {
+        return Err("missing displayed upper bound".into());
+    }
+    let raw = if ranks[0] == ranks[1] { extended } else { prefix(ranks[0])?.1 };
+    Ok([raw - removed[0], extended - removed[1]])
 }
 
 fn imbalance_bounds([b0,b1]: [i128;2], [a0,a1]: [i128;2]) -> Result<[f64;2]> {
