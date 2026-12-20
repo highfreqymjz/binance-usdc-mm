@@ -77,6 +77,7 @@ impl Driver {
         accounting_policy: &mm_core::input::AccountingTimePolicy,
         time: TimeRange,
         timestamp: u64,
+        mut admission: crate::execution::AdmissionTrace,
     ) -> Result<bool> {
         let intent = engine.state().commands.get(&command_id);
         if intent.is_some_and(|i| !self.route_ready(i)) {
@@ -95,8 +96,15 @@ impl Driver {
         } else {
             (timestamp, time)
         };
+        admission.submit_ns = self.clock.now_ns()?;
+        admission.prior_publications = engine.journal_fsyncs().saturating_sub(admission.prior_publications);
         match self.start_dispatch(engine, session, command_id, time, timestamp) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                for task in self.dispatch.iter_mut().chain(self.staged_leg.iter_mut()) {
+                    task.admission = Some(admission);
+                }
+                Ok(true)
+            }
             // Shared usage can change between selection and Attempt.
             // Only an unadmitted command can wait for a fresh check.
             Err(reason) if budget_refused(&reason)
@@ -130,9 +138,12 @@ impl Driver {
             engine.set_before_fact(std::sync::Arc::new(move || hold.hold()));
             self.hold_bound = true;
         }
+        let driver_ns = self.clock.now_ns()?;
+        let publications = engine.journal_fsyncs();
         self.note_command_session(engine)?;
         self.reads.collect_abandoned(engine)?;
         let protection_ready = self.protect_requests(engine)?;
+        let protected_ns = self.clock.now_ns()?;
         if self.dispatch.is_none()
             && !self.protection.write_pending()
             && self.last_renew.elapsed().as_millis() >= u128::from(self.config.lease_ms / 3)
@@ -296,7 +307,9 @@ impl Driver {
         // next_work includes current command evidence and joint risk. Reuse
         // its Submit only at the identical writer sequence and scheduler time.
         let selected_at = engine.state().sequence;
+        let checked_ns = self.clock.now_ns()?;
         let mut selected = None;
+        let mut unchanged_work = None;
         let protective_write = if let Some(kind) = self.protection.pending_write_kind() {
             Some(kind)
         } else {
@@ -332,13 +345,20 @@ impl Driver {
                 {
                     Some(if algo { Kind::CancelAllAlgoOrders } else { Kind::CancelAllOrders })
                 }
-                _ => None,
+                other => {
+                    unchanged_work = Some(other);
+                    None
+                }
             }
         };
         if let Some(kind) = protective_write {
             self.poll_protection(engine, session, kind, time, timestamp)?;
             return Ok(None);
         }
+        let admission = crate::execution::AdmissionTrace {
+            driver_ns, protected_ns, ready_ns: now, checked_ns,
+            selected_ns: self.clock.now_ns()?, submit_ns: 0, prior_publications: publications,
+        };
         // Safe exit outranks recovery: a prepared cancel/reduce is sent, and
         // the kernel's next emergency step is journaled, before account reads.
         if self.safe_exit(engine, session, now, time, timestamp)? {
@@ -388,7 +408,7 @@ impl Driver {
             && let Some(command_id) = self.maker_write_ready(engine, now, risk_open,
                 selected.filter(|_| engine.state().sequence == selected_at),
                 self.last_light.map(|wave| wave.actual_ns))?
-            && self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp)?
+            && self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp, admission)?
         {
             if self.recovery.take().is_some() {
                 self.reads.abandon(engine)?;
@@ -454,7 +474,7 @@ impl Driver {
                             && let Some(command_id) = self.maker_write_ready(engine, now, risk_open,
                                 selected.filter(|_| engine.state().sequence == selected_at),
                                 None)?
-                            && self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp)?
+                            && self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp, admission)?
                         {
                             return Ok(None);
                         }
@@ -635,14 +655,17 @@ impl Driver {
         }
         let command = self.next_safety_command(engine.state(), now)
             .or_else(|| selected.filter(|_| engine.state().sequence == selected_at));
-        let id = engine.state().next_command_id()?;
-        let work = command.map_or_else(
-            || engine.next_work(now, id),
-            |command_id| Ok(mm_core::engine::Work::Submit { command_id }),
-        )?;
+        // Reuse even a non-submit result only on the original scheduler cut.
+        let work = if let Some(command_id) = command {
+            Work::Submit { command_id }
+        } else if engine.state().sequence == selected_at && let Some(work) = unchanged_work {
+            work
+        } else {
+            engine.next_work(now, engine.state().next_command_id()?)?
+        };
         match work {
             mm_core::engine::Work::Submit { command_id } => {
-                self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp)?;
+                self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp, admission)?;
                 Ok(None)
             }
             mm_core::engine::Work::ProtectiveCancel { plan, expires_ns } => {

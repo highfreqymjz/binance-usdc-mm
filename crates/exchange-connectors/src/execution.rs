@@ -473,6 +473,18 @@ const WRITE_REVOKED: u8 = 1;
 const WRITE_STARTED: u8 = 2;
 const WRITE_PAUSED: u8 = 3;
 
+/// Service-clock boundaries in the successful scheduler turn only.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub(crate) struct AdmissionTrace {
+    pub driver_ns: u64,
+    pub protected_ns: u64,
+    pub ready_ns: u64,
+    pub checked_ns: u64,
+    pub selected_ns: u64,
+    pub submit_ns: u64,
+    pub prior_publications: u64,
+}
+
 /// Local times of one order write, for the operating latency windows
 /// (#408): the Attempt event, the wait for its durable watermark, the socket
 /// handoff and the receipt of the response. `attempt_ns`, `send_ns` and
@@ -481,6 +493,7 @@ const WRITE_PAUSED: u8 = 3;
 #[derive(Debug, Clone, Copy)]
 pub struct SendTrace {
     pub command_id: u64,
+    pub(crate) admission: Option<AdmissionTrace>,
     pub decision_ingress_ns: Option<u64>,
     pub attempt_ns: u64,
     /// Local admission sample before encoding on WS. REST uses the same
@@ -717,6 +730,7 @@ impl WsWriter {
 
 pub struct AsyncDispatch {
     id: u64,
+    pub(crate) admission: Option<AdmissionTrace>,
     decision_ingress_ns: Option<u64>,
     binding: Binding,
     accounting_time: TimeRange,
@@ -1042,6 +1056,7 @@ impl AsyncDispatch {
             };
             let dispatch = Self {
                 id,
+                admission: None,
                 decision_ingress_ns: None,
                 binding: binding.clone(),
                 accounting_time: options.accounting_time,
@@ -1082,6 +1097,7 @@ impl AsyncDispatch {
         SendTrace {
             permit_sample_ns: (permit != 0).then_some(permit),
             command_id: self.id,
+            admission: self.admission,
             decision_ingress_ns: self.decision_ingress_ns,
             attempt_ns: self.attempt_ns,
             durable_wait_ns: self.durable_wait_ns,

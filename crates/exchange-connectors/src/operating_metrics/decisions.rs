@@ -152,7 +152,7 @@ impl OperatingMetrics {
             self.touch_log.emit(Event::new(Category::Operating, Reason::CommandTiming)
                 .command(trace.command_id).state_sequence(state.sequence)
                 .diagnostic(serde_json::json!({
-                    "stage": "dispatch", "decision_ingress_ns": trace.decision_ingress_ns,
+                    "stage": "dispatch", "admission":trace.admission, "decision_ingress_ns": trace.decision_ingress_ns,
                     "checked_ns": intent.and_then(|i| i.decision_certificate.as_ref()).map(|c| c.checked_ns),
                     "created_ns": intent.map(|i| i.created_ns), "attempt_ns": trace.attempt_ns,
                     "origin":intent.map(|i|i.origin),
