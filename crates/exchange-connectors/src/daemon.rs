@@ -1089,8 +1089,9 @@ pub(crate) fn run_claimed(
             let maximum_drain = delivery.saturating_sub(serving.elapsed());
             let draining = Instant::now();
             let mut drain_cut = false;
+            let mut adjacent_fee = None;
             loop {
-                if crate::batch_due(draining, drained, maximum_drain) {
+                if adjacent_fee.is_none() && crate::batch_due(draining, drained, maximum_drain) {
                     drain_cut = true;
                     break;
                 }
@@ -1127,7 +1128,8 @@ pub(crate) fn run_claimed(
                 if overload_open.is_some() && !ingress.public_queued() {
                     declare_overload_gap!();
                 }
-                let Ok(received) = ingress.next() else {
+                let completing_fee = adjacent_fee.is_some();
+                let Ok(received) = adjacent_fee.take().map_or_else(|| ingress.next(), Ok) else {
                     break;
                 };
                 // The debit survives queue removal, all early exits, and
@@ -1281,7 +1283,14 @@ pub(crate) fn run_claimed(
                                     latency.record(Stage::PrivateEventToReceiveLower, lower);
                                     latency.record(Stage::PrivateEventToReceiveUpper, upper);
                                 }
-                                session
+                                let lite = evidence.as_ref().as_ref().ok()
+                                    .filter(|e| e.event == "TRADE_LITE");
+                                let fill = lite.and_then(|e| match e.fills.as_slice() {
+                                    [f] if !e.foreign && !e.unknown => Some(f.clone()),
+                                    _ => None,
+                                });
+                                let is_lite = lite.is_some();
+                                let result = session
                                     .private_decoded_at(
                                         &mut engine,
                                         *evidence,
@@ -1290,7 +1299,28 @@ pub(crate) fn run_claimed(
                                         record.wall_time_ns,
                                         Some(record.connection),
                                     )
-                                    .map(|_| ())
+                                    .map(|_| ());
+                                if is_lite {
+                                    let state = engine.state();
+                                    let position = state.ledger.position;
+                                    if result.is_ok() && shutdown.is_none() && !execution.emergency_only
+                                        && state.halted.is_empty() && state.position_confirmed
+                                        && state.ledger.missing_fees() == 1
+                                        && state.pending_commands().next().is_none()
+                                        && let Some(fill) = fill
+                                        && state.active_orders().len() == 1
+                                        && let Some((_, order)) = state.active_orders().next()
+                                        && order.order.side == -position.signum() && position != 0
+                                        && order.order.remaining_bound() <= position.saturating_abs()
+                                    {
+                                        adjacent_fee = ingress.take_fee(record.connection, &fill);
+                                    }
+                                    if adjacent_fee.is_none() { session.protect_private_cut(&mut engine)?; }
+                                } else if completing_fee && (result.is_err() || engine.state().ledger.missing_fees() != 0) {
+                                    // Duplicate or rejected frames can bypass apply_frame.
+                                    session.protect_private_cut(&mut engine)?;
+                                }
+                                result
                             }
                         };
                         let apply_ns = u64::try_from(applying.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1305,6 +1335,7 @@ pub(crate) fn run_claimed(
                                     "event_ms": event_ms, "transaction_ms": transaction_ms,
                                     "receive_ns": record.receive_ns, "apply_start_ns": now,
                                     "apply_elapsed_ns": apply_ns, "applied": applied.is_ok(),
+                                    "adjacent_fee": adjacent_fee.is_some(),
                                     "fees_pending": engine.state().ledger.missing_fees(),
                                 })));
                         }
@@ -1375,7 +1406,7 @@ pub(crate) fn run_claimed(
                             }
                             failures += 1;
                             report_input_fault(&runlog, engine.state(), private, reason);
-                        } else if shutdown.is_none() && !execution.emergency_only
+                        } else if adjacent_fee.is_none() && shutdown.is_none() && !execution.emergency_only
                             && session.review_working_orders(&mut engine)?
                         {
                             // Give a ready cancellation the driver immediately.

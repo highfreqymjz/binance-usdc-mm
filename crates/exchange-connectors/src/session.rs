@@ -642,6 +642,11 @@ impl Session {
         self.refresh_health(engine, now_ns)
     }
 
+    pub(crate) fn protect_private_cut(&self, engine: &mut Engine) -> Result<()> {
+        let now = engine.state().clock_ns;
+        self.observe_model(engine, None, now, Review::Protect)
+    }
+
     /// Run after the ingress handler has paired private balance evidence.
     /// Use the single existing worker. While it is busy, the latest state
     /// supersedes intermediate cuts without adding jobs to its inbox.
@@ -798,8 +803,11 @@ impl Session {
             return Ok(sequence);
         }
         if self.defer_economic_review {
+            // The live ingress driver closes this review immediately or
+            // after the adjacent fee report, before any dispatch.
+            let lite = source.name == "private/TRADE_LITE";
             self.pending_review_source = Some(source);
-            self.observe_model(engine, None, apply_ns, Review::Protect)?;
+            if !lite { self.observe_model(engine, None, apply_ns, Review::Protect)?; }
         } else {
             self.observe_model(engine, Some(&source), apply_ns, Review::Evaluate)?;
         }

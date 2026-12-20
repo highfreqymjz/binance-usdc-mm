@@ -131,3 +131,48 @@ impl Ingress {
             .and_then(|side| self.heads[side].as_ref().map(|(_, order)| *order))
     }
 }
+
+impl Ingress {
+    /// Consume only the already-ready next frame. Never wait for a fee,
+    /// jump a public update or infer a fee from another execution.
+    pub(super) fn take_fee(&mut self, connection: u32, lite: &crate::private::Fill) -> Option<Handed> {
+        if self.ready()? != 1 { return None; }
+        let (record, _) = self.heads[1].as_ref()?.0.as_ref().ok()?;
+        if record.connection != connection { return None; }
+        let stream::Body::Private(packet) = &record.body else { return None };
+        let packet = packet.as_ref().as_ref().ok()?;
+        let [full] = packet.fills.as_slice() else { return None };
+        if packet.foreign || packet.unknown || packet.event != "ORDER_TRADE_UPDATE"
+            || !completes_fee(lite, full)
+        { return None; }
+        self.heads[1].take().map(|(frame, _)| frame)
+    }
+}
+
+fn completes_fee(a: &crate::private::Fill, b: &crate::private::Fill) -> bool {
+    a.fee.is_none() && b.fee.is_some() && b.maker == Some(true)
+        && a.maker != Some(false) && a.symbol == b.symbol && a.external_id == b.external_id
+        && a.exchange_order_id == b.exchange_order_id && a.client_id == b.client_id
+        && a.side == b.side && a.quantity == b.quantity && a.price == b.price
+}
+
+#[test]
+fn adjacent_fee_requires_same_execution_and_explicit_commission() {
+    let lite = crate::private::Fill {
+        external_id: "454184466".into(), client_id: None, exchange_order_id: "order".into(),
+        symbol: "SOLUSDC".into(), side: 1, quantity: 9, price: 6045,
+        fee: None, fee_residual: 0, fee_currency: None, maker: Some(true),
+        event_ms: 1, evidence_hash: String::new(),
+    };
+    let mut full = lite.clone();
+    assert!(!completes_fee(&lite, &full));
+    full.fee = Some(0);
+    assert!(completes_fee(&lite, &full));
+    full.fee = Some(1);
+    assert!(completes_fee(&lite, &full));
+    full.quantity += 1;
+    assert!(!completes_fee(&lite, &full));
+    full.quantity = lite.quantity;
+    full.external_id.push('0');
+    assert!(!completes_fee(&lite, &full));
+}
