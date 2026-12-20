@@ -15,6 +15,39 @@ fn abandoned_full_read_does_not_claim_a_terminal_attempt() {
     assert!(needs_post_attempt_read(10, None));
 }
 
+fn urgent_read(terminal: Option<u64>, stopping: bool, ledger_halt: bool) -> bool {
+    terminal.is_some() || (stopping && ledger_halt)
+}
+
+fn full_slot_available(
+    starts: &std::collections::VecDeque<u64>, now: u64, window_ms: u64, spacing_ms: u64, urgent: bool,
+) -> Result<bool> {
+    use crate::binance_request_load::{per_window, scheduled_starts, Work};
+    let window = window_ms.checked_mul(1_000_000).ok_or("request window overflow")?;
+    let bound = if urgent {
+        scheduled_starts(Work::Full, window_ms, spacing_ms)?
+    } else {
+        per_window(window_ms, spacing_ms)?
+    };
+    let oldest = usize::try_from(bound - 1).ok().and_then(|index| starts.iter().rev().nth(index));
+    Ok(oldest.is_none_or(|&at| now.saturating_sub(at) > window))
+}
+
+#[test]
+fn shutdown_after_reduce_fill_keeps_burst_budget_until_reconciled() {
+    // 446e43e7: after the private fill the command no longer needs to
+    // be present for the ledger halt to request a complete snapshot.
+    let ms = 1_000_000u64;
+    let mut starts = [75785, 90790, 105796, 120802, 123940].map(|t| t * ms).into();
+    let fits = |starts: &_, t, urgent| full_slot_available(starts, t * ms, 60000, 15001, urgent).unwrap();
+    assert!(!fits(&starts, 124348, urgent_read(None, false, true)));
+    assert!(!fits(&starts, 150790, urgent_read(None, true, false)));
+    assert!(fits(&starts, 150791, false));
+    assert!(fits(&starts, 124348, urgent_read(None, true, true)));
+    starts.extend([124349, 124350, 124351].map(|t| t * ms));
+    assert!(!fits(&starts, 124352, urgent_read(Some(124348), true, true)));
+}
+
 impl Driver {
     /// Whether a due deadman renewal may be sent now: admitted at `now`, it
     /// completes within `maximum_admission_ms`, before any health deadline
@@ -114,7 +147,7 @@ impl Driver {
         // next scheduler turn. Only full reconciliation clears the ledger
         // halt. Keep its burst eligibility independent of command lifetime.
         let stopping = self.config.emergency_only || state.halted.contains("shutdown_requested");
-        let urgent = terminal.is_some() || (stopping && state.halted.contains("reconciliation_required"));
+        let urgent = urgent_read(terminal, stopping, state.halted.contains("reconciliation_required"));
         // Count all starts, even expired/abandoned ones. Advancing may use
         // unused slots, never increase the validated load in any window.
         // Stop and sweep explicitly clear last_full_started_ns for a mandatory read.
@@ -125,18 +158,7 @@ impl Driver {
                 if !name.starts_with("x-mbx-used-weight-") && !query.get(name).is_some_and(|&n| n > 0) {
                     continue;
                 }
-                let window = limit.window_ms.checked_mul(1_000_000).ok_or("request window overflow")?;
-                // Ordinary work cannot spend the terminal reconciliation slot.
-                let bound = if urgent {
-                    crate::binance_request_load::scheduled_starts(
-                        crate::binance_request_load::Work::Full, limit.window_ms, light.full_spacing_ms)?
-                } else {
-                    crate::binance_request_load::per_window(limit.window_ms, light.full_spacing_ms)?
-                };
-                if let Ok(index) = usize::try_from(bound - 1)
-                    && self.full_starts.iter().rev().nth(index)
-                        .is_some_and(|&at| now.saturating_sub(at) <= window)
-                {
+                if !full_slot_available(&self.full_starts, now, limit.window_ms, light.full_spacing_ms, urgent)? {
                     full_ready = false;
                     break;
                 }
