@@ -66,6 +66,9 @@ const MAGIC: &[u8; 8] = b"MMACCT01";
 // splices. Its last 32 bytes authenticate the complete committed generation.
 const DELTA: &[u8; 8] = b"MMDLT001";
 struct Image {
+    // Immutable prefix of this inode while edits accumulate. When there
+    // are no edits, body itself is the checkpoint.
+    checkpoint: Option<Vec<u8>>,
     body: Vec<u8>,
     root: [u8; 32],
     base: usize,
@@ -268,7 +271,11 @@ fn read_image(file: &mut File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode(mut bytes: Vec<u8>) -> Result<(u64, [u8; 32], Vec<u8>, Option<(usize, usize, [u8;32])>)> {
+type Decoded = (u64, [u8; 32], Vec<u8>, Option<(usize, usize, [u8;32])>);
+fn decode(bytes: Vec<u8>) -> Result<Decoded> {
+    decode_account(bytes, None)
+}
+fn decode_account(mut bytes: Vec<u8>, checkpoint: Option<&mut Option<Vec<u8>>>) -> Result<Decoded> {
     if bytes.len() <= 80 { return Err("short permanent ledger".into()); }
     let end = bytes.len() - 32;
     let sequence = u64::from_le_bytes(bytes[8..16].try_into().map_err(err)?);
@@ -292,6 +299,7 @@ fn decode(mut bytes: Vec<u8>) -> Result<(u64, [u8; 32], Vec<u8>, Option<(usize, 
         if seal(&bytes[..48],base,root)[..] != bytes[end..] {
             return Err("account delta checksum mismatch".into());
         }
+        if let Some(slot) = checkpoint { *slot = Some(initial.to_vec()); }
         (body, Some((base, base + log.len(), root)))
     } else { return Err("invalid permanent ledger format".into()); };
     Ok((sequence, hash, body, layout))
@@ -348,7 +356,8 @@ impl Journal {
         let mut file = regular(path, true)?;
         file.try_lock().map_err(err)?;
         let before = stamp(&file.metadata().map_err(err)?);
-        let (seq, hash, body, layout) = decode(read_image(&mut file)?)?;
+        let mut checkpoint = None;
+        let (seq, hash, body, layout) = decode_account(read_image(&mut file)?, Some(&mut checkpoint))?;
         if stamp(&file.metadata().map_err(err)?) != before {
             return Err("account changed during recovery".into());
         }
@@ -359,7 +368,7 @@ impl Journal {
         // first swap. Its verified physical layout can continue the chain.
         let (base, end, root) = layout.unwrap_or_else(||
             (body.len(), body.len(), Sha256::digest(&body).into()));
-        j.active = Some(Image { body: body.clone(), base, end, root, stamp: before });
+        j.active = Some(Image { checkpoint, body: body.clone(), base, end, root, stamp: before });
         j.owner = Some(file);
         j.durable = seq;
         j.check_owner()?;
@@ -501,13 +510,20 @@ impl Journal {
         if prior.as_ref().is_some_and(|image| image.stamp != stamp(&metadata)) {
             return Err("inactive ledger changed outside publisher".into());
         }
-        // Stop constructing a delta as soon as it cannot beat a checkpoint
-        // or fit this class's physical budget. Equality favors compaction.
+        // Compact the *log*, not the unchanged checkpoint. Never edit
+        // the active inode. Both layouts use the same authenticated replay.
         let patch = prior.as_ref().and_then(|image| {
-            let used = image.end - image.base;
-            let smaller = body.len().checked_sub(9)?.checked_sub(used)?;
-            let available = budget.checked_sub(88)?.checked_sub(image.end as u64)?;
-            splices(&image.body, &body, smaller.min(available as usize))
+            let room = |end: usize| {
+                let smaller = body.len().checked_sub(9)?.checked_sub(end - image.base)?;
+                let physical = budget.checked_sub(88)?.checked_sub(end as u64)?;
+                Some(smaller.min(physical as usize))
+            };
+            if let Some(delta) = room(image.end).and_then(|n| splices(&image.body, &body, n)) {
+                return Some((image.end, image.root, delta));
+            }
+            let base = image.checkpoint.as_deref()?;
+            let delta = splices(base, &body, room(image.base)?)?;
+            Some((image.base, Sha256::digest(base).into(), delta))
         });
         let mut header = [0u8; 48];
         header[8..16].copy_from_slice(&seq.to_le_bytes());
@@ -515,14 +531,14 @@ impl Journal {
         let compared = Instant::now();
         let mut written = 80u64;
         let mut extents = 0usize;
-        let (root,base,end,checksum,offset) = if let (Some(image),Some(delta)) = (&prior,&patch)
-            && (image.end > image.base || !delta.is_empty())
-            && let Some(end) = image.end.checked_add(delta.len())
+        let (root,base,end,checksum,offset) = if let (Some(image),Some((from, initial_root, delta))) = (&prior,patch)
+            && (from > image.base || !delta.is_empty())
+            && let Some(end) = from.checked_add(delta.len())
         {
             header[..8].copy_from_slice(DELTA);
-            let mut root = image.root;
-            frames(delta, |frame,_,_| { root = extend(root,frame); extents += 1; Ok(()) })?;
-            file.write_all_at(delta, 48 + image.end as u64).map_err(err)?;
+            let mut root = initial_root;
+            frames(&delta, |frame,_,_| { root = extend(root,frame); extents += 1; Ok(()) })?;
+            file.write_all_at(&delta, 48 + from as u64).map_err(err)?;
             file.write_all_at(&(image.base as u64).to_le_bytes(), 48 + end as u64).map_err(err)?;
             written += delta.len() as u64 + 8;
             (root, image.base, end, seal(&header,image.base,root), 88 + end as u64)
@@ -531,7 +547,7 @@ impl Journal {
             // A delta image may equal the requested logical body while its
             // physical payload still starts with a different checkpoint.
             if !prior.as_ref().is_some_and(|image|
-                image.base == image.end && image.body == body)
+                image.checkpoint.as_ref().unwrap_or(&image.body) == &body)
             {
                 file.write_all_at(&body, 48).map_err(err)?;
                 written += body.len() as u64;
@@ -570,7 +586,11 @@ impl Journal {
                 (updated-compared).as_micros(), (synced-updated).as_micros(),
                 (swapped-synced).as_micros(), (durable-swapped).as_micros());
         }
-        self.active = Some(Image { body, root, base, end,
+        let checkpoint = if end > base {
+            let image = prior.ok_or("missing physical ledger checkpoint")?;
+            Some(image.checkpoint.unwrap_or(image.body))
+        } else { None };
+        self.active = Some(Image { checkpoint, body, root, base, end,
             stamp: stamp(&self.owner.as_ref().ok_or("missing ledger owner")?.metadata().map_err(err)?) });
         Ok((written,offset))
     }
@@ -786,4 +806,33 @@ fn delta_budget_includes_every_frame_and_payload() {
     assert_eq!(splices(&old, &new, delta.len()), Some(delta.clone()));
     assert!(splices(&old, &new, delta.len()-1).is_none());
     assert_eq!(splices(&old, &old, 0), Some(Vec::new()));
+}
+
+#[test]
+fn single_frame_budget_survives_rotation_and_reopen() {
+    let path = std::env::temp_dir().join(format!("mm-compact-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let mut journal = Journal::new(&path, 65536, (1, [0; 32]));
+    let delta_bytes = 88 + FRAME_HEADER as u64 + 1;
+    let mut body = vec![0u8; 1024];
+    for seq in 1..=8 {
+        journal.limit = body.len() as u64 + delta_bytes;
+        *body.last_mut().unwrap() = seq as u8;
+        let hash = [seq as u8; 32];
+        let before = journal.appended_bytes();
+        journal.accept(seq, hash, Class::Safety, Some(body.clone())).unwrap();
+        assert_eq!(Journal::read(&path).unwrap(), (seq, hash, body.clone()));
+        // The first publication after reopening has no staging inode.
+        if seq > 2 && seq != 6 {
+            assert_eq!(journal.appended_bytes() - before, delta_bytes);
+        }
+        if seq == 5 {
+            drop(journal);
+            let (reopened, restored) = Journal::open(&path, 65536).unwrap();
+            assert_eq!(restored, body);
+            journal = reopened;
+        }
+    }
+    drop(journal);
+    std::fs::remove_file(path).unwrap();
 }

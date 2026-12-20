@@ -492,26 +492,26 @@ pub(crate) fn target(
             eligibility[s] = Eligibility::RetainPriority;
             continue;
         }
-        if can_keep[s] {
-            priority_checks[s] = old[s].and_then(|o| {
-                priority(
-                    &clock,
-                    i,
-                    &fair,
-                    s,
-                    price,
-                    o,
-                )
-            });
-        }
-        sides[s] = if priority_checks[s].is_some_and(|p| match p.measured_wait_ratios {
-            Some([a, b]) => {
-                // Feedback observes restricted waits through this horizon.
-                let horizon = fair.horizon_ns as f64 * 1e-9;
-                p.keep_seconds.min(horizon) * a <= p.replace_seconds.min(horizon) * b
+        // Do not give up a safe queue position for an improvement that
+        // would already fail the next renewal on this same market cut.
+        let retain = can_keep[s] && old[s].is_some_and(|o| {
+            let renew = super::risk::priced_lots(&keep, s, before[s], price, min, &fair);
+            if renew < min { return true; }
+            size[s] = size[s].min(renew);
+            priority_checks[s] = priority(&clock, i, &fair, s, price, o);
+            let Some(p) = priority_checks[s] else { return false };
+            let horizon = fair.horizon_ns as f64 * 1e-9;
+            let mut wait = [p.keep_seconds, p.replace_seconds];
+            if let Some([a,b]) = p.measured_wait_ratios {
+                wait = [wait[0].min(horizon) * a, wait[1].min(horizon) * b];
             }
-            None => p.keep_seconds <= p.replace_seconds,
-        }) {
+            // A first execution is a common one-lot economic comparison.
+            // Multiply across to avoid dividing by zero at the front.
+            let current = super::risk::edge(&keep, s, before[s], o.price_ticks, 1, &fair);
+            let improved = super::risk::edge(&risk, s, before[s], price, 1, &fair);
+            current * wait[1] >= improved * wait[0]
+        });
+        sides[s] = if retain {
             eligibility[s] = Eligibility::RetainPriority;
             size[s] = held[s];
             Side::Hold
@@ -662,6 +662,12 @@ pub(crate) struct Holding {
     durations: [imbl::OrdMap<u64, u64>; 2],
 }
 impl Holding {
+    pub(crate) fn age_ns(&self, position: i64, now: u64) -> Option<u64> {
+        if position == 0 { return None; }
+        let start = self.opened[usize::from(position > 0)]?;
+        now.checked_sub(start)
+    }
+
     pub(crate) fn record(&mut self, before: i64, after: i64, now: u64) {
         if before.signum() == after.signum() {
             return;
@@ -686,10 +692,14 @@ impl Holding {
         if q == 0 {
             return None;
         }
-        let age = if position.signum() == q.signum() {
-            now.checked_sub(self.opened[usize::from(q > 0)]?)?
-        } else {
-            0
+        // A reversal keeps both clocks running until an actual flat cut.
+        // Price a possible flip back with the very same age that record()
+        // would retain after that fill. A restored live side with no known
+        // start still has no measurable age.
+        let age = match self.opened[usize::from(q > 0)] {
+            Some(start) => now.checked_sub(start)?,
+            None if position.signum() == q.signum() => return None,
+            None => 0,
         };
         let mut weight = 0.;
         let mut total = 0.;

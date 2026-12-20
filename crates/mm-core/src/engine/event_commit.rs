@@ -340,10 +340,7 @@ impl State {
                     }
                     let delta = book_execution(&mut self.ledger, &mut self.config, trade.clone())?;
                     self.halted.insert(reason.clone());
-                    self.halted.insert("account_refresh_required".into());
-                    self.position_confirmed = false;
-                    self.health = None;
-                    self.safety.health = None;
+                    self.require_account_refresh();
                     self.last_decision = None;
                     if delta != 0 && self.model.is_some() {
                         self.apply_scoped(&Event::ModelFault {
@@ -390,10 +387,7 @@ impl State {
                         // remain authoritative even if its cumulative
                         // claim conflicts with an earlier report. The
                         // WAL retains both reports for reconciliation.
-                        self.position_confirmed = false;
-                        self.health = None;
-                        self.safety.health = None;
-                        self.halted.insert("account_refresh_required".into());
+                        self.require_account_refresh();
                         self.apply_inner(&Event::ModelFault {
                             reason: format!("terminal evidence conflict: {reason}"),
                         })?;

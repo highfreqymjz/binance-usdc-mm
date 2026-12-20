@@ -56,6 +56,9 @@ impl State {
                     CommandStatus::Rejected | CommandStatus::Abandoned => {
                         return Err("a command of the last decision failed".into());
                     }
+                    CommandStatus::TerminalUnknown => {
+                        return Err("last decision command exhausted without a confirmed outcome".into());
+                    }
                     CommandStatus::Waiting | CommandStatus::Prepared if now >= intent.expires_ns => {
                         return Err("a command of the last decision expired unsent".into());
                     }

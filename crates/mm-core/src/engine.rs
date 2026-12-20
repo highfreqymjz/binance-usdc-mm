@@ -412,7 +412,7 @@ pub enum CommandStatus {
     Confirmed,
     Rejected,
     Abandoned,
-    /// Fully executed unchanged order. The amendment outcome remains unobservable.
+    /// Fully executed order. The amendment or crossed-book cancel outcome remains unobservable.
     TerminalUnknown,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2652,7 +2652,7 @@ impl Engine {
     pub fn retained_wal_bytes(&self) -> u64 {
         self.journal.retained_wal_bytes()
     }
-    /// Make every accepted record durable.
+    /// Check for a failed publication. This does not flush transient records.
     pub fn commit_pending(&mut self) -> Result<()> {
         self.journal.ensure_ready()
     }
@@ -3020,6 +3020,10 @@ impl Engine {
         // Expired request retirement releases no live counter and
         // creates no order. Recovery from the preceding account cut
         // merely retains already expired entries until the next sweep.
+        // A prepared Post does not prove that it caused the whole reserve
+        // increase. The same update can cover a restored order, a new cost
+        // schedule or an unsettled report. Persist every changed footprint;
+        // the driver already suppresses identical ProtectRequests.
         let transient = local_only || read_completion || transport_only
             || matches!(&event, Event::RetireRequests { .. })
             || class == Class::Routine || matches!(&event,

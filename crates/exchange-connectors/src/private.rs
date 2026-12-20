@@ -49,8 +49,8 @@ pub struct Order {
     /// states it in the order record (a REST order); a private order event
     /// carries its own transaction time instead (`OrderUpdate`).
     pub placed_ms: Option<u64>,
-    /// Exchange time (ms) of the order record's last change (`updateTime`),
-    /// where the venue states it (a REST order).
+    /// Exchange time (ms) of the reported change (REST updateTime or
+    /// private order transaction o.T). This is not the creation time.
     pub updated_ms: Option<u64>,
     pub evidence_hash: String,
 }
@@ -300,7 +300,7 @@ pub fn decode(
                 filled,
                 terminal: order_terminal(string(&o.status), total, filled)?,
                 placed_ms: None,
-                updated_ms: None,
+                updated_ms: o.transaction_ms.0.filter(|&ms| ms > 0),
                 evidence_hash: h.clone(),
             });
             if string(&o.execution) == Some("TRADE") {
@@ -461,8 +461,14 @@ pub(crate) fn stage_fills(
             external = external.checked_add(1).ok_or("external fill count overflow")?;
             continue;
         };
-        if !state.orders.contains_key(&id) {
-            return Err("unknown managed order; reconciliation required".into());
+        let order = state.orders.get(&id).ok_or("unknown managed order; reconciliation required")?;
+        // History fills are staged before receipts. A historical namesake
+        // must not book against a prepared or newly attempted placement.
+        if matches!(order.order.pending, mm_core::orders::Pending::Place | mm_core::orders::Pending::UnknownPlace)
+            && crate::reconcile::placement_interval(state, id)
+                .is_none_or(|(_, interval)| fill.event_ms < interval.lower_ms)
+        {
+            return Err("execution lacks a matching prior placement attempt".into());
         }
         let native_id = native_trade_id(&fill.external_id)?;
         facts.push(Fact::Fill {

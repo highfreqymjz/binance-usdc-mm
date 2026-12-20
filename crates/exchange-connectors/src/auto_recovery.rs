@@ -7,7 +7,7 @@ use crate::{
     binance_history::{FundingPager, Kind, Pager},
     binance_history_facts,
     execution::Binding,
-    reconcile::Coverage,
+    reconcile::{Coverage, is_placement, placement_interval},
     rest::{Query, Response},
     session::Session,
 };
@@ -44,7 +44,8 @@ pub fn history_since(policy: &Policy, state: &mm_core::engine::State, end_ms: u6
     // A later history watermark cannot certify an older unresolved placement or amendment.
     // Bind the rewind to the reservation of the actual attempt.
     let since = state.outstanding_attempts().filter_map(|(command, intent)| {
-        if !is_placement(intent) && !matches!(intent.command.action, mm_core::joint::control::Action::Amend { .. }) {
+        if !is_placement(intent) && !matches!(intent.command.action, mm_core::joint::control::Action::Amend { .. })
+            && intent.origin != mm_core::engine::CommandOrigin::CrossedBook {
             return None;
         }
         state.requests.budget.reservations.get(&format!("core/{command}"))
@@ -2004,24 +2005,6 @@ fn close_venue_terminated(
     Ok(())
 }
 
-fn is_placement(intent: &mm_core::engine::Intent) -> bool {
-    use mm_core::joint::control::Action;
-    matches!(intent.command.action, Action::Post { .. } | Action::Reduce { .. })
-}
-
-// Only a unique placement and its original reservation supply exchange time.
-// A Reduce uses the command ID as the client order ID.
-fn placement_interval(state: &mm_core::engine::State, id: u64)
-    -> Option<(u64, mm_core::request_budget::TimeRange)>
-{
-    let mut attempts = state.outstanding_attempts().filter(|(_, intent)|
-        is_placement(intent) && mm_core::engine::State::command_order_id(&intent.command) == id);
-    let (command, intent) = attempts.next()?;
-    if attempts.next().is_some() { return None; }
-    let reservation = state.requests.budget.reservations.get(&format!("core/{command}"))?;
-    (intent.request_serial == Some(reservation.serial)).then_some((command, reservation.interval))
-}
-
 // Also require the local acceptance window to have elapsed before the
 // lookup. A live writer or deferred execution evidence precludes refusal.
 fn unplaced_after_window(state: &mm_core::engine::State, order_id: u64, command: u64, lookup_started_ns: u64) -> bool {
@@ -2029,10 +2012,13 @@ fn unplaced_after_window(state: &mm_core::engine::State, order_id: u64, command:
         .saturating_mul(1_000_000);
     state.orders.get(&order_id).is_some_and(|managed| !managed.order.terminal && managed.order.filled == 0
         && matches!(managed.order.pending, mm_core::orders::Pending::Place | mm_core::orders::Pending::UnknownPlace))
+        // A cumulative terminal can precede its fills and carry no
+        // command receipt. Absence cannot negate that venue evidence.
+        && !state.unsettled_terminal_reports().any(|(id, _)| id == order_id)
         && state.commands.get(&command).is_some_and(|intent|
             intent.status == mm_core::engine::CommandStatus::Unknown && intent.receipt.is_none()
-            && intent.attempted_ns.is_some_and(|attempted|
-                attempted.checked_add(window_ns).is_some_and(|closed| closed < lookup_started_ns)))
+            && crate::reconcile::command_bound_ns(intent).is_some_and(|bound|
+                bound.checked_add(window_ns).is_some_and(|closed| closed < lookup_started_ns)))
 }
 
 /// Retained history does not enumerate every currently active order. Merge the

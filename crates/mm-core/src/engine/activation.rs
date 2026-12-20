@@ -254,6 +254,11 @@ impl State {
         if order.generation != key.generation
             || order.order.pending != Pending::Cancel
             || order.order.terminal
+            // Native cumulative evidence can outrun the individual fills.
+            // Block handoff without marking a single lot booked or free.
+            || self.terminal_reports.get(&key.id).is_some_and(|report|
+                report.order == *key && report.total == order.order.total
+                    && report.filled == report.total && report.status == "FILLED")
         {
             return Err("cancel target no longer matches its live generation".into());
         }

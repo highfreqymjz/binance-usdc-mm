@@ -8,6 +8,18 @@ impl Session {
         receive_ns: u64,
     ) -> Result<private::FillBatch> {
         let update = &evidence.update;
+        // A queued TRADE_LITE or TRADE can predate a new placement even
+        // if its server timestamp overlaps the accounting uncertainty.
+        // Never use a subsequent amend or cancel to exclude an earlier fill.
+        for fill in &evidence.fills {
+            if let Some(id) = fill.client_id.as_deref().and_then(|client| self.binding.order_id(client).ok())
+                && let Some((command, _)) = crate::reconcile::placement_interval(state, id)
+                && state.commands.get(&command).and_then(crate::reconcile::command_bound_ns)
+                    .is_none_or(|bound| receive_ns < bound)
+            {
+                return Err("private execution predates the managed placement".into());
+            }
+        }
         let mut batch = private::stage_fills(&self.binding, state, &evidence.fills)?;
         if let Some(account) = evidence.account.as_ref().filter(|a| a.reason.as_deref() == Some("FUNDING_FEE"))
             && let Some(transaction_ms) = evidence.transaction_ms
@@ -55,6 +67,13 @@ impl Session {
                     .and_then(|client_id| self.binding.order_id(client_id).ok())
                     .ok_or("amendment has unknown client order identity")?;
                 let intent = state.commands.get(&raw_id).ok_or("unknown amendment modifyId")?;
+                // Never reinterpret historical ticks/lots using the current rules.
+                if intent.rule_version != self.binding.contract.identity.rules_version
+                    || crate::reconcile::command_bound_ns(intent).is_none_or(|bound| receive_ns < bound)
+                {
+                    batch.requires_account_refresh = true;
+                    return Ok(batch);
+                }
                 let (key, new_generation, expected_price, expected_total) = match &intent.command.action {
                     Action::Amend { key, new_generation, price, total_lots } => (
                         key,
@@ -78,19 +97,31 @@ impl Session {
                             && receipt.effective_ms.is_none_or(|time| time == effective_ms)
                     })
                     && current_generation >= new_generation;
-                if key.id != order_id
+                // A complete recovery can retire indistinguishable, fully
+                // filled generations without a receipt. A delayed amendment
+                // must neither reopen that order nor invent a winning generation.
+                let exhausted = intent.status == mm_core::engine::CommandStatus::TerminalUnknown
+                    && intent.receipt.is_none()
+                    && intent.previous_price == Some(expected_price)
+                    && current_generation == key.generation
+                    && managed.order.terminal && managed.order.pending == Pending::None
+                    && managed.order.total == expected_total && managed.order.filled == expected_total
+                    && (0..expected_total).contains(&observed.filled);
+                if intent.command.id != raw_id || key.id != order_id
                     || unresolved && key.generation != current_generation
                     || new_generation <= key.generation
-                    || !unresolved && !confirmed_duplicate
+                    || !unresolved && !confirmed_duplicate && !exhausted
                     || observed.side != managed.order.side
                     || observed.total != expected_total
                     || observed.price != Some(expected_price)
                 {
                     return Err("amendment event conflicts with durable command".into());
                 }
-                stage_private_entry(
-                    &mut batch, intent, observed, effective_ms, receive_ns, &evidence.evidence_hash,
-                )?;
+                if !exhausted {
+                    stage_private_entry(
+                        &mut batch, intent, observed, effective_ms, receive_ns, &evidence.evidence_hash,
+                    )?;
+                }
             } else if update.execution.as_deref() == Some("NEW")
                 && update.status.as_deref() == Some("NEW")
             {
@@ -115,6 +146,13 @@ impl Session {
                         if matching.next().is_some() {
                             return Err("new order event matches multiple attempted posts".into());
                         }
+                        // Never reinterpret historical ticks/lots using the current rules.
+                        if intent.rule_version != self.binding.contract.identity.rules_version
+                            || crate::reconcile::command_bound_ns(intent).is_none_or(|bound| receive_ns < bound)
+                        {
+                            batch.requires_account_refresh = true;
+                            return Ok(batch);
+                        }
                         let (side, price, lots) = match &intent.command.action {
                             Action::Post { side, price, lots, .. } => (*side,
                                 price.checked_mul(self.binding.contract.units().tick).ok_or("new order price overflow")?,
@@ -125,6 +163,17 @@ impl Session {
                             return Err("new order event conflicts with attempted post".into());
                         }
                         let effective_ms = update.transaction_ms.ok_or("new order event lacks transaction time")?;
+                        // Local receive time cannot distinguish a delayed NEW for
+                        // a historical namesake from the current placement.
+                        if matches!(intent.status, mm_core::engine::CommandStatus::Attempted
+                            | mm_core::engine::CommandStatus::Unknown)
+                            && crate::reconcile::placement_interval(state, order_id).is_none_or(|(id, interval)| {
+                                id != intent.command.id || !crate::reconcile::placement_time_matches(interval, effective_ms)
+                            })
+                        {
+                            batch.requires_account_refresh = true;
+                            return Ok(batch);
+                        }
                         stage_private_entry(
                             &mut batch, intent, observed, effective_ms, receive_ns, &evidence.evidence_hash,
                         )?;
@@ -158,6 +207,13 @@ impl Session {
                         receive_ns,
                         evidence,
                     )?;
+                    if let Some((command, _, _)) = cancelled_amendment
+                        && state.commands.get(&command).and_then(crate::reconcile::command_bound_ns)
+                            .is_none_or(|bound| receive_ns < bound)
+                    {
+                        batch.requires_account_refresh = true;
+                        continue;
+                    }
                     let generation = if cancelled_amendment.is_some() {
                         Some(managed.generation)
                     } else {
@@ -197,6 +253,13 @@ impl Session {
                     let mut receipt = receipts.next();
                     if receipts.next().is_some() {
                         return Err("ambiguous private terminal command".into());
+                    }
+                    // A failed placement match must not fall through to a
+                    // receipt-less terminal fact for that same pending order.
+                    // Independently identified fills above remain in the batch.
+                    if receipt.is_none() && matches!(managed.order.pending, Pending::Place | Pending::UnknownPlace) {
+                        batch.requires_account_refresh = true;
+                        continue;
                     }
                     if receipt.is_none() {
                         if let Some((command_id, total, filled)) = cancelled_amendment {

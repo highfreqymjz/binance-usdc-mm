@@ -15,7 +15,8 @@ impl State {
     fn attributed_terminal(&self, report: &TerminalReport) -> Option<SettledNativeTerminal> {
         let terminal = report.settled_native_terminal()?;
         if self.order_generation_commands(report.order.id)
-            .any(|intent| intent.status == CommandStatus::TerminalUnknown)
+            .any(|intent| intent.status == CommandStatus::TerminalUnknown
+                && matches!(intent.command.action, Action::Amend { .. }))
         {
             return None;
         }
@@ -219,10 +220,7 @@ impl State {
             self.refresh_order_indexes(id);
         }
         if has_missing_fills {
-            self.position_confirmed = false;
-            self.health = None;
-            self.safety.health = None;
-            self.halted.insert("account_refresh_required".into());
+            self.require_account_refresh();
         }
         self.settle_terminal_after_fact(id, joint_frame)
     }
@@ -237,10 +235,7 @@ impl State {
             // claim to the current generation. Keep authoritative executions
             // and receipts; reconciliation must resolve the conflict, never
             // roll those financial facts back to preserve a model projection.
-            self.position_confirmed = false;
-            self.health = None;
-            self.safety.health = None;
-            self.halted.insert("account_refresh_required".into());
+            self.require_account_refresh();
             self.apply_inner(&Event::ModelFault {
                 reason: format!("terminal settlement: {reason}"),
             })?;
@@ -308,10 +303,7 @@ impl State {
         } else if managed.order.pending == Pending::None {
             self.apply_scoped(&closed(), joint_frame)?;
         } else {
-            self.position_confirmed = false;
-            self.health = None;
-            self.safety.health = None;
-            self.halted.insert("account_refresh_required".into());
+            self.require_account_refresh();
         }
         Ok(())
     }

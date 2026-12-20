@@ -62,7 +62,9 @@ impl State {
     /// still change (not terminal, a command of it pending, or its terminal
     /// report not yet settled), and, for a reduction, while its order is
     /// known at all: `venue_order_price` reads the reduction of a reduce-only
-    /// order whenever the venue lists it. Every other resolved command is
+    /// order whenever the venue lists it. TerminalUnknown also survives:
+    /// the archive cannot name the generation that won the race.
+    /// Every other resolved command is
     /// read only inside the run that issued it (the learner from its warm-up
     /// origin, the decision's sibling checks, diagnostics) and stays in
     /// memory for that run. A new process never reads it: its learner starts
@@ -301,6 +303,83 @@ pub(super) fn open(
     state.own_displayed = OnceLock::new();
     state.unsettled_terminal_ids = OnceLock::new();
     state.pending_command_index = OnceLock::new();
+    // The generation index stores the embedded command id and uses it
+    // to index the durable map. Reject inconsistent identities before
+    // rebuilding it. Compaction may leave gaps below either frontier.
+    if state.orders.keys().next_back().is_some_and(|&id| id > state.identity_watermarks.order)
+        || state.commands.iter().any(|(&id, intent)| {
+            id != intent.command.id || id > state.identity_watermarks.command
+                || State::command_order_id(&intent.command) > state.identity_watermarks.order
+                || intent.receipt.as_ref().is_some_and(|receipt| receipt.command_id != id)
+        })
+    {
+        return Err("recovered order or command conflicts with durable identity allocation".into());
+    }
+    // BeginSession converts both sides of the attempt to Unknown. Check
+    // their correspondence before that transition can hide a split state.
+    for (&id, intent) in &state.commands {
+        use crate::request_budget::AttemptState;
+        let expected = match intent.status {
+            CommandStatus::Attempted => AttemptState::Attempted,
+            CommandStatus::Unknown => AttemptState::Unknown,
+            CommandStatus::TerminalUnknown => {
+                // Resolved reservations may already have aged out. The
+                // native order itself must still prove both totals exhausted.
+                let order_id = State::command_order_id(&intent.command);
+                let managed = state.orders.get(&order_id).ok_or("missing exhausted order")?;
+                let units = state.config.contract.units();
+                // ContractChanged preserves atom scales, but may replace
+                // tick and lot. Never reprice a settled historical amendment
+                // with a later rule set. Its positive integral steps must
+                // still be recoverable from the unchanged native amounts.
+                let rules = state.config.contract.identity.rules_version;
+                let matches_atoms = |count: i64, step: i64, atoms: i64| {
+                    count > 0 && atoms > 0 && if intent.rule_version == rules {
+                        count.checked_mul(step) == Some(atoms)
+                    } else {
+                        intent.rule_version < rules && atoms % count == 0
+                    }
+                };
+                let key = match &intent.command.action {
+                    Action::Amend { key, new_generation, price, total_lots }
+                        if *new_generation > key.generation
+                            && matches_atoms(*total_lots, units.lot, managed.order.total)
+                            && matches_atoms(*price, units.tick, managed.price)
+                            && intent.previous_price == Some(managed.price) => key,
+                    Action::Cancel { key } if intent.origin == CommandOrigin::CrossedBook
+                        && !intent.is_ordinary() && intent.previous_price.is_none() => key,
+                    _ => return Err("invalid exhausted command terms".into()),
+                };
+                if managed.generation != key.generation
+                    || managed.reduce_only || !managed.order.terminal || managed.order.pending != Pending::None
+                    || managed.order.total <= 0 || managed.order.total != managed.order.filled
+                    || intent.receipt.is_some()
+                    || state.requests.budget.reservations.get(&format!("core/{id}")).is_some_and(|r|
+                        r.state != AttemptState::Resolved || intent.request_serial != Some(r.serial)
+                            || r.purpose != intent.cost_kind().1)
+                    || intent.rule_version > rules || intent.request_serial.is_none()
+                    || intent.attempted_ns.is_none_or(|at| at < intent.created_ns
+                        || intent.sent_ns.is_some_and(|sent| sent < at))
+                    || !intent.resolved_evidence.as_deref().and_then(|e| e.strip_prefix("exhausted:"))
+                        .is_some_and(crate::control::model::is_sha256)
+                {
+                    return Err("recovered ambiguous command is not exhausted".into());
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let request = state.requests.budget.reservations.get(&format!("core/{id}"))
+            .ok_or("recovered command lacks its request reservation")?;
+        if request.state != expected || intent.request_serial != Some(request.serial)
+            || request.purpose != intent.cost_kind().1
+            || !state.orders.contains_key(&State::command_order_id(&intent.command))
+            || intent.attempted_ns.is_none_or(|at| at < intent.created_ns
+                || intent.sent_ns.is_some_and(|sent| sent < at))
+        {
+            return Err("recovered command conflicts with its attempt evidence".into());
+        }
+    }
     state.restore_runtime_indexes();
     state
         .ledger

@@ -210,15 +210,27 @@ impl State {
     /// Applicability of the installed continuation before WAL verification.
     /// Recovery uses this to select the payload to reauthenticate.
     pub fn applicable_installed_control(&self, now_ns: u64) -> Result<&ControlSnapshot> {
+        self.installed_with_account(now_ns).map(|(control, _)| control)
+    }
+
+    /// Unlike recovery selection, serving must cover current orders and
+    /// inventory. Use the same account cut that validated the publication.
+    pub fn serving_installed_control(&self, now_ns: u64) -> Result<&ControlSnapshot> {
+        let (control, account) = self.installed_with_account(now_ns)?;
+        self.check_portfolio_at(&control.continuation, &account)?;
+        Ok(control)
+    }
+
+    fn installed_with_account(&self, now_ns: u64) -> Result<(&ControlSnapshot, ControlAccountCut)> {
         self.check_model_available()?;
         let model = self.model.as_deref().ok_or("no installed model")?;
         let market = self.market.as_deref().filter(|market| market.degraded.is_none())
             .ok_or("Unknown: installed continuation lacks covered market memory")?;
-        let control = self.current_publication(now_ns)?;
+        let (control, account, _) = self.publication_with_account(now_ns, false)?;
         if control.model_sha256.as_str() != market.model_sha256.as_str() || model.sha256()? != control.model_sha256.as_str() {
             return Err("installed continuation does not cover the current model".into());
         }
-        Ok(control)
+        Ok((control, account))
     }
 
     /// Check the publication order shared by control installation and model switches.

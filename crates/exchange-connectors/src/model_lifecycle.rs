@@ -424,7 +424,7 @@ impl Lifecycle {
             control_encoding: None,
         })
     }
-    fn phase(&self, state: &State) -> Phase {
+    fn phase(&self, state: &State, now_ns: u64) -> Phase {
         if state.model.is_none() {
             return if self.status.retired_epochs > 0 || state.model_epoch > 0 {
                 Phase::Recovering
@@ -441,18 +441,24 @@ impl Lifecycle {
             .market
             .as_ref()
             .is_some_and(|market| market.degraded.is_none());
-        if covered && Self::memory_readiness(state).is_ok()
+        if covered && Self::memory_readiness(state, now_ns).is_ok()
             && state.model_cuts_verified() && state.control_cuts_verified()
-            && state.applicable_installed_control(state.clock_ns).is_ok()
+            && Self::covers_obligations(state, now_ns)
         {
             Phase::Active
         } else {
             Phase::Warming
         }
     }
-    fn memory_readiness(state: &State) -> Result<()> {
+    // Funding and time validity alone do not prove that the current
+    // portfolio still fits the release after a private fill or amendment.
+    fn covers_obligations(state: &State, now_ns: u64) -> bool {
+        state.serving_installed_control(now_ns).is_ok()
+    }
+
+    fn memory_readiness(state: &State, now_ns: u64) -> Result<()> {
         let model = state.model.as_ref().ok_or("no installed model")?;
-        model.market.prehistory_cut_at(state.model_since_ns, state.clock_ns)?;
+        model.market.prehistory_cut_at(state.model_since_ns, now_ns)?;
         Ok(())
     }
     /// Whether the installed epoch needs retirement before learning can resume.
@@ -501,7 +507,6 @@ impl Lifecycle {
                     session.clear_model();
                     self.status.retired_epochs += 1;
                     self.status.model_sha256 = None;
-                    self.status.control_sha256 = None;
                     notes.push(Note {
                         phase: Phase::Recovering,
                         detail: format!("model epoch retired: {reason}"),
@@ -541,6 +546,12 @@ impl Lifecycle {
             && engine.state().public_sources.values().any(mm_core::input::PublicCursor::can_rebase_origin)
         {
             engine.apply(Event::PublicHistoryOrigin { now_ns })?;
+        }
+        // Core can clear a publication independently (e.g. a rules change).
+        // Invalidate the cached identity before comparing the next release.
+        if engine.state().control.is_none() {
+            self.status.control_sha256 = None;
+            self.control_encoding = None;
         }
         // The learning host's release.
         let release = match self.learning.as_mut() {
@@ -618,7 +629,8 @@ impl Lifecycle {
             Ok(None) => {}
             Err(reason) => self.status.refusal = Some(format!("learning: {reason}")),
         }
-        self.finish(engine.state(), &mut notes);
+        let now_ns = now_ns.max(engine.state().clock_ns);
+        self.finish(engine.state(), now_ns, &mut notes);
         if now_ns.saturating_sub(self.observed_ns) >= 1_000_000_000 {
             self.observed_ns = now_ns;
             let state = engine.state();
@@ -628,9 +640,7 @@ impl Lifecycle {
                 && state.operating_ledger.closing.is_none()
             {
                 self.status.operating_continuation_samples = self.status.operating_continuation_samples.saturating_add(1);
-                if self.status.phase == Phase::Active
-                    && state.applicable_installed_control(now_ns).is_ok()
-                {
+                if self.status.phase == Phase::Active {
                     self.status.applicable_continuation_samples = self.status.applicable_continuation_samples.saturating_add(1);
                 }
             }
@@ -681,10 +691,11 @@ impl Lifecycle {
             // Coalesce compatible refreshes behind exactly one worker cut.
             // Never wait on its successor, extend its expiry or pin a fault.
             let state = engine.state();
-            if state.model_fault.is_none() && state.model_unavailable.is_none()
-                && state.control.as_ref().is_some_and(|c| c.covers(now_ns))
+            if let Some(cut) = session.applicable_job(now_ns)
+                && !session.account_update_pending()
+                && state.model_cuts_verified() && state.control_cuts_verified()
                 && state.model.as_ref().is_some_and(|held| model.market.shares_memory_basis(&held.market))
-                && let Some(cut) = session.applicable_job(now_ns)
+                && Self::covers_obligations(state, now_ns)
                 && *self.draining_cut.get_or_insert(cut) == cut
             {
                 return Ok(());
@@ -874,7 +885,7 @@ impl Lifecycle {
                             self.status.control_sha256 = control.as_ref().map(|(_, sha)| sha.clone());
                             self.status.refusal = None;
                             notes.push(Note {
-                                phase: self.phase(engine.state()),
+                                phase: self.phase(engine.state(), now_ns),
                                 detail: format!(
                                     "model switched on the current market memory basis (control {})",
                                     control.is_some(),
@@ -898,12 +909,16 @@ impl Lifecycle {
                 }
                 return Err("inconsistent market basis during model switch".into());
             }
-            Some(_) => {
+            Some(current) => {
                 if snapshot.is_none() && let Some(installed) = engine.state().control.as_ref() {
-                    let installed_bundle_is_valid = engine.state().model_cuts_verified()
-                        && engine.state().control_cuts_verified()
-                        && engine.state().applicable_installed_control(now_ns).is_ok();
-                    if installed_bundle_is_valid {
+                    // A transient account refresh or Funding gap blocks use at
+                    // the current cut. Withdrawing here would also permanently
+                    // bar this verified cut after the missing facts return.
+                    let state = engine.state();
+                    if state.model_cuts_verified() && state.control_cuts_verified()
+                        && state.model_fault.is_none() && state.model_unavailable.is_none()
+                        && installed.model_sha256 == current && installed.covers(now_ns)
+                    {
                         self.status.refusal = Some(
                             "publication has no replacement control snapshot; retaining the current bundle".into(),
                         );
@@ -913,9 +928,10 @@ impl Lifecycle {
                     match engine.apply(Event::WithdrawControl { snapshot_sha256, now_ns }) {
                         Ok(_) => {
                             self.status.control_sha256 = None;
+                            self.control_encoding = None;
                             self.status.refusal = Some("learner withdrew operating control".into());
                             notes.push(Note {
-                                phase: self.phase(engine.state()),
+                                phase: self.phase(engine.state(), now_ns),
                                 detail: "withdrawal of the control snapshot committed".into(),
                                 model_sha256: Some(model_sha256.clone()),
                                 values: Vec::new(),
@@ -939,6 +955,16 @@ impl Lifecycle {
                 self.status.refusal = Some("published control snapshot is outside its validity".into());
                 return Ok(());
             }
+            // The solver's account cut can precede a fill. Same-model
+            // replacements must not displace a serving snapshot with a
+            // lattice that already excludes the actual obligations.
+            let state = engine.state();
+            if state.control_cuts_verified() && Self::covers_obligations(state, now_ns)
+                && let Err(reason) = state.check_continuation_obligations(&snapshot.continuation, now_ns)
+            {
+                self.status.refusal = Some(format!("control replacement no longer covers current obligations: {reason}"));
+                return Ok(());
+            }
             let install_started = std::time::Instant::now();
             let encoded = published_control.as_ref().ok_or("published snapshot lacks its journal encoding")?;
             // An install refused while its evidence cuts are still being
@@ -957,7 +983,7 @@ impl Lifecycle {
                     self.status.control_sha256 = Some(sha.clone());
                     self.status.refusal = None;
                     notes.push(Note {
-                        phase: self.phase(engine.state()),
+                        phase: self.phase(engine.state(), now_ns),
                         detail: "control snapshot installed".into(),
                         model_sha256: Some(model_sha256.clone()),
                         values: {
@@ -1000,10 +1026,9 @@ impl Lifecycle {
             }
             Some(ControlEncoding::Pending(pending, result)) if Arc::ptr_eq(pending, installed) => {
                 return match result.try_recv() {
-                    Ok(encoded) => {
-                        let encoded = encoded?;
-                        self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
-                        Ok(Some(encoded))
+                    Ok(result) => {
+                        self.control_encoding = result.as_ref().ok().cloned().map(ControlEncoding::Ready);
+                        result.map(Some)
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1026,8 +1051,8 @@ impl Lifecycle {
         self.control_encoding = Some(ControlEncoding::Pending(Arc::clone(installed), receiver));
         Ok(None)
     }
-    fn finish(&mut self, state: &State, notes: &mut Vec<Note>) {
-        let phase = self.phase(state);
+    fn finish(&mut self, state: &State, now_ns: u64, notes: &mut Vec<Note>) {
+        let phase = self.phase(state, now_ns);
         if phase != self.status.phase {
             // The first Active phase after a retirement ends its recovery.
             let mut values = Vec::new();
@@ -1035,8 +1060,8 @@ impl Lifecycle {
                 && let Some(retirement) = self.status.last_retirement.as_mut()
                 && retirement.active_again_ns.is_none()
             {
-                retirement.active_again_ns = Some(state.clock_ns);
-                values.push(("retirement_recovery_ns", i128::from(state.clock_ns.saturating_sub(retirement.retired_ns))));
+                retirement.active_again_ns = Some(now_ns);
+                values.push(("retirement_recovery_ns", i128::from(now_ns.saturating_sub(retirement.retired_ns))));
             }
             notes.push(Note {
                 phase,
@@ -1076,7 +1101,7 @@ impl Lifecycle {
         if let Some(control) = &state.control {
             self.status.control_published_ns = Some(control.published_at_ns);
             self.status.control_valid_until_ns = Some(control.valid_until_ns);
-            self.status.continuation_evidence_sha256 = control.covers(state.clock_ns)
+            self.status.continuation_evidence_sha256 = control.covers(now_ns)
                 .then(|| control.continuation.evidence_sha256.clone());
         } else {
             self.status.control_published_ns = None;
@@ -1086,7 +1111,7 @@ impl Lifecycle {
         if phase == Phase::Active {
             self.status.refusal = None;
         } else if phase == Phase::Warming && state.model.is_some()
-            && let Err(reason) = Self::memory_readiness(state)
+            && let Err(reason) = Self::memory_readiness(state, now_ns)
         {
             self.status.refusal = Some(reason);
         }

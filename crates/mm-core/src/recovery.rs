@@ -255,6 +255,11 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
             issues.push(format!("missing_known_order:{id}"));
         }
     }
+    // Closed orders may be absent from the open-order cut. Their durable
+    // cumulative reports must still agree before clearing recovery halts.
+    for (id, _) in state.unsettled_terminal_reports() {
+        issues.push(format!("unsettled_terminal:{id}"));
+    }
     for (id, intent) in state.outstanding_attempts() {
         let order_id = State::command_order_id(&intent.command);
         let action = match &intent.command.action {

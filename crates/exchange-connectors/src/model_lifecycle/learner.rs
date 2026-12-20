@@ -3789,7 +3789,9 @@ impl QuotePublisher {
                 Some(_) => (&**candidate, candidate_sha, true, Some(candidate)),
                 None => (&**candidate, candidate_sha, false, Some(candidate)),
             };
-            let mut snapshot = last_snapshot.cloned();
+            // Keep the immutable incumbent (including its cached identity)
+            // borrowed until an actual replacement needs an owned value.
+            let mut snapshot = last_snapshot.map(std::borrow::Cow::Borrowed);
             let mut selected = false;
 
             // Boundary construction precedes policy publication and uses the
@@ -3824,17 +3826,18 @@ impl QuotePublisher {
                     reference.model_sha256.as_str() == sha.as_str()
                         && reference.authorization_sha256 == authorization_sha256
                         && reference.covers(now_ns)
-                        // Expansion requests a successor without retiring the applicable release.
-                        && funded.as_ref().is_none_or(|(lattice, gross)| {
-                            *gross <= reference.continuation.maximum_gross_lots
-                                && reference.continuation.inventory_boundary.require_lattice_coverage(lattice).is_ok()
-                        })
                 });
+            // Additional capacity calls for a wider solve. It does not
+            // invalidate a release that still covers the actual obligations.
+            let expansion_due = last_snapshot.zip(funded.as_ref()).is_some_and(|(reference, (lattice, gross))| {
+                *gross > reference.continuation.maximum_gross_lots
+                    || reference.continuation.inventory_boundary.require_lattice_coverage(lattice).is_err()
+            });
             // Measured lead time schedules work. It never retires a table
             // whose own time, obligations and market facts still apply.
             let renewal_due = last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))|
                 reference.renewal_due(state.clock_ns, renewal_lead_ns));
-            let serving = still_applicable && !renewal_due;
+            let serving = still_applicable && !renewal_due && !expansion_due;
             if serving { current.last_refusal = None; }
             // A replacement with observed stays is a model-only request
             // until Core atomically installs its reconstructed memory. Never decay the old coordinates with the new betas,
@@ -3878,35 +3881,12 @@ impl QuotePublisher {
                             selected: false,
                         }
                     });
-                    (Ok(Some(continuation)), solve)
+                    (Some(continuation), solve)
                 }
-                Ok(None) => (Ok(None), None),
-                Err(reason) => (Err(reason), None),
-            };
-            let continuation = match continuation {
-                Ok(Some(fresh)) => {
-                    // Fresh construction proves the natural funded lattice is
-                    // still exactly flat. Reuse the prior component only while
-                    // its own parameters, mandate, horizon and time apply.
-                    let reusable = last_snapshot.filter(|previous| {
-                        let prior = &previous.continuation;
-                        fresh.maximum_gross_lots == 0
-                            && previous.authorization_sha256 == authorization_sha256
-                            && prior.maximum_gross_lots == 0
-                            && prior.market_parameters_sha256 == fresh.market_parameters_sha256
-                            && prior.operating_end_ns == fresh.operating_end_ns
-                            && prior.valid_from_ns <= fresh.valid_from_ns
-                            && prior.valid_until_ns > fresh.valid_from_ns
-                            && prior.valid_until_ns <= fresh.valid_until_ns
-                            && prior.inventory_boundary.funding == fresh.inventory_boundary.funding
-                            && prior.validate().is_ok()
-                    });
-                    Some(reusable.map_or(fresh, |previous| Arc::clone(&previous.continuation)))
-                }
-                Ok(None) => None,
+                Ok(None) => (None, None),
                 Err(reason) => {
                     current.last_refusal = Some(reason);
-                    None
+                    (None, None)
                 }
             };
             let operating = authorization.zip(solve_cut.as_ref())
@@ -3929,11 +3909,12 @@ impl QuotePublisher {
                         continuation.valid_until_ns.min(continuation.operating_end_ns)
                     };
                     let incumbent_usable = still_applicable && last_snapshot.is_some_and(|previous| {
-                        // still_applicable already binds the model, memory,
-                        // authorization and time. Reuse also needs the full
-                        // funding schedule, beyond the live domain check.
-                        previous.continuation.matches_solve_inputs(continuation)
-                            && previous.valid_until_ns <= evidence_until_ns
+                        // Renewal may coincide with expansion. A wider solve
+                        // necessarily changes the lattice and can have a shorter
+                        // horizon. Neither fact shortens the incumbent's own
+                        // verified calendar or extends its expiry.
+                        (expansion_due || (previous.continuation.matches_solve_inputs(continuation)
+                            && previous.valid_until_ns <= evidence_until_ns))
                             && state.check_inventory_funding(previous, now_ns).is_ok()
                     });
                     // A new Value release of this model at this cut when the one in force no longer applies or its
@@ -3946,11 +3927,13 @@ impl QuotePublisher {
                     // partial, defaulted or no longer applicable table is
                     // never published).
                     let (next, refusal) = mm_core::control::snapshot::next_publication(
-                        snapshot.take(), incumbent_usable, renewal_due,
+                        snapshot.take(), incumbent_usable, renewal_due || expansion_due,
                         || if m.evidence_covered_by(&evidence_through) {
                             state.check_continuation_obligations(continuation, now_ns)
                                 .map_err(|reason| format!("inventory lattice: {reason}"))?;
-                            state.control_snapshot(m, Arc::clone(continuation), evidence_through.clone())
+                            let fresh = state.control_snapshot(m, Arc::clone(continuation), evidence_through.clone())?;
+                            state.check_control_publication_order(&fresh, now_ns)?;
+                            Ok(std::borrow::Cow::Owned(fresh))
                         } else {
                             Err("Unknown: the local operating evidence cut does not cover the model evidence".into())
                         },
@@ -3989,7 +3972,7 @@ impl QuotePublisher {
                     "Unknown: the new model has no control snapshot yet; the bundle in force stays published".into()
                 });
             } else if previous.is_none_or(|publication| publication.model_sha256 != *sha)
-                || snapshot.as_ref() != published_snapshot {
+                || snapshot.as_deref() != published_snapshot {
                 if let Some(snapshot) = &snapshot {
                     snapshot.validate()?;
                 }
@@ -4012,8 +3995,8 @@ impl QuotePublisher {
                     return Err("model publication identity differs from encoded model".into());
                 }
                 let snapshot = match (snapshot, previous.and_then(|publication| publication.snapshot.as_ref())) {
-                    (Some(snapshot), Some(published)) if snapshot == **published => Some(published.clone()),
-                    (Some(snapshot), _) => Some(Arc::new(snapshot).encoded()?),
+                    (Some(snapshot), Some(published)) if snapshot.as_ref() == &**published => Some(published.clone()),
+                    (Some(snapshot), _) => Some(Arc::new(snapshot.into_owned()).encoded()?),
                     (None, _) => None,
                 };
                 let publication = Publication {

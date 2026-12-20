@@ -42,12 +42,12 @@ impl State {
     fn reconcile_terminal(&mut self, snapshot: &crate::recovery::Snapshot) -> Result<crate::recovery::Report> {
         let mut staged = None;
         for fact in &snapshot.orders {
-            let Some((id, serial)) = self.exhausted_amendment(snapshot, fact)? else { continue };
+            let Some((id, serial)) = self.exhausted_command(snapshot, fact)? else { continue };
             let next = staged.get_or_insert_with(|| self.clone());
             next.requests.budget.resolve(&format!("core/{id}"), serial)?;
             next.orders.get_mut(&fact.id).ok_or("missing exhausted order")?.order.pending = Pending::None;
             next.refresh_order_indexes(fact.id);
-            let intent = next.commands.get_mut(&id).ok_or("missing exhausted amendment")?;
+            let intent = next.commands.get_mut(&id).ok_or("missing exhausted command")?;
             intent.status = CommandStatus::TerminalUnknown;
             intent.resolved_evidence = Some(format!("exhausted:{}", snapshot.evidence_hash));
             next.remove_pending_command(id);
@@ -63,13 +63,53 @@ impl State {
         crate::recovery::reconcile(self, snapshot)
     }
 
-    fn exhausted_amendment(&self, snapshot: &crate::recovery::Snapshot,
+    fn exhausted_command(&self, snapshot: &crate::recovery::Snapshot,
         fact: &crate::recovery::OrderFact) -> Result<Option<(u64, u64)>> {
         if !fact.terminal || fact.filled != fact.total || fact.total <= 0 { return Ok(None); }
         let mut pending = self.pending_commands_for_order(fact.id);
         let Some((id, intent)) = pending.next() else { return Ok(None) };
-        let Action::Amend { key, price, total_lots, .. } = intent.command.action else { return Ok(None) };
         let Some(managed) = self.orders.get(&fact.id) else { return Ok(None) };
+        let key = match intent.command.action {
+            Action::Amend { key, new_generation, price, total_lots } => {
+                if new_generation <= key.generation || managed.reduce_only { return Ok(None); }
+                let terms = if intent.rule_version == self.config.contract.identity.rules_version {
+                    let units = self.config.contract.units();
+                    (price.checked_mul(units.tick), total_lots.checked_mul(units.lot))
+                } else {
+                    // A rule update may change tick or lot. Only an accepted
+                    // predecessor under the same historical rules can prove
+                    // that both commands requested identical native terms.
+                    let identical = self.order_generation_commands(fact.id).any(|prior| {
+                        prior.rule_version == intent.rule_version
+                            && prior.status == CommandStatus::Confirmed
+                            && prior.receipt.as_ref().is_some_and(|r|
+                                r.outcome == ReceiptOutcome::Accepted && r.total == fact.total)
+                            && match prior.command.action {
+                                Action::Post { key: original, price: p, lots, .. } =>
+                                    original == key && p == price && lots == total_lots,
+                                Action::Amend { new_generation: generation, price: p, total_lots: lots, .. } =>
+                                    generation == key.generation && p == price && lots == total_lots,
+                                _ => false,
+                            }
+                    });
+                    if !identical { return Ok(None); }
+                    (intent.previous_price, Some(managed.order.total))
+                };
+                if !exhausted_terms(&managed.order, intent.previous_price, terms.0, terms.1, fact) {
+                    return Ok(None);
+                }
+                key
+            }
+            // A fully executed resting order cannot be cancelled again.
+            // Its terminal is evidence of exhaustion, not a successful cancel.
+            Action::Cancel { key } if intent.origin == CommandOrigin::CrossedBook
+                && !intent.is_ordinary() && intent.previous_price.is_none()
+                && managed.order.pending == Pending::UnknownCancel
+                && managed.order.terminal && managed.order.total == fact.total
+                && managed.order.filled == fact.total && managed.price == fact.price_atoms
+                && !managed.reduce_only => key,
+            _ => return Ok(None),
+        };
         let Some(request) = self.requests.budget.reservations.get(&format!("core/{id}")) else { return Ok(None) };
         let Some(update) = fact.terminal_observed_by_ms else { return Ok(None) };
         // Sent is a local handoff stamp and may not survive the crash.
@@ -78,19 +118,17 @@ impl State {
         let Some(attempt) = intent.attempted_ns else { return Ok(None) };
         let covers = |[start,end]: [u64;2]| start <= update && update < end
             && start <= request.interval.lower_ms && request.interval.upper_ms < end;
-        let units = self.config.contract.units();
         if pending.next().is_some() || intent.status != CommandStatus::Unknown
             || intent.command.id != id || intent.resolved_evidence.is_some()
             || intent.receipt.is_some() || intent.request_serial != Some(request.serial)
             || request.state != crate::request_budget::AttemptState::Unknown
+            || request.purpose != intent.cost_kind().1
             || attempt < intent.created_ns || attempt > snapshot.started_ns
             || intent.sent_ns.is_some_and(|sent| sent < attempt || sent > snapshot.started_ns)
             || key.id != fact.id || key.generation != fact.generation
             || self.terminal_reports.get(&fact.id).is_some_and(|report|
                 report.order != key || report.total != fact.total || report.filled != fact.filled
                     || report.receipt.is_some())
-            || !exhausted_terms(&managed.order, intent.previous_price, price.checked_mul(units.tick),
-                total_lots.checked_mul(units.lot), fact)
             || !snapshot.fill_history_ms.is_some_and(covers)
             || !snapshot.cash_history.as_ref().is_some_and(|h| covers(h.bounds_ms))
         { return Ok(None); }
@@ -342,9 +380,7 @@ impl State {
                 }
                 Arc::make_mut(&mut self.config).contract = (**contract).clone();
                 self.contract_identity = OnceLock::new();
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
                 self.clear_publication();
                 self.model_unavailable = None;
                 self.replacement_market = None;
@@ -358,9 +394,7 @@ impl State {
                 command_costs,
             } => {
                 self.requests.reconfigure(*version, limits, command_costs)?;
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
             }
             Event::Reconciliation(snapshot) | Event::ResumeReconciliation(snapshot) => {
                 let report = self.reconcile_terminal(snapshot)?;
@@ -378,6 +412,7 @@ impl State {
                         issue.as_str(),
                         "position_difference"
                             | "fills_not_complete"
+                            | "invalid_fill_history_range"
                             | "orders_not_complete"
                             | "missing_private_overlap"
                     ) || issue.starts_with("private_overlap:")
@@ -414,9 +449,7 @@ impl State {
                 }
                 self.capture_operating_boundary(snapshot, &report, matches!(event, Event::ResumeReconciliation(_)));
                 self.recovery = Some(report);
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
                 self.activate_ready(snapshot.completed_ns)?;
             }
             Event::ClearTrip {
@@ -837,9 +870,7 @@ impl State {
                 self.clock(snapshot.receive_ns)?;
                 self.book.snapshot(snapshot)?;
                 self.public_prints.reset_depth(self.sequence.saturating_add(1));
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
             }
             Event::BookDelta(delta) => {
                 self.clock(delta.receive_ns)?;
@@ -848,9 +879,7 @@ impl State {
                 if self.book.delta(delta).is_err() {
                     self.public_prints.reset_depth(self.sequence.saturating_add(1));
                     self.interrupt_observation("canonical depth discontinuity")?;
-                    self.health = None;
-                    self.booked = None;
-                    self.safety.health = None;
+                    self.invalidate_account_basis();
                     if let Some(h) = &mut self.system_health {
                         h.book = crate::health::FeedHealth::invalid(
                             "canonical depth discontinuity".to_string(),
@@ -909,9 +938,7 @@ impl State {
                 }
                 self.book.invalid = Some(reason.clone());
                 self.interrupt_observation(reason)?;
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
                 if let Some(h) = &mut self.system_health {
                     h.book = crate::health::FeedHealth::invalid(reason);
                 }
@@ -1270,9 +1297,7 @@ impl State {
                 // The operator checked the venue, not this kernel's account:
                 // a complete reconciliation must follow before new risk.
                 self.halted.insert("reconciliation_required".into());
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
                 self.position_confirmed = false;
             }
             Event::ExpireUnsent { now_ns } => {
@@ -1417,9 +1442,7 @@ impl State {
                     .ok_or("missing order")?
                     .order
                     .timeout();
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
                 self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
             }
@@ -1457,9 +1480,7 @@ impl State {
                 // Same checks as a receipt: missing executions first.
                 managed.order.reconcile(*total, *filled, true)?;
                 self.refresh_order_indexes(*order_id);
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
                 self.activate_ready(self.clock_ns)?;
             }
             Event::Fill { order_id, generation, trade } => {
@@ -1512,7 +1533,11 @@ impl State {
                     return Ok(());
                 }
                 let attributed = attribution == Some(order.generation);
-                if !attributed {
+                // An exact canonical execution changes inventory identically
+                // across amendment generations. Preserve prior confirmation
+                // only for native, identified trades. Never restore a lost
+                // confirmation, carry margin, or infer FIFO from this fact.
+                if !attributed && (trade.native_trade_id.is_none() || trade.forced_close_reason.is_some()) {
                     self.position_confirmed = false;
                     self.halted.insert("account_refresh_required".into());
                 }
@@ -1525,9 +1550,7 @@ impl State {
                 // leaves lower bounds of them (the booked basis), on which
                 // the review and pure unwinds continue; everything else
                 // waits for the refresh.
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
                 if attributed && let Some(before) = &before {
                     self.carry_booked_fill(before, trade, booked_delta);
                 }
@@ -1554,9 +1577,7 @@ impl State {
                     .cash_flow(id.clone(), *delta, *residual, *capital)?;
                 // Funding, a transfer or a fee adjustment changes equity in
                 // a wallet only the next account read attributes.
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
             }
             Event::Trip { reason } | Event::TripReduce { reason } => {
                 if reason.trim().is_empty() {
@@ -1602,9 +1623,7 @@ impl State {
                 if matches!(event, Event::TripReduce { .. }) {
                     self.reduce_halts.insert(reason.clone());
                 }
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
                 self.safety.emergency_reason = Some(reason.clone());
                 // An external fault may have hidden fills: cancel at once,
                 // but reduce only after the position is reconciled again.
@@ -1615,9 +1634,7 @@ impl State {
                 self.interrupt_observation(
                     "physical time discontinuity requires conditional reconstruction",
                 )?;
-                self.health = None;
-                self.booked = None;
-                self.safety.health = None;
+                self.invalidate_account_basis();
                 self.position_confirmed = false;
                 self.safety.confirmed = None;
                 if self

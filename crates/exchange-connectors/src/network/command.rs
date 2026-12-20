@@ -671,7 +671,7 @@ impl CommandChannel {
         let throttled = matches!(status, 418 | 429) || matches!(code, Some(-1003 | -1015 | -1008));
         if let Some((_, handshake, permit, deadline_ns)) = connection.logon.take_if(|(pending, _, _, _)| *pending == id) {
             let services = [handshake, permit.id()];
-            let throttle = if throttled && status != 418 { 429 } else { status };
+            let throttle = if matches!(code, Some(-1003 | -1015)) && status != 418 { 429 } else { status };
             let accepted = status == 200 && error.is_none() && result.is_some_and(Value::is_object);
             permit.finish(accepted, Some(throttle), retry_after_seconds);
             self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, code, rate_limits, services });
@@ -882,16 +882,22 @@ impl CommandIo {
     /// Reads leave the admission thread before handoff. Reacquire the
     /// same term before locking the channel, never across the response wait.
     pub(crate) fn send_read(&self, write: CommandWrite, authority: &mm_core::fencing::Authority,
-        owner: &str, term: u64) -> std::result::Result<Handoff, NotSent> {
+        owner: &str, term: u64, permit: impl FnOnce() -> crate::Result<()>,
+    ) -> std::result::Result<Handoff, NotSent> {
+        if !matches!(write.method, WsMethod::Status | WsMethod::AccountStatus | WsMethod::AccountPosition) {
+            return Err(NotSent::Invalid("mutating method on read channel".into()));
+        }
         // Keep file I/O outside the channel mutex, as for order writes.
         let sample = self.clock.fencing_sample().map_err(NotSent::Invalid)?;
         let guard = authority.guard(owner, term, &sample, 0).map_err(NotSent::Invalid)?;
-        let result = self.send_validated(write, None, |_| {
+        let result = self.send_validated(write, None, || {
             let now = self.clock.fencing_sample()?;
-            if now.lower_ns < sample.upper_ns || now.upper_ns >= guard.lease.valid_until_ns {
+            if now.epoch != guard.lease.epoch || now.lower_ns < sample.upper_ns || now.upper_ns >= guard.lease.valid_until_ns {
                 return Err("read authority expired before socket handoff".into());
             }
-            Ok(())
+            // Keep queued reads revocable through lock contention and signing.
+            permit()?;
+            self.clock.now_ns()
         });
         guard.finish();
         result
@@ -901,7 +907,7 @@ impl CommandIo {
     /// immediately before the transport takes the frame.
     pub(crate) fn send_validated(
         &self, write: CommandWrite, sibling: Option<&(u64, Handoff)>,
-        validate: impl FnOnce(u64) -> crate::Result<()>,
+        validate: impl FnOnce() -> crate::Result<u64>,
     ) -> std::result::Result<Handoff, NotSent> {
         let mut shared = self.lock();
         if let Some(reason) = &shared.halted {
@@ -932,8 +938,9 @@ impl CommandIo {
         }
         let wall_ms = crate::rest::system_wall_ms().map_err(NotSent::Invalid)?;
         let handoff = shared.channel.send_with_clock(write, wall_ms, || {
-            let now = self.clock.now_ns().map_err(NotSent::Invalid)?;
-            validate(now).map_err(NotSent::Invalid)?;
+            // The validator samples after fencing. Use the same instant for
+            // quote validity, sibling expiry and the recorded frame handoff.
+            let now = validate().map_err(NotSent::Invalid)?;
             if prior.is_some_and(|(sent, deadline)| now < sent || now >= deadline) {
                 return Err(NotSent::Invalid("joint handoff outside sibling window".into()));
             }

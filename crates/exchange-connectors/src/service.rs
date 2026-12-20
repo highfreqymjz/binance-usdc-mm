@@ -176,6 +176,9 @@ pub(crate) struct WriteAuthority {
     pub watchdog: Option<crate::watchdog::Readiness>,
 }
 pub(crate) struct PendingRead {
+    // A request hash identifies the query, not the lease that admitted it.
+    owner: String,
+    term: u64,
     abandoned: bool,
     kind: Kind,
     id: u64,
@@ -247,6 +250,31 @@ impl Default for AsyncReads {
 pub(crate) const RENEWAL_PROOF_EXPIRED: &str = "deadman health expired before admission";
 pub(crate) const READ_ADMISSION_EXPIRED:&str="recovery read expired before dispatch";
 pub(crate) const READ_PENDING: &str = "recovery read pending";
+
+pub(crate) fn renewal_contention(reason: &str) -> bool {
+    matches!(reason, "authority currently held: lock busy" | "authority currently held: record replaced")
+}
+
+// The sample passed to guard predates the file read. A suspended worker
+// can resume after expiry, even when no successor has claimed the lease.
+pub(crate) fn check_response_authority(
+    authority: &mm_core::fencing::Authority, owner: &str, term: u64, clock: &crate::driver::Clock,
+) -> Result<()> {
+    let sample = clock.fencing_sample()?;
+    let guard = authority.guard(owner, term, &sample, 0)?;
+    let now = clock.fencing_sample()?;
+    if now.epoch != guard.lease.epoch || now.lower_ns < sample.upper_ns
+        || now.upper_ns >= guard.lease.valid_until_ns
+    {
+        return Err("authority expired while validating service response".into());
+    }
+    Ok(())
+}
+
+fn read_admission_error(reason: String) -> String {
+    if renewal_contention(&reason) { READ_ADMISSION_EXPIRED.to_owned() } else { reason }
+}
+
 /// The request identity of a command-connection read: its method and
 /// parameters (the channel adds the timestamp and the signature).
 fn ws_request_hash(method: crate::network::command::WsMethod, params: &BTreeMap<String, String>) -> Result<String> {
@@ -360,7 +388,7 @@ impl AsyncReads {
                 options.term,
                 &clock.fencing_sample()?,
                 timeout_ns,
-            )?;
+            ).map_err(|reason| if write.is_none() { read_admission_error(reason) } else { reason })?;
             let id = engine
                 .state()
                 .last_service_id
@@ -400,6 +428,9 @@ impl AsyncReads {
             // Reads cannot mutate venue state. Do not hold the authority file
             // lock across slow network I/O and thereby prevent lease renewal.
             drop(guard);
+            let read_authority = write.is_none().then(|| (
+                (*options.authority).clone(), options.owner.to_owned(), options.term, clock.clone(),
+            ));
             let worker = move || {
                 let result = (|| {
                     if std::time::Instant::now() >= deadline {
@@ -443,7 +474,21 @@ impl AsyncReads {
                         } else {
                             None
                         };
+                        // A queued REST query may outlive the term that admitted it.
+                        // Bind the final permit, then release the file lock before network I/O.
+                        let read_guard = if let Some((authority, owner, term, clock)) = read_authority {
+                            let sample = clock.fencing_sample()?;
+                            let guard = authority.guard(&owner, term, &sample, 0).map_err(read_admission_error)?;
+                            let final_sample = clock.fencing_sample()?;
+                            if final_sample.epoch != guard.lease.epoch || final_sample.lower_ns < sample.upper_ns
+                                || final_sample.upper_ns >= guard.lease.valid_until_ns
+                            {
+                                return Err("read authority expired before REST handoff".into());
+                            }
+                            Some(guard)
+                        } else { None };
                         if std::time::Instant::now() >= deadline {
+                            if read_guard.is_some() { return Err(READ_ADMISSION_EXPIRED.into()); }
                             return Err("service admission expired before socket handoff".into());
                         }
                         if worker_permit
@@ -457,6 +502,7 @@ impl AsyncReads {
                         {
                             return Err("service permit revoked before write".into());
                         }
+                        drop(read_guard);
                         client.request(
                             &wire.method,
                             &wire.path,
@@ -490,6 +536,8 @@ impl AsyncReads {
                 return Err("unable to start recovery read worker".into());
             }
             self.pending.push(PendingRead {
+                owner: options.owner.to_owned(),
+                term: options.term,
                 abandoned: false,
                 kind,
                 id,
@@ -540,7 +588,8 @@ impl AsyncReads {
         // The authority of every venue read: a process taken over sends
         // nothing. A read cannot change venue state, so the lease is not
         // held over the network wait.
-        let guard = options.authority.guard(options.owner, options.term, &clock.fencing_sample()?, timeout_ns)?;
+        let guard = options.authority.guard(options.owner, options.term, &clock.fencing_sample()?, timeout_ns)
+            .map_err(read_admission_error)?;
         let id = engine.state().last_service_id.checked_add(1).ok_or("service id overflow")?;
         let kind = Kind::WsAccountRead;
         let deadline = admitted_at
@@ -577,14 +626,15 @@ impl AsyncReads {
                 if std::time::Instant::now() >= deadline {
                     return Err(READ_ADMISSION_EXPIRED.into());
                 }
-                if worker_permit
-                    .compare_exchange(0, 1, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
-                    .is_err()
-                {
-                    return Err("service permit revoked before write".into());
-                }
                 let handoff = worker_io
-                    .send_read(write, &authority, &owner, term)
+                    .send_read(write, &authority, &owner, term, || {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(READ_ADMISSION_EXPIRED.into());
+                        }
+                        worker_permit.compare_exchange(
+                            0, 1, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst,
+                        ).map(|_| ()).map_err(|_| "service permit revoked before write".into())
+                    })
                     .map_err(|refused| format!("{WS_READ_FAILED}: not sent: {refused:?}"))?;
                 let event = worker_io.wait(&handoff, completion_deadline);
                 let timing = match &event {
@@ -613,6 +663,8 @@ impl AsyncReads {
             return Err(reason);
         }
         self.pending.push(PendingRead {
+            owner: options.owner.to_owned(),
+            term: options.term,
             abandoned: false,
             kind,
             id,
@@ -755,13 +807,23 @@ impl AsyncReads {
                     }
                     // A lost authority can never use a stale worker result to
                     // unlock the account. Keep its durable attempt unresolved.
-                    let guard = options.authority.guard(
-                        options.owner,
-                        options.term,
-                        &clock.fencing_sample()?,
-                        0,
-                    )?;
-                    drop(guard);
+                    if pending.owner != options.owner || pending.term != options.term {
+                        crate::execution::record_restrictions(engine, &response)?;
+                        return Err("service response belongs to a different authority term".into());
+                    }
+                    match check_response_authority(options.authority, &pending.owner, pending.term, clock) {
+                        Ok(()) => {},
+                        Err(reason) => {
+                            crate::execution::record_restrictions(engine, &response)?;
+                            // The answer has already left the receiver. A busy
+                            // renewal cannot justify using it or leaking its slot.
+                            if pending.kind.is_query() && renewal_contention(&reason) {
+                                engine.apply(Event::ServiceResult { id: pending.id, evidence_hash: None })?;
+                                return Err(QUERY_LATE.into());
+                            }
+                            return Err(reason);
+                        }
+                    }
                     crate::execution::record_usage(
                         engine,
                         &response,

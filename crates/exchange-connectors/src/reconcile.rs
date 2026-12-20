@@ -9,6 +9,41 @@ use mm_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+// A private frame can wait in the ingress queue between the durable
+// attempt and socket handoff. Its receive time, not processing time,
+// bounds causality. A crash can leave only the attempt in the WAL.
+pub(crate) fn command_bound_ns(intent: &mm_core::engine::Intent) -> Option<u64> {
+    let attempt = intent.attempted_ns?;
+    Some(intent.sent_ns.map_or(attempt, |sent| sent.max(attempt)))
+}
+
+pub(crate) fn is_placement(intent: &mm_core::engine::Intent) -> bool {
+    matches!(intent.command.action, Action::Post { .. } | Action::Reduce { .. })
+}
+
+// Only a unique placement and its original reservation supply exchange time.
+// A Reduce uses the command ID as the client order ID.
+pub(crate) fn placement_interval(state: &State, id: u64)
+    -> Option<(u64, mm_core::request_budget::TimeRange)>
+{
+    let mut attempts = state.attempted_commands_for_order(id).filter_map(|command| {
+        let intent = state.commands.get(&command)?;
+        is_placement(intent).then_some((command, intent))
+    });
+    let (command, intent) = attempts.next()?;
+    if attempts.next().is_some() { return None; }
+    let reservation = state.requests.budget.reservations.get(&format!("core/{command}"))?;
+    (intent.request_serial == Some(reservation.serial)).then_some((command, reservation.interval))
+}
+
+// REST creation and private NEW both describe admission, unlike
+// later executions and terminal updates, which have no upper bound.
+pub(crate) fn placement_time_matches(interval: mm_core::request_budget::TimeRange, ms: u64) -> bool {
+    ms != 0 && ms >= interval.lower_ms
+        && ms <= interval.upper_ms.saturating_add(crate::rest::BINANCE_RECV_WINDOW_MS)
+}
+
 pub(crate) fn order_status(binding: &Binding, response: &crate::rest::Response) -> Result<Order> {
     let row: Value = serde_json::from_slice(&response.body).map_err(|_| "invalid order query JSON")?;
     order_row(binding, &row, response.body_sha256())
@@ -66,16 +101,9 @@ pub fn receipt(
     query_started_ns: u64,
 ) -> Result<Receipt> {
     binding.check_state(state)?;
-    let attempted_ns = state
-        .commands
-        .get(&command_id)
-        .ok_or("unknown command")?
-        .attempted_ns
-        .ok_or("receipt has no durable attempt time")?;
-    // Query completion and unrelated facts can advance the state clock while
-    // REST is in flight. Causality depends on the command's durable attempt.
-    if query_started_ns < attempted_ns {
-        return Err("receipt query predates durable command attempt".into());
+    let intent = state.commands.get(&command_id).ok_or("unknown command")?;
+    if command_bound_ns(intent).is_none_or(|bound| query_started_ns < bound) {
+        return Err("receipt query lacks a preceding command attempt or predates handoff".into());
     }
     matched_receipt(binding, state, command_id, order, ReceiptSource::OrderState)
 }
@@ -106,7 +134,7 @@ pub fn private_terminal_receipt(
     let intent = state.commands.get(&command_id).ok_or("unknown command")?;
     if !order.terminal
         // A queued terminal can predate a cancel attempt even if the command already existed.
-        || intent.attempted_ns.is_none_or(|attempt| receive_ns < attempt)
+        || command_bound_ns(intent).is_none_or(|bound| receive_ns < bound)
         || !matches!(
             intent.command.action,
             Action::Post { .. } | Action::Reduce { .. } | Action::Cancel { .. }
@@ -114,12 +142,13 @@ pub fn private_terminal_receipt(
     {
         return Err("private terminal lacks causal command identity".into());
     }
-    matched_receipt(binding, state, command_id, order, ReceiptSource::OrderState)
+    matched_receipt(binding, state, command_id, order, ReceiptSource::PrivateTerminal)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReceiptSource {
     Write,
+    PrivateTerminal,
     OrderState,
 }
 
@@ -149,6 +178,11 @@ fn matched_receipt(
         } => (key.id, total_lots, Some(price), false),
         Action::Reduce { lots, limit, .. } => (command_id, lots, limit, false),
         Action::Cancel { key } => {
+            if intent.origin == mm_core::engine::CommandOrigin::CrossedBook
+                && source != ReceiptSource::Write && order.terminal && order.filled == order.total
+            {
+                return Err("full execution cannot acknowledge a crossed cancel".into());
+            }
             let old = state.orders.get(&key.id).ok_or("unknown order")?;
             (
                 key.id,
@@ -161,14 +195,18 @@ fn matched_receipt(
     let managed = state.orders.get(&id).ok_or("missing managed order")?;
     // An order lookup can return a historical namesake even when its
     // price and quantity happen to match. Compare like exchange clocks.
-    if source == ReceiptSource::OrderState
-        && matches!(&intent.command.action, Action::Post { .. } | Action::Reduce { .. })
-    {
-        let request = state.requests.budget.reservations.get(&format!("core/{command_id}"))
-            .filter(|r| Some(r.serial) == intent.request_serial)
+    if source != ReceiptSource::Write && is_placement(intent) {
+        let (_, interval) = placement_interval(state, id)
+            .filter(|(command, _)| *command == command_id)
             .ok_or("placement lacks its original server-time reservation")?;
-        if order.placed_ms.is_none_or(|ms| ms < request.interval.lower_ms
-            || ms > request.interval.upper_ms.saturating_add(crate::rest::BINANCE_RECV_WINDOW_MS)) {
+        // A private terminal carries the order transaction clock, never
+        // the REST creation clock. A resting order can finish long after
+        // its acceptance window. Do not mislabel its end as its entry.
+        if source == ReceiptSource::PrivateTerminal {
+            if order.updated_ms.is_none_or(|ms| ms == 0 || ms < interval.lower_ms) {
+                return Err("private terminal predates its placement or lacks a transaction clock".into());
+            }
+        } else if order.placed_ms.is_none_or(|ms| !placement_time_matches(interval, ms)) {
             return Err("order creation outside the placement interval".into());
         }
     }

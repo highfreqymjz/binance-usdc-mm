@@ -81,6 +81,8 @@ struct FillBatch {
 struct Pending {
     key: OrderKey,
     not_before_ns: Option<u64>,
+    // Ownership of fills is (after_ns,end]. Forecast origin remains start.
+    after_ns: u64,
     start: u64,
     bias: Option<f64>,
     origin_mid: f64,
@@ -216,14 +218,14 @@ impl Feedback {
                     continue;
                 }
                 let Some((mut a, mut b)) = covered else { continue };
-                if a >= b || b <= o.start || a > o.end { continue; }
+                if a >= b || b <= o.after_ns || a > o.end { continue; }
                 o.coverage.retain(|&(left, right)| {
                     if right < a || left > b { return true; }
                     a = a.min(left);
                     b = b.max(right);
                     false
                 });
-                o.settled = a <= o.start && o.end < b;
+                o.settled = a <= o.after_ns && o.end < b;
                 if !o.settled { o.coverage.push((a, b)); }
             }
         }
@@ -238,9 +240,9 @@ impl Feedback {
         for pool in [&mut self.pending[side], &mut self.renewals[side]] {
             for o in pool.values_mut().filter(|o| o.key.id == id) {
                 o.unresolved.retain(|key| *key != t.id);
-                if receipt <= o.start || t.maker == Some(false) || t.forced_close_reason.is_some()
+                if receipt <= o.after_ns || t.maker == Some(false) || t.forced_close_reason.is_some()
                     || t.managed_order_generation.is_some_and(|g| g != o.key.generation)
-                    || bounds.is_some_and(|(a,b)| a > o.end || b <= o.start)
+                    || bounds.is_some_and(|(a,b)| a > o.end || b <= o.after_ns)
                 { continue; }
                 if t.maker.is_none() || t.execution_ms.is_none() || t.managed_order_generation.is_none() {
                     o.unresolved.push(t.id);
@@ -291,7 +293,8 @@ impl Feedback {
         for (s, key) in live.into_iter().enumerate() {
             let Some(key) = key else { continue };
             for pool in [&mut self.pending[s], &mut self.renewals[s]] {
-                if let Some((_, o)) = pool.range_mut((key, 0)..=(key, now)).next_back()
+                if let Some((_, o)) = pool.range_mut((key, 0)..=(key, now)).rev()
+                    .find(|(_, o)| o.after_ns <= now)
                     && now < o.end
                 {
                     o.exposed = true;
@@ -512,12 +515,28 @@ impl Feedback {
             {
                 continue;
             }
-            // Use disjoint (start,end] intervals for each actual generation.
-            // Private settlement may trail the public endpoint.
-            if [&self.pending[s], &self.renewals[s]].into_iter().any(|pool| {
-                pool.range((key, 0)..=(key, u64::MAX)).next_back()
-                    .is_some_and(|(_, o)| o.end > d.now_ns)
-            }) { continue; }
+            // The next review need not coincide with expiry. Stage one
+            // prospective renewal beyond the active interval. Only a
+            // still-future successor can be replaced, never a live label.
+            let latest = [&self.pending[s], &self.renewals[s]].into_iter()
+                .filter_map(|pool| pool.range((key, 0)..=(key, u64::MAX)).next_back())
+                .max_by_key(|(_, o)| o.end);
+            let mut after_ns = d.now_ns;
+            let mut replace = None;
+            if let Some((index, prior)) = latest {
+                if prior.start >= d.now_ns { continue; }
+                if prior.end > d.now_ns {
+                    if !retained { continue; }
+                    if prior.after_ns > now {
+                        if !prior.retained || end < prior.end { continue; }
+                        after_ns = prior.after_ns;
+                        replace = Some(*index);
+                    } else {
+                        after_ns = prior.end;
+                    }
+                }
+            }
+            if end <= after_ns { continue; }
             if let Some(p) = t.priority[s]
                 && self.races[s].is_none()
             {
@@ -546,10 +565,11 @@ impl Feedback {
             let frozen = Pending {
                 key,
                 not_before_ns: None,
+                after_ns,
                 start: d.now_ns,
                 bias,
                 origin_mid: f.mid,
-                exposed: retained,
+                exposed: retained && now >= after_ns,
                 settled: false,
                 coverage: Vec::new(),
                 unresolved: Vec::new(),
@@ -579,6 +599,11 @@ impl Feedback {
             // Never turn a missing private proof into a zero-fill sample.
             let cap = budget / (8 * std::mem::size_of::<Pending>());
             if cap == 0 { continue; }
+            if let Some(index) = replace {
+                pool[s].remove(&index);
+            } else if after_ns > now && pool[s].len() >= cap {
+                continue;
+            }
             if pool[s].len() >= cap
                 && let Some(old) = pool[s].values().min_by_key(|o| o.start).map(|o| (o.key, o.start))
             {
@@ -613,7 +638,7 @@ impl Feedback {
         let record = |o: &mut Pending| {
             // The execution precedes receipt. A late receipt can still
             // identify an in-window execution while the origin is open.
-            let start = o.start;
+            let start = o.after_ns;
             if receipt <= start { return Err(FillMiss::OutsideWindow); }
             let Some((earliest, latest)) = execution_bounds else {
                 o.ambiguous = true;
@@ -1108,6 +1133,27 @@ fn integer_block(optimum: f64, minimum: i64, cap: i64, value: impl Fn(i64) -> f6
     if left.is_finite() && left > 0. { lo } else { 0 }
 }
 
+// Bound the entire same-direction target, not each successive increase.
+// Otherwise repeated repricing can replenish the entire free capacity
+// without an intervening fill. Existing lots still face all renewal checks.
+fn replenishment_limit(cap: i64, held: i64, age_ns: Option<u64>, horizon_ns: u64) -> i64 {
+    if held >= cap { return cap; }
+    let Some(age) = age_ns else { return held };
+    let h = i128::from(horizon_ns);
+    let target = i128::from(cap) * h / (h + i128::from(age));
+    held.max(target as i64)
+}
+
+#[test]
+fn repricing_cannot_ratchet_up_the_same_exposure() {
+    let n = replenishment_limit(80, 20, Some(2), 2);
+    assert_eq!(n, 40);
+    assert_eq!(replenishment_limit(80, n, Some(2), 2), n);
+    assert_eq!(replenishment_limit(80, 20, Some(1000), 2), 20);
+    assert_eq!(replenishment_limit(10, 20, Some(2), 2), 10);
+    assert_eq!(replenishment_limit(80, 20, None, 2), 20);
+}
+
 pub(crate) fn assess(
     clock: &super::fair::ServiceClock<'_>,
     i: &ControlInputs<'_>,
@@ -1176,6 +1222,10 @@ pub(crate) fn assess(
         let inventory_width = 0.;
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
         let half_width = market_width + inventory_width + selection.premium_ticks;
+        let cap = limits[s].saturating_sub(before).max(0);
+        let risk_limit_lots = if reducing || q == 0 { cap } else {
+            replenishment_limit(cap, held, i.holding_age_ns, f.inventory_horizon_ns)
+        };
         SideRisk {
             selection,
             curvature,
@@ -1185,7 +1235,7 @@ pub(crate) fn assess(
             queue_seconds: queue_time,
             queue_ahead: reverse.map(|e| e.ahead),
             release_seconds: reverse.map(|_| time),
-            risk_limit_lots: limits[s].saturating_sub(before).max(0),
+            risk_limit_lots,
             market_width,
             uncertainty_ticks: uncertainty,
             latency_ticks,

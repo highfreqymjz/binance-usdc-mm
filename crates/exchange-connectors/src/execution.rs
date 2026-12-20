@@ -391,10 +391,15 @@ fn settle(
     body: Option<&serde_json::Value>,
     evidence_hash: &str,
     receive_ns: u64,
-) -> Option<String> {
-    receipt_of(binding, engine.state(), id, status, body, evidence_hash)
-        .and_then(|receipt| engine.apply(Event::ReceiptObserved { receipt, receive_ns }))
-        .err()
+) -> Result<Option<String>> {
+    // An ambiguous answer leaves the attempt unresolved. A Core commit
+    // failure must reach the driver, not be relabelled as a timeout.
+    let receipt = match receipt_of(binding, engine.state(), id, status, body, evidence_hash) {
+        Ok(receipt) => receipt,
+        Err(reason) => return Ok(Some(reason)),
+    };
+    engine.apply(Event::ReceiptObserved { receipt, receive_ns })?;
+    Ok(None)
 }
 /// The receipt a response proves for command `id` (pure): a stated refusal,
 /// or an acceptance with the order it reports; Err when neither is proven
@@ -637,15 +642,16 @@ impl WsWriter {
                         // The closure checks quote expiry immediately before send.
                         deadline_ns: self.completion_deadline_ns,
                     };
-                    let sent = self.commands.send_validated(write, self.sibling.as_ref(), |handoff_now| {
+                    let sent = self.commands.send_validated(write, self.sibling.as_ref(), || {
                         let handoff_sample = self.clock.fencing_sample()?;
+                        let handoff_now = self.clock.now_ns()?;
                         if !final_window(
                             self.before, self.maximum_admission_ns, self.timeout_ns, limit_deadline,
                             handoff_now, &final_sample, &handoff_sample, &guard.lease, protector_deadline,
                         ) {
                             return Err("asynchronous socket handoff window expired".into());
                         }
-                        Ok(())
+                        Ok(handoff_now)
                     });
                     guard.finish();
                     match sent {
@@ -1280,7 +1286,7 @@ impl AsyncDispatch {
                         if !raw.complete {
                             Some("incomplete order response requires reconciliation".into())
                         } else if awaiting_response(engine, self.id) {
-                            settle(engine, &self.binding, self.id, raw.status, body.as_ref(), &evidence_hash, at)
+                            settle(engine, &self.binding, self.id, raw.status, body.as_ref(), &evidence_hash, at)?
                         } else {
                             Some("order write requires private/query reconciliation".into())
                         }
@@ -1307,26 +1313,12 @@ impl AsyncDispatch {
                         )
                     }) =>
             {
-                engine
-                    .apply(Event::Receipt(refusal(
-                        self.id,
-                        format!("not-sent:{reason}"),
-                        None,
-                    )))
-                    .err()
-                    .map(|e| format!("{reason}; {e}"))
+                engine.apply(Event::Receipt(refusal(self.id, format!("not-sent:{reason}"), None)))?;
+                None
             }
             Err(reason) => Some(reason),
         };
-        if uncertainty.is_some()
-            && engine.state().commands.get(&self.id).is_some_and(|i| {
-                matches!(
-                    i.status,
-                    mm_core::engine::CommandStatus::Attempted
-                        | mm_core::engine::CommandStatus::Unknown
-                )
-            })
-        {
+        if uncertainty.is_some() && awaiting_response(engine, self.id) {
             engine.apply(Event::Timeout {
                 command_id: self.id,
             })?;

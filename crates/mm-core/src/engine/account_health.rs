@@ -1,6 +1,20 @@
 use super::*;
 
 impl State {
+    /// Withdraw both the verified snapshot and any fill-derived substitute.
+    /// Fee completion alone can preserve a pending unpriced maker basis.
+    pub(super) fn invalidate_account_basis(&mut self) {
+        self.health = None;
+        self.booked = None;
+        self.safety.health = None;
+    }
+
+    pub(super) fn require_account_refresh(&mut self) {
+        self.position_confirmed = false;
+        self.invalidate_account_basis();
+        self.halted.insert("account_refresh_required".into());
+    }
+
     pub(crate) fn reconciled(&self, now: u64) -> Result<&AccountHealth> {
         let health = self
             .health

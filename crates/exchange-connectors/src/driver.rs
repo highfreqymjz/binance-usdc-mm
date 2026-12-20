@@ -449,6 +449,15 @@ impl Driver {
                 let payload = serde_json::to_vec(raw).map_err(|error| error.to_string())?;
                 if !admitted || payload.len() > self.maximum_bytes || receive_ns < sent_ns {
                     crate::execution::record_restrictions(engine, raw)?;
+                } else if let Err(reason) = crate::service::check_response_authority(
+                    &self.authority, &self.config.owner, self.term, &self.clock,
+                ) {
+                    // A consumed answer may tighten restrictions, but must
+                    // never clear Unknown or a cooldown under a stale lease.
+                    crate::execution::record_restrictions(engine, raw)?;
+                    if !crate::service::renewal_contention(&reason) {
+                        return Err(reason);
+                    }
                 } else {
                     evidence = Some(crate::hash(&payload));
                     engine.apply(Event::OrderQueryResponse {
@@ -474,11 +483,12 @@ impl Driver {
                 )
             {
                 receipt.evidence = evidence;
-                // A receipt the Core does not accept leaves the command to
-                // reconciliation; it never stops this turn.
+                // A rejected observation leaves the command to reconciliation.
+                // A failed account publication must stop this writer.
                 if let Err(reason) = engine.apply(mm_core::engine::Event::Receipt(receipt)) {
                     self.runlog.emit(crate::runlog::Event::new(crate::runlog::Category::Command, crate::runlog::Reason::CommandIdentityUnbooked)
                         .command(command_id).detail(&format!("identity check not booked: {reason}")));
+                    engine.commit_pending().map_err(|_| reason)?;
                 }
             }
         }
@@ -549,7 +559,12 @@ impl Driver {
             let owner = self.config.owner.clone();
             let term = self.term;
             if let Err(reason) = self.identity_workers.dispatch(move || {
-                let answer = match worker_io.send_read(write, &authority, &owner, term) {
+                let answer = match worker_io.send_read(write, &authority, &owner, term, || {
+                    if std::time::Instant::now() >= until {
+                        return Err("identity check expired before socket handoff".into());
+                    }
+                    Ok(())
+                }) {
                     Ok(handoff) => crate::command_link::timed_response(worker_io.wait(&handoff, until))
                         .map(|(response, receive_ns)| IdentityAnswer {
                             sent_ns: handoff.sent_ns, receive_ns, response,

@@ -82,10 +82,7 @@ impl State {
             item.receipt = Some(updated);
             item.resolved_evidence = Some(receipt.evidence.clone());
             if missing_fills {
-                self.position_confirmed = false;
-                self.health = None;
-                self.safety.health = None;
-                self.halted.insert("account_refresh_required".into());
+                self.require_account_refresh();
             }
             return Ok(());
         }
@@ -172,10 +169,7 @@ impl State {
         if receipt.filled > booked_filled {
             let item = self.commands.get_mut(&receipt.command_id).ok_or("missing receipt command")?;
             item.receipt = Some(receipt.clone());
-            self.position_confirmed = false;
-            self.health = None;
-            self.safety.health = None;
-            self.halted.insert("account_refresh_required".into());
+            self.require_account_refresh();
             return Ok(());
         }
         let order = self.orders.get_mut(&id).ok_or("receipt order absent")?;
@@ -282,9 +276,7 @@ impl State {
             // Reconcile the position and obligations before the next
             // attempt. Repeated refusals latch cancel-only protection.
             self.position_confirmed = false;
-            self.health = None;
-            self.booked = None;
-            self.safety.health = None;
+            self.invalidate_account_basis();
             let repeated_after_reconciliation =
                 self.last_reduce_refusal.as_ref().is_some_and(|(position, at, action)| {
                     *position == self.ledger.position && action == &intent.command.action

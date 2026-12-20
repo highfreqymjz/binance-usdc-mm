@@ -157,6 +157,7 @@ impl State {
             mid_bounds,
             external_ladder,
             calibration: market.calibration.clone(),
+            holding_age_ns: self.holding.age_ns(self.ledger.position, now_ns),
             joint_extra_lots, holding_by_side:[1,-1].map(|q|self.holding.seconds(q,self.ledger.position,now_ns)),
             feedback:self.realized.feedback.for_basis(&model.market_basis_sha256()?),
             memory,features,
