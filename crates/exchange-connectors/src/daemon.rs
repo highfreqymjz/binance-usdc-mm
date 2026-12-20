@@ -1233,6 +1233,18 @@ pub(crate) fn run_claimed(
                         let (units_before, cpu_before) = engine.state().execution.filter_totals();
                         let is_market = matches!(&record.body, stream::Body::Public(_));
                         let cpu_start = crate::model_lifecycle::resource_pressure::thread_cpu_ns();
+                        // Both Binance private trade messages carry one native trade ID.
+                        // Keep receipt separate from Core booking (the application clock).
+                        let fill_timing = match &record.body {
+                            stream::Body::Private(result) if runlog.enabled() => result.as_ref().as_ref().ok()
+                                .filter(|e| !e.foreign)
+                                .and_then(|e| {
+                                    let [fill] = e.fills.as_slice() else { return None };
+                                    Some((crate::private::native_trade_id(&fill.external_id).ok()?,
+                                        e.event_ms, e.transaction_ms, fill.fee.is_some()))
+                                }),
+                            _ => None,
+                        };
                         let applying = Instant::now();
                         // A venue frame arrives decoded by its stream worker
                         // and is handed to the Core as it is.
@@ -1285,6 +1297,17 @@ pub(crate) fn run_claimed(
                         let elapsed_cpu = cpu_start.and_then(|start| {
                             crate::model_lifecycle::resource_pressure::thread_cpu_ns()?.checked_sub(start)
                         });
+                        if let Some((id, event_ms, transaction_ms, fee_reported)) = fill_timing {
+                            runlog.emit(Log::new(Category::Operating, Reason::PrivateFillTiming)
+                                .state_sequence(engine.state().sequence)
+                                .diagnostic(serde_json::json!({
+                                    "native_trade_id": id, "fee_reported": fee_reported,
+                                    "event_ms": event_ms, "transaction_ms": transaction_ms,
+                                    "receive_ns": record.receive_ns, "apply_start_ns": now,
+                                    "apply_elapsed_ns": apply_ns, "applied": applied.is_ok(),
+                                    "fees_pending": engine.state().ledger.missing_fees(),
+                                })));
+                        }
                         if let Some(start) = cpu_start.filter(|_| is_market) { operating.note_market_cpu(start); }
                         latency.record(Stage::SessionApply, apply_ns);
                         if public_alive { operating.note_depth(engine.state(), now); }

@@ -306,6 +306,7 @@ pub enum Reason {
     ObservedTouch,
     QuoteState,
     CommandTiming,
+    PrivateFillTiming,
     FillBooking,
     InstalledMarket,
     FeatureCalibration,
@@ -561,7 +562,7 @@ impl Event {
                 self.reason,
                 Reason::DecisionTaken | Reason::DecisionRefused
             ))
-            || (self.category == Category::Operating && matches!(self.reason, Reason::OperatingWindow | Reason::CommandPreparation | Reason::ObservedTouch | Reason::QuoteState | Reason::CommandTiming | Reason::FillBooking
+            || (self.category == Category::Operating && matches!(self.reason, Reason::OperatingWindow | Reason::CommandPreparation | Reason::ObservedTouch | Reason::QuoteState | Reason::CommandTiming | Reason::PrivateFillTiming | Reason::FillBooking
                 | Reason::InstalledMarket | Reason::FeatureCalibration | Reason::MarketEvidence))
         {
             self.diagnostic = Some(value);
