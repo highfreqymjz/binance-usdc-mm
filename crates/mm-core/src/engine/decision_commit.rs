@@ -110,8 +110,7 @@ impl State {
                     inputs.entry[s] &= bound[s];
                 }
                 let next = crate::control::select::current_target(&inputs,&model,&control.continuation,original.price_ticks)?;
-                point_identified = !next.fair.partial_depth
-                    && original.fair.excitation_dominant == next.fair.excitation_dominant;
+                point_identified = !next.fair.partial_depth;
                 let changed = (0..2).any(|s| bound[s] && (
                     !next.sides[s].covers(original.sides[s])
                     || (original.eligibility[s] == crate::control::quote::Eligibility::RetainPriority

@@ -38,6 +38,7 @@ fn revalidation_never_reprices_or_enlarges_the_signed_order() {
 pub struct Target {
     pub price_ticks: [i64; 2],
     pub size_lots: [i64; 2],
+    pub renewal_premium_ticks: [f64; 2],
     pub renewal_lots: [Option<i64>; 2],
     pub entry_lots: [Option<i64>; 2],
     pub headroom_lots: [i64; 2],
@@ -693,6 +694,7 @@ pub(crate) fn target(
         priority: priority_checks,
         price_ticks: prices,
         size_lots: size,
+        renewal_premium_ticks: keep.map(|r| r.selection.premium_ticks),
         renewal_lots,
         entry_lots,
         headroom_lots: cap,

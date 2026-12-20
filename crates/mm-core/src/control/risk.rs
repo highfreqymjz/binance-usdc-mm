@@ -10,10 +10,10 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(crate) struct Feedback {
     cohort_capacity: usize,
     basis: String,
-    samples: Arc<BTreeMap<(bool, u64), [Estimate; 2]>>,
+    samples: Arc<BTreeMap<u64, [Estimate; 2]>>,
     pending: [BTreeMap<(OrderKey, u64), Pending>; 2],
     renewals: [BTreeMap<(OrderKey, u64), Pending>; 2],
-    renewal_samples: Arc<BTreeMap<(bool, u64), [Estimate; 2]>>,
+    renewal_samples: Arc<BTreeMap<u64, [Estimate; 2]>>,
     races: [Option<Race>; 2],
 }
 #[derive(Debug, Clone)]
@@ -22,7 +22,6 @@ struct Race {
     key: OrderKey,
     start: u64,
     end: u64,
-    regime: bool,
     predicted: f64,
     last_live: Option<u64>,
     replace: usize,
@@ -100,7 +99,6 @@ struct Pending {
     retained: bool,
     predicted_variance: f64,
     end: u64,
-    regime: bool,
     horizon: u64,
     expected: f64,
     discount: f64,
@@ -343,7 +341,7 @@ impl Feedback {
             }
             let horizon = r.end - r.start;
             let wait = &mut Arc::make_mut(&mut self.samples)
-                .entry((r.regime, horizon))
+                .entry(horizon)
                 .or_default()[s]
                 .waits[r.replace];
             let decay = (-r.discount * r.end.saturating_sub(wait.end) as f64 * 1e-9).exp();
@@ -381,7 +379,7 @@ impl Feedback {
                 mature.sort_unstable();
                 let mut starts = BTreeMap::new();
                 for o in windows.values() {
-                    starts.entry((o.regime, o.horizon)).or_insert_with(Vec::new).push(o.start);
+                    starts.entry(o.horizon).or_insert_with(Vec::new).push(o.start);
                 }
                 for times in starts.values_mut() { times.sort_unstable(); }
                 for (_, key) in mature {
@@ -390,7 +388,7 @@ impl Feedback {
                     };
                     if o.ambiguous || !(o.exposed || o.hit.is_some()) { continue; }
                     let v = &mut Arc::make_mut(samples)
-                        .entry((o.regime, o.horizon))
+                        .entry(o.horizon)
                         .or_default()[s];
                     // Same sampling unit on both populations: one exposed
                     // generation-window, regardless of partial-fill count.
@@ -416,10 +414,10 @@ impl Feedback {
                     v.mass = old + weight;
                     let share = weight / v.mass;
                     // Exact overlap fraction of equal-horizon intervals within
-                    // the same regime, under a common continuous innovation.
+                    // the same side and action, under a common continuous innovation.
                     // Settlement may be out of order. Keep any endpoint
                     // still overlapping an unresolved window in this cohort.
-                    let times = &starts[&(o.regime, o.horizon)];
+                    let times = &starts[&o.horizon];
                     v.overlap.retain(|(end, _)| {
                         let n = times.partition_point(|t| t < end);
                         n > 0 && *end - times[n - 1] < o.horizon.saturating_mul(2)
@@ -556,7 +554,6 @@ impl Feedback {
                     key,
                     start: d.now_ns,
                     end,
-                    regime: f.excitation_dominant,
                     predicted,
                     last_live: retained.then_some(now),
                     replace: usize::from(!retained),
@@ -589,7 +586,6 @@ impl Feedback {
                 proposed_excess: t.risk[s].selection.excess(t.risk[s].forecast_variance),
                 predicted_variance: t.risk[s].forecast_variance,
                 end,
-                regime: f.excitation_dominant,
                 horizon: f.horizon_ns,
                 expected: f.price,
                 discount,
@@ -716,7 +712,7 @@ impl Feedback {
         Err(miss)
     }
     pub(crate) fn wait_ratios(&self, s: usize, f: &Fair) -> Option<[f64; 2]> {
-        let waits = &self.samples.get(&(f.excitation_dominant, f.horizon_ns))?[s].waits;
+        let waits = &self.samples.get(&f.horizon_ns)?[s].waits;
         if waits
             .iter()
             .any(|v| v.count == 0 || v.predicted <= 0. || v.actual <= 0.)
@@ -734,7 +730,7 @@ impl Feedback {
         } else {
             &self.renewal_samples
         };
-        let Some(rows) = samples.get(&(f.excitation_dominant, f.horizon_ns)) else {
+        let Some(rows) = samples.get(&f.horizon_ns) else {
             return Selection::default();
         };
         let v = &rows[s];

@@ -81,6 +81,13 @@ pub(super) fn record_decisions(
                             "cancel_filter": cancel_filter,
                             "quantity_limits": record.decision.target.as_ref().map(|t| json!({
                                 "renewal_lots": t.renewal_lots,
+                                "renewal_premium_ticks": t.renewal_premium_ticks,
+                                "fair_ticks": t.fair.price,
+                                "horizon_ns": t.fair.horizon_ns,
+                                "inventory_lots": t.inventory_lots,
+                                "price_ticks": t.price_ticks,
+                                "risk_limit_lots": t.risk.map(|r| r.risk_limit_lots),
+                                "capital_lots": t.risk.map(|r| r.capital_lots),
                                 "entry_lots": t.entry_lots,
                                 "final_lots": t.size_lots,
                                 "eligibility": t.eligibility,
