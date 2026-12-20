@@ -392,7 +392,8 @@ impl AccountMargin {
                 "exit reserve"
             };
             let credit = self.credit_reason;
-            return Ok(Funding::Limited(format!("incremental obligation exceeds available margin ({cause}, {credit}, shortfall_18={})", added_margin.abs_diff(self.free_margin))));
+            return Ok(Funding::Limited(format!("incremental obligation exceeds available margin ({cause}, {credit}, shortfall_atoms={}, money_decimals={})",
+                added_margin.abs_diff(self.free_margin), contract.money_decimals)));
         }
         Ok(Funding::Funded(()))
     }
