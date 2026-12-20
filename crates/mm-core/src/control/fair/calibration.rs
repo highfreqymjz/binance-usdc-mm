@@ -52,6 +52,7 @@ pub(super) struct Scores {
     fair_bias: f64,
     downside: [f64; 2],
     gain_mean: f64,
+    prediction_energy: f64,
 }
 
 impl Scores {
@@ -71,6 +72,12 @@ impl Scores {
         (self.validation_mass > 0. && score.is_finite()).then_some(score)
     }
 
+    // When every frozen x was zero, gain is identically zero for any
+    // outcome. That measures mid risk but cannot rank a directional fit.
+    fn rank(&self, horizon: u64) -> Option<(bool, f64)> {
+        Some((self.prediction_energy > 0., self.objective(horizon)?))
+    }
+
     fn record(&mut self, o: &Origin) -> Result<()> {
         if o.end <= self.last_end || !o.discount.is_finite() || o.discount < 0. {
             return Err("invalid fair window chronology or discount".into());
@@ -79,7 +86,7 @@ impl Scores {
         let y = o.last - o.start;
         let e = y - o.x;
         let gain = o.x * (2. * y - o.x);
-        if ![gain, y*y, e*e].iter().all(|v| v.is_finite()) {
+        if ![gain, y*y, e*e, o.x*o.x].iter().all(|v| v.is_finite()) {
             return Err("invalid realized price loss".into());
         }
         self.last_end = o.end;
@@ -88,6 +95,7 @@ impl Scores {
         self.validation_square = self.validation_square * decay * decay + 1.;
         for (mean, value) in [
             (&mut self.gain_mean, gain),
+            (&mut self.prediction_energy, o.x*o.x),
             (&mut self.mid_loss, y*y),
             (&mut self.fair_loss, e*e),
             (&mut self.fair_bias, e),
@@ -254,7 +262,7 @@ impl Calibration {
             .iter()
             .filter(|(h, _)| **h > 0 && **h <= upper && self.public_ns.binary_search(h).is_ok())
             .filter_map(|(&h, s)| {
-                let score = s.objective(h)?;
+                let score = s.rank(h)?;
                 price_available = true;
                 // Prefer covering a missing side, then feasible amendments.
                 // A shorter horizon may still support retention.
@@ -268,7 +276,7 @@ impl Calibration {
                 }
                 Some((h, s, coverage, score))
             })
-            .max_by(|a,b| a.2.cmp(&b.2).then_with(|| a.3.total_cmp(&b.3))
+            .max_by(|a,b| a.2.cmp(&b.2).then_with(|| a.3.partial_cmp(&b.3).expect("finite horizon scores"))
                 .then_with(|| a.1.tie_break(a.0, b.1, b.0)))
             .map(|(h,s,_,_)| (h,s))
             .ok_or_else(|| {
@@ -334,7 +342,7 @@ impl Calibration {
             if next > support {
                 self.next_refresh_ns = None;
             } else {
-                let rank = |h| self.scores.get(&h).and_then(|s| s.objective(h));
+                let rank = |h| self.scores.get(&h).and_then(|s| s.rank(h));
                 if rank(next) > rank(*current) {
                     *current = next;
                     self.next_refresh_ns = None;
@@ -444,7 +452,7 @@ impl Calibration {
             .iter()
             .map(|(&ns, s)| serde_json::json!({
                 "horizon_ns":ns,"effective_windows":s.effective_windows(),
-                "paired_gain":s.gain_mean,"paired":s.validated,"gain_ticks2_per_second":s.objective(ns)
+                "prediction_energy_ticks2":s.prediction_energy,"paired_gain":s.gain_mean,"paired":s.validated,"gain_ticks2_per_second":s.objective(ns)
             }))
             .collect();
         serde_json::json!({"public_ns":self.public_ns,"support_ns":self.support_ns,"refresh_ns":self.refresh_ns,"next_refresh_ns":self.next_refresh_ns,
@@ -507,4 +515,27 @@ fn tied_forecasts_prefer_effective_evidence_then_shorter_clock() {
     assert!(many.tie_break(20, &few, 10).is_gt());
     assert!(many.tie_break(10, &few, 20).is_gt());
     assert!(many.tie_break(10, &many, 20).is_gt());
+}
+
+#[test]
+fn zero_prediction_does_not_win_by_never_departing_from_mid() {
+    let mut scores = Scores::default();
+    let mut origin = Origin {
+        end: 10, valid_until: 11, start: 100., last: 101., x: 0., discount: 0.,
+        jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
+    };
+    scores.record(&origin).unwrap();
+    assert_eq!(scores.mid_loss, 1.);
+    assert_eq!(scores.fair_loss, 1.);
+    assert_eq!(scores.rank(10), Some((false, 0.)));
+    let mut tested = Scores::default();
+    origin.last = origin.start;
+    origin.x = 0.01;
+    tested.record(&origin).unwrap();
+    assert!(tested.objective(10) < scores.objective(10));
+    assert!(tested.rank(10) > scores.rank(10));
+    origin.end += 10;
+    origin.x = 0.;
+    tested.record(&origin).unwrap();
+    assert!(tested.rank(10).unwrap().0);
 }
