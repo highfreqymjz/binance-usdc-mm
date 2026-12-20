@@ -99,7 +99,6 @@ pub struct Attribution {
     pub receipt_ns: u64,
     pub execution_ms: u64,
     pub fair_ticks: f64,
-    pub bias_ticks: f64,
     pub terminal_ticks: f64,
     pub pre_report_mid_ticks: Option<f64>,
     pub edge_at_origin_ticks: f64,
@@ -137,7 +136,6 @@ struct Pending {
     // Ownership of fills is (after_ns,end]. Forecast origin remains start.
     after_ns: u64,
     start: u64,
-    bias: Option<f64>,
     origin_mid: f64,
     exposed: bool,
     settled: bool,
@@ -257,9 +255,22 @@ pub struct Selection {
     pub variance_weight: f64,
     pub premium_ticks: f64,
 }
-// A frozen exposure baseline makes even one settled loss informative
-// about the mean. Use its raw second moment as a noise envelope so a
-// singleton never gets unit weight, even on a flat public price path.
+fn fill_loss(side: usize, fair: f64, terminal: f64) -> f64 {
+    [1., -1.][side] * (fair - terminal)
+}
+
+#[test]
+fn fill_loss_is_frozen_edge_less_same_window_markout() {
+    // SOLUSDC decision 7157967, sell at 6092, terminal mid 6092.
+    let fair = 6091.492481289193;
+    let loss = fill_loss(1, fair, 6092.);
+    assert_eq!(loss, 0.5075187108068349);
+    assert_eq!(fill_loss(0, fair, 6092.), -loss);
+    assert!(adverse_premium(loss, 0., 1., 1., 1.) > 0.);
+}
+
+// A frozen fair makes one settled loss informative about the mean.
+// Use the raw second moment so a singleton never gets unit weight.
 fn adverse_premium(mean: f64, variance: f64, public_mse: f64, n: f64, age: f64) -> f64 {
     let square = mean.max(0.).powi(2);
     let signal = square * n * age;
@@ -514,10 +525,12 @@ impl Feedback {
                     v.mid_mse += ((o.last - o.origin_mid).powi(2) - v.mid_mse) * fraction;
                     v.fair_mse += (residual.powi(2) - v.fair_mse) * fraction;
                     v.exposure_end = stamp;
-                    let (Some(b), Some(bias)) = (o.hit, o.bias) else { continue };
+                    let Some(b) = o.hit else { continue };
                     let quantity_atoms = b.qty;
                     let price_ticks = b.price;
-                    let loss = [1., -1.][s] * (o.expected + bias - o.last);
+                    // Score the actual quoted fair. Exposure bias is diagnostic:
+                    // adding it here would score a price never used to quote.
+                    let loss = fill_loss(s, o.expected, o.last);
                     let stamp = v.end.max(o.end);
                     let share = v.fill_share(quantity_atoms, decay(stamp - o.end),
                         decay(stamp - v.end), o.end, o.horizon, &starts[&o.horizon]);
@@ -544,7 +557,6 @@ impl Feedback {
                         position_after: b.after,
                         price_ticks,
                         fair_ticks: o.expected,
-                        bias_ticks: bias,
                         terminal_ticks: o.last,
                         pre_report_mid_ticks: b.mid,
                         edge_at_origin_ticks: [1., -1.][s] * (o.expected - price_ticks),
@@ -656,13 +668,11 @@ impl Feedback {
                 });
             }
             // A replacement must freeze its own fair and exposure clock.
-            let bias = t.risk[s].selection.exposure_bias_ticks;
             let frozen = Pending {
                 key,
                 not_before_ns: None,
                 after_ns,
                 start: d.now_ns,
-                bias,
                 origin_mid: f.mid,
                 exposed: retained && now >= after_ns,
                 settled: false,
