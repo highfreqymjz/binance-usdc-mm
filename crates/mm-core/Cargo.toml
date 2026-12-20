@@ -8,6 +8,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip", "raw_value"] }
 sha2 = "0.10"
 imbl = { version = "7", features = ["serde"] }
+memchr = "2"
 flate2 = "1"
 base64 = "0.22"
 

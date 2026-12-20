@@ -448,6 +448,11 @@ impl RequestBudget {
                 if !next.window_starts(&dimension, time)?.any(|window| window == start) {
                     return Err("counter evidence outside its accounting time".into());
                 }
+                // A late response must not resurrect a window retired by advance().
+                let width = next.limits[&dimension].window_ms;
+                if start.checked_add(width).is_some_and(|end| end <= next.latest_server_lower_ms) {
+                    continue;
+                }
                 let usage = next.usage.entry(dimension).or_default().entry(start).or_default();
                 usage.observed = usage.observed.max(count);
             }

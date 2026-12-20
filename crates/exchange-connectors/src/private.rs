@@ -515,6 +515,10 @@ pub(crate) fn order_generation(
                 first_generation = Some(first_generation.map_or(key.generation, |old: u64| old.min(key.generation)));
                 let receipt = match intent.status {
                     CommandStatus::Confirmed | CommandStatus::Attempted | CommandStatus::Unknown => intent.receipt.as_ref()?,
+                    // Equal exhausted totals settle the exposure, not the
+                    // amendment's effective generation. A restart can retain
+                    // only this command, so its old key is not proof either.
+                    CommandStatus::TerminalUnknown => return None,
                     CommandStatus::Rejected | CommandStatus::Abandoned | CommandStatus::Waiting | CommandStatus::Prepared => continue,
                 };
                 if receipt.outcome != ReceiptOutcome::Accepted {

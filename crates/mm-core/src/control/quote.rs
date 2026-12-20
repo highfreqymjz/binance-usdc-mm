@@ -38,6 +38,8 @@ fn revalidation_never_reprices_or_enlarges_the_signed_order() {
 pub struct Target {
     pub price_ticks: [i64; 2],
     pub size_lots: [i64; 2],
+    pub renewal_lots: [Option<i64>; 2],
+    pub entry_lots: [Option<i64>; 2],
     pub headroom_lots: [i64; 2],
     pub joint_extra_lots: i64,
     pub inventory_lots: i64,
@@ -127,7 +129,7 @@ fn allocate(free: i64, demand: [i64;2], minimum: [i64;2], release: [i64;2], firs
 }
 
 // Project a fixed pair of prices, never search individual prices or scan
-// lot pairs. Keep the closing segment ahead of every exposure increase.
+// lot pairs. Reserve legal blocks before allocating discretionary lots.
 // For fixed active legs, grow both discretionary tails on one integer ray.
 fn project_capital(
     demand: [i64; 2], minimum: [i64; 2], closing: [i64; 2], first: usize,
@@ -156,18 +158,24 @@ fn project_capital(
         let mut block = base;
         block[s] = minimum[s];
         if !smaller_fits(block)? { continue; }
-        let mut close = block;
-        close[s] = demand[s].min(closing[s]).max(minimum[s]);
-        base = grow(block, close)?;
+        base = block;
         end[s] = demand[s];
     }
-    grow(base, end)
+    // Both legal blocks now own their principal. Only the discretionary
+    // remainder can be allocated to closing inventory ahead of new risk.
+    let close = [0,1].map(|s| end[s].min(closing[s]).max(base[s]));
+    let released = grow(base, close)?;
+    if close == end { return Ok(released); }
+    grow(released, end)
 }
 
 #[test]
 fn mixed_capital_preserves_release_without_funding_a_flip() {
     // Short 82, a larger bid can flip to long. A mixed book reserves both
     // gross and counterquote principal while a pure unwind only needs 82.
+    let reserve = project_capital([80,80], [10,10], [80,0], 0,
+        |[bid,ask]| Ok(bid+ask <= 35)).unwrap();
+    assert_eq!(reserve, [25,10]);
     let limit = |budget| project_capital([176,50], [10,10], [82,0], 0, |[bid,ask]| {
         let reserve = if ask == 0 && bid <= 82 { 82 } else {
             (82+bid+ask).max(2*(82+ask).max(bid-82))
@@ -217,6 +225,26 @@ fn positive_edge_inside_the_spread_stays_passive() {
     assert_eq!(strict_passive(1, 6012., 6011).unwrap(), 6013);
     assert_eq!(strict_passive(0, 6015.1, 6013).unwrap(), 6013);
     assert_eq!(strict_passive(1, 6008.1, 6011).unwrap(), 6011);
+}
+
+// On a fixed-price order remaining quantity is the only execution
+// variable. The filled prefix cancels on both sides of the comparison.
+fn entry_limit(old_price: Option<i64>, price: i64, renewal: Option<i64>, entry: i64) -> Option<i64> {
+    if old_price == Some(price) { renewal.map(|n| n.min(entry)) } else { Some(entry) }
+}
+
+#[test]
+fn same_price_replacement_after_failed_retention_strictly_reduces() {
+    assert_eq!(entry_limit(Some(6043), 6043, None, 36), None);
+    let held = 36;
+    for renewal in 0..held {
+        for proposed in [1, 35, 36, 37, 130] {
+            let n = entry_limit(Some(6043), 6043, Some(renewal), proposed).unwrap();
+            assert!(n < held && n <= proposed && n <= renewal);
+            assert_eq!(entry_limit(Some(6043), 6044, Some(renewal), proposed), Some(proposed));
+            assert_eq!(entry_limit(None, 6043, None, proposed), Some(proposed));
+        }
+    }
 }
 
 pub(crate) fn target(
@@ -309,17 +337,25 @@ pub(crate) fn target(
         super::risk::keep_risk(i, &fair, &risk)
     } else { risk };
     let closing = before.map(|x| x.saturating_neg().max(0));
-    let can_keep = [0usize, 1].map(|s| {
-        let Some(o) = old[s] else { return false };
-        let safe = held[s] <= super::risk::priced_lots(&keep, s, before[s], o.price_ticks, 1, &fair);
-        let covered = o
-            .price_ticks
-            .checked_mul(tick)
-            .is_some_and(|p| i.depth.permits(s, p, top));
-        // Remainders already own a slot. Require actual price coverage,
-        // but never an exact posterior or a new-order minimum for renewal.
-        safe && covered
-    });
+    let mut renewal_lots = [None; 2];
+    let mut entry_lots = [None; 2];
+    let mut renewal_min = [1; 2];
+    for s in 0..2 {
+        let Some(o) = old[s] else { continue };
+        if i.locked[s] || !o.resting || o.command_pending { continue; }
+        let Some(price) = o.price_ticks.checked_mul(tick) else { continue };
+        if !i.depth.permits(s, price, top) { continue; }
+        // An indivisible close that crossed zero at entry is still the
+        // same block on renewal. Never require topping up a partial fill.
+        if closing[s] > 0 && held[s] > closing[s] {
+            let Ok(min) = i.contract.minimum_post_lots(price) else { continue };
+            renewal_min[s] = min.min(held[s]);
+        }
+        renewal_lots[s] = Some(super::risk::priced_lots(
+            &keep, s, before[s], o.price_ticks, renewal_min[s], &fair,
+        ));
+    }
+    let can_keep = [0, 1].map(|s| held[s] > 0 && renewal_lots[s].is_some_and(|limit| held[s] <= limit));
     let mut priority_checks = [None; 2];
     let mut minimum_lots = [None; 2];
     let mut size = held;
@@ -381,7 +417,16 @@ pub(crate) fn target(
         };
         minimum_lots[s] = Some(minimum);
         let economic_cap = super::risk::priced_lots(&risk, s, before[s], prices[s], minimum, &fair);
-        let maximum = limit.min(economic_cap);
+        // A safe same-price order already retained its slot above. For
+        // an unsafe one the only valid same-price change is a reduction
+        // that satisfies renewal too. All later projections only shrink.
+        entry_lots[s] = Some(economic_cap);
+        let Some(maximum) = entry_limit(
+            old[s].map(|o| o.price_ticks), prices[s], renewal_lots[s], limit.min(economic_cap),
+        ) else {
+            eligibility[s] = Eligibility::EntryUnavailable;
+            continue;
+        };
         if maximum < minimum {
             eligibility[s] = Eligibility::RiskLimited;
             continue;
@@ -535,7 +580,7 @@ pub(crate) fn target(
         };
         let minimum = match original[s] {
             Side::Quote { .. } => minimum_lots[s].expect("quoted minimum"),
-            _ => 1,
+            _ => renewal_min[s],
         };
         super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, minimum, peer)
     };
@@ -569,6 +614,20 @@ pub(crate) fn target(
         }
     }
     for s in 0..2 {
+        // Normalize after all projections, before Desired and the command
+        // generation are derived. The filled prefix cancels in the diff.
+        if let (Some(o), Side::Quote { price, lots }) = (old[s], sides[s])
+            && price == o.price_ticks && lots == held[s]
+        {
+            if can_keep[s] {
+                sides[s] = Side::Hold;
+                eligibility[s] = Eligibility::RetainPriority;
+            } else {
+                sides[s] = Side::Withdraw;
+                size[s] = 0;
+                eligibility[s] = Eligibility::RiskLimited;
+            }
+        }
         if eligibility[s] == Eligibility::RetainPriority {
             let risk_limit_lots = risk[s].risk_limit_lots;
             risk[s] = keep[s];
@@ -580,6 +639,8 @@ pub(crate) fn target(
         priority: priority_checks,
         price_ticks: prices,
         size_lots: size,
+        renewal_lots,
+        entry_lots,
         headroom_lots: cap,
         joint_extra_lots: gross_room.min(i.joint_extra_lots),
         inventory_lots: q,
@@ -592,12 +653,12 @@ pub(crate) fn target(
     })
 }
 
-/// Durations are measured on the Core booking clock. A crossing closes
-/// one episode and opens the other. Never invent the age of restored lots.
+/// Durations are measured on the Core booking clock. Each direction starts
+/// once per excursion from flat. Only a booked zero ends its clock. Never invent the age of restored lots.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Holding {
-    opened: Option<u64>,
+    opened: [Option<u64>; 2],
     durations: [imbl::OrdMap<u64, u64>; 2],
 }
 impl Holding {
@@ -605,15 +666,18 @@ impl Holding {
         if before.signum() == after.signum() {
             return;
         }
-        if before != 0
-            && let Some(start) = self.opened.take()
-            && let Some(dt) = now.checked_sub(start).filter(|dt| *dt > 0)
-        {
-            let s = usize::from(before > 0);
-            let count = self.durations[s].get(&dt).copied().unwrap_or(0);
-            self.durations[s].insert(dt, count.saturating_add(1));
+        if after != 0 {
+            self.opened[usize::from(after > 0)].get_or_insert(now);
+            return;
         }
-        self.opened = (after != 0).then_some(now);
+        for (start, durations) in self.opened.iter_mut().zip(&mut self.durations) {
+            if let Some(start) = start.take()
+                && let Some(dt) = now.checked_sub(start).filter(|dt| *dt > 0)
+            {
+                let count = durations.get(&dt).copied().unwrap_or(0);
+                durations.insert(dt, count.saturating_add(1));
+            }
+        }
     }
     /// Exposure budget in seconds. Completed episodes identify the
     /// conditional remaining duration. A still-open episode contributes
@@ -623,7 +687,7 @@ impl Holding {
             return None;
         }
         let age = if position.signum() == q.signum() {
-            now.checked_sub(self.opened?)?
+            now.checked_sub(self.opened[usize::from(q > 0)]?)?
         } else {
             0
         };
@@ -655,4 +719,17 @@ fn live_holding_floor_does_not_complete_a_censored_episode() {
     assert_eq!(h.seconds(1, -2, 2_000_000_001), None);
     h.record(-2, 0, 3_000_000_001);
     assert_eq!(h.seconds(-1, 0, 3_000_000_001), Some(3.));
+}
+
+#[test]
+fn crossing_neither_completes_nor_restarts_time_to_flat() {
+    let mut h = Holding::default();
+    h.record(0, 102, 0);
+    h.record(102, -47, 1_000_000_000);
+    h.record(-47, 86, 2_000_000_000);
+    assert!(h.durations.iter().all(|d| d.is_empty()));
+    assert_eq!(h.seconds(1, 86, 3_000_000_000), Some(3.));
+    h.record(86, 0, 4_000_000_000);
+    assert_eq!(h.seconds(1, 0, 4_000_000_000), Some(4.));
+    assert_eq!(h.seconds(-1, 0, 4_000_000_000), Some(3.));
 }

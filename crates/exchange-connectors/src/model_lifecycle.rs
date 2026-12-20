@@ -849,7 +849,6 @@ impl Lifecycle {
                         // encoded: the snapshot is not serialized again
                         // here for it.
                         let sha = encoded.sha256();
-                        let _ = installed.sha256_cache.set(sha.clone());
                         Some((encoded, sha))
                     } else {
                         None
@@ -1021,7 +1020,7 @@ impl Lifecycle {
             .name("control-encoding".into())
             .spawn(move || {
                 crate::model_lifecycle::placement::leave_event_core();
-                let _ = sender.send(mm_core::engine::Encoded::of(value));
+                let _ = sender.send(value.encoded());
             })
             .map_err(|error| format!("control snapshot encoding thread: {error}"))?;
         self.control_encoding = Some(ControlEncoding::Pending(Arc::clone(installed), receiver));

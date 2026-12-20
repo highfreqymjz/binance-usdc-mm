@@ -179,6 +179,11 @@ impl Order {
                 Err("conflicting trade identity".into())
             };
         }
+        // Historical repeats are idempotent, but a new execution cannot
+        // consume the cancelled remainder of a settled order.
+        if self.terminal {
+            return Err("new execution contradicts settled terminal quantity".into());
+        }
         if qty <= 0 {
             return Err("invalid fill".into());
         }
@@ -259,7 +264,15 @@ impl Order {
         }
     }
     pub fn reconcile(&mut self, total: i64, filled: i64, terminal: bool) -> Result<()> {
+        // Only the outstanding amendment can change the venue total.
+        // Cancellation of an amendment leaves the prior total in force.
+        if total != self.total && !matches!(self.pending,
+            Pending::Amend { new_total } | Pending::UnknownAmend { new_total } if total == new_total)
+        {
+            return Err("order total differs from both current and requested quantity".into());
+        }
         if (self.terminal && !terminal)
+            || (!terminal && filled == total)
             || total < filled
             || filled < self.filled
             || filled < 0

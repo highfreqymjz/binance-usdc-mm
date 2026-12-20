@@ -123,6 +123,10 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
         Some(CommandEvent::ErrorResponse { status, code, msg, rate_limits, .. }) => {
             (status, serde_json::json!({ "code": code, "msg": msg }), rate_limits)
         }
+        Some(CommandEvent::SessionRestriction { status, code, retry_after_seconds: retry, .. }) => {
+            retry_after_seconds = retry;
+            (status, serde_json::json!({ "code": code }), Ok(BTreeMap::new()))
+        }
         Some(CommandEvent::Throttled { status, code, rate_limits, retry_after_seconds: retry, .. }) => {
             retry_after_seconds = retry;
             (status, serde_json::json!({ "code": code }), rate_limits)

@@ -1258,8 +1258,14 @@ impl ConditionalClassLaw {
         let mut row = Vec::with_capacity(n);
         row.extend((0..k).map(|j| self.tilt(j).iter().zip(z).map(|(a, b)| a * b).sum::<f64>()));
         let mut p = Vec::with_capacity(k);
-        tilted_probabilities(weights, &row, &mut p).ok_or("conditional class law: no supported class")?;
-        let log_probability = p[observed].ln();
+        let (top, total) = normalize_tilted(weights, &row, &mut p)
+            .ok_or("conditional class law: invalid class distribution")?;
+        // A supported rare event can underflow in probability space while
+        // its log score is finite. Score before mutating the information factor.
+        let log_probability = (weights[observed].ln() + row[observed] - top) - total.ln();
+        if !log_probability.is_finite() {
+            return Err("conditional class law: nonfinite log probability".into());
+        }
         row.clear();
         ProjectedNaturalGradient::discount_information(&mut self.information_factor, n, self.pending_discount, &mut row);
         self.pending_discount = 1.0;
@@ -1281,7 +1287,7 @@ impl ConditionalClassLaw {
         for (coefficient, delta) in self.coefficients.iter_mut().zip(&row) {
             *coefficient += delta;
         }
-        if !self.valid() || !log_probability.is_finite() {
+        if !self.valid() {
             return Err("conditional class law: nonfinite step".into());
         }
         Ok(Some(log_probability))
@@ -1292,12 +1298,19 @@ impl ConditionalClassLaw {
 /// None when no weight is positive or a value is not finite. Computed from
 /// the largest ln w_j + η_j so no term overflows.
 pub fn tilted_probabilities(weights: &[f64], linear: &[f64], out: &mut Vec<f64>) -> Option<()> {
+    normalize_tilted(weights, linear, out).map(|_| ())
+}
+
+fn normalize_tilted(weights: &[f64], linear: &[f64], out: &mut Vec<f64>) -> Option<(f64, f64)> {
     if weights.len() != linear.len() {
         return None;
     }
     out.clear();
     let mut top = f64::NEG_INFINITY;
     for (&weight, &shift) in weights.iter().zip(linear) {
+        if !weight.is_finite() || weight < 0.0 || !shift.is_finite() {
+            return None;
+        }
         let log_mass = if weight > 0.0 { weight.ln() + shift } else { f64::NEG_INFINITY };
         top = top.max(log_mass);
         out.push(log_mass);
@@ -1314,7 +1327,7 @@ pub fn tilted_probabilities(weights: &[f64], linear: &[f64], out: &mut Vec<f64>)
         return None;
     }
     out.iter_mut().for_each(|value| *value /= total);
-    Some(())
+    Some((top, total))
 }
 
 

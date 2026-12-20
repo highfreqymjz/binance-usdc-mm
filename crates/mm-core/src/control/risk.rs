@@ -80,7 +80,7 @@ struct FillBatch {
 #[derive(Debug, Clone)]
 struct Pending {
     key: OrderKey,
-    attempted_ns: Option<u64>,
+    not_before_ns: Option<u64>,
     start: u64,
     bias: Option<f64>,
     origin_mid: f64,
@@ -249,9 +249,9 @@ impl Feedback {
         }
     }
 
-    // A generation-specific fill cannot predate the durable command's
-    // admission. This is a causal bound, never proof of send or execution.
-    pub(crate) fn attempt(&mut self, action: &crate::joint::control::Action,
+    // Tighten the causal lower bound at admission and again at socket
+    // handoff. Neither event alone proves a venue execution.
+    pub(crate) fn exposure_bound(&mut self, action: &crate::joint::control::Action,
         sequence: Option<u64>, at: u64) {
         use crate::joint::control::Action;
         let Some(sequence) = sequence else { return };
@@ -265,7 +265,7 @@ impl Feedback {
             if let Some((_, window)) = pool.range_mut((key, 0)..=(key, at)).next_back()
                 && window.sequence == sequence
             {
-                window.attempted_ns = Some(at);
+                window.not_before_ns = Some(window.not_before_ns.map_or(at, |prev| prev.max(at)));
                 break;
             }
         }
@@ -545,7 +545,7 @@ impl Feedback {
             let bias = t.risk[s].selection.exposure_bias_ticks;
             let frozen = Pending {
                 key,
-                attempted_ns: None,
+                not_before_ns: None,
                 start: d.now_ns,
                 bias,
                 origin_mid: f.mid,
@@ -619,7 +619,7 @@ impl Feedback {
                 o.ambiguous = true;
                 return Err(FillMiss::MissingClock);
             };
-            let earliest = o.attempted_ns.map_or(earliest, |at| earliest.max(at));
+            let earliest = o.not_before_ns.map_or(earliest, |at| earliest.max(at));
             let latest = latest.min(receipt);
             if earliest > latest {
                 o.ambiguous = true;
@@ -1054,29 +1054,47 @@ pub(super) fn priced_lots(
     risk: &[SideRisk; 2], s: usize, x: i64, price: i64, minimum: i64, f: &Fair,
 ) -> i64 {
     let cap = risk[s].risk_limit_lots;
-    if cap < minimum { return 0; }
     let b = [1., -1.][s] * (f.price - price as f64)
         - risk[s].market_width - risk[s].selection.premium_ticks;
+    // Reprice at flat. A single passive order cannot observe the new
+    // inventory state between fills. If the venue minimum forces a tail,
+    // quote only that minimum, and charge the tail its own opening cost.
+    let cap = unwind_capacity(x, minimum, cap, |tail| {
+        b * tail as f64 - block_cost(risk, s, 0, tail, f)
+    });
+    if cap < minimum { return 0; }
+    if cap == minimum {
+        let net = edge(risk, s, x, price, minimum, f);
+        return if net.is_finite() && net > 0. { minimum } else { 0 };
+    }
     let row = &risk[if b < 0. { 1-s } else { s }];
     let k = coefficient(row, f);
     let z = if b == 0. { 0. } else if k == 0. { f64::INFINITY } else {
         inverse_time(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9, row.holding_seconds, b.abs()/k)
     };
-    if x < 0 {
-        let close = x.saturating_neg();
-        if b > 0. && cap > close {
-            // The close prefix is increasing. Optimize only the incremental
-            // opening surplus, without cancellation against a large credit.
-            let tail = integer_block(z, (minimum - close).max(1), cap - close,
-                |n| b * n as f64 - block_cost(risk, s, 0, n, f));
-            return if close + tail >= minimum { close + tail } else { 0 };
-        }
-        // A nonpositive edge cannot finance new inventory, even when
-        // rounding up to the venue minimum would leave the block positive.
-        if minimum > close { return 0; }
-    }
     let optimum = z.copysign(b) - x as f64;
     integer_block(optimum, minimum, cap, |n| edge(risk, s, x, price, n, f))
+}
+
+fn unwind_capacity(x: i64, minimum: i64, cap: i64, surplus: impl FnOnce(i64) -> f64) -> i64 {
+    if x >= 0 { return cap; }
+    let close = x.saturating_neg();
+    if close >= minimum { return cap.min(close); }
+    if cap < minimum { return 0; }
+    let net = surplus(minimum - close);
+    if net.is_finite() && net > 0. { minimum } else { 0 }
+}
+
+#[test]
+fn unwind_reprices_at_flat_except_independently_profitable_venue_dust() {
+    assert_eq!(unwind_capacity(-20, 5, 150, |_| unreachable!()), 20);
+    assert_eq!(unwind_capacity(-20, 5, 10, |_| unreachable!()), 10);
+    assert_eq!(unwind_capacity(0, 5, 150, |_| unreachable!()), 150);
+    assert_eq!(unwind_capacity(-2, 5, 150, |tail| { assert_eq!(tail, 3); 1. }), 5);
+    assert_eq!(unwind_capacity(-2, 5, 4, |_| unreachable!()), 0);
+    for net in [0., -1., f64::NAN] {
+        assert_eq!(unwind_capacity(-2, 5, 150, |_| net), 0);
+    }
 }
 
 fn integer_block(optimum: f64, minimum: i64, cap: i64, value: impl Fn(i64) -> f64) -> i64 {

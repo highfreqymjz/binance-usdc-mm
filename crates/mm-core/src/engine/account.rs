@@ -23,6 +23,8 @@ struct Account<
     service_stop: Option<ServiceStop>,
     previous_service_stop: Option<ServiceStop>,
     service_identity: Option<ServiceIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_source_commit: Option<String>,
     private_cursors: imbl::OrdMap<String, (u64, String)>,
     source_epochs: BTreeMap<String, u64>,
     funding_history: Option<crate::facts::FundingHistory>,
@@ -73,6 +75,7 @@ impl State {
                 | CommandStatus::Prepared
                 | CommandStatus::Attempted
                 | CommandStatus::Unknown
+                | CommandStatus::TerminalUnknown
         ) {
             return true;
         }
@@ -107,8 +110,7 @@ struct Encoded {
     commands: imbl::OrdMap<u64, Intent>,
     orders: imbl::OrdMap<u64, ManagedOrder>,
     terminal_reports: imbl::OrdMap<u64, TerminalReport>,
-    durable: BTreeSet<u64>,
-    bytes: Box<serde_json::value::RawValue>,
+    durable: BTreeMap<u64, Arc<serde_json::value::RawValue>>,
 }
 
 // Reuse only an exact typed match. Keep one immutable generation per
@@ -138,20 +140,31 @@ impl CommandEncoding {
                 && old.orders.ptr_eq(&s.orders)
                 && old.terminal_reports.ptr_eq(&s.terminal_reports)
         }) {
-            let kept: BTreeMap<u64, &Intent> = s
-                .commands
-                .iter()
-                .filter(|(_, intent)| s.durable_command(intent))
-                .map(|(&id, intent)| (id, intent))
-                .collect();
-            crate::finite::check(&kept)?;
-            let bytes = serde_json::value::to_raw_value(&kept).map_err(crate::journal::err)?;
+            // Eligibility depends on order settlement as well as command status.
+            // Recompute membership, but encode only changed durable intents.
+            let mut durable = BTreeMap::new();
+            for (&id, intent) in &s.commands {
+                if !s.durable_command(intent) { continue; }
+                let unchanged = self.last.as_ref().and_then(|old| {
+                    let previous = old.commands.get(&id)?;
+                    if std::ptr::eq(previous, intent) || previous == intent {
+                        old.durable.get(&id)
+                    } else { None }
+                });
+                let raw = match unchanged {
+                    Some(bytes) => Arc::clone(bytes),
+                    None => {
+                        crate::finite::check(intent)?;
+                        Arc::from(serde_json::value::to_raw_value(intent).map_err(crate::journal::err)?)
+                    }
+                };
+                durable.insert(id, raw);
+            }
             self.last = Some(Encoded {
                 commands: s.commands.clone(),
                 orders: s.orders.clone(),
                 terminal_reports: s.terminal_reports.clone(),
-                durable: kept.keys().copied().collect(),
-                bytes,
+                durable,
             });
         }
         Ok(())
@@ -168,8 +181,7 @@ pub(super) fn encode(
     let orders = component(&mut cache.orders, &s.orders, |a, b| a.ptr_eq(b))?;
     let config = component(&mut cache.config, &s.config, Arc::ptr_eq)?;
     let encoded = cache.last.as_ref().ok_or("missing command encoding")?;
-    let commands = encoded.bytes.as_ref();
-    let durable = &encoded.durable;
+    let commands = &encoded.durable;
     let account = Account {
         config,
         config_ready: s.config.requests.budget.ready,
@@ -177,6 +189,7 @@ pub(super) fn encode(
         service_stop: s.service_stop.clone(),
         previous_service_stop: s.previous_service_stop.clone(),
         service_identity: s.service_identity.clone(),
+        previous_source_commit: s.previous_source_commit.clone(),
         private_cursors: s
             .source_sequences
             .iter()
@@ -221,7 +234,7 @@ pub(super) fn encode(
         transport_evidence: s
             .transport_evidence
             .iter()
-            .filter(|(id, _)| durable.contains(id))
+            .filter(|(id, _)| commands.contains_key(*id))
             .map(|(&id, evidence)| (id, evidence.clone()))
             .collect(),
         requests: s.requests.clone(),
@@ -244,6 +257,7 @@ pub(super) fn open(
     state.service_stop = a.service_stop;
     state.previous_service_stop = a.previous_service_stop;
     state.service_identity = a.service_identity;
+    state.previous_source_commit = a.previous_source_commit;
     state.source_epochs = a.source_epochs;
     state.source_sequences = a.private_cursors;
     state.funding_history = a.funding_history;
@@ -268,6 +282,14 @@ pub(super) fn open(
     state.sequence = a.sequence;
     state.clock_ns = a.clock_ns;
     state.recovery = a.recovery;
+    // The marker may already have been consumed before a crash. The
+    // surviving authorization still needs its matching durable proof.
+    match (a.handback_sequence, a.handback.as_ref()) {
+        (None, None) => {}
+        (Some(cut), Some(proof)) if cut == proof.sequence && cut < sequence
+            && state.halted.contains(WATCHDOG_TAKEOVER_HALT) => proof.validate()?,
+        _ => return Err("inconsistent recovered watchdog handback".into()),
+    }
     state.handback_sequence = a.handback_sequence;
     state.operating_opening = a.operating_opening;
     state.operating_ledger = a.operating_ledger;

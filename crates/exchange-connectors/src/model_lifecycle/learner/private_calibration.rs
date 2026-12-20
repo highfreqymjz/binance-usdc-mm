@@ -903,7 +903,7 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
         }
         match intent.status {
             CommandStatus::Attempted | CommandStatus::Unknown => pending.push(id),
-            CommandStatus::Abandoned => unordered = true,
+            CommandStatus::TerminalUnknown | CommandStatus::Abandoned => unordered = true,
             CommandStatus::Confirmed => {
                 let bounds = label.execution_clock.and_then(|clock| {
                     clock.history_window_ms(label.decided_ns, through_ns)?;
@@ -1414,7 +1414,7 @@ impl DecisionLabels {
         let unscored = match (own.map(|intent| intent.status), label.action) {
             (Some(CommandStatus::Rejected), LabelAction::Post) if !label.refused_post(after) =>
                 Some(&mut self.counts.rejected),
-            (Some(CommandStatus::Abandoned), _) => Some(&mut self.counts.unanswered),
+            (Some(CommandStatus::Abandoned | CommandStatus::TerminalUnknown), _) => Some(&mut self.counts.unanswered),
             _ if label.delivery(after, through_ns) == Delivery::Incomplete => Some(&mut self.counts.unexecuted_labels),
             _ => match &competing {
                 CompetingWrite::Clear | CompetingWrite::Pending(_) => None,
@@ -1931,7 +1931,7 @@ impl DecisionLabels {
                 let unscored = match (intent.status, self.labels[index].action) {
                     (CommandStatus::Rejected, LabelAction::Post) if !self.labels[index].refused_post(after) =>
                         Some(&mut self.counts.rejected),
-                    (CommandStatus::Abandoned, _) => Some(&mut self.counts.unanswered),
+                    (CommandStatus::Abandoned | CommandStatus::TerminalUnknown, _) => Some(&mut self.counts.unanswered),
                     _ => None,
                 };
                 if let Some(count) = unscored {

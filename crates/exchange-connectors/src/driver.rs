@@ -545,8 +545,11 @@ impl Driver {
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let worker_io = std::sync::Arc::clone(&io);
             let waker = self.waker.clone();
+            let authority = self.authority.clone();
+            let owner = self.config.owner.clone();
+            let term = self.term;
             if let Err(reason) = self.identity_workers.dispatch(move || {
-                let answer = match worker_io.send(write) {
+                let answer = match worker_io.send_read(write, &authority, &owner, term) {
                     Ok(handoff) => crate::command_link::timed_response(worker_io.wait(&handoff, until))
                         .map(|(response, receive_ns)| IdentityAnswer {
                             sent_ns: handoff.sent_ns, receive_ns, response,
@@ -652,9 +655,18 @@ impl Driver {
             // Its account-wide restrictions still precede the next send.
             if let CommandEvent::ErrorResponse { rate_limits, .. } | CommandEvent::Throttled { rate_limits, .. } = &mut event {
                 *rate_limits = Ok(std::collections::BTreeMap::new());
+            }
+            if matches!(&event, CommandEvent::ErrorResponse { .. } | CommandEvent::Throttled { .. }
+                | CommandEvent::SessionRestriction { .. })
+            {
                 let raw = crate::command_link::response_of(Some(event))?;
                 crate::execution::record_restrictions(engine, &raw)?;
             }
+        }
+        if self.command_sending.is_some() && io.halted() {
+            self.command_sending = None;
+            self.runlog.emit(Event::new(Category::Connection, Reason::CommandConnectionEnded)
+                .detail("command channel halted"));
         }
         Ok(())
     }

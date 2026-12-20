@@ -43,7 +43,7 @@ impl Cohort {
             CommandStatus::Waiting
             | CommandStatus::Prepared
             | CommandStatus::Attempted
-            | CommandStatus::Unknown => self.delivery_unresolved += 1,
+            | CommandStatus::TerminalUnknown | CommandStatus::Unknown => self.delivery_unresolved += 1,
             CommandStatus::Confirmed => {
                 self.accepted += 1;
                 if outcome.filled {

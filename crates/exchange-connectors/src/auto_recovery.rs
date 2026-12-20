@@ -14,7 +14,7 @@ use crate::{
 use mm_core::engine::{AccountHealth, Engine, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Core evidence source whose sequence is the wall-clock ms through which
 /// history was last reconciled cleanly. Journaled like any other frame, so it
@@ -41,10 +41,10 @@ pub fn history_since(policy: &Policy, state: &mm_core::engine::State, end_ms: u6
     let since = reconciled_through(state).map_or(policy.inception_ms, |through| {
         through.saturating_sub(OVERLAP_MS).max(policy.inception_ms)
     });
-    // A later history watermark cannot certify an older unresolved Post.
+    // A later history watermark cannot certify an older unresolved placement or amendment.
     // Bind the rewind to the reservation of the actual attempt.
     let since = state.outstanding_attempts().filter_map(|(command, intent)| {
-        if !matches!(intent.command.action, mm_core::joint::control::Action::Post { .. }) {
+        if !is_placement(intent) && !matches!(intent.command.action, mm_core::joint::control::Action::Amend { .. }) {
             return None;
         }
         state.requests.budget.reservations.get(&format!("core/{command}"))
@@ -354,8 +354,8 @@ pub struct Recovery {
     account_before: AccountPair,
     active_orders: Vec<crate::private::Order>,
     account_after: AccountPair,
-    /// Remaining (kind, since, before) shards; `None` until planned.
-    plan: Option<VecDeque<(Kind, u64, u64)>>,
+    /// Fixed (kind, since, before) shards indexed by plan slot; `None` until planned.
+    plan: Option<Vec<(Kind, u64, u64)>>,
     /// Client ids still to query individually (Binance pre-window orders).
     lookups: Vec<(Query, Option<String>)>,
     orders: Vec<crate::private::Order>,
@@ -375,8 +375,8 @@ pub struct Recovery {
     /// The commit waits for a private frame after it: the private stream
     /// was demonstrably alive after the REST snapshot, so it covers it.
     transport_after_reads: Option<u64>,
-    /// History kinds whose shards were not all read to their end (the page
-    /// budget ran out): reported to the kernel as not complete.
+    /// Each history starts incomplete until all planned shards have evidence.
+    /// Failed fill application can invalidate coverage again.
     incomplete: BTreeSet<&'static str>,
     /// The query set cannot change while responses are arriving.
     opening_queries: Vec<(Query, Option<String>)>,
@@ -492,7 +492,7 @@ impl Recovery {
             config_updates_at_proof: None,
             watermarks_before: None,
             transport_after_reads: None,
-            incomplete: BTreeSet::new(),
+            incomplete: BTreeSet::from(["orders", "fills", "cash"]),
             opening_queries: opening_queries(read_rules),
             opening: vec![],
             after: vec![],
@@ -821,23 +821,18 @@ impl Recovery {
                         }
                     }
                 }
-                // A placement whose sender is gone and whose request the
-                // venue can no longer accept was never placed when the venue
-                // also reports no such order (`unplaced_after_window`).
-                for order_id in std::mem::take(&mut self.absent_orders) {
-                    for receipt in unplaced_after_window(engine.state(), order_id, self.started_ns) {
-                        engine.apply(Event::Receipt(receipt))?;
-                    }
-                }
-                // Point lookup returning an old namesake is NOT a not-found
-                // response. Require independent coverage for the entire
-                // acceptance window and no unassigned execution in this cut.
+                // A missing order and a historical namesake both need a complete
+                // exchange-time cut. Neither proves the socket was never written.
                 if !self.incomplete.contains("orders") && !self.incomplete.contains("fills")
                     && fills.iter().all(|f| f.client_id.is_some())
                     && let Some(start) = self.history_start_ms
                 {
-                    for (id, evidence) in std::mem::take(&mut self.historical_names) {
-                        let Some(interval) = post_interval(engine.state(), id) else { continue };
+                    let absent = std::mem::take(&mut self.absent_orders).into_iter()
+                        .map(|id| (id, "order absent".to_owned()));
+                    let old = std::mem::take(&mut self.historical_names).into_iter()
+                        .map(|(id, hash)| (id, format!("historical namesake {hash}")));
+                    for (id, evidence) in absent.chain(old) {
+                        let Some((command, interval)) = placement_interval(engine.state(), id) else { continue };
                         if start > interval.lower_ms
                             || interval.upper_ms.checked_add(crate::rest::BINANCE_RECV_WINDOW_MS)
                                 .is_none_or(|end| end >= self.end_ms)
@@ -845,9 +840,9 @@ impl Recovery {
                         { continue; }
                         let client = binding.client_id(id)?;
                         if fills.iter().any(|f| f.client_id.as_ref() == Some(&client)) { continue; }
-                        for mut receipt in unplaced_after_window(engine.state(), id, self.started_ns) {
-                            receipt.evidence = format!("not-sent:historical namesake {evidence}; no order or execution in complete history {start}..{}", self.end_ms);
-                            engine.apply(Event::Receipt(receipt))?;
+                        if unplaced_after_window(engine.state(), id, command, self.started_ns) {
+                            let reason = format!("reconciled:{evidence}; no order or execution in complete history {start}..{}", self.end_ms);
+                            engine.apply(Event::Receipt(crate::execution::refusal(command, reason, None)))?;
                         }
                     }
                 }
@@ -935,7 +930,7 @@ impl Recovery {
                     )
                     .ok_or("health TTL overflow")?;
                 grant_health(
-                    engine,
+                    engine, io.now_ns()?,
                     Grant {
                         now,
                         until,
@@ -1005,7 +1000,7 @@ impl Recovery {
                 if self.plan.is_none() {
                     let since = history_since(&self.policy, engine.state(), self.end_ms)?;
                     let windows = crate::binance_history::binance_windows(since, self.end_ms)?;
-                    let mut plan = VecDeque::new();
+                    let mut plan = Vec::new();
                     for kind in [Kind::Orders, Kind::Fills, Kind::Cash] {
                         plan.extend(windows.iter().map(|&(since, before)| (kind, since, before)));
                     }
@@ -1249,25 +1244,27 @@ impl Recovery {
                 {
                     return Err(reason);
                 }
-                let shards = self.plan.as_ref().map_or(0, VecDeque::len);
+                let funding = self.funding_pager.as_mut().ok_or("missing recovery funding pager")?;
                 if !self.algo_orders_read || self.brackets_hash.is_none()
-                    || self.history_hashes.len() < shards
-                    || self.funding_pager.as_ref().is_some_and(|pager| {
-                        !pager.complete
-                    })
+                    || self.history_hashes.len() < plan.len() || !funding.complete
                 {
                     return Ok(());
                 }
                 self.hashes.push(self.brackets_hash.take().ok_or("missing verified bracket hash")?);
-                for hashes in std::mem::take(&mut self.history_hashes).into_values() {
+                // Preserve plan order even when the responses arrived out of order.
+                let mut covered = BTreeSet::new();
+                for (slot, &(kind, _, _)) in plan.iter().enumerate() {
+                    let hashes = self.history_hashes.remove(&slot)
+                        .filter(|hashes| !hashes.is_empty())
+                        .ok_or("missing completed history shard evidence")?;
                     self.hashes.extend(hashes);
+                    covered.insert(kind_name(kind));
                 }
-                if let Some(pager) = &mut self.funding_pager {
-                    if !pager.complete {
-                        self.incomplete.insert("funding");
-                    }
-                    self.hashes.append(&mut pager.evidence_hashes);
+                self.incomplete.retain(|kind| !covered.contains(kind));
+                if !self.incomplete.is_empty() {
+                    return Err("missing required account history kind".into());
                 }
+                self.hashes.append(&mut funding.evidence_hashes);
                 self.orders = binance_history_facts::orders(binding, &self.order_rows)?;
                 self.order_rows = Vec::new();
                 self.lookups = lookup_candidates(binding, engine.state(), &self.orders, &self.active_orders)?;
@@ -1304,13 +1301,13 @@ impl Recovery {
                     }
                     self.hashes.push(order.evidence_hash.clone());
                     let id = binding.order_id(client_id)?;
-                    if let Some(interval) = post_interval(engine.state(), id)
+                    if let Some((_, interval)) = placement_interval(engine.state(), id)
                         && order.terminal
                         && order.placed_ms.zip(order.updated_ms)
                             .is_some_and(|(at, end)| at <= end && end < interval.lower_ms)
                     {
                         // The old execution belongs to a different incarnation.
-                        // It can neither fill nor acknowledge this Post.
+                        // It can neither fill nor acknowledge this placement.
                         self.historical_names.insert(id, order.evidence_hash);
                         continue;
                     }
@@ -1371,7 +1368,7 @@ struct Grant<'a> {
     public_until: u64,
     private_until: u64,
 }
-fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
+fn grant_health(engine: &mut Engine, checked_ns: u64, grant: Grant<'_>) -> Result<()> {
     let Grant {
         now,
         until,
@@ -1386,7 +1383,10 @@ fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
         .source_sequences
         .get("private/transport")
         .ok_or("private transport absent")?;
-    if until <= now {
+    // Applying history and committing evidence can outlast the original
+    // freshness interval. Recheck after those writes without dating the
+    // observation forward or extending any deadline.
+    if checked_ns < now || checked_ns >= until.min(public_until).min(private_until) {
         return Err("account facts expired during recovery".into());
     }
     let version = engine
@@ -1934,7 +1934,7 @@ impl Refresh {
                     facts: vec![],
                 })))?;
                 grant_health(
-                    engine,
+                    engine, io.now_ns()?,
                     Grant {
                         now,
                         until,
@@ -2004,50 +2004,35 @@ fn close_venue_terminated(
     Ok(())
 }
 
-// Only the reservation bound to this exact Attempt supplies exchange
-// time. Local receipt nanoseconds are not exchange timestamps.
-fn post_interval(state: &mm_core::engine::State, id: u64) -> Option<mm_core::request_budget::TimeRange> {
-    let (command, intent) = state.outstanding_attempts().find(|(_, i)|
-        matches!(&i.command.action, mm_core::joint::control::Action::Post { key, .. } if key.id == id))?;
-    let reservation = state.requests.budget.reservations.get(&format!("core/{command}"))?;
-    (intent.request_serial == Some(reservation.serial)).then_some(reservation.interval)
+fn is_placement(intent: &mm_core::engine::Intent) -> bool {
+    use mm_core::joint::control::Action;
+    matches!(intent.command.action, Action::Post { .. } | Action::Reduce { .. })
 }
 
-/// Refusals for the placements of `order_id` that were never placed.
-///
-/// A Post is recorded as attempted before its request is handed to the
-/// socket. A process that dies in between leaves the command Unknown and
-/// the order known only locally: no venue order, no history row, no private
-/// report. Absence alone proves nothing while the request could still
-/// arrive. Binance accepts a signed request only while
-/// `serverTime - timestamp <= recvWindow` and `timestamp < serverTime + 1000`
-/// (`rest::BINANCE_RECV_WINDOW_MS`, `rest::BINANCE_AHEAD_MS`), and the
-/// timestamp is taken no later than the attempt. A lookup made later than
-/// the attempt by more than both bounds therefore reads the venue after the
-/// last instant it could have accepted the request, and "no such order"
-/// then means the order was never created (Tokyo 2026-12-17 02:40 UTC: a
-/// Post attempted but not written kept every reconciliation unresolved).
-///
-/// Only an Unknown Post of an order without any booked fill qualifies: an
-/// Attempted command may still have a live writer in this process. Binance
-/// removes an unfilled cancelled or expired order only days after its
-/// creation, far outside the window in which a command stays unresolved.
-fn unplaced_after_window(state: &mm_core::engine::State, order_id: u64, lookup_started_ns: u64) -> Vec<mm_core::engine::Receipt> {
-    use mm_core::engine::CommandStatus;
-    use mm_core::joint::control::Action;
+// Only a unique placement and its original reservation supply exchange time.
+// A Reduce uses the command ID as the client order ID.
+fn placement_interval(state: &mm_core::engine::State, id: u64)
+    -> Option<(u64, mm_core::request_budget::TimeRange)>
+{
+    let mut attempts = state.outstanding_attempts().filter(|(_, intent)|
+        is_placement(intent) && mm_core::engine::State::command_order_id(&intent.command) == id);
+    let (command, intent) = attempts.next()?;
+    if attempts.next().is_some() { return None; }
+    let reservation = state.requests.budget.reservations.get(&format!("core/{command}"))?;
+    (intent.request_serial == Some(reservation.serial)).then_some((command, reservation.interval))
+}
+
+// Also require the local acceptance window to have elapsed before the
+// lookup. A live writer or deferred execution evidence precludes refusal.
+fn unplaced_after_window(state: &mm_core::engine::State, order_id: u64, command: u64, lookup_started_ns: u64) -> bool {
     let window_ns = (crate::rest::BINANCE_RECV_WINDOW_MS + crate::rest::BINANCE_AHEAD_MS.unsigned_abs())
         .saturating_mul(1_000_000);
-    let unfilled = state.orders.get(&order_id).is_some_and(|managed| managed.order.filled == 0
-        && matches!(managed.order.pending, mm_core::orders::Pending::Place | mm_core::orders::Pending::UnknownPlace));
-    if !unfilled { return Vec::new(); }
-    state.outstanding_attempts()
-        .filter(|(_, intent)| intent.status == CommandStatus::Unknown
-            && matches!(&intent.command.action, Action::Post { key, .. } if key.id == order_id)
+    state.orders.get(&order_id).is_some_and(|managed| !managed.order.terminal && managed.order.filled == 0
+        && matches!(managed.order.pending, mm_core::orders::Pending::Place | mm_core::orders::Pending::UnknownPlace))
+        && state.commands.get(&command).is_some_and(|intent|
+            intent.status == mm_core::engine::CommandStatus::Unknown && intent.receipt.is_none()
             && intent.attempted_ns.is_some_and(|attempted|
                 attempted.checked_add(window_ns).is_some_and(|closed| closed < lookup_started_ns)))
-        .map(|(id, _)| crate::execution::refusal(id,
-            "not-sent:no such order at the venue after the request's acceptance window".into(), None))
-        .collect()
 }
 
 /// Retained history does not enumerate every currently active order. Merge the

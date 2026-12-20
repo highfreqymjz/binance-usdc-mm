@@ -1,6 +1,112 @@
 use super::*;
 
+// The order can be retired without identifying the winning generation only
+// if both possible generations have zero remaining quantity at the same price.
+fn exhausted_terms(order: &Order, original: Option<i64>, amended: Option<i64>,
+    total: Option<i64>, fact: &crate::recovery::OrderFact) -> bool {
+    fact.terminal && fact.total > 0 && fact.filled == fact.total
+        && order.terminal && order.total == fact.total && order.filled == fact.total
+        && original == Some(fact.price_atoms) && amended == original && fact.price_atoms > 0
+        && total == Some(fact.total)
+        && matches!(order.pending, Pending::UnknownAmend { new_total } if new_total == fact.total)
+}
+
+#[test]
+fn unchanged_amend_requires_both_generations_exhausted() -> Result<()> {
+    let mut order = Order::new(1, 36)?;
+    order.reconcile(36, 0, false)?;
+    order.begin(Pending::Amend { new_total: 36 })?;
+    order.timeout();
+    let mut fact = crate::recovery::OrderFact {
+        id: 1, generation: 0, side: 1, price_atoms: 6043, total: 36,
+        filled: 36, terminal: true, terminal_observed_by_ms: Some(123),
+    };
+    let check = |o: &Order, f: &crate::recovery::OrderFact| exhausted_terms(o, Some(6043), Some(6043), Some(36), f);
+    order.fill(1, 35)?;
+    order.close_if_filled();
+    assert!(!check(&order, &fact));
+    order.fill(2, 1)?;
+    order.close_if_filled();
+    assert!(check(&order, &fact));
+    assert!(!exhausted_terms(&order, Some(6043), Some(6044), Some(36), &fact));
+    assert!(!exhausted_terms(&order, Some(6043), Some(6043), Some(37), &fact));
+    fact.terminal = false;
+    assert!(!check(&order, &fact));
+    Ok(())
+}
+
 impl State {
+    // A full fill exhausts both indistinguishable totals. Stage retirement
+    // on a private state until the complete account reconciles, never
+    // manufacture a write receipt, generation change or rejection.
+    fn reconcile_terminal(&mut self, snapshot: &crate::recovery::Snapshot) -> Result<crate::recovery::Report> {
+        let mut staged = None;
+        for fact in &snapshot.orders {
+            let Some((id, serial)) = self.exhausted_amendment(snapshot, fact)? else { continue };
+            let next = staged.get_or_insert_with(|| self.clone());
+            next.requests.budget.resolve(&format!("core/{id}"), serial)?;
+            next.orders.get_mut(&fact.id).ok_or("missing exhausted order")?.order.pending = Pending::None;
+            next.refresh_order_indexes(fact.id);
+            let intent = next.commands.get_mut(&id).ok_or("missing exhausted amendment")?;
+            intent.status = CommandStatus::TerminalUnknown;
+            intent.resolved_evidence = Some(format!("exhausted:{}", snapshot.evidence_hash));
+            next.remove_pending_command(id);
+        }
+        if let Some(mut next) = staged {
+            let report = crate::recovery::reconcile(&next, snapshot)?;
+            if report.issues.is_empty() {
+                next.archive_recovered_terminal_reports()?;
+                *self = next;
+                return Ok(report);
+            }
+        }
+        crate::recovery::reconcile(self, snapshot)
+    }
+
+    fn exhausted_amendment(&self, snapshot: &crate::recovery::Snapshot,
+        fact: &crate::recovery::OrderFact) -> Result<Option<(u64, u64)>> {
+        if !fact.terminal || fact.filled != fact.total || fact.total <= 0 { return Ok(None); }
+        let mut pending = self.pending_commands_for_order(fact.id);
+        let Some((id, intent)) = pending.next() else { return Ok(None) };
+        let Action::Amend { key, price, total_lots, .. } = intent.command.action else { return Ok(None) };
+        let Some(managed) = self.orders.get(&fact.id) else { return Ok(None) };
+        let Some(request) = self.requests.budget.reservations.get(&format!("core/{id}")) else { return Ok(None) };
+        let Some(update) = fact.terminal_observed_by_ms else { return Ok(None) };
+        // Sent is a local handoff stamp and may not survive the crash.
+        // The durable Attempt and its charged interval must still precede
+        // the complete recovery cut. Never infer a socket write from them.
+        let Some(attempt) = intent.attempted_ns else { return Ok(None) };
+        let covers = |[start,end]: [u64;2]| start <= update && update < end
+            && start <= request.interval.lower_ms && request.interval.upper_ms < end;
+        let units = self.config.contract.units();
+        if pending.next().is_some() || intent.status != CommandStatus::Unknown
+            || intent.command.id != id || intent.resolved_evidence.is_some()
+            || intent.receipt.is_some() || intent.request_serial != Some(request.serial)
+            || request.state != crate::request_budget::AttemptState::Unknown
+            || attempt < intent.created_ns || attempt > snapshot.started_ns
+            || intent.sent_ns.is_some_and(|sent| sent < attempt || sent > snapshot.started_ns)
+            || key.id != fact.id || key.generation != fact.generation
+            || self.terminal_reports.get(&fact.id).is_some_and(|report|
+                report.order != key || report.total != fact.total || report.filled != fact.filled
+                    || report.receipt.is_some())
+            || !exhausted_terms(&managed.order, intent.previous_price, price.checked_mul(units.tick),
+                total_lots.checked_mul(units.lot), fact)
+            || !snapshot.fill_history_ms.is_some_and(covers)
+            || !snapshot.cash_history.as_ref().is_some_and(|h| covers(h.bounds_ms))
+        { return Ok(None); }
+        let mut sum = 0i64;
+        let mut seen = BTreeSet::new();
+        for (trade_id, qty) in managed.order.trades() {
+            let Some(t) = self.ledger.lookup_trade(trade_id)? else { return Ok(None) };
+            if t.managed_order_id != Some(fact.id) || t.quantity != qty || t.side != fact.side
+                || t.execution_ms.is_none_or(|ms| ms == 0 || ms > update)
+                || t.fee.is_none() || !t.native_trade_id.is_some_and(|n| seen.insert(n))
+            { return Ok(None); }
+            sum = sum.checked_add(qty).ok_or("execution sum overflow")?;
+        }
+        Ok((sum == fact.total).then_some((id, request.serial)))
+    }
+
     /// Roll back only unattempted work. A prepared amendment owns both
     /// the pending quantity and its previous price. Restore both before
     /// refreshing the public display and retiring the peer link.
@@ -22,18 +128,6 @@ impl State {
             }
             _ => return Err("only an unsent command can be withdrawn".into()),
         };
-        if let Some(sequence) = intent.decision_sequence {
-            let proposed = match &intent.command.action {
-                Action::Post { key, .. } => Some(*key),
-                Action::Amend { key, new_generation, .. } => Some(crate::joint::control::OrderKey {
-                    id: key.id, generation: *new_generation,
-                }),
-                Action::Cancel { .. } | Action::Reduce { .. } => None,
-            };
-            if let Some(key) = proposed {
-                self.realized.feedback.abandon_entry(key, sequence);
-            }
-        }
         intent.status = CommandStatus::Abandoned;
         if reason.is_some() { intent.resolved_evidence = reason; }
         if let Some(target) = target { self.refresh_order_indexes(target); }
@@ -215,6 +309,7 @@ impl State {
                                 CommandStatus::Attempted
                                     | CommandStatus::Unknown
                                     | CommandStatus::Confirmed
+                                    | CommandStatus::TerminalUnknown
                             )
                         }))
                 {
@@ -268,7 +363,7 @@ impl State {
                 self.safety.health = None;
             }
             Event::Reconciliation(snapshot) | Event::ResumeReconciliation(snapshot) => {
-                let report = crate::recovery::reconcile(self, snapshot)?;
+                let report = self.reconcile_terminal(snapshot)?;
                 self.clock(snapshot.completed_ns)?;
                 if report.issues.is_empty() {
                     self.halted.remove("reconciliation_required");
@@ -363,6 +458,7 @@ impl State {
                                 CommandStatus::Attempted
                                     | CommandStatus::Unknown
                                     | CommandStatus::Confirmed
+                                    | CommandStatus::TerminalUnknown
                                     | CommandStatus::Rejected
                             )
                     })
@@ -392,6 +488,7 @@ impl State {
                             CommandStatus::Attempted
                                 | CommandStatus::Unknown
                                 | CommandStatus::Confirmed
+                                | CommandStatus::TerminalUnknown
                                 | CommandStatus::Rejected
                         )
                     })
@@ -1287,7 +1384,7 @@ impl State {
                     let command = self.commands.get_mut(command_id).ok_or("missing command")?;
                     command.status = CommandStatus::Attempted;
                     command.attempted_ns = Some(*now_ns);
-                    self.realized.feedback.attempt(&command.command.action, command.decision_sequence, *now_ns);
+                    self.realized.feedback.exposure_bound(&command.command.action, command.decision_sequence, *now_ns);
                     command.request_serial = Some(serial);
                     let order_id = Self::command_order_id(&command.command);
                     self.refresh_own_displayed(order_id);
@@ -1299,6 +1396,7 @@ impl State {
                     return Err("socket handoff does not follow the command's one attempt".into());
                 }
                 intent.sent_ns = Some(*sent_ns);
+                self.realized.feedback.exposure_bound(&intent.command.action, intent.decision_sequence, *sent_ns);
             }
             Event::Timeout { command_id } => {
                 let intent = self.commands.get_mut(command_id).ok_or("unknown command")?;
@@ -1321,6 +1419,7 @@ impl State {
                     .timeout();
                 self.health = None;
                 self.booked = None;
+                self.safety.health = None;
                 self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
             }
@@ -1360,6 +1459,7 @@ impl State {
                 self.refresh_order_indexes(*order_id);
                 self.health = None;
                 self.booked = None;
+                self.safety.health = None;
                 self.activate_ready(self.clock_ns)?;
             }
             Event::Fill { order_id, generation, trade } => {
@@ -1386,15 +1486,12 @@ impl State {
                 // only. Waiting for it here deadlocks an ACK that itself
                 // supplies the effect time needed to identify the generation.
                 let prior = self.ledger.lookup_trade(trade.id)?;
-                if prior.is_none() && order.order.terminal && order.order.pending == Pending::None {
-                    return Err("new execution contradicts settled terminal quantity".into());
-                }
                 let known_generation = prior.as_ref().and_then(|old| old.managed_order_generation);
                 let attribution = booked.managed_order_generation;
                 let fee_completed = prior.as_ref().is_some_and(|old| old.fee.is_none() && booked.fee.is_some());
                 drop(prior);
-                let booked_delta = book_execution(&mut self.ledger, &mut self.config, booked)?;
                 let position_delta = order.order.fill(trade.id, trade.quantity)?;
+                let booked_delta = book_execution(&mut self.ledger, &mut self.config, booked)?;
                 if booked_delta != position_delta {
                     return Err("ledger and order fill identity disagree".into());
                 }
@@ -1545,6 +1642,7 @@ impl State {
                     .max(self.identity_watermarks.order).max(*allocation_floor);
                 self.identity_watermarks.command = floor;
                 self.identity_watermarks.order = floor;
+                self.previous_source_commit = None;
                 self.service_identity = Some(ServiceIdentity {
                     sequence: self.sequence.checked_add(1).ok_or("identity sequence overflow")?,
                     source_commit: source_commit.clone(),
@@ -1578,7 +1676,11 @@ impl State {
                 self.calibration_index_budget = None;
                 self.previous_service_stop = self.service_stop.take();
                 // A new run states its own identity.
-                self.service_identity = None;
+                // Preserve the last source across repeated crashes before
+                // ServiceIdentity, without carrying its runtime privileges.
+                if let Some(identity) = self.service_identity.take() {
+                    self.previous_source_commit = Some(identity.source_commit);
+                }
                 self.funding_forecast = None;
                 self.venue_sweep = Default::default();
                 let command_ids: Vec<_> = self.pending_commands().map(|(id, _)| id).collect();

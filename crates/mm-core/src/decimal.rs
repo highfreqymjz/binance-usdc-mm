@@ -58,10 +58,9 @@ fn scaled_wide_nearest_exact(raw: &str, decimals: u8) -> Result<i128> {
             .ok_or_else(|| "decimal overflow".to_string())?
     } else {
         let (q, r) = (n / factor, n % factor);
-        if r.checked_mul(2)
-            .ok_or_else(|| "decimal overflow".to_string())?
-            >= factor
-        {
+        // The divisor is divisible by two. Doubling a valid
+        // remainder can overflow i128 at 10^38.
+        if r >= factor / 2 {
             q + 1
         } else {
             q
@@ -128,12 +127,8 @@ pub fn rounded_atoms(s: &str, scale: u8) -> Result<(i128, i128)> {
     } else {
         q
     };
-    let residual = fine
-        .checked_sub(
-            atoms
-                .checked_mul(factor)
-                .ok_or_else(|| "decimal overflow".to_string())?,
-        )
-        .ok_or_else(|| "decimal overflow".to_string())?;
+    // The rounded amount rescaled to fine units may exceed i128 even
+    // though both the requested atoms and the residual are representable.
+    let residual = r - (atoms - q) * factor;
     Ok((atoms, residual))
 }

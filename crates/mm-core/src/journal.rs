@@ -94,7 +94,6 @@ const FRAME_HEADER: usize = 3 * size_of::<u64>();
 
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let len = a.len().min(b.len());
-    if a[..len] == b[..len] { return len; }
     let mut i = 0;
     while len - i >= 1024 && a[i..i+1024] == b[i..i+1024] { i += 1024; }
     i + a[i..len].iter().zip(&b[i..len]).take_while(|(x,y)| x == y).count()
@@ -113,7 +112,7 @@ fn edit_span(old: &[u8], new: &[u8]) -> (usize, usize) {
         let stop = 2 * (offset + FRAME_HEADER);
         let find = |a: &[u8], b: &[u8]| {
             let needle = &a[offset..offset+FRAME_HEADER];
-            b[..b.len().min(stop)].windows(FRAME_HEADER).position(|w| w == needle)
+            memchr::memmem::find(&b[..b.len().min(stop)], needle)
         };
         if let Some(n) = find(old, new) { return (offset,n); }
         if let Some(n) = find(new, old) { return (n,offset); }
@@ -122,7 +121,7 @@ fn edit_span(old: &[u8], new: &[u8]) -> (usize, usize) {
     (old.len(), new.len())
 }
 
-fn splices(mut old: &[u8], mut new: &[u8]) -> Vec<u8> {
+fn splices(mut old: &[u8], mut new: &[u8], mut room: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0;
     loop {
@@ -131,14 +130,16 @@ fn splices(mut old: &[u8], mut new: &[u8]) -> Vec<u8> {
         old = &old[matched..];
         new = &new[matched..];
         if old.is_empty() && new.is_empty() { break; }
+        room = room.checked_sub(FRAME_HEADER)?;
         let (removed, added) = edit_span(old,new);
+        room = room.checked_sub(added)?;
         for n in [pos, removed, added] { out.extend_from_slice(&(n as u64).to_le_bytes()); }
         out.extend_from_slice(&new[..added]);
         pos += added;
         old = &old[removed..];
         new = &new[added..];
     }
-    out
+    Some(out)
 }
 
 fn frames<'a>(mut bytes: &'a [u8], mut visit: impl FnMut(&'a [u8],usize,usize) -> Result<()>) -> Result<()> {
@@ -371,7 +372,7 @@ impl Journal {
             if self.active.as_ref().is_some_and(|image| image.stamp != stamp(&m)) {
                 return Err("active ledger changed outside publisher".into());
             }
-            if !n.is_file() || (m.dev(), m.ino()) != (n.dev(), n.ino()) {
+            if !n.is_file() || m.nlink() != 1 || (m.dev(), m.ino()) != (n.dev(), n.ino()) {
                 return Err("ledger writer lost ownership".into());
             }
         } else if self.path.try_exists().map_err(err)? {
@@ -500,7 +501,14 @@ impl Journal {
         if prior.as_ref().is_some_and(|image| image.stamp != stamp(&metadata)) {
             return Err("inactive ledger changed outside publisher".into());
         }
-        let patch = prior.as_ref().map(|image| splices(&image.body,&body));
+        // Stop constructing a delta as soon as it cannot beat a checkpoint
+        // or fit this class's physical budget. Equality favors compaction.
+        let patch = prior.as_ref().and_then(|image| {
+            let used = image.end - image.base;
+            let smaller = body.len().checked_sub(9)?.checked_sub(used)?;
+            let available = budget.checked_sub(88)?.checked_sub(image.end as u64)?;
+            splices(&image.body, &body, smaller.min(available as usize))
+        });
         let mut header = [0u8; 48];
         header[8..16].copy_from_slice(&seq.to_le_bytes());
         header[16..].copy_from_slice(&hash);
@@ -510,8 +518,6 @@ impl Journal {
         let (root,base,end,checksum,offset) = if let (Some(image),Some(delta)) = (&prior,&patch)
             && (image.end > image.base || !delta.is_empty())
             && let Some(end) = image.end.checked_add(delta.len())
-            && end - image.base + 8 < body.len()
-            && end as u64 + 88 <= budget
         {
             header[..8].copy_from_slice(DELTA);
             let mut root = image.root;
@@ -542,15 +548,11 @@ impl Journal {
         let synced = Instant::now();
         verify(&file)?;
         self.check_owner()?;
-        if let Some(owner) = self.owner.as_ref() {
+        if self.owner.is_some() {
             // Both inodes remain locked across the atomic directory swap.
-            if owner.metadata().map_err(err)?.nlink() != 1 {
-                return Err("aliased active ledger".into());
-            }
-            exchange(&tmp, &self.path)?;
+            rename_atomic(&tmp, &self.path, RenameMode::Exchange)?;
         } else {
-            std::fs::hard_link(&tmp, &self.path).map_err(err)?;
-            std::fs::remove_file(&tmp).map_err(err)?;
+            install_new(&tmp, &self.path)?;
         }
         let swapped = Instant::now();
         sync_directory(directory(&self.path))?;
@@ -563,7 +565,7 @@ impl Journal {
         }
         self.check_owner()?;
         if started.elapsed().as_millis() >= 100 {
-            eprintln!("ledger publish seq={seq} bytes={written}/{offset} extents={extents} us prepare={} read={} write={} file_sync={} swap={} dir_sync={}",
+            eprintln!("ledger publish seq={seq} bytes={written}/{offset} extents={extents} us prepare={} diff={} write={} file_sync={} swap={} dir_sync={}",
                 (inspected-started).as_micros(), (compared-inspected).as_micros(),
                 (updated-compared).as_micros(), (synced-updated).as_micros(),
                 (swapped-synced).as_micros(), (durable-swapped).as_micros());
@@ -608,7 +610,15 @@ impl Journal {
 }
 
 // No rename sequence can emulate an atomic exchange across a crash.
-fn exchange(a: &Path, b: &Path) -> Result<()> {
+enum RenameMode { Exchange, Create }
+
+/// A hard-link followed by unlink can leave two names after a crash.
+/// Recovery rejects aliased files, so publish the first name in one step.
+pub(crate) fn install_new(a: &Path, b: &Path) -> Result<()> {
+    rename_atomic(a, b, RenameMode::Create)
+}
+
+fn rename_atomic(a: &Path, b: &Path, mode: RenameMode) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let a = std::ffi::CString::new(a.as_os_str().as_bytes()).map_err(err)?;
     let b = std::ffi::CString::new(b.as_os_str().as_bytes()).map_err(err)?;
@@ -621,11 +631,19 @@ fn exchange(a: &Path, b: &Path) -> Result<()> {
             a.as_ptr(),
             libc::AT_FDCWD,
             b.as_ptr(),
-            libc::RENAME_EXCHANGE,
+            match mode {
+                RenameMode::Exchange => libc::RENAME_EXCHANGE,
+                RenameMode::Create => libc::RENAME_NOREPLACE,
+            },
         )
     };
     #[cfg(target_os = "macos")]
-    let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
+    let rc = unsafe {
+        libc::renamex_np(a.as_ptr(), b.as_ptr(), match mode {
+            RenameMode::Exchange => libc::RENAME_SWAP,
+            RenameMode::Create => libc::RENAME_EXCL,
+        })
+    };
     if rc != 0 {
         return Err(err(std::io::Error::last_os_error()));
     }
@@ -754,4 +772,18 @@ fn compose_interleaved_edits_matches_sequential_splices() {
     assert_eq!(replay(&base, &log).unwrap(), (expected, root));
     for n in [usize::MAX, 1, 0] { log.extend_from_slice(&(n as u64).to_le_bytes()); }
     assert!(replay(&base, &log).is_err());
+}
+
+#[test]
+fn delta_budget_includes_every_frame_and_payload() {
+    let old = vec![b'a'; 8192];
+    let mut new = old.clone();
+    new.splice(37..39, [b'b', b'c', b'd']);
+    new[8123] = b'z';
+    let delta = splices(&old, &new, usize::MAX).unwrap();
+    assert!(delta.len() < new.len());
+    assert_eq!(replay(&old, &delta).unwrap().0, new);
+    assert_eq!(splices(&old, &new, delta.len()), Some(delta.clone()));
+    assert!(splices(&old, &new, delta.len()-1).is_none());
+    assert_eq!(splices(&old, &old, 0), Some(Vec::new()));
 }

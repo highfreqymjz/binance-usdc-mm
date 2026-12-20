@@ -79,6 +79,12 @@ pub(super) fn record_decisions(
                     }).collect::<Vec<_>>();
                     let preparation = json!({
                             "cancel_filter": cancel_filter,
+                            "quantity_limits": record.decision.target.as_ref().map(|t| json!({
+                                "renewal_lots": t.renewal_lots,
+                                "entry_lots": t.entry_lots,
+                                "final_lots": t.size_lots,
+                                "eligibility": t.eligibility,
+                            })),
                             "cut_ns": note.cut_ns,
                             "certificate": record.certificate,
                             "model_sha256": record.decision.model_sha256,

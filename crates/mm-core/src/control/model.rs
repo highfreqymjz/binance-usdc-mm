@@ -10,7 +10,9 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 102;
+/// Version 103 stores normalized price-cluster products. Raw products in
+/// older publications cannot be interpreted as normalized covariance inputs.
+pub const MODEL_SCHEMA_VERSION: u32 = 103;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1231,7 +1233,7 @@ impl MarketSupport {
 }
 
 /// One released model, identified by its SHA-256 (`Model::sha256`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
     /// The identity, computed once per value (never serialized).
@@ -1298,6 +1300,27 @@ impl QueueFilterBudget {
         Ok(())
     }
 }
+// A value clone can be edited before publication. Only Arc clones may
+// share identities computed from an immutable publication.
+impl Clone for Model {
+    fn clone(&self) -> Self {
+        Self {
+            sha256_cache: Default::default(),
+            basis_sha256_cache: Default::default(),
+            market_scope_cache: Default::default(),
+            schema_version: self.schema_version,
+            contract_sha256: self.contract_sha256.clone(),
+            market: self.market.clone(),
+            public_response: self.public_response.clone(),
+            execution: self.execution.clone(),
+            support: self.support.clone(),
+            review_at_ns: self.review_at_ns,
+            built_through: self.built_through.clone(),
+            queue_filter_budget: self.queue_filter_budget,
+        }
+    }
+}
+
 impl PartialEq for Model {
     fn eq(&self, other: &Self) -> bool {
         self.schema_version == other.schema_version
@@ -1370,7 +1393,11 @@ impl Model {
         }
     }
     pub fn supported_schema(&self) -> bool {
+        // The first normalized publications still carried version 102.
+        // PriceResponse requires normalized_cluster_products and rejects
+        // the legacy raw field. Keep the original bytes and identity on replay.
         self.schema_version == MODEL_SCHEMA_VERSION
+            || (self.schema_version == 102 && self.public_response.is_ok())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1424,7 +1451,10 @@ impl Model {
     /// (`sha256`) is the digest of that same text and is kept with it.
     pub fn encoded(self: std::sync::Arc<Self>) -> Result<crate::engine::Encoded<Self>> {
         let encoded = crate::engine::Encoded::of(self)?;
-        let _ = encoded.sha256_cache.set(encoded.sha256());
+        let digest = encoded.sha256();
+        if encoded.sha256_cache.get_or_init(|| digest.clone()) != &digest {
+            return Err("model changed after its identity was computed".into());
+        }
         Ok(encoded)
     }
     pub fn sha256(&self) -> Result<String> {

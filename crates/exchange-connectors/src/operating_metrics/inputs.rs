@@ -120,7 +120,7 @@ impl OperatingMetrics {
                 _ => None,
             };
             let settled = match intent.status {
-                CommandStatus::Rejected | CommandStatus::Abandoned => true,
+                CommandStatus::TerminalUnknown | CommandStatus::Rejected | CommandStatus::Abandoned => true,
                 CommandStatus::Confirmed => order.is_none_or(|id| state.orders.get(&id).is_none_or(|managed| managed.order.terminal)),
                 _ => false,
             };

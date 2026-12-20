@@ -523,7 +523,9 @@ pub fn run(
         .map_err(|e| format!("inspect emergency core WAL: {e}"))?;
     storage_ready(&emergency_wal,existing_emergency)?;
     if !existing_emergency {
-        let state = Engine::inspect_account(&config.core_wal)?;
+        let state = Engine::inspect_live_account(
+            &config.core_wal, Duration::from_millis(primary_execution.lease_ms),
+        )?;
         config.binding.check_bound_state(&state)?;
     } else {
         let state = Engine::inspect_account(&emergency_wal)?;

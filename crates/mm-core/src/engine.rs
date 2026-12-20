@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 278;
+pub const STATE_VERSION: u32 = 279;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -412,6 +412,8 @@ pub enum CommandStatus {
     Confirmed,
     Rejected,
     Abandoned,
+    /// Fully executed unchanged order. The amendment outcome remains unobservable.
+    TerminalUnknown,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -541,7 +543,7 @@ impl Intent {
     }
 
     fn has_retired_send_state(&self) -> bool {
-        matches!(self.status, CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned)
+        matches!(self.status, CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned | CommandStatus::TerminalUnknown)
             && (self.prepared_working_cut.is_some() || self.economic_cancel_filled.is_some())
     }
 
@@ -1626,6 +1628,8 @@ pub struct State {
     pub previous_service_stop: Option<ServiceStop>,
     /// The identity of the running service (`Event::ServiceIdentity`).
     pub service_identity: Option<ServiceIdentity>,
+    /// Source continuity only. Never authorizes a running session.
+    previous_source_commit: Option<String>,
     pub source_epochs: BTreeMap<String, u64>,
     pub public_sources: imbl::OrdMap<String, crate::input::PublicCursor>,
     pub funding_forecast: Option<crate::facts::FundingForecast>,
@@ -2599,9 +2603,30 @@ impl Engine {
 
     pub fn create(path:&Path,config:Config,max_record:usize)->Result<Self> {
         let state = State::new(config)?;
+        let hash = crate::joint::controller::fingerprint(&state.config)?;
+        Self::publish_genesis(path, state, max_record, hash)
+    }
+
+    /// The first visible daemon image already identifies its deployment
+    /// and source. A crash before ServiceIdentity grants no live capability.
+    pub fn create_bound(path: &Path, config: Config, max_record: usize,
+        binding: String, source: &str) -> Result<Self> {
+        if !crate::control::model::is_sha256(&binding)
+            || !matches!(source.len(), 40 | 64)
+            || !source.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("invalid initial deployment or source identity".into());
+        }
+        let mut state = State::new(config)?;
+        let hash = crate::joint::controller::fingerprint(&(&state.config, &binding, source))?;
+        state.adapter_binding = Some(binding);
+        state.previous_source_commit = Some(source.to_owned());
+        Self::publish_genesis(path, state, max_record, hash)
+    }
+
+    fn publish_genesis(path: &Path, state: State, max_record: usize, hash: String) -> Result<Self> {
         let mut journal = Journal::new(path,max_record,(1,[0;32]));
         let body = account::encode(&state, &mut account::CommandEncoding::default(), None)?;
-        let hash = crate::joint::controller::fingerprint(&state.config)?;
         let (sequence,hash) = journal.propose(&[&hash])?;
         journal.accept(sequence,hash,Class::Safety,Some(body))?;
         Ok(Self::assemble(state,journal,None))
@@ -3283,6 +3308,14 @@ impl Engine {
 
     pub fn inspect_account(path:&Path)->Result<State> {
         Self::inspect_start(path,None)
+    }
+
+    /// Startup of a watchdog may overlap the primary's atomic publication.
+    /// Retry only an unstable copy, never corruption of a stable image.
+    pub fn inspect_live_account(path: &Path, budget: std::time::Duration) -> Result<State> {
+        let start = std::time::Instant::now();
+        let (seq, hash, bytes) = Journal::inspect(path, || start.elapsed() < budget)?;
+        account::open(&bytes, seq, hash).map(|(state, _)| state)
     }
 
     fn check_handback(state:&State,head:(u64,[u8;32]),proof:Option<&crate::control::model::Watermark>,

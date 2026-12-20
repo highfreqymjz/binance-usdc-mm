@@ -568,7 +568,9 @@ impl PriceResponse {
                 let key=(i,c.category);
                 self.normalized_cluster_products.binary_search_by_key(&[key,key],|pair|pair.0)
                     .map_err(|_|"missing price cluster")?;
-                influence.insert(key,p);
+                if influence.insert(key,p).is_some() {
+                    return Err(format!("duplicate price cluster category at row {i}"));
+                }
             }
             moments.push(moment);
         }
@@ -672,7 +674,8 @@ impl PriceResponse {
                 "shared node weight"
             } else if !(impact.class_forecast_weight >= 0.0 && impact.class_forecast_weight.is_finite()) {
                 "class forecast weight"
-            } else if !(impact.class_log_likelihood <= 0.0 && impact.class_frequency_log_likelihood <= 0.0) {
+            } else if !impact.class_log_likelihood.is_finite() || !impact.class_frequency_log_likelihood.is_finite()
+                || !(impact.class_log_likelihood <= 0.0 && impact.class_frequency_log_likelihood <= 0.0) {
                 "class log likelihood"
             } else if !(impact.excitation_strength > 0.0 && impact.excitation_strength < 1.0) {
                 "excitation strength outside (0, 1)"
@@ -805,7 +808,8 @@ impl PriceResponse {
         // A cloned response can retain its OnceLock while a caller changes
         // an input. Compare the generator directly without hashing the full
         // quantity distributions on every observation.
-        if op.maximum_seconds != self.maximum_seconds || op.beta != law.beta
+        if op.channel_rows.len() != self.impacts.len()
+            || op.maximum_seconds != self.maximum_seconds || op.beta != law.beta
             || op.refresh != law.book_refresh_hz || op.mean_baseline != law.mean_baseline
             || op.excitation != law.excitation || op.multiplicity != law.packet_mean()?
             || law.channels.len() != op.rates.len()
@@ -982,7 +986,9 @@ impl ResponseOperator {
     /// First-order exposure to the observed imbalance through the complete
     /// baseline-to-trade propagator. Keep the origin's marks frozen.
     pub(crate) fn imbalance_sensitivity(&self, law:&Parameters, features:&[f64], ns:u64, jumps:&[f64])->Result<f64> {
-        if self.channel_rows.len()!=jumps.len(){return Err("incomplete price sensitivity".into())}
+        if self.channel_rows.len()!=jumps.len() || law.channels.len()!=self.rates.len() {
+            return Err("incomplete price sensitivity".into());
+        }
         let h=law.channels.len()*self.beta.len();
         let mut slopes=Vec::with_capacity(law.channels.len());
         for c in &law.channels {
@@ -1008,7 +1014,11 @@ impl ResponseOperator {
         let n = self.rates[0].len();
         let m = n + 1;
         let h = self.beta.len() * self.rates.len();
-        if law.information.len() != self.rates.len() || impacts.len() != self.channel_rows.len()
+        if ns == 0 || ns as f64 * 1e-9 > self.maximum_seconds {
+            return Err("outside marked-flow sensitivity horizon".into());
+        }
+        if law.parameters.channels.len() != self.rates.len()
+            || law.information.len() != self.rates.len() || impacts.len() != self.channel_rows.len()
             || base.len()!=self.rates.len() || memory.len()!=base.len()
             || memory.iter().any(|r| r.len()!=self.beta.len()) {
             return Err("incomplete Hawkes sensitivity coordinates".into());
@@ -1122,7 +1132,7 @@ impl ResponseOperator {
         let fixed=shape.iter().zip(&law.shape_covariance).map(|(x,row)|
             x*shape.iter().zip(row).map(|(y,c)|y*c).sum::<f64>()).sum::<f64>();
         let parts=[variance,marks,packet,fixed];
-        if parts.iter().any(|v|!v.is_finite() || *v<0.) {return Err("invalid Hawkes uncertainty".into());}
+        if !unresolved.is_finite() || parts.iter().any(|v|!v.is_finite() || *v<0.) {return Err("invalid Hawkes uncertainty".into());}
         Ok((parts, unresolved))
     }
 
@@ -1266,7 +1276,7 @@ impl ResponseOperator {
 
     fn integrated_row(&self, side: usize, seconds: f64) -> Result<Vec<f64>> {
         let n = self.rates[side].len();
-        if !(seconds.is_finite() && seconds >= 0.) || seconds > self.maximum_seconds * (1. + 4. * f64::EPSILON) {
+        if !(seconds.is_finite() && seconds >= 0.) || seconds > self.maximum_seconds {
             return Err("outside marked-flow horizon".into());
         }
         let largest = 1u128 << (self.nodes.len() - 1);

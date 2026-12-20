@@ -10,6 +10,7 @@ pub struct SideQuality {
     pub quantity_atoms: f64,
     pub mean_markout_ticks: f64,
     pub mean_mid_move_ticks: f64,
+    pub fair_quantity_atoms: f64,
     pub mean_fair_edge_ticks: Option<f64>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -49,13 +50,15 @@ struct FillOrigin {
     price: f64,
     qty: f64,
     mid: f64,
-    fair: f64,
+    fair: Option<f64>,
     horizon: u64,
 }
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Realized {
     pub(super) feedback: crate::control::risk::Feedback,
     report: Quality,
+    // Ex ante public diagnostic horizon, independent of execution attribution.
+    pub(super) diagnostic_clock: Option<(u64, u64, u64)>,
     pending: BTreeMap<u64, Vec<FillOrigin>>,
     last: Option<(u64, u64, f64)>,
     started: Option<u64>,
@@ -130,8 +133,11 @@ impl Realized {
                     w * (sign * (terminal - r.price) - s.mean_markout_ticks);
                 s.mean_mid_move_ticks +=
                     w * (sign * (terminal - r.mid) - s.mean_mid_move_ticks);
-                let avg = s.mean_fair_edge_ticks.get_or_insert(0.);
-                *avg += w * (sign * (r.fair - r.price) - *avg);
+                if let Some(fair) = r.fair {
+                    s.fair_quantity_atoms += r.qty;
+                    let avg = s.mean_fair_edge_ticks.get_or_insert(0.);
+                    *avg += (r.qty / s.fair_quantity_atoms) * (sign * (fair - r.price) - *avg);
+                }
             }
         }
         self.last = cut.map(|(mid, until)| (now, until, mid));
@@ -177,7 +183,11 @@ impl Realized {
                 }
             }
         }
-        if position.signum() != after.signum() {
+        if position == 0 && after != 0 {
+            self.started = Some(to);
+        } else if position != 0 && after == 0 {
+            self.report.holds_to_flat = self.report.holds_to_flat.saturating_add(1);
+            // A restored position has no observed opening time.
             if let Some(open) = self.started.take()
                 && let Some(t) = to.checked_sub(open)
             {
@@ -185,14 +195,10 @@ impl Realized {
                 let n = self.durations.entry(bin).or_default();
                 *n = n.saturating_add(1);
                 self.report.completed_holds = self.report.completed_holds.saturating_add(1);
-                if after == 0 {
-                    self.report.holds_to_flat += 1;
-                } else {
-                    self.report.holds_through_zero += 1;
-                    self.report.reversed_into_atoms += u128::from(after.unsigned_abs());
-                }
             }
-            self.started = (after != 0).then_some(to);
+        } else if position.signum() != after.signum() {
+            self.report.holds_through_zero = self.report.holds_through_zero.saturating_add(1);
+            self.report.reversed_into_atoms += u128::from(after.unsigned_abs());
         }
     }
 }
@@ -272,15 +278,25 @@ impl State {
                 }
                 let report = &mut self.realized.report;
                 let (fair, wait, horizon) = match matched {
-                    Ok(hit) => hit,
+                    Ok((fair, wait, horizon)) => {
+                        report.matched_reports = report.matched_reports.saturating_add(1);
+                        (Some(fair), wait, horizon)
+                    }
                     Err(reason) => {
                         let misses = report.unmatched_by_reason.entry(reason).or_default();
                         *misses = misses.saturating_add(1);
                         report.unmatched_maker_reports = report.unmatched_maker_reports.saturating_add(1);
-                        continue;
+                        // An unassigned fill can still measure execution quality
+                        // on an active pre-receipt clock. Never attach a fair.
+                        let Some((_, _, horizon)) = self.realized.diagnostic_clock
+                            .filter(|&(start, admitted, h)| admitted < origin && origin - start < h)
+                        else {
+                            report.censored_endpoints = report.censored_endpoints.saturating_add(1);
+                            continue;
+                        };
+                        (None, None, horizon)
                     }
                 };
-                report.matched_reports = report.matched_reports.saturating_add(1);
                 if let Some(ns) = wait {
                     report.matched_windows = report.matched_windows.saturating_add(1);
                     report.mean_first_receipt_wait_ns =
@@ -362,7 +378,7 @@ fn markout_requires_exact_endpoint_coverage_only() {
     let mut r = Realized::default();
     for end in [3, 5, 7, 9] {
         r.pending.insert(end, vec![FillOrigin {
-            side: 0, price: 10., qty: 1., mid: 10., fair: 11., horizon: end,
+            side: 0, price: 10., qty: 1., mid: 10., fair: Some(11.), horizon: end,
         }]);
     }
     r.report.pending_endpoints = 4;
@@ -375,4 +391,32 @@ fn markout_requires_exact_endpoint_coverage_only() {
     for h in [5, 7] {
         assert_eq!(r.report.maker_by_horizon_ns[&h][0].mean_markout_ticks, 2.);
     }
+}
+
+#[test]
+fn unassigned_execution_does_not_dilute_fair_edge() {
+    let mut r = Realized::default();
+    r.pending.insert(7, [None, Some(11.)].into_iter().map(|fair| FillOrigin {
+        side: 0, price: 10., qty: 1., mid: 10., fair, horizon: 5,
+    }).collect());
+    r.report.pending_endpoints = 2;
+    r.mark(7, Some((12., 8)), 1);
+    let row = &r.report.maker_by_horizon_ns[&5][0];
+    assert_eq!(row.fills, 2);
+    assert_eq!(row.quantity_atoms, 2.);
+    assert_eq!(row.fair_quantity_atoms, 1.);
+    assert_eq!(row.mean_markout_ticks, 2.);
+    assert_eq!(row.mean_fair_edge_ticks, Some(1.));
+}
+
+#[test]
+fn reversal_is_not_a_completed_flat_excursion() {
+    let mut r = Realized::default();
+    r.interval(0, 1, 0, 3, 1, [false; 2], None);
+    r.interval(1, 3, 3, -4, 1, [false; 2], None);
+    assert_eq!(r.report.holds_through_zero, 1);
+    assert_eq!(r.report.completed_holds, 0);
+    r.interval(3, 9, -4, 0, 1, [false; 2], None);
+    assert_eq!(r.durations.get(&8), Some(&1));
+    assert_eq!(r.report.completed_holds, 1);
 }

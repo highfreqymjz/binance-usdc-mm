@@ -10,6 +10,11 @@ impl State {
         }
         Ok(())
     }
+    pub fn last_service_commit(&self) -> Option<&str> {
+        self.service_identity.as_ref().map(|id| id.source_commit.as_str())
+            .or(self.previous_source_commit.as_deref())
+    }
+
     pub fn new(mut config: Config) -> Result<Self> {
         // Genesis has no reconciled closing WAL anchor.
         config.volume_progress = None;
@@ -31,6 +36,7 @@ impl State {
             service_stop: None,
             previous_service_stop: None,
             service_identity: None,
+            previous_source_commit: None,
             source_epochs: BTreeMap::new(),
             public_sources: imbl::OrdMap::new(),
             funding_forecast: None,

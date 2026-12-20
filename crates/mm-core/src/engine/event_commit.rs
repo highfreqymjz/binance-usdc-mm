@@ -381,6 +381,11 @@ impl State {
                         },
                         joint_frame,
                     ) {
+                        // A failed archive read or write is not conflicting
+                        // venue evidence. Propagate it through the frame boundary.
+                        if reason.starts_with(crate::history_file::STORAGE_ERROR) {
+                            return Err(reason);
+                        }
                         // Individual executions in this same batch
                         // remain authoritative even if its cumulative
                         // claim conflicts with an earlier report. The

@@ -110,6 +110,25 @@ impl State {
     }
 
     pub(super) fn remove_pending_command(&mut self, id: u64) {
+        // A failed activation, local non-write, rejection or cancelled
+        // amendment cannot expose the proposed generation. Retire only
+        // its unexposed window, never its predecessor or an unknown send.
+        if let Some(intent) = self.commands.get(&id)
+            && (matches!(intent.status, CommandStatus::Abandoned | CommandStatus::Rejected)
+                || intent.receipt.as_ref().is_some_and(|r| r.outcome == ReceiptOutcome::AmendCancelled))
+            && let Some(sequence) = intent.decision_sequence
+        {
+            let proposed = match &intent.command.action {
+                Action::Post { key, .. } => Some(*key),
+                Action::Amend { key, new_generation, .. } => Some(crate::joint::control::OrderKey {
+                    id: key.id, generation: *new_generation,
+                }),
+                Action::Cancel { .. } | Action::Reduce { .. } => None,
+            };
+            if let Some(key) = proposed {
+                self.realized.feedback.abandon_entry(key, sequence);
+            }
+        }
         // Only retirement consumes delivery evidence. A proven local
         // non-write is a dispatch observation, never a venue rejection.
         let retired = self.commands.get(&id).filter(|i| i.has_retired_send_state());

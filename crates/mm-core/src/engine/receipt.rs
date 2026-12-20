@@ -283,6 +283,8 @@ impl State {
             // attempt. Repeated refusals latch cancel-only protection.
             self.position_confirmed = false;
             self.health = None;
+            self.booked = None;
+            self.safety.health = None;
             let repeated_after_reconciliation =
                 self.last_reduce_refusal.as_ref().is_some_and(|(position, at, action)| {
                     *position == self.ledger.position && action == &intent.command.action
@@ -294,7 +296,6 @@ impl State {
             self.last_reduce_refusal = Some((self.ledger.position, self.clock_ns, intent.command.action.clone()));
             if repeated_after_reconciliation {
                 self.halted.insert(REDUCE_REFUSED_HALT.into());
-                self.safety.health = None;
                 self.safety.emergency_reason = Some(REDUCE_REFUSED_HALT.into());
             }
         }

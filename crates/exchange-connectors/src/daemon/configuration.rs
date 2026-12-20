@@ -360,7 +360,7 @@ impl ConfigFile {
             {
                 return Err("configured mandate differs from the recovered ledger".into());
             }
-            if state.service_identity.as_ref().is_none_or(|id| id.source_commit != crate::SOURCE_COMMIT)
+            if state.last_service_commit() != Some(crate::SOURCE_COMMIT)
                 && !state.certified_stop() && !state.awaiting_identity_after_stop() && !has_handback
             {
                 return Err("stop the previous Trader cleanly before changing the executable".into());

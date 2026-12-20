@@ -436,7 +436,10 @@ pub(crate) fn run_claimed(
         if observed.term != 0 {
             return Err("initial authority changed before ledger creation".into());
         }
-        let engine = Engine::create(&config.core_wal, config.core.clone(), config.maximum_record_bytes)?;
+        let engine = Engine::create_bound(
+            &config.core_wal, config.core.clone(), config.maximum_record_bytes,
+            config.binding.adapter_fingerprint()?, crate::SOURCE_COMMIT,
+        )?;
         (engine, observed, None)
     };
     engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
@@ -1971,8 +1974,10 @@ pub fn clear_request_cooldown(
     config.binding.validate()?;
     // A compliance halt is not a rate limit; it has its own release.
     crate::network::halt_file_refusal(&state_dir(config))?;
-    let mut engine = Engine::start_account(&config.core_wal, config.maximum_record_bytes, None)?;
-    config.binding.check_state(engine.state())?;
+    let mut engine = Engine::start_account_checked(
+        &config.core_wal, config.maximum_record_bytes, None,
+        |state| config.binding.check_state(state),
+    )?;
     engine.apply(Event::ClearRequestCooldown {
         blocked_until_ms,
         note: note.to_owned(),
@@ -2046,8 +2051,10 @@ pub fn clear_operator_halt(
         ));
     }
     crate::network::halt_file_refusal(&state_dir(config))?;
-    let mut engine = Engine::start_account(&config.core_wal, config.maximum_record_bytes, None)?;
-    config.binding.check_state(engine.state())?;
+    let mut engine = Engine::start_account_checked(
+        &config.core_wal, config.maximum_record_bytes, None,
+        |state| config.binding.check_state(state),
+    )?;
     engine.apply(Event::ClearOperatorHalt {
         reason: halt.to_owned(),
         note: note.to_owned(),

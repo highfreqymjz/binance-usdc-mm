@@ -171,6 +171,9 @@ pub(crate) enum CommandEvent {
     ErrorResponse { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: Option<i64>, msg: Option<String>, rate_limits: RateLimits, after_unknown: bool },
     Throttled { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: Option<i64>, retry_after_seconds: Option<u64>, rate_limits: RateLimits, after_unknown: bool },
     Unknown { epoch: u64, request_id: String, command_id: u64, attempt: u64, cause: UnknownCause },
+    /// Account-wide evidence without a matching request. Never used to
+    /// settle a command, attribute counters or release a reservation.
+    SessionRestriction { receive_ns: u64, status: u16, code: Option<i64>, retry_after_seconds: Option<u64> },
     /// The session's key or permissions were revoked: nothing is sent again
     /// until the operator acts.
     AuthRevoked { epoch: Option<u64>, receive_ns: u64, code: Option<i64>, msg: Option<String> },
@@ -186,6 +189,25 @@ pub(crate) enum CommandEvent {
     /// `epoch` is None for a successor that never became ready (its logon
     /// was refused or it closed first): it had no epoch and sent nothing.
     EpochEnded { epoch: Option<u64>, receive_ns: u64, reason: String },
+}
+
+// Account-wide cooldowns and restrictions only. System overload (-1008)
+// remains an order outcome unless the status itself imposes a cooldown.
+fn account_limit(status: u16, code: Option<i64>) -> bool {
+    matches!(status, 418 | 429) || matches!(code, Some(-1003 | -1015))
+        || code.as_ref().is_some_and(crate::outcome::is_account_restricted)
+}
+
+impl CommandEvent {
+    fn pending_restriction(&self) -> bool {
+        match self {
+            Self::SessionRestriction { .. } => true,
+            Self::Throttled { status, code, .. }
+            | Self::SessionAnswered { status, code, .. }
+            | Self::ErrorResponse { status, code, .. } => account_limit(*status, *code),
+            _ => false,
+        }
+    }
 }
 
 /// Why a frame write failed.
@@ -315,8 +337,8 @@ struct Connection {
     next_sequence: u64,
     /// When the handshake started (monotonic).
     started_ns: u64,
-    /// The id of the logon request awaiting its answer.
-    logon: Option<(String, u64, crate::broker::Permit)>,
+    /// Logon request, handshake, admission and monotonic response deadline.
+    logon: Option<(String, u64, crate::broker::Permit, u64)>,
     /// The last ping the venue sent, or the handshake start before the
     /// first one (`PONG_DEADLINE_NS`).
     last_ping_ns: u64,
@@ -377,7 +399,7 @@ impl CommandChannel {
     /// becomes ready it takes over sending and the earlier connection
     /// drains. `wall_ms`: UTC milliseconds for the logon timestamp.
     pub(crate) fn adopt(&mut self, mut transport: Feed, started_ns: u64, now_ns: u64, wall_ms: u64,
-        handshake_id: u64, logon_permit: Option<crate::broker::Permit>) -> std::result::Result<(), NotSent> {
+        logon_timeout: std::time::Duration, handshake_id: u64, logon_permit: Option<crate::broker::Permit>) -> std::result::Result<(), NotSent> {
         if self.revoked {
             close(&mut transport);
             return Err(NotSent::AuthRevoked);
@@ -399,6 +421,9 @@ impl CommandChannel {
                 self.logons += 1;
                 let frame = frame(&id, "session.logon", params)?;
                 let permit = logon_permit.ok_or_else(|| NotSent::Budget("missing session logon permit".into()))?;
+                let deadline_ns = u64::try_from(logon_timeout.as_nanos()).ok()
+                    .and_then(|timeout| now_ns.checked_add(timeout))
+                    .ok_or_else(|| NotSent::Invalid("session logon deadline overflow".into()))?;
                 permit.check().map_err(NotSent::Budget)?;
                 match send_text(&mut connection.transport, &frame) {
                     Ok(_) => {}
@@ -407,7 +432,7 @@ impl CommandChannel {
                         return Err(NotSent::Transport(error));
                     }
                 }
-                connection.logon = Some((id, handshake_id, permit));
+                connection.logon = Some((id, handshake_id, permit, deadline_ns));
                 self.pending = Some(connection);
             }
             Signing::Hmac(_) => self.ready(connection, now_ns),
@@ -482,6 +507,11 @@ impl CommandChannel {
         if let Err(WriteError::NotTaken(error)) = written {
             // Nothing was taken: the write did not happen. A closed
             // connection ends; a full buffer keeps it.
+            if !connection.transport.can_write()
+                && let Some((ended, _)) = self.current.take()
+            {
+                self.end(ended, now_ns, "closed before handoff".into(), UnknownCause::Disconnected);
+            }
             return Err(NotSent::Transport(error));
         }
         connection.next_sequence += 1;
@@ -559,6 +589,9 @@ impl CommandChannel {
     /// deadline, and (on the sending one) no more requests unanswered than
     /// the ORDERS limit the venue reported admits.
     fn alive(connection: &Connection, now_ns: u64, orders_limit: Option<u64>) -> std::result::Result<(), String> {
+        if connection.logon.as_ref().is_some_and(|(_, _, _, deadline)| now_ns >= *deadline) {
+            return Err("session logon timed out".into());
+        }
         if now_ns.saturating_sub(connection.last_ping_ns) > PONG_DEADLINE_NS {
             return Err("no ping from the venue within its 10-minute pong deadline: the connection is dead".into());
         }
@@ -620,10 +653,23 @@ impl CommandChannel {
             self.revoked = true;
             self.events.push_back(CommandEvent::AuthRevoked { epoch: connection.epoch, receive_ns: now_ns, code, msg: msg.clone() });
         }
-        let Some(id) = response.get("id").and_then(Value::as_str).map(str::to_owned) else { return Ok(()) };
+        let Some(id) = response.get("id").and_then(Value::as_str).filter(|&id| {
+            connection.in_flight.contains_key(id)
+                || connection.logon.as_ref().is_some_and(|(pending, ..)| pending.as_str() == id)
+        }) else {
+            if let Some(status) = status.filter(|s| (100..600).contains(s))
+                && account_limit(status, code)
+            {
+                self.events.push_back(CommandEvent::SessionRestriction {
+                    receive_ns: now_ns, status, code, retry_after_seconds,
+                });
+            }
+            return Ok(());
+        };
+        let id = id.to_owned();
         let status = status.filter(|s| (100..600).contains(s)).ok_or("invalid command response status")?;
         let throttled = matches!(status, 418 | 429) || matches!(code, Some(-1003 | -1015 | -1008));
-        if let Some((_, handshake, permit)) = connection.logon.take_if(|(pending, _, _)| *pending == id) {
+        if let Some((_, handshake, permit, deadline_ns)) = connection.logon.take_if(|(pending, _, _, _)| *pending == id) {
             let services = [handshake, permit.id()];
             let throttle = if throttled && status != 418 { 429 } else { status };
             let accepted = status == 200 && error.is_none() && result.is_some_and(Value::is_object);
@@ -631,6 +677,9 @@ impl CommandChannel {
             self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, code, rate_limits, services });
             if !accepted {
                 return Err(format!("logon refused: {code:?} {msg:?}"));
+            }
+            if now_ns >= deadline_ns {
+                return Err("late session logon answer".into());
             }
             return Ok(());
         }
@@ -720,7 +769,14 @@ impl CommandChannel {
         let connections = self.current.iter().map(|(connection, _)| connection).chain(&self.draining).chain(&self.pending);
         let mut next: Option<u64> = None;
         let mut at = |ns: u64| next = Some(next.map_or(ns, |known| known.min(ns)));
+        // HMAC adoption and failed writes can queue events outside poll.
+        if !self.events.is_empty() {
+            at(0);
+        }
         for connection in connections {
+            if let Some((_, _, _, deadline)) = &connection.logon {
+                at(*deadline);
+            }
             at(connection.last_ping_ns.saturating_add(PONG_DEADLINE_NS).saturating_add(1));
             for request in connection.in_flight.values().filter(|request| !request.reported) {
                 at(request.deadline_ns);
@@ -823,16 +879,22 @@ impl CommandIo {
         self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Send one write on the caller's thread (see `CommandChannel::send_with_clock`);
-    /// its first event is then awaited with `wait`. The caller must call
-    /// `wait` for every Handoff (an event never awaited stays in the
-    /// waiting table), and admits the write first: the ORDERS and weight
-    /// of an ordinary command are the Core's request budget (its kind,
-    /// `Intent::cost_kind`, priced by the configured `command_costs` that
-    /// `validate_capability_costs` checks), charged at the Attempt before
-    /// `send`; this channel keeps no balance of its own.
-    pub(crate) fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
-        self.send_validated(write, None, |_| Ok(()))
+    /// Reads leave the admission thread before handoff. Reacquire the
+    /// same term before locking the channel, never across the response wait.
+    pub(crate) fn send_read(&self, write: CommandWrite, authority: &mm_core::fencing::Authority,
+        owner: &str, term: u64) -> std::result::Result<Handoff, NotSent> {
+        // Keep file I/O outside the channel mutex, as for order writes.
+        let sample = self.clock.fencing_sample().map_err(NotSent::Invalid)?;
+        let guard = authority.guard(owner, term, &sample, 0).map_err(NotSent::Invalid)?;
+        let result = self.send_validated(write, None, |_| {
+            let now = self.clock.fencing_sample()?;
+            if now.lower_ns < sample.upper_ns || now.upper_ns >= guard.lease.valid_until_ns {
+                return Err("read authority expired before socket handoff".into());
+            }
+            Ok(())
+        });
+        guard.finish();
+        result
     }
 
     /// Revalidate the caller's authority window after locking and signing,
@@ -842,6 +904,9 @@ impl CommandIo {
         validate: impl FnOnce(u64) -> crate::Result<()>,
     ) -> std::result::Result<Handoff, NotSent> {
         let mut shared = self.lock();
+        if let Some(reason) = &shared.halted {
+            return Err(NotSent::Transport(reason.clone()));
+        }
         // The IO thread may have received a reply since the service
         // thread's last poll. Keep this check and the write under one
         // lock, so no already-received resolution can be skipped.
@@ -858,6 +923,13 @@ impl CommandIo {
                 .ok_or_else(|| NotSent::Invalid("joint command no longer pending on this connection".into()))?;
             Some((handoff.sent_ns, pending.deadline_ns))
         } else { None };
+        // A late account restriction may have arrived after the driver
+        // drained session events. Do not pass it on the way to the socket.
+        if shared.session.iter().chain(shared.waiting.values().flatten())
+            .any(CommandEvent::pending_restriction)
+        {
+            return Err(NotSent::Budget("pending command session restriction".into()));
+        }
         let wall_ms = crate::rest::system_wall_ms().map_err(NotSent::Invalid)?;
         let handoff = shared.channel.send_with_clock(write, wall_ms, || {
             let now = self.clock.now_ns().map_err(NotSent::Invalid)?;
@@ -866,12 +938,16 @@ impl CommandIo {
                 return Err(NotSent::Invalid("joint handoff outside sibling window".into()));
             }
             Ok(now)
-        })?;
-        shared.waiting.insert(handoff.request_id.clone(), None);
+        });
+        if let Ok(sent) = &handoff {
+            shared.waiting.insert(sent.request_id.clone(), None);
+        }
+        // A refused write on a closed socket may also have retired an
+        // epoch and queued Unknown for other requests on the socket.
+        let wake = handoff.is_ok() || !shared.channel.events.is_empty();
         drop(shared);
-        // The IO thread recomputes its next deadline with this request.
-        let _ = self.interrupt.wake();
-        Ok(handoff)
+        if wake { let _ = self.interrupt.wake(); }
+        handoff
     }
 
     /// The first event of the request `handoff` names, waiting until
@@ -906,6 +982,12 @@ impl CommandIo {
             return shared.waiting.remove(&handoff.request_id).flatten();
         }
         None
+    }
+
+    /// A terminal poll failure can leave an adopted socket without an
+    /// EpochEnded event. It cannot carry any further requests.
+    pub(crate) fn halted(&self) -> bool {
+        self.lock().halted.is_some()
     }
 
     /// The next session event (epoch started or ended, revocation, late
@@ -992,9 +1074,11 @@ fn io_loop(
                         next_token += 1;
                         let adopted_ns = clock.now_ns()?;
                         let adopted = crate::rest::system_wall_ms().map_err(NotSent::Invalid)
-                            .and_then(|wall_ms| lock().channel.adopt(feed, started_ns, adopted_ns, wall_ms, id, permit));
+                            .and_then(|wall_ms| lock().channel.adopt(feed, started_ns, adopted_ns, wall_ms, policy.timeout, id, permit));
                         match adopted {
-                            Ok(()) => failures = 0,
+                            // Ed25519 setup only succeeds after session.logon.
+                            Ok(()) if !session => failures = 0,
+                            Ok(()) => {}
                             Err(NotSent::AuthRevoked) => {
                                 lock().halted.get_or_insert_with(|| "API key revoked (-2015)".into());
                             }
@@ -1029,7 +1113,7 @@ fn io_loop(
         // A retry no connection needs any more (the rotation stopped being
         // due once its requests were answered) is dropped: a retry time
         // already past would otherwise keep the poll timeout at zero.
-        if !want {
+        if !want || halted {
             retry_at = None;
         }
         if want && !halted && connecting.is_none() && retry_at.is_none_or(|at| now_ns >= at) {
@@ -1093,6 +1177,23 @@ fn io_loop(
         let mut out = Vec::new();
         let mut shared = lock();
         shared.channel.poll(&clock, &mut out)?;
+        if shared.channel.revoked {
+            shared.halted.get_or_insert_with(|| "command session revoked".into());
+        } else if session {
+            // A refused, disconnected or unanswered logon ends before it
+            // owns an epoch. Back off exactly as for a failed handshake.
+            for event in &out {
+                match event {
+                    CommandEvent::EpochStarted { .. } => failures = 0,
+                    CommandEvent::EpochEnded { epoch: None, .. } => {
+                        if let Some(reason) = back_off(None, clock.now_ns()?, &mut failures, &mut retry_at) {
+                            shared.halted.get_or_insert(reason);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         if out.is_empty() {
             continue;
         }

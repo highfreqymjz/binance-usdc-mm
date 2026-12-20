@@ -226,6 +226,9 @@ impl State {
             let cancel=t.fair.timing.iter().find(|t| t.operation==1).ok_or("missing withdrawal evidence")?;
             let deadline=super::maker_cutoff(record.review_ns,economic_until,cancel.last_ns);
             let current_forecast = now_ns < evaluated_ns.saturating_add(t.fair.horizon_ns);
+            if current_forecast {
+                self.realized.diagnostic_clock = Some((evaluated_ns, now_ns, t.fair.horizon_ns));
+            }
             if deadline>now_ns && current_forecast && point_identified && !t.fair.partial_depth
                 && let (Ok(basis),Ok(response),Some(ms),Ok(view))=(model.market_basis_sha256(),
                     model.public_response.as_deref(),self.execution.depth_ms,self.public_mid(now_ns)) {

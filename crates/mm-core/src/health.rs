@@ -69,11 +69,12 @@ impl FeedHealth {
     }
 
     pub fn is_healthy(&self, now: u64) -> bool {
-        matches!(self.status, FeedStatus::Healthy) && self.valid_until_ns.is_some_and(|v| now < v)
+        matches!(self.status, FeedStatus::Healthy) && self.is_usable(now)
     }
 
     pub fn is_usable(&self, now: u64) -> bool {
         matches!(self.status, FeedStatus::Healthy | FeedStatus::Stale)
+            && self.last_receive_ns.is_some_and(|at| at <= now)
             && self.valid_until_ns.is_some_and(|v| now < v)
     }
 }
@@ -129,7 +130,10 @@ pub fn received(
     if at > now_ns {
         return Err("health evidence from future".into());
     }
-    let until = deadline.unwrap_or(at.checked_add(ttl_ns).ok_or("health deadline overflow")?);
+    let until = match deadline {
+        Some(until) => until,
+        None => at.checked_add(ttl_ns).ok_or("health deadline overflow")?,
+    };
     let fresh = now_ns < until;
     Ok(FeedHealth {
         status: if fresh {

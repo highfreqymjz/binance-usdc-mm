@@ -1912,7 +1912,7 @@ impl ExecutionStatistics {
                 }
             }
             if interrupted {
-                if matches!(intent.status, CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned) {
+                if matches!(intent.status, CommandStatus::Confirmed | CommandStatus::TerminalUnknown | CommandStatus::Rejected | CommandStatus::Abandoned) {
                     self.interrupted_commands.remove(&id);
                     self.attempts.remove(&id);
                     self.interrupted_command_outcomes = self.interrupted_command_outcomes.saturating_add(1);
@@ -1936,7 +1936,7 @@ impl ExecutionStatistics {
                         resting.get_or_insert(clock_ns);
                     }
                 }
-                CommandStatus::Rejected | CommandStatus::Abandoned => { self.attempts.remove(&id); }
+                CommandStatus::Rejected | CommandStatus::Abandoned | CommandStatus::TerminalUnknown => { self.attempts.remove(&id); }
                 _ => {}
             }
         }
@@ -4008,13 +4008,12 @@ impl QuotePublisher {
                         None => Arc::new(m.clone()).encoded()?,
                     },
                 };
+                if model.sha256() != *sha {
+                    return Err("model publication identity differs from encoded model".into());
+                }
                 let snapshot = match (snapshot, previous.and_then(|publication| publication.snapshot.as_ref())) {
                     (Some(snapshot), Some(published)) if snapshot == **published => Some(published.clone()),
-                    (Some(snapshot), _) => {
-                        let encoded = mm_core::engine::Encoded::of(Arc::new(snapshot))?;
-                        let _ = encoded.value().sha256_cache.set(encoded.sha256());
-                        Some(encoded)
-                    }
+                    (Some(snapshot), _) => Some(Arc::new(snapshot).encoded()?),
                     (None, _) => None,
                 };
                 let publication = Publication {

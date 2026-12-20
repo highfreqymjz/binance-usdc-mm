@@ -569,6 +569,9 @@ impl AsyncReads {
         let permit = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let worker_permit = permit.clone();
         let worker_io = std::sync::Arc::clone(io);
+        let authority = (*options.authority).clone();
+        let owner = options.owner.to_owned();
+        let term = options.term;
         let worker = move || {
             let result = (|| {
                 if std::time::Instant::now() >= deadline {
@@ -581,7 +584,7 @@ impl AsyncReads {
                     return Err("service permit revoked before write".into());
                 }
                 let handoff = worker_io
-                    .send(write)
+                    .send_read(write, &authority, &owner, term)
                     .map_err(|refused| format!("{WS_READ_FAILED}: not sent: {refused:?}"))?;
                 let event = worker_io.wait(&handoff, completion_deadline);
                 let timing = match &event {

@@ -178,8 +178,7 @@ impl Authority {
         next.set_len(0).and_then(|_| next.write_all(&bytes))
             .and_then(|_| next.sync_all()).map_err(|e| e.to_string())?;
         if initialize {
-            std::fs::hard_link(&path, &self.path).map_err(|e| e.to_string())?;
-            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            crate::journal::install_new(&path, &self.path)?;
         } else {
             std::fs::rename(&path, &self.path).map_err(|e| e.to_string())?;
         }

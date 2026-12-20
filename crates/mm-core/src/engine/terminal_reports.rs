@@ -6,7 +6,20 @@ impl State {
     pub fn settled_native_terminal(&self, key: &OrderKey) -> Result<Option<SettledNativeTerminal>> {
         Ok(self.settled_reports.get(&key.id)?
             .filter(|report| &report.order == key)
-            .and_then(|report| report.settled_native_terminal()))
+            .and_then(|report| self.attributed_terminal(&report)))
+    }
+
+    // Exhaustion settles the native quantity, but is not proof that the
+    // previous generation won the amendment race. Keep the archive intact
+    // without emitting a generation-specific label, including after restart.
+    fn attributed_terminal(&self, report: &TerminalReport) -> Option<SettledNativeTerminal> {
+        let terminal = report.settled_native_terminal()?;
+        if self.order_generation_commands(report.order.id)
+            .any(|intent| intent.status == CommandStatus::TerminalUnknown)
+        {
+            return None;
+        }
+        Some(terminal)
     }
 
     /// Venue price in atoms. A market reduction stores the risk mark in
@@ -197,7 +210,7 @@ impl State {
             }
             if updated && let Some(archived) = &archived {
                 self.settled_reports.replace(&id, archived)?;
-                if new_native_time && let Some(terminal) = archived.settled_native_terminal() {
+                if new_native_time && let Some(terminal) = self.attributed_terminal(archived) {
                     self.settled_native_terminals.push(terminal);
                 }
             }
@@ -235,7 +248,7 @@ impl State {
             && !self.terminal_report_unsettled(id, report)
         {
             self.settled_reports.insert(&id, report)?;
-            if let Some(terminal) = report.settled_native_terminal() {
+            if let Some(terminal) = self.attributed_terminal(report) {
                 self.settled_native_terminals.push(terminal);
             }
             self.terminal_reports.remove(&id);

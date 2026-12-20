@@ -361,7 +361,7 @@ pub fn next_publication<T>(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlSnapshot {
     #[serde(skip)]
@@ -380,6 +380,26 @@ pub struct ControlSnapshot {
     /// Shared immutable payloads keep publication and event clones bounded by
     /// metadata size. Serde writes their contents into the publication.
     pub continuation: std::sync::Arc<LocalContinuation>,
+}
+
+// A value clone can be edited before publication. Only Arc clones may
+// share identities computed from an immutable publication.
+impl Clone for ControlSnapshot {
+    fn clone(&self) -> Self {
+        Self {
+            sha256_cache: Default::default(),
+            schema_version: self.schema_version,
+            model_sha256: self.model_sha256.clone(),
+            market_scope_sha256: self.market_scope_sha256.clone(),
+            authorization_sha256: self.authorization_sha256.clone(),
+            operating_cut_sha256: self.operating_cut_sha256.clone(),
+            published_at_ns: self.published_at_ns,
+            valid_until_ns: self.valid_until_ns,
+            review_at_ns: self.review_at_ns,
+            evidence_through: self.evidence_through.clone(),
+            continuation: self.continuation.clone(),
+        }
+    }
 }
 
 impl PartialEq for ControlSnapshot {
@@ -436,6 +456,16 @@ impl ControlSnapshot {
         }
         Ok(())
     }
+    /// Bind a publication to the bytes actually handed to the writer.
+    pub fn encoded(self: std::sync::Arc<Self>) -> Result<crate::engine::Encoded<Self>> {
+        let encoded = crate::engine::Encoded::of(self)?;
+        let digest = encoded.sha256();
+        if encoded.sha256_cache.get_or_init(|| digest.clone()) != &digest {
+            return Err("control changed after its identity was computed".into());
+        }
+        Ok(encoded)
+    }
+
     pub fn sha256(&self) -> Result<String> {
         if let Some(cached) = self.sha256_cache.get() {
             return Ok(cached.clone());

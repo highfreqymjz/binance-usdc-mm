@@ -204,9 +204,15 @@ impl FundingPager {
             output.push(row.clone());
         }
 
+        // An empty or shifted response cannot prove an inclusive overlap.
+        if !self.boundary.keys().all(|key| page_identities.contains_key(key)) {
+            return Err("funding history missing previous page boundary".into());
+        }
         next.pages += 1;
         next.evidence_hashes.push(response.body_sha256());
-        if rows.len() < HISTORY_PAGE_ROWS || last_time.is_some_and(|time| time >= self.before_ms) {
+        // A full page may split Regular and Special at the inclusive end.
+        // Re-read that timestamp using the same overlap proof as any other.
+        if rows.len() < HISTORY_PAGE_ROWS {
             next.complete = true;
         } else {
             let last_time = last_time.ok_or("full funding page has no rows")?;
@@ -373,6 +379,11 @@ impl Pager {
                     row["tranId"].as_u64().ok_or("missing cash id")?
                 ),
                 Kind::Orders | Kind::Fills => {
+                    // Reject foreign rows before they can advance the ID
+                    // cursor or certify the end of this symbol's history.
+                    if row["symbol"].as_str() != Some(self.binding.contract.identity.instrument.as_str()) {
+                        return Err("foreign history symbol".into());
+                    }
                     let numeric = if matches!(self.kind, Kind::Orders) {
                         row["orderId"].as_u64()
                     } else {
