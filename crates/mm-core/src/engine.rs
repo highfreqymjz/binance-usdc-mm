@@ -802,6 +802,8 @@ pub struct ManagedOrder {
     pub order: Order,
     pub generation: u64,
     pub price: i64,
+    /// Emergency Action::Reduce only. A sub-notional Post remains a maker
+    /// throughout its lifetime, including recovery and protective cancellation.
     pub reduce_only: bool,
 }
 /// Authoritative command result; amendment cancellation preserves the old
@@ -1685,7 +1687,6 @@ pub struct State {
     /// The public market state under the installed model: analytic Hawkes
     /// memory, covariates and coverage (`MarketState::apply`).
     pub market: Option<Arc<MarketState>>,
-    holding: crate::control::quote::Holding,
     realized: realized::Realized,
     market_inputs: Option<MarketInputs>,
     /// The conditional execution belief over own orders (`ExecutionBelief::condition`).
@@ -2010,6 +2011,7 @@ pub struct FundedPortfolio {
     until: u64,
     epoch: u64,
     sequence: u64,
+    exits: [Option<crate::facts::SweepPrefix>; 2],
     mark_ns: u64,
     config: Arc<Config>,
     booking_count: usize,
@@ -2021,6 +2023,20 @@ impl FundedPortfolio {
 }
 
 impl State {
+    // Freeze only the external price/quantity ladders needed to liquidate
+    // every reachable position. A deeper update cannot change these costs.
+    fn remainder_exits(&self, (low, high): (i64, i64)) -> Option<[Option<crate::facts::SweepPrefix>; 2]> {
+        let own = self.own_displayed_bounds().ok()?;
+        let mut exits = [None, None];
+        for (s, side, quantity) in [(0, -1, high), (1, 1, low.checked_neg()?)] {
+            if quantity <= 0 { continue; }
+            let prefix = self.book.sweep_prefix(side, quantity, own).ok()?;
+            if prefix.covered_quantity() < quantity { return None; }
+            exits[s] = Some(prefix);
+        }
+        Some(exits)
+    }
+
     /// Freeze all original liabilities, then consume this exact trade once.
     /// No new combinations of price, quantity or generation are reachable.
     pub fn funded_remainder(&self, frame: &crate::input::Frame, now: u64) -> Option<FundedPortfolio> {
@@ -2101,7 +2117,7 @@ impl State {
         let (cash,scale) = self.ledger.exact_cash_ratio(contract.money_decimals).ok()?;
         let cost = contract.notional(t.price,t.quantity).ok()?.checked_mul(scale)?.checked_mul(i128::from(t.side))?;
         Some(FundedPortfolio {
-            legs, endpoints:(low,high), position,
+            legs, endpoints:(low,high), position, exits: self.remainder_exits((low, high))?,
             cash: (cash.checked_sub(cost)?,scale), until,
             epoch: self.book.epoch, sequence: self.book.sequence,
             mark_ns: self.official_mark.as_ref()?.receive_ns, config: self.config.clone(),
@@ -2120,7 +2136,9 @@ impl State {
             || self.model.is_none() || self.pending_commands().next().is_some()
             || feeds.account.status != crate::health::FeedStatus::Missing
             || !feeds.private.is_healthy(now) || !feeds.book.is_healthy(now)
-            || self.book.invalid.is_some() || (self.book.epoch,self.book.sequence) != (p.epoch,p.sequence)
+            || self.book.invalid.is_some() || self.book.epoch != p.epoch
+            || self.current_depth_until_ns(now).is_none()
+            || (self.book.sequence != p.sequence && self.remainder_exits(p.endpoints).as_ref() != Some(&p.exits))
             || self.official_mark.as_ref().map(|m| m.receive_ns) != Some(p.mark_ns)
             || !Arc::ptr_eq(&self.config,&p.config) || self.ledger.position != p.position
             || self.ledger.trade_count() != p.booking_count || self.ledger.cash_event_count() != p.cash_count
@@ -2833,7 +2851,7 @@ impl Engine {
     ) -> Result<u64> {
         // Phase times of a slow commit (event thread budget diagnostics).
         let started = std::time::Instant::now();
-        let mut phases = [std::time::Duration::ZERO; 6];
+        let mut phases = [std::time::Duration::ZERO; 8];
         let mut mark = started;
         let mut lap = |slot: usize| {
             let now = std::time::Instant::now();
@@ -2964,7 +2982,7 @@ impl Engine {
         hash: [u8;32],
         class: Class,
         started: std::time::Instant,
-        mut phases: [std::time::Duration; 6],
+        mut phases: [std::time::Duration; 8],
         mut mark: std::time::Instant,
         head: &[&str],
     ) -> Result<u64> {
@@ -3040,7 +3058,9 @@ impl Engine {
                 || !self.state.commands.ptr_eq(&next.commands)))
             || self.state.service_stop.is_some();
         let proof = if next.handback_sequence.is_some() { self.handback.as_ref() } else { None };
+        lap(6);
         let body = persist.then(|| account::encode(&next, &mut self.command_encoding, proof)).transpose()?;
+        lap(7);
         self.journal.accept(sequence,hash,class,body)?;
         if next.handback_sequence.is_none() { self.handback = None; }
         if self.appended.back().is_some_and(|(last, _, _)| last.checked_add(1) != Some(sequence)) {
@@ -3061,8 +3081,8 @@ impl Engine {
         lap(5);
         if started.elapsed() >= std::time::Duration::from_millis(200) {
             let ms = |slot: usize| phases[slot].as_secs_f64() * 1e3;
-            eprintln!("slow commit {:.0} ms ({head:?}): checks {:.0} clone {:.0} apply {:.0} wire {:.0} append {:.0} swap {:.0}",
-                started.elapsed().as_secs_f64() * 1e3, ms(0), ms(1), ms(2), ms(3), ms(4), ms(5));
+            eprintln!("slow commit {:.0} ms ({head:?}): checks {:.0} clone {:.0} apply {:.0} wire {:.0} bind {:.0} encode {:.0} append {:.0} swap {:.0}",
+                started.elapsed().as_secs_f64() * 1e3, ms(0), ms(1), ms(2), ms(3), ms(6), ms(7), ms(4), ms(5));
         }
         Ok(sequence)
     }

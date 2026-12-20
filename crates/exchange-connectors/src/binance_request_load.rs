@@ -611,7 +611,13 @@ pub(crate) const LIGHT_ADVANCES: u64 = 2;
 
 /// Count accelerated starts against every applicable request pool.
 pub(crate) fn scheduled_starts(work: Work, window_ms: u64, period_ms: u64) -> Result<u64> {
-    per_window(window_ms, period_ms)?.checked_add(if work == Work::Light { LIGHT_ADVANCES } else { 0 })
+    // Price one out-of-cadence terminal reconciliation into the same
+    // feasibility search as ordinary starts. No extra venue quota is assumed.
+    per_window(window_ms, period_ms)?.checked_add(match work {
+        Work::Light => LIGHT_ADVANCES,
+        Work::Full => 1,
+        Work::Sweep | Work::Deadman => 0,
+    })
         .ok_or_else(|| "accelerated refresh count overflow".into())
 }
 

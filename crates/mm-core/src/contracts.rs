@@ -199,6 +199,27 @@ impl Contract {
             .ok_or_else(|| "notional overflow".into())
     }
 
+    // For a fixed rules version the original signed price and total uniquely
+    // identify a sub-notional GTX. Never classify by remaining quantity.
+    pub fn maker_reduce_only(&self, price: i64, quantity: i64) -> Result<bool> {
+        let reduce = self.limits.below_notional(price, quantity);
+        self.limits.check(price, quantity, reduce)?;
+        if reduce && !(self.capabilities.post_only && self.capabilities.reduce_only_limit) {
+            return Err("passive reduce-only not supported".into());
+        }
+        Ok(reduce)
+    }
+
+    pub(crate) fn minimum_maker_lots(&self, price: i64, closing: i64) -> Result<i64> {
+        let ordinary = self.minimum_post_lots(price)?;
+        if closing > 0 && closing < ordinary && self.capabilities.reduce_only_limit
+            && self.capabilities.post_only
+        {
+            return Ok(1 + (self.limits.min_quantity - 1) / self.units().lot);
+        }
+        Ok(ordinary)
+    }
+
     pub fn minimum_post_lots(&self, price: i64) -> Result<i64> {
         // The venue minimum is in price-atom x quantity-atom units, exactly
         // as `LimitRules::check` compares it, not in money atoms: with
@@ -256,4 +277,31 @@ pub fn ratio_ceil(value: i128, numerator: i128, denominator: i128) -> Result<i12
     (product / denominator)
         .checked_add(i128::from(product % denominator != 0))
         .ok_or_else(|| "rate rounding overflow".into())
+}
+
+#[test]
+fn passive_close_exempts_notional_only() {
+    let mut c = Contract {
+        identity: Identity { venue:"v".into(), account:"a".into(), instrument:"x".into(),
+            settlement_currency:"c".into(), rules_version:1, model_version:1, mandate_version:1 },
+        limits: LimitRules { symbol:"x".into(), version:1,
+            units:Units { price_decimals:2, quantity_decimals:2, tick:1, lot:2 },
+            min_price:1, max_price:0, min_quantity:4, max_quantity:100,
+            min_notional_product_atoms:1000 },
+        market_limits:None, multiplier_numerator:1, multiplier_denominator:1, money_decimals:4,
+        capabilities: Capabilities { post_only:true, cancel:true, amend_loses_priority:true,
+            reduce_only_limit:true, reduce_only_market:false },
+        account_policy:AccountPolicy { leverage:1, margin_mode:MarginMode::Isolated,
+            position_mode:PositionMode::OneWay, auto_add_margin:false },
+        maintenance:vec![], liquidation_fee_18:None, price_band:None,
+    };
+    assert_eq!(c.minimum_maker_lots(100, 0), Ok(5));
+    assert_eq!(c.minimum_maker_lots(100, 4), Ok(2));
+    assert_eq!(c.minimum_maker_lots(100, 5), Ok(5));
+    assert_eq!(c.maker_reduce_only(100, 4), Ok(true));
+    assert_eq!(c.maker_reduce_only(100, 10), Ok(false));
+    for q in [2, 5, 102] { assert!(c.maker_reduce_only(100, q).is_err()); }
+    c.capabilities.reduce_only_limit = false;
+    assert!(c.maker_reduce_only(100, 4).is_err());
+    assert_eq!(c.minimum_maker_lots(100, 4), Ok(5));
 }

@@ -55,10 +55,8 @@ impl State {
         self.reduce_inner(event, withdraw)?;
         if matches!(event,Event::ClockDiscontinuity {..}) {
             self.maker_valid_until_ns=[None;2];
-            self.holding.reset_clock();
             self.realized=Default::default();
         } else {
-            self.holding.record(before,self.ledger.position,self.clock_ns);
             self.realized.interval(from,self.clock_ns,before,self.ledger.position,
                 self.config.contract.units().lot,resting,top.map(|_|distance));
         }

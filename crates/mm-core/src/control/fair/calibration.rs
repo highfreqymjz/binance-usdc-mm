@@ -1,4 +1,4 @@
-//! Non-overlapping prospective windows by horizon and excitation regime.
+//! Non-overlapping prospective windows by horizon.
 //! Every window is priced with the Hawkes response known at its origin.
 use super::*;
 use std::collections::BTreeMap;
@@ -15,14 +15,13 @@ pub(crate) struct Calibration {
     next_refresh_ns: Option<u64>,
     last_failure: Option<String>,
     window_failure: Option<(u64, String)>,
-    scores: [BTreeMap<u64, Scores>; 2],
+    scores: BTreeMap<u64, Scores>,
     pending: BTreeMap<u64, Origin>,
     opened: Option<(u64, u64, f64, f64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Origin {
-    regime: usize,
     end: u64,
     valid_until: u64,
     start: f64,
@@ -53,11 +52,6 @@ pub(super) struct Scores {
     fair_bias: f64,
     downside: [f64; 2],
     gain_mean: f64,
-}
-
-fn regime(base: &[f64], rates: &[f64]) -> usize {
-    // Endogenous intensity exceeds exogenous intensity.
-    usize::from(rates.iter().sum::<f64>() > 2. * base.iter().sum::<f64>())
 }
 
 impl Scores {
@@ -208,8 +202,6 @@ impl Calibration {
     pub(super) fn select(
         &self,
         model: &Model,
-        base: &[f64],
-        rates: &[f64],
         upper: u64,
         operations: Option<[bool; 2]>,
     ) -> Result<(u64, &Scores)> {
@@ -236,11 +228,10 @@ impl Calibration {
         } else {
             None
         };
-        let regime = regime(base, rates);
         // objective() already requires a matured, finite paired return.
         // A measured zero mid move is evidence too.
         let mut price_available = false;
-        self.scores[regime]
+        self.scores
             .iter()
             .filter(|(h, _)| **h > 0 && **h <= upper && self.public_ns.binary_search(h).is_ok())
             .filter_map(|(&h, s)| {
@@ -265,7 +256,7 @@ impl Calibration {
                     "entry latency exceeds every validated pricing horizon".into()
                 } else {
                     let mut reasons = BTreeMap::new();
-                    for (&h, s) in &self.scores[regime] {
+                    for (&h, s) in &self.scores {
                         let reason = if h > upper || self.public_ns.binary_search(&h).is_err() {
                             "outside_current_support"
                         } else if s.objective(h).is_none() {
@@ -276,7 +267,7 @@ impl Calibration {
                         *reasons.entry(reason).or_insert(0usize) += 1;
                     }
                     format!(
-                        "no identified forward Fair Value horizon in regime {regime}: {reasons:?}, last observation: {:?}",
+                        "no identified forward Fair Value horizon: {reasons:?}, last observation: {:?}",
                         self.last_failure
                     )
                 }
@@ -323,31 +314,12 @@ impl Calibration {
             if next > support {
                 self.next_refresh_ns = None;
             } else {
-                // Never evict an identified horizon in either regime for
-                // a challenger that only improves the other regime.
-                let mut improves = false;
-                let mut loses = false;
-                for m in &self.scores {
-                    let rank = |h: u64| {
-                        m.get(&h)
-                            .and_then(|s| s.objective(h))
-                    };
-                    let incumbent = rank(*current);
-                    let candidate = rank(next);
-                    improves |= candidate > incumbent;
-                    loses |= candidate < incumbent;
-                }
-                if improves && !loses {
+                let rank = |h| self.scores.get(&h).and_then(|s| s.objective(h));
+                if rank(next) > rank(*current) {
                     *current = next;
                     self.next_refresh_ns = None;
-                } else if !improves
-                    && next != refresh
-                    && self.scores.iter().any(|m| {
-                        m.get(&next).is_some_and(|s| {
-                            s.validation_square > 0.
-                                && s.validation_mass.powi(2) > s.validation_square
-                        })
-                    })
+                } else if next != refresh && self.scores.get(&next).is_some_and(|s|
+                    s.validation_square > 0. && s.validation_mass.powi(2) > s.validation_square)
                 {
                     self.next_refresh_ns = None;
                 }
@@ -370,9 +342,7 @@ impl Calibration {
         self.support_ns = support;
         self.public_ns = scales;
         let horizons = &self.public_ns;
-        for scores in &mut self.scores {
-            scores.retain(|h, score| horizons.binary_search(h).is_ok() || score.last_end == now);
-        }
+        self.scores.retain(|h, score| horizons.binary_search(h).is_ok() || score.last_end == now);
         for &h in horizons {
             if self.pending.contains_key(&h) { continue; }
             if h as f64 * 1e-9 <= response.maximum_seconds {
@@ -387,8 +357,7 @@ impl Calibration {
             return Err("invalid joint basis".into());
         }
         let memory = memory()?;
-        let (base, rates) = super::super::condition::intensities(law, memory, features)?;
-        let regime = regime(&base, &rates);
+        let (base, _) = super::super::condition::intensities(law, memory, features)?;
         let op = response.operator(&law.parameters)?;
         let cut = response.impact_cut(features)?;
         let marks = &cut.moments;
@@ -397,7 +366,7 @@ impl Calibration {
 
         // Selection reads matured scores only. Pass the counts of the
         // selected origin directly to evaluation, never across cuts.
-        let selected = self.select(model, &base, &rates, support, None).ok().map(|(h, _)| h);
+        let selected = self.select(model, support, None).ok().map(|(h, _)| h);
         let mut live = None;
         for h in due {
             let counts = match op.conditional_marks(memory, &base, h) {
@@ -427,7 +396,6 @@ impl Calibration {
             self.pending.insert(
                 h,
                 Origin {
-                    regime,
                     end: now.checked_add(h).ok_or("forecast clock overflow")?,
                     valid_until: until,
                     start: mid,
@@ -454,14 +422,10 @@ impl Calibration {
         let rows: Vec<_> = self
             .scores
             .iter()
-            .enumerate()
-            .flat_map(|(regime, map)| {
-                map.iter().map(move |(&ns, s)| {
-                    serde_json::json!({"excitation_dominant":regime==1,"horizon_ns":ns,
-                "effective_windows":s.validation_mass.powi(2)/s.validation_square,
-                "paired_gain":s.gain_mean,"paired":s.validated,"gain_ticks2_per_second":s.objective(ns)})
-                })
-            })
+            .map(|(&ns, s)| serde_json::json!({
+                "horizon_ns":ns,"effective_windows":s.validation_mass.powi(2)/s.validation_square,
+                "paired_gain":s.gain_mean,"paired":s.validated,"gain_ticks2_per_second":s.objective(ns)
+            }))
             .collect();
         serde_json::json!({"public_ns":self.public_ns,"support_ns":self.support_ns,"refresh_ns":self.refresh_ns,"next_refresh_ns":self.next_refresh_ns,
         "last_window_failure":self.window_failure,"open_windows":self.pending.len(),"failure":self.last_failure,"scores":rows,
@@ -476,8 +440,7 @@ impl Calibration {
             return 0;
         }
         self.scores
-            .iter()
-            .flat_map(|s| s.values())
+            .values()
             .map(|s| s.validated)
             .max()
             .unwrap_or(0)
@@ -496,7 +459,7 @@ impl Calibration {
             }
             if now >= o.end {
                 if o.valid_until <= o.end { return false; }
-                let score = self.scores[o.regime].entry(h).or_default();
+                let score = self.scores.entry(h).or_default();
                 if let Err(error) = score.record(o) { self.window_failure = Some((h, error)); }
                 return false;
             }

@@ -45,9 +45,7 @@ pub struct Target {
     pub inventory_lots: i64,
     pub eligibility: [Eligibility; 2],
     pub fair: Fair,
-    pub observed_holding_seconds: [Option<f64>; 2],
     pub risk: [super::risk::SideRisk; 2],
-    pub center: f64,
     pub sides: [Side; 2],
     /// Preserve both economic targets for deferred revalidation.
     pub deferred: [Option<String>; 2],
@@ -76,6 +74,11 @@ pub struct Priority {
     pub replace_seconds: f64,
 }
 
+enum QueueComparison {
+    OnlyCurrent,
+    Both(Priority),
+}
+
 fn priority(
     clock: &super::fair::ServiceClock<'_>,
     i: &ControlInputs<'_>,
@@ -83,20 +86,24 @@ fn priority(
     s: usize,
     price: i64,
     o: &super::execution::OrderBelief,
-) -> Option<Priority> {
+) -> Option<QueueComparison> {
     if !i.contract.capabilities.amend_loses_priority || !i.depth.ladder(s) {
         return None;
     }
     let level = |p| f.ladder.get(super::risk::distance(i, s, p)?);
     let old = level(o.price_ticks)?;
-    let new = level(price)?;
     let keep_seconds = old.passage(clock, s, false, o.queue_ahead_lots.as_ref()?.upper + 1.)?;
-    let replace_seconds = new.passage(clock, s, true, new.projected_depth[s]? + 1.)?;
-    (keep_seconds.is_finite() && replace_seconds.is_finite()).then_some(Priority {
+    if !keep_seconds.is_finite() { return None; }
+    // Do not erase an identified first passage just because the new
+    // depth or replacement clock cannot support a comparison.
+    let Some(replace_seconds) = level(price).and_then(|new|
+        new.passage(clock, s, true, new.projected_depth[s]? + 1.)
+    ).filter(|t| t.is_finite()) else { return Some(QueueComparison::OnlyCurrent) };
+    Some(QueueComparison::Both(Priority {
         measured_wait_ratios: i.feedback.wait_ratios(s, f),
         keep_seconds,
         replace_seconds,
-    })
+    }))
 }
 
 // Pre-reserve each feasible minimum. Closing demand beyond that minimum
@@ -229,7 +236,7 @@ fn shared_capital_preserves_minimums_and_prioritizes_release() {
     assert_eq!(allocate(9,[80,80],[10,10],[0,19],1), [0,0]);
 }
 
-fn strict_passive(s: usize, boundary: f64, maker: i64) -> Result<i64> {
+pub(super) fn strict_passive(s: usize, boundary: f64, maker: i64) -> Result<i64> {
     if !boundary.is_finite() || boundary.abs() >= (1_u64 << 53) as f64 {
         return Err("quote grid out of range".into());
     }
@@ -304,7 +311,8 @@ pub(crate) fn target(
     ];
     let held = old.map(|o| o.map_or(0, |o| o.remaining_lots));
     let before = [high.saturating_sub(held[0]), low.saturating_neg().saturating_sub(held[1])];
-    let (center, mut risk) = super::risk::assess(
+    let closing = before.map(|x| x.saturating_neg().max(0));
+    let mut risk = super::risk::assess(
         &clock,
         i,
         &fair,
@@ -331,12 +339,12 @@ pub(crate) fn target(
     for s in 0..2 {
         let sign = [1., -1.][s];
         let reference = passive[s].max(1).checked_mul(tick).ok_or("block price overflow")?;
-        let m = i.contract.minimum_post_lots(reference)?;
+        let m = i.contract.minimum_maker_lots(reference, closing[s])?;
         let cost = super::risk::reservation_cost(&risk, s, before[s], m, &fair);
         let row = &mut risk[s];
-        row.inventory_width = cost - sign * (fair.price - center);
+        row.inventory_width = cost;
         row.half_width = row.market_width + row.inventory_width + row.selection.premium_ticks;
-        let boundary = fair.price - sign * (row.market_width + row.selection.premium_ticks + cost);
+        let boundary = fair.price - sign * row.half_width;
         prices[s] = strict_passive(s, boundary, passive[s])?;
     }
     if let Some(o) = old[1] {
@@ -355,7 +363,6 @@ pub(crate) fn target(
     let keep = if old.iter().any(Option::is_some) {
         super::risk::keep_risk(i, &fair, &risk)
     } else { risk };
-    let closing = before.map(|x| x.saturating_neg().max(0));
     let mut renewal_lots = [None; 2];
     let mut entry_lots = [None; 2];
     for s in 0..2 {
@@ -392,6 +399,22 @@ pub(crate) fn target(
             eligibility[s] = Eligibility::RiskLimited;
             continue;
         }
+        // GTX reduce-only cannot change purpose through Modify. Keep the
+        // original when safe, otherwise cancel before re-evaluating the slot.
+        if let Some(o) = old[s] {
+            let original = o.filled_lots.checked_add(o.remaining_lots).ok_or("order total overflow")?;
+            let price = o.price_ticks.checked_mul(tick).ok_or("order price overflow")?;
+            if rules.below_notional(price, original.checked_mul(lot).ok_or("order size overflow")?) {
+                if can_keep[s] && held[s] <= closing[s] {
+                    eligibility[s] = Eligibility::RetainPriority;
+                } else {
+                    eligibility[s] = Eligibility::CancelBeforeRepost;
+                    sides[s] = Side::Withdraw;
+                    size[s] = 0;
+                }
+                continue;
+            }
+        }
         // The other slot's vacancy says nothing about this order's
         // priority. Evaluate improvements against the measured queue.
         if can_keep[s] && old[s].is_some_and(|o| if s == 0 {
@@ -423,10 +446,16 @@ pub(crate) fn target(
         let limit = (rules.max_quantity / lot)
             .saturating_sub(old[s].map_or(0, |o| o.filled_lots))
             .max(0);
-        let Ok(minimum) = i.contract.minimum_post_lots(price) else {
+        let Ok(minimum) = i.contract.minimum_maker_lots(price, closing[s]) else {
             eligibility[s] = Eligibility::EntryUnavailable;
             continue;
         };
+        if old[s].is_some() && rules.below_notional(price, minimum.checked_mul(lot).ok_or("minimum overflow")?) {
+            eligibility[s] = if can_keep[s] { Eligibility::RetainPriority }
+                else { Eligibility::CancelBeforeRepost };
+            if !can_keep[s] { sides[s] = Side::Withdraw; size[s] = 0; }
+            continue;
+        }
         minimum_lots[s] = Some(minimum);
         let economic_cap = super::risk::priced_lots(&risk, s, before[s], prices[s], minimum, &fair);
         // A safe same-price order already retained its slot above. For
@@ -484,7 +513,7 @@ pub(crate) fn target(
     let release = [0, 1].map(|s| (closing[s] - held[s]).max(0).min(add[s]));
     let preferred = if q != 0 { usize::from(q > 0) } else {
         let value = [0, 1].map(|s| super::risk::edge(&risk, s, before[s], prices[s], minimum[s] + held[s], &fair));
-        usize::from(value[1] > value[0] || (value[1] == value[0] && i.next_order_id % 2 == 1))
+        usize::from(value[1] > value[0])
     };
     let need = allocate(gross_room, add, minimum, release, preferred);
     for s in 0..2 {
@@ -510,8 +539,12 @@ pub(crate) fn target(
             let renew = super::risk::priced_lots(&keep, s, before[s], price, min, &fair);
             if renew < min { return true; }
             size[s] = size[s].min(renew);
-            priority_checks[s] = priority(&clock, i, &fair, s, price, o);
-            let Some(p) = priority_checks[s] else { return false };
+            let p = match priority(&clock, i, &fair, s, price, o) {
+                Some(QueueComparison::Both(p)) => p,
+                Some(QueueComparison::OnlyCurrent) => return true,
+                None => return false,
+            };
+            priority_checks[s] = Some(p);
             let horizon = fair.horizon_ns as f64 * 1e-9;
             let mut wait = [p.keep_seconds, p.replace_seconds];
             if let Some([a,b]) = p.measured_wait_ratios {
@@ -658,123 +691,8 @@ pub(crate) fn target(
         joint_extra_lots: gross_room.min(i.joint_extra_lots),
         inventory_lots: q,
         eligibility,
-        observed_holding_seconds: i.holding_by_side,
         fair,
         risk,
-        center,
         sides,
     })
-}
-
-/// Durations are measured on the Core booking clock. Each direction starts
-/// once per excursion from flat. Only a booked zero ends its clock. Never invent the age of restored lots.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Holding {
-    opened: [Option<u64>; 2],
-    #[serde(default = "Holding::unknown_release")]
-    released_atoms: u64,
-    durations: [imbl::OrdMap<u64, u64>; 2],
-}
-impl Holding {
-    // Missing history must not create replenishment capacity before flat.
-    fn unknown_release() -> u64 { u64::MAX }
-
-    pub(crate) fn reset_clock(&mut self) {
-        // A time discontinuity invalidates durations, not booked quantities.
-        *self = Self { released_atoms: self.released_atoms, ..Self::default() };
-    }
-
-    pub(crate) fn age_ns(&self, position: i64, now: u64) -> Option<u64> {
-        if position == 0 { return None; }
-        let start = self.opened[usize::from(position > 0)]?;
-        now.checked_sub(start)
-    }
-
-    pub(crate) fn released_lots(&self, lot: i64) -> i64 {
-        self.released_atoms.div_ceil(lot as u64).min(i64::MAX as u64) as i64
-    }
-
-    pub(crate) fn record(&mut self, before: i64, after: i64, now: u64) {
-        if before == 0 || after == 0 {
-            self.released_atoms = 0;
-        } else {
-            let retained = if before.signum() == after.signum() { after.unsigned_abs() } else { 0 };
-            self.released_atoms = self.released_atoms.saturating_add(before.unsigned_abs().saturating_sub(retained));
-        }
-        if before.signum() == after.signum() {
-            return;
-        }
-        if after != 0 {
-            self.opened[usize::from(after > 0)].get_or_insert(now);
-            return;
-        }
-        for (start, durations) in self.opened.iter_mut().zip(&mut self.durations) {
-            if let Some(start) = start.take()
-                && let Some(dt) = now.checked_sub(start).filter(|dt| *dt > 0)
-            {
-                let count = durations.get(&dt).copied().unwrap_or(0);
-                durations.insert(dt, count.saturating_add(1));
-            }
-        }
-    }
-    /// Exposure budget in seconds. Completed episodes identify the
-    /// conditional remaining duration. A still-open episode contributes
-    /// its measured age as a floor, never as a completed duration.
-    pub(crate) fn seconds(&self, q: i64, position: i64, now: u64) -> Option<f64> {
-        if q == 0 {
-            return None;
-        }
-        // A reversal keeps both clocks running until an actual flat cut.
-        // Price a possible flip back with the very same age that record()
-        // would retain after that fill. A restored live side with no known
-        // start still has no measurable age.
-        let age = match self.opened[usize::from(q > 0)] {
-            Some(start) => now.checked_sub(start)?,
-            None if position.signum() == q.signum() => return None,
-            None => 0,
-        };
-        let mut weight = 0.;
-        let mut total = 0.;
-        for (&duration, &n) in self.durations[usize::from(q > 0)].iter().rev() {
-            if duration <= age {
-                break;
-            }
-            total += (duration - age) as f64 * n as f64;
-            weight += n as f64;
-        }
-        let elapsed = age as f64 * 1e-9;
-        if weight > 0. {
-            Some((total / weight * 1e-9).max(elapsed))
-        } else {
-            (age > 0).then_some(elapsed)
-        }
-    }
-}
-
-#[test]
-fn live_holding_floor_does_not_complete_a_censored_episode() {
-    let mut h = Holding::default();
-    assert_eq!(h.seconds(-1, -3, 7), None);
-    h.record(0, -3, 1);
-    h.record(-3, -2, 1_000_000_001);
-    assert_eq!(h.released_lots(1), 1);
-    assert_eq!(h.seconds(-1, -2, 2_000_000_001), Some(2.));
-    assert_eq!(h.seconds(1, -2, 2_000_000_001), None);
-    h.record(-2, 0, 3_000_000_001);
-    assert_eq!(h.released_lots(1), 0);
-    assert_eq!(h.seconds(-1, 0, 3_000_000_001), Some(3.));
-}
-
-#[test]
-fn crossing_neither_completes_nor_restarts_time_to_flat() {
-    let mut h = Holding::default();
-    h.record(0, 102, 0);
-    h.record(102, -47, 1_000_000_000);
-    h.record(-47, 86, 2_000_000_000);
-    assert!(h.durations.iter().all(|d| d.is_empty()));
-    assert_eq!(h.seconds(1, 86, 3_000_000_000), Some(3.));
-    h.record(86, 0, 4_000_000_000);
-    assert_eq!(h.seconds(1, 0, 4_000_000_000), Some(4.));
-    assert_eq!(h.seconds(-1, 0, 4_000_000_000), Some(3.));
 }

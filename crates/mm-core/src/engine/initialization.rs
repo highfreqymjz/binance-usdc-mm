@@ -87,7 +87,6 @@ impl State {
             calibration_index_budget: None,
             model: None,
             market: None,
-            holding: Default::default(),
             realized: Default::default(),
             execution: Default::default(),
             execution_inputs: None,

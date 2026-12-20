@@ -106,6 +106,9 @@ pub(super) struct CommandEncoding {
     services: Cached<Services>,
     terminals: Cached<Terminals>,
     settled: Cached<Settled>,
+    periods: Cached<imbl::Vector<Arc<crate::operating_ledger::ClosedPeriod>>>,
+    sealed: Cached<crate::operating_ledger::BookingArchive>,
+    bookings: Cached<imbl::OrdMap<u64, crate::operating_ledger::BookingBatch>>,
 }
 
 struct Encoded {
@@ -251,6 +254,48 @@ pub(super) fn encode(
             let mut parts = Vec::new();
             let mut buf = vec![b'{'];
             macro_rules! emit {
+                (operating_ledger, $value:expr) => {{
+                    // Independent sections keep a change to the live counters from
+                    // reading or rewriting any sealed booking blocks.
+                    let crate::operating_ledger::OperatingLedger {
+                        previous, sealed_bookings, bookings, first_unprojected_sequence,
+                        closing, capital_atom_ns, observed_drawdown, decisions,
+                        decisions_with_plan, attempted, attempted_count,
+                    } = $value;
+                    buf.extend_from_slice(br#"{"previous":"#);
+                    shared(&mut parts, &mut buf, component(&mut cache.periods, &previous,
+                        |a,b| a.ptr_eq(b) || (a.len() == b.len()
+                            && a.iter().zip(b).all(|(x,y)| Arc::ptr_eq(x,y))))?);
+                    if !sealed_bookings.is_empty() {
+                        buf.extend_from_slice(br#","sealed_bookings":"#);
+                    }
+                    // Always retain the same section indexes, even on first seal.
+                    let archive = component(&mut cache.sealed, &sealed_bookings,
+                        crate::operating_ledger::BookingArchive::same_blocks)?;
+                    shared(&mut parts, &mut buf, if sealed_bookings.is_empty() {
+                        Arc::from(&[][..])
+                    } else { archive });
+                    buf.extend_from_slice(br#","bookings":"#);
+                    shared(&mut parts, &mut buf, component(&mut cache.bookings, &bookings,
+                        |a,b| a.ptr_eq(b))?);
+                    macro_rules! field {
+                        ($v:ident) => {{
+                            buf.extend_from_slice(concat!(",\"", stringify!($v), "\":").as_bytes());
+                            crate::finite::check(&$v)?;
+                            serde_json::to_writer(&mut buf, &$v).map_err(crate::journal::err)?;
+                        }};
+                    }
+                    field!(first_unprojected_sequence);
+                    field!(closing);
+                    field!(capital_atom_ns);
+                    if observed_drawdown.is_some() { field!(observed_drawdown); }
+                    field!(decisions);
+                    field!(decisions_with_plan);
+                    field!(attempted);
+                    if attempted_count.is_some() { field!(attempted_count); }
+                    buf.push(b'}');
+                    parts.push(std::mem::take(&mut buf).into());
+                }};
                 (config, $value:expr) => { shared(&mut parts, &mut buf, $value) };
                 (services, $value:expr) => { shared(&mut parts, &mut buf, $value) };
                 (ledger, $value:expr) => { shared(&mut parts, &mut buf, $value) };

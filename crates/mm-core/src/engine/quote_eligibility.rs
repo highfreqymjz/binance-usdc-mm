@@ -25,7 +25,13 @@ impl State {
         // on the reconstructed pre-wire view, with the real account intact.
         market.freshness.as_ref().map_err(Clone::clone)?;
         let (side, ticks) = match action {
-            Action::Post { side, price, .. } => (i64::from(*side), *price),
+            Action::Post { key, side, price, lots } => {
+                let (p, n) = self.units(*price, *lots)?;
+                if self.config.contract.limits.below_notional(p, n) {
+                    self.check_passive_close(key.id, *side, p, n, obligations)?;
+                }
+                (i64::from(*side), *price)
+            }
             Action::Amend { key, price, .. } => {
                 let order = self.orders.get(&key.id).ok_or("unknown amend order")?;
                 (order.order.side, *price)

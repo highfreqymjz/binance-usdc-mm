@@ -481,10 +481,11 @@ impl<'a> Projection<'a> {
         let mut early = vec![0.; base.len()];
         let mut lag_qv = 0_f64;
 
-        let upper = limit.min(support_ns(response.maximum_seconds)?);
+        let inventory_horizon_ns = support_ns(response.maximum_seconds)?;
+        let upper = limit.min(inventory_horizon_ns);
         // Economic clocks use the empirical law. Bounds on actual writes stay separate.
         // Cancel exposure has its own measured distribution and hard lifetime.
-        let (horizon_ns, scores) = calibration.select(model, &base, &rates, upper,amend)?;
+        let (horizon_ns, scores) = calibration.select(model, upper,amend)?;
         let mut integrals = Counts::new();
         let mut integrate = |ns| -> Result<std::sync::Arc<[f64]>> {
             let counts = match integrals.entry(ns) {
@@ -675,7 +676,7 @@ impl<'a> Projection<'a> {
             sums
         };
         let terminal = if amend.is_some() {
-            integrate(upper)?
+            integrate(inventory_horizon_ns)?
         } else {
             std::sync::Arc::from([])
         };
@@ -727,7 +728,7 @@ impl<'a> Projection<'a> {
                         row.release[s] = Some(Release {
                             channel: j,
                             lots_per_mark: per_event,
-                            through_ns: upper,
+                            through_ns: inventory_horizon_ns,
                             lots: volume,
                         });
                         if entry_clock_supported[s] {
@@ -816,7 +817,7 @@ impl<'a> Projection<'a> {
             timing,
             entry_clock_supported,
             service_ns,
-            inventory_horizon_ns: upper,
+            inventory_horizon_ns,
             entry_ns,
             side_lag_ns,
             excitation_dominant,

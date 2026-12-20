@@ -68,6 +68,10 @@ impl LimitRules {
         upper_price / self.units.tick
     }
 
+    pub fn below_notional(&self, price: i64, quantity: i64) -> bool {
+        i128::from(price) * i128::from(quantity) < self.min_notional_product_atoms
+    }
+
     pub fn check(&self, price: i64, quantity: i64, reduce_only: bool) -> super::Result<()> {
         self.validate()?;
         if price <= 0
@@ -80,8 +84,7 @@ impl LimitRules {
         {
             return Err("price/quantity filter violation".into());
         }
-        let notional = i128::from(price) * i128::from(quantity);
-        if !reduce_only && notional < self.min_notional_product_atoms {
+        if !reduce_only && self.below_notional(price, quantity) {
             return Err("minimum notional".into());
         }
         Ok(())

@@ -6,6 +6,17 @@ fn is_maker_write(intent: &mm_core::engine::Intent) -> bool {
 }
 
 impl Driver {
+    // Discarding a history cut consumes its start slot. A later one must
+    // still fit under the existing rules and reconciliation certificates.
+    fn history_can_yield(&self, engine: &Engine, session: &Session, now: u64) -> Result<bool> {
+        let policy = &self.config.recovery;
+        let retry = policy.light.full_spacing_ms.checked_mul(1_000_000)
+            .and_then(|ns| now.checked_add(ns)).ok_or("full retry deadline overflow")?;
+        Ok(engine.state().outstanding_attempts().next().is_none()
+            && crate::auto_recovery::refresh_refusal(engine.state(), session, policy, retry).is_ok())
+    }
+
+
     /// The Maker write `Engine::next_work` hands off at `now`, when it goes
     /// before the account reads of a light refresh. New risk is open at
     /// this turn, its route is up, and one of:
@@ -332,6 +343,17 @@ impl Driver {
         if self.verify_identities(engine, session, now, time, timestamp)? {
             return Ok(None);
         }
+        // Neither light reads nor a snapshot begun before the crossed
+        // Attempt can settle it. Discard only the incomplete read set.
+        if (self.refresh.is_some() || self.recovery.is_some())
+            && self.crossed_terminal_due(engine.state())
+        {
+            self.note_abandoned_in_flight(engine, "crossed terminal requires post-attempt evidence");
+            self.reads.abandon(engine)?;
+            self.recovery = None;
+            self.refresh = None;
+            self.full_required = true;
+        }
         if let Some(required_after) = engine.state().reduce_reconciliation_required_after()
             && (self.refresh.is_some() || self.recovery.as_ref().is_some_and(|cycle| {
                 cycle.started_ns() <= required_after
@@ -352,18 +374,22 @@ impl Driver {
         // left to compare reads taken without the order against a kernel
         // that has it; nothing was renewed, and the next light refresh
         // reads again at its cadence or within the bounded advances
-        // (`next_cycle`). A full reconciliation is never preempted.
+        // (`next_cycle`). Only scheduled history reads with a still-valid
+        // clean account basis may yield. Mandatory recovery never yields.
         let risk_open = allow_new_risk && watchdog_ready && protection_ready;
-        if self.recovery.is_none()
-            && !self.full_required && !session.account_update_pending()
+        if selected.is_some() && !self.full_required && !session.account_update_pending()
             && (engine.state().health.is_none()
-                || (self.refresh.is_some() && self.last_recovery_ns != 0))
+                || ((self.refresh.is_some() || self.recovery.is_some()) && self.last_recovery_ns != 0))
+            && (self.recovery.is_none() || self.history_can_yield(engine, session, now)?)
             && let Some(command_id) = self.maker_write_ready(engine, now, risk_open,
                 selected.filter(|_| engine.state().sequence == selected_at),
                 self.last_light.map(|wave| wave.actual_ns))?
             && self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp)?
         {
-            if self.refresh.take().is_some() {
+            if self.recovery.take().is_some() {
+                self.reads.abandon(engine)?;
+                self.note_recovery_failed(engine, "admitted maker write invalidates scheduled history reads");
+            } else if self.refresh.take().is_some() {
                 if let Some(start) = self.last_light.as_mut()
                     && start.booking.is_some()
                     && matches!(start.reason, LightReason::Booked | LightReason::Periodic)
@@ -572,7 +598,6 @@ impl Driver {
                         // execution. No new proof, no change to its expiry,
                         // and no evidence that the account failed to converge.
                         self.reads.abandon(engine)?;
-                        self.last_recovery_ns = 0;
                         self.note_recovery_failed(engine, "private activity during scheduled full recovery");
                     }
                     crate::auto_recovery::Progress::PrivateActivity

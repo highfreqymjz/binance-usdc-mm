@@ -498,7 +498,7 @@ impl Journal {
             file.try_lock().map_err(err)?;
             (tmp, file)
         };
-        let verify = |f: &File| -> Result<()> {
+        let verify = |f: &File| -> Result<std::fs::Metadata> {
             let m = f.metadata().map_err(err)?;
             let n = std::fs::symlink_metadata(&tmp).map_err(err)?;
             if !m.is_file()
@@ -508,11 +508,10 @@ impl Journal {
             {
                 return Err("ledger staging file replaced or aliased".into());
             }
-            Ok(())
+            Ok(m)
         };
-        verify(&file)?;
+        let metadata = verify(&file)?;
         self.check_owner()?;
-        let metadata = file.metadata().map_err(err)?;
         let inspected = Instant::now();
         let prior = self.inactive.take();
         if prior.as_ref().is_some_and(|image| image.stamp != stamp(&metadata)) {

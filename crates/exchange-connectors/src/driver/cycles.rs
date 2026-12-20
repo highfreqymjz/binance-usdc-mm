@@ -36,6 +36,20 @@ impl Driver {
         }
         Ok(false)
     }
+    // A delayed fee or terminal event may complete an already Unknown
+    // cancel. The authoritative snapshot must start after Attempt.
+    pub(super) fn crossed_terminal_due(&self, state: &mm_core::engine::State) -> bool {
+        state.outstanding_attempts().any(|(_, intent)| {
+            use mm_core::engine::{CommandOrigin, CommandStatus};
+            let mm_core::joint::control::Action::Cancel { key } = intent.command.action else {
+                return false;
+            };
+            intent.origin == CommandOrigin::CrossedBook && intent.status == CommandStatus::Unknown
+                && intent.attempted_ns > self.last_full_started_ns
+                && state.orders.get(&key.id).is_some_and(|m| m.generation == key.generation
+                    && m.order.terminal && m.order.filled == m.order.total)
+        })
+    }
     /// A due light refresh runs if `auto_recovery::refresh_refusal` allows it;
     /// otherwise a full cycle within the validated load and backoff.
     /// A full cycle that is needed but not yet allowed waits: meanwhile
@@ -57,16 +71,7 @@ impl Driver {
         // This changes scheduling only. No local evidence resolves a request.
         let scheduled = self.last_full_started_ns.is_none_or(|started|
             now.saturating_sub(started) >= spacing);
-        let urgent = !scheduled && state.outstanding_attempts().any(|(_, intent)| {
-            use mm_core::engine::{CommandOrigin, CommandStatus};
-            let mm_core::joint::control::Action::Cancel { key } = intent.command.action else {
-                return false;
-            };
-            intent.origin == CommandOrigin::CrossedBook && intent.status == CommandStatus::Unknown
-                && intent.attempted_ns > self.last_full_started_ns
-                && state.orders.get(&key.id).is_some_and(|m| m.generation == key.generation
-                    && m.order.terminal && m.order.filled == m.order.total)
-        });
+        let urgent = self.crossed_terminal_due(state);
         // Count all starts, even expired/abandoned ones. Advancing may use
         // unused slots, never increase the validated load in any window.
         // Stop and sweep explicitly clear last_full_started_ns for a mandatory read.
@@ -78,8 +83,13 @@ impl Driver {
                     continue;
                 }
                 let window = limit.window_ms.checked_mul(1_000_000).ok_or("request window overflow")?;
-                let bound = crate::binance_request_load::scheduled_starts(
-                    crate::binance_request_load::Work::Full, limit.window_ms, light.full_spacing_ms)?;
+                // Ordinary work cannot spend the terminal reconciliation slot.
+                let bound = if urgent {
+                    crate::binance_request_load::scheduled_starts(
+                        crate::binance_request_load::Work::Full, limit.window_ms, light.full_spacing_ms)?
+                } else {
+                    crate::binance_request_load::per_window(limit.window_ms, light.full_spacing_ms)?
+                };
                 if let Ok(index) = usize::try_from(bound - 1)
                     && self.full_starts.iter().rev().nth(index)
                         .is_some_and(|&at| now.saturating_sub(at) <= window)
@@ -93,7 +103,7 @@ impl Driver {
             return Ok(None);
         }
         let read_rules = full_ready && self.rules_due(engine, now)?;
-        if self.full_required || read_rules
+        if urgent || self.full_required || read_rules
             || (full_ready && crate::auto_recovery::full_refresh_due(engine.state(), &self.config.recovery, now))
         {
             return Ok(full_ready.then_some(Cycle::Full { read_rules }));

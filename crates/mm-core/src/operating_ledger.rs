@@ -1,6 +1,6 @@
 //! Financial changes derived from one applied Core WAL frame.
 mod archive;
-use archive::BookingArchive;
+pub(crate) use archive::BookingArchive;
 use crate::{
     Result,
     engine::{Event, State},
@@ -103,7 +103,7 @@ pub(crate) struct ClosedPeriod {
 pub struct OperatingLedger {
     pub(crate) previous: imbl::Vector<std::sync::Arc<ClosedPeriod>>,
     #[serde(default, skip_serializing_if = "BookingArchive::is_empty")]
-    sealed_bookings: BookingArchive,
+    pub(crate) sealed_bookings: BookingArchive,
     pub bookings: imbl::OrdMap<u64, BookingBatch>,
     pub first_unprojected_sequence: Option<u64>,
     pub closing: Option<crate::engine::OperatingOpening>,
@@ -114,7 +114,7 @@ pub struct OperatingLedger {
     pub decisions_with_plan: usize,
     pub attempted: imbl::OrdSet<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    attempted_count: Option<usize>,
+    pub(crate) attempted_count: Option<usize>,
 }
 
 impl OperatingLedger {

@@ -44,6 +44,10 @@ impl State {
         let mut covered = 0i128;
         for (slot, member) in proof.sides.iter().enumerate() {
             let Some(bound) = member else { continue };
+            // A same-price cut still creates a new generation. Its
+            // max(old,new) display can equal the old one exactly. Apply the
+            // same collateral rule here as after activation (Pending::Amend).
+            if obligations.overlay.iter().any(|(id, _)| *id == bound.id) { return Ok(0); }
             let Some(current) = self.orders.get(&bound.id) else { return Ok(0) };
             let side = if slot == 0 { 1 } else { -1 };
             if current.generation != bound.generation || current.price != bound.price

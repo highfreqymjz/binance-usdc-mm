@@ -579,13 +579,13 @@ pub struct Book {
     pub coverage: Option<Coverage>,
     pub invalid: Option<String>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SweepPrefix {
     maximum_quantity: i64,
     levels: Vec<SweepLevel>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SweepLevel {
     price: i64,
     cumulative_quantity: i64,

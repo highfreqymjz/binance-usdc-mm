@@ -196,7 +196,9 @@ fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Re
             p.insert("timeInForce".into(), "GTX".into());
             let price_atoms = limit.checked_mul(u.tick).ok_or("wire price overflow")?;
             let quantity_atoms = lots.checked_mul(u.lot).ok_or("wire quantity overflow")?;
-            binding.contract.limits.check(price_atoms, quantity_atoms, false)?;
+            if binding.contract.maker_reduce_only(price_atoms, quantity_atoms)? {
+                p.insert("reduceOnly".into(), "true".into());
+            }
             order_fields(
                 &mut p, binding, *side, wire_decimal(quantity_atoms, u.quantity_decimals)?,
                 Some(wire_decimal(price_atoms, u.price_decimals)?),

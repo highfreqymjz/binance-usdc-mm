@@ -127,7 +127,11 @@ impl Readiness {
         }
         verify_lock(&lock, &self.authority).map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
         let path = readiness_path(&self.authority, ".watchdog.ready");
-        let bytes = read_published(&path, open_ready(&path)?)?;
+        let bytes = read_published(&path, open_ready(&path)?, || {
+            let now = crate::driver::Clock::sample_epoch(&sample.epoch)?;
+            Ok(now.upper_ns.checked_add(write_budget_ns)
+                .is_some_and(|end| end < lease.valid_until_ns))
+        })?;
         let heartbeat: Heartbeat =
             serde_json::from_slice(&bytes).map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
         // Date the observation after any replacement read.
@@ -183,15 +187,12 @@ fn open_ready(path: &Path) -> Result<File> {
         .open(path).map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))
 }
 
-// Publication renames a locked inode over the old one before releasing
-// the previous lock. Discard a raced read entirely. Only a distinct inode
-// can supply a second proof, and it must itself remain locked after I/O.
-fn read_published(path: &Path, mut ready: File) -> Result<Vec<u8>> {
-    let metadata = |file: &File| file.metadata().map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"));
-    let mut replaced = false;
+// Pin the inode across read, lock proof and path lookup. A rename can
+// retire any number of publications. Only a coherent current one counts.
+fn read_published(path: &Path, mut ready: File, within_lease: impl Fn() -> Result<bool>) -> Result<Vec<u8>> {
     loop {
-        let held = metadata(&ready)?;
-        if !held.is_file() {
+        let held = ready.metadata().map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
+        if !held.is_file() || held.nlink() > 1 {
             return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat file"));
         }
         let mut bytes = Vec::new();
@@ -209,27 +210,14 @@ fn read_published(path: &Path, mut ready: File) -> Result<Vec<u8>> {
         };
         let named = std::fs::symlink_metadata(path)
             .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
-        // A rename can unlink the resolved inode between path lookup
-        // and getattr. A zero-link regular file is never evidence. Discard
-        // its bytes and allow only a distinct, fully verified publication.
         if !named.is_file() || named.nlink() > 1 {
-            return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat identity (regular={}, links={})",
-                named.is_file(), named.nlink()));
+            return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat identity"));
         }
         if named.nlink() == 0 || (named.dev(), named.ino()) != (held.dev(), held.ino()) {
-            if replaced {
-                return Err(format!("{WATCHDOG_UNAVAILABLE}: heartbeat changed during reread"));
+            if !within_lease()? {
+                return Err(format!("{WATCHDOG_UNAVAILABLE}: publication exceeded lease"));
             }
-            let next = open_ready(path)?;
-            let new = metadata(&next)?;
-            if !new.is_file() || new.nlink() != 1
-                || (new.dev(), new.ino()) == (held.dev(), held.ino())
-                || (named.nlink() == 0 && (new.dev(), new.ino()) == (named.dev(), named.ino()))
-            {
-                return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat replacement"));
-            }
-            ready = next;
-            replaced = true;
+            ready = open_ready(path)?;
             continue;
         }
         if live && held.nlink() == 1 { return Ok(bytes); }
@@ -246,14 +234,14 @@ fn publication_race_requires_live_replacement() {
     std::fs::write(&path, b"old").unwrap();
     let old = open_ready(&path).unwrap();
     let other = open_ready(&path).unwrap();
-    assert!(read_published(&path, open_ready(&path).unwrap()).is_err());
+    assert!(read_published(&path, open_ready(&path).unwrap(), || Ok(true)).is_err());
     let mut writer = File::create_new(&next).unwrap();
     writer.try_lock().unwrap();
     writer.write_all(b"new").unwrap();
     std::fs::rename(&next, &path).unwrap();
-    assert_eq!(read_published(&path, old).unwrap(), b"new");
+    assert_eq!(read_published(&path, old, || Ok(true)).unwrap(), b"new");
     drop(writer);
-    assert!(read_published(&path, other).is_err());
+    assert!(read_published(&path, other, || Ok(true)).is_err());
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

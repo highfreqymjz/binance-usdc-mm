@@ -189,7 +189,10 @@ pub(crate) enum FillMiss {
     MissingClock,
     NoGenerationWindow,
     OutsideWindow,
-    AmbiguousExecution,
+    InconsistentClock,
+    StraddlesWindow,
+    InvalidFill,
+    QuantityOverflow,
 }
 
 impl Feedback {
@@ -632,6 +635,7 @@ impl Feedback {
         if realtime && let Some(r) = self.races[s].as_mut()
             && r.key == key
             && ms > r.after_ms
+            && execution_bounds.is_some_and(|(lo, hi)| lo > r.start && lo <= hi.min(receipt))
             && receipt > r.start
             && receipt <= r.end
             && r.hit.is_none()
@@ -651,18 +655,21 @@ impl Feedback {
             let latest = latest.min(receipt);
             if earliest > latest {
                 o.ambiguous = true;
-                return Err(FillMiss::AmbiguousExecution);
+                return Err(FillMiss::InconsistentClock);
             }
             if latest <= start || earliest > o.end { return Err(FillMiss::OutsideWindow); }
-            if qty <= 0 || !price.is_finite() || earliest <= start
-                || latest > o.end {
+            if qty <= 0 || !price.is_finite() {
                 o.ambiguous = true;
-                return Err(FillMiss::AmbiguousExecution);
+                return Err(FillMiss::InvalidFill);
+            }
+            if earliest <= start || latest > o.end {
+                o.ambiguous = true;
+                return Err(FillMiss::StraddlesWindow);
             }
             let first = if let Some(b) = o.hit.as_mut() {
                 let Some(total) = b.qty.checked_add(i128::from(qty)) else {
                     o.ambiguous = true;
-                    return Err(FillMiss::AmbiguousExecution);
+                    return Err(FillMiss::QuantityOverflow);
                 };
                 b.qty = total;
                 b.price += (price - b.price) * (qty as f64 / b.qty as f64);
@@ -779,7 +786,6 @@ pub struct SideRisk {
     pub selection: Selection,
     pub curvature: f64,
     release_curve: Option<Exit>,
-    holding_seconds: Option<f64>,
     pub reverse_lots_per_second: Option<f64>,
     pub queue_seconds: Option<f64>,
     pub queue_ahead: Option<f64>,
@@ -821,20 +827,14 @@ impl Exit {
     }
 
     // Exact integral of z * duration(A+z) over [lo, hi]. The curve is
-    // affine between the observed holding floor and the support endpoint.
-    fn integral(self, lo: f64, hi: f64, observed: Option<f64>) -> f64 {
+    // affine between the entry delay and the support endpoint.
+    fn integral(self, lo: f64, hi: f64) -> f64 {
         let end = self.through_ns as f64 * 1e-9;
-        let delay = self.delay_ns as f64 * 1e-9;
-        let floor = observed.map_or(delay, |v| v.max(delay));
-        if floor >= end || self.ahead + lo >= self.available {
-            return floor.max(end) * (hi - lo) * (hi + lo) * 0.5;
-        }
+        let a = lo;
         let b = (self.available - self.ahead).clamp(lo, hi);
-        let a = (self.available * ((floor - delay) / (end - delay)) - self.ahead).clamp(lo, b);
-        let ta = self.duration(self.ahead + a).max(floor);
-        let tb = self.duration(self.ahead + b).max(floor);
-        floor * (a-lo) * (a+lo) * 0.5
-            + (b-a) * ((2.*a+b)*ta + (a+2.*b)*tb) / 6.
+        let ta = self.duration(self.ahead + a);
+        let tb = self.duration(self.ahead + b);
+        (b-a) * ((2.*a+b)*ta + (a+2.*b)*tb) / 6.
             + end * (hi-b) * (hi+b) * 0.5
     }
 
@@ -867,15 +867,10 @@ pub(crate) fn distance(i: &ControlInputs<'_>, s: usize, price: i64) -> Option<us
 
 // Carry the entire lot through the supported risk horizon unless an
 // observed exit curve shortens exposure. No implied fill or synthetic rate.
-fn inventory_time(curve: Option<Exit>, horizon: f64, held: Option<f64>, z: f64) -> f64 {
-    let t = curve.map_or(horizon, |e| e.duration(e.ahead + z));
-    held.map_or(t, |elapsed| t.max(elapsed))
-}
-
-fn exposure_integral(curve: Option<Exit>, horizon: f64, held: Option<f64>, lo: f64, hi: f64) -> f64 {
+fn exposure_integral(curve: Option<Exit>, horizon: f64, lo: f64, hi: f64) -> f64 {
     match curve {
-        Some(e) => e.integral(lo, hi, held),
-        None => inventory_time(None, horizon, held, lo) * (hi-lo) * (hi+lo) * 0.5,
+        Some(e) => e.integral(lo, hi),
+        None => horizon * (hi-lo) * (hi+lo) * 0.5,
     }
 }
 
@@ -1028,18 +1023,15 @@ pub(crate) fn keep_risk(
 }
 
 // Cost is expressed in ticks × lots. Invert z τ(z) analytically, with
-// the same floor and saturation points as Exit::integral.
-fn inverse_time(exit: Option<Exit>, horizon: f64, held: Option<f64>, y: f64) -> f64 {
+// the same delay and saturation point as Exit::integral.
+fn inverse_time(exit: Option<Exit>, horizon: f64, y: f64) -> f64 {
     if y == 0. { return 0.; }
-    let Some(e) = exit else { return y / inventory_time(None, horizon, held, 0.); };
+    let Some(e) = exit else { return y / horizon; };
     let end = e.through_ns as f64 * 1e-9;
     let delay = e.delay_ns as f64 * 1e-9;
-    let floor = held.map_or(delay, |v| v.max(delay));
     let last = e.available - e.ahead;
-    if floor >= end || y >= last * end { return y / floor.max(end); }
+    if y >= last * end { return y / end; }
     let slope = (end - delay) / e.available;
-    let first = (floor - delay) / slope - e.ahead;
-    if y <= first * floor { return y / floor; }
     let intercept = delay + e.ahead * slope;
     y / (0.5 * intercept + (0.5 * intercept).hypot(slope.sqrt() * y.sqrt()))
 }
@@ -1053,7 +1045,7 @@ fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair) -> f64 {
         if lo == hi { return 0.; }
         let row = &risk[j];
         coefficient(row, f) * exposure_integral(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9,
-            row.holding_seconds, lo as f64, hi as f64)
+            lo as f64, hi as f64)
     };
     let closing = x.saturating_neg().max(0);
     let filled = x.saturating_add(n);
@@ -1112,7 +1104,7 @@ pub(super) fn priced_lots(
     let row = &risk[if b < 0. { 1-s } else { s }];
     let k = coefficient(row, f);
     let z = if k == 0. { f64::INFINITY } else {
-        inverse_time(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9, row.holding_seconds, b.abs()/k)
+        inverse_time(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9, b.abs()/k)
     };
     let optimum = z.copysign(b) - x as f64;
     integer_block(optimum, minimum, cap, net)
@@ -1142,25 +1134,38 @@ fn integer_block(optimum: f64, minimum: i64, cap: i64, value: impl Fn(i64) -> f6
     if left.is_finite() && left > 0. { lo } else { 0 }
 }
 
-// Bound the entire same-direction target, not each successive increase.
-// Otherwise repeated repricing can replenish the entire free capacity
-// without an intervening fill. Existing lots still face all renewal checks.
-fn replenishment_limit(cap: i64, held: i64, age_ns: Option<u64>, horizon_ns: u64) -> i64 {
-    if held >= cap { return cap; }
-    let Some(age) = age_ns else { return held };
-    let h = i128::from(horizon_ns);
-    let target = i128::from(cap) * h / (h + i128::from(age));
-    held.max(target as i64)
+fn reachable_room(limit: i64, before: i64, reducing: bool) -> i64 {
+    let room = limit.saturating_sub(before).max(0);
+    if reducing { room.min(before.saturating_neg().max(0)) } else { room }
 }
 
 #[test]
-fn repricing_cannot_ratchet_up_the_same_exposure() {
-    let n = replenishment_limit(80, 20, Some(2), 2);
-    assert_eq!(n, 40);
-    assert_eq!(replenishment_limit(80, n, Some(2), 2), n);
-    assert_eq!(replenishment_limit(80, 20, Some(1000), 2), 20);
-    assert_eq!(replenishment_limit(10, 20, Some(2), 2), 10);
-    assert_eq!(replenishment_limit(80, 20, None, 2), 20);
+fn capacity_depends_on_current_exposure_only() {
+    for turnover in [10, 100_000] {
+        let mut position = 40;
+        for _ in 0..turnover { position -= 1; position += 1; }
+        assert_eq!(reachable_room(100, position, false), 60);
+        position -= 15;
+        assert_eq!(reachable_room(100, position, false), 75);
+        assert_eq!(reachable_room(100, -position + 7, true), 18);
+        assert_eq!(reachable_room(100, 0, true), 0);
+    }
+}
+
+#[test]
+fn mirrored_finite_blocks_are_monotone() {
+    let curve = Some(Exit { ahead: 2., available: 15., delay_ns: 200_000_000,
+        through_ns: 4_000_000_000 });
+    let mut last = 0.;
+    for q in 0..100 {
+        let x = q as f64;
+        let charge = exposure_integral(curve, 4., x, x + 3.) / 3.;
+        assert!(charge >= last);
+        let bid = super::quote::strict_passive(0, 1000. - charge, 999).unwrap();
+        let ask = super::quote::strict_passive(1, 1000. + charge, 1001).unwrap();
+        assert_eq!(bid + ask, 2000);
+        last = charge;
+    }
 }
 
 pub(crate) fn assess(
@@ -1171,7 +1176,7 @@ pub(crate) fn assess(
     limits: [i64; 2],
     cash: f64,
     wealth: f64,
-) -> Result<(f64, [SideRisk; 2])> {
+) -> Result<[SideRisk; 2]> {
     let q = i.inventory_lots;
     let [low, high] = i.reachable_inventory_lots;
     if low > q || high < q || !cash.is_finite() {
@@ -1181,7 +1186,6 @@ pub(crate) fn assess(
     let spare = i.joint_extra_lots.max(0) as f64;
     let margin_pressure = gross / (gross + spare).max(1.);
     let market = market_risk(f, &i.feedback, i.now_ns)?;
-    let mut center = f.price;
     let sides = [0usize, 1].map(|s| {
         let r = 1 - s;
         let held = old[s].map_or(0, |o| o.remaining_lots);
@@ -1222,33 +1226,17 @@ pub(crate) fn assess(
         let curvature = cash / (wealth * remaining);
         let reducing = if s == 0 { q < 0 } else { q > 0 };
         let queue_time = reverse.map(|e| e.duration(e.ahead));
-        let horizon = f.inventory_horizon_ns as f64 * 1e-9;
-        let pos = q.unsigned_abs() as f64;
-        let time = inventory_time(reverse, horizon, i.holding_by_side[s], pos);
-        if !reducing {
-            center -= q as f64 * curvature * (calibrated_variance * 1e9 / f.horizon_ns as f64).max(f.error_rate) * time;
-        }
-        let inventory_width = 0.;
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
-        let half_width = market_width + inventory_width + selection.premium_ticks;
-        let cap = limits[s].saturating_sub(before).max(0);
-        let risk_limit_lots = if reducing {
-            cap.min(before.saturating_neg().max(0))
-        } else if q == 0 { cap } else {
-            // Capacity already charges current exposure. Subtract released
-            // lots once so partial closes do not finance fresh additions.
-            let remaining = cap.saturating_sub(i.released_lots).max(0);
-            replenishment_limit(remaining, held, i.holding_age_ns, f.inventory_horizon_ns)
-        };
+        let half_width = market_width + selection.premium_ticks;
+        let risk_limit_lots = reachable_room(limits[s], before, reducing);
         SideRisk {
             selection,
             curvature,
             release_curve: reverse,
-            holding_seconds: i.holding_by_side[s],
             reverse_lots_per_second: reverse.map(Exit::rate),
             queue_seconds: queue_time,
             queue_ahead: reverse.map(|e| e.ahead),
-            release_seconds: reverse.map(|_| time),
+            release_seconds: reverse.map(|e| e.duration(e.ahead + q.unsigned_abs() as f64)),
             risk_limit_lots,
             market_width,
             uncertainty_ticks: uncertainty,
@@ -1259,15 +1247,14 @@ pub(crate) fn assess(
             reachable_lots: exposed,
             utilization,
             downside_rate: tail_rate,
-            inventory_width,
+            inventory_width: 0.,
             half_width,
             forecast_variance,
             calibrated_variance,
             entry_supported: f.entry_clock_supported[s],
         }
     });
-    if !center.is_finite()
-        || sides.iter().any(|s| {
+    if sides.iter().any(|s| {
             !s.half_width.is_finite()
                 || !s.calibrated_variance.is_finite()
                 || !s.curvature.is_finite()
@@ -1276,7 +1263,7 @@ pub(crate) fn assess(
     {
         return Err("nonfinite side risk".into());
     }
-    Ok((center, sides))
+    Ok(sides)
 }
 
 
@@ -1284,18 +1271,18 @@ pub(crate) fn assess(
 fn liquidation_information_changes_cost_without_setting_a_volume_quota() {
     let quick = Exit { ahead: 0., available: 100., delay_ns: 0, through_ns: 10_000_000_000 };
     let busy = Exit { ahead: 1000., ..quick };
-    let cost = |curve| exposure_integral(curve, 10., None, 0., 20.);
+    let cost = |curve| exposure_integral(curve, 10., 0., 20.);
     assert!(cost(Some(quick)) < cost(Some(busy)));
     assert_eq!(cost(None), 2000.);
     assert_eq!(cost(Some(busy)), cost(None));
-    assert_eq!(exposure_integral(None, 10., Some(12.), 3., 5.), 96.);
+    assert_eq!(exposure_integral(None, 10., 3., 5.), 80.);
 }
 
 #[test]
-fn inventory_charge_is_additive_across_queue_and_holding_boundaries() {
+fn inventory_charge_is_additive_across_queue_saturation() {
     let exit = Exit { ahead: 2., available: 10., delay_ns: 1_000_000_000, through_ns: 11_000_000_000 };
     for curve in [None, Some(exit)] {
-        let charge = |a, b| exposure_integral(curve, 11., Some(5.), a, b);
+        let charge = |a, b| exposure_integral(curve, 11., a, b);
         let parts = charge(0., 2.) + charge(2., 8.) + charge(8., 15.);
         assert!((charge(0., 15.) - parts).abs() < 1e-9);
         assert!(charge(7., 8.) <= charge(8., 9.));
@@ -1306,12 +1293,12 @@ fn inventory_charge_is_additive_across_queue_and_holding_boundaries() {
 fn inverse_matches_marginal_across_release_segments() {
     let curve = Exit { ahead: 1., available: 10., delay_ns: 1_000_000_000, through_ns: 11_000_000_000 };
     for e in [None, Some(curve), Some(Exit { ahead: 20., ..curve })] {
-        for held in [None, Some(5.), Some(13.)] {
+        {
             for z in [0., 1., 3., 4., 9., 11.] {
-                let y = z * inventory_time(e, 11., held, z);
-                assert!((inverse_time(e, 11., held, y) - z).abs() < 1e-10);
+                let y = z * e.map_or(11., |v| v.duration(v.ahead + z));
+                assert!((inverse_time(e, 11., y) - z).abs() < 1e-10);
                 let delta = 1e-5;
-                let derivative = exposure_integral(e, 11., held, z, z+delta) / delta;
+                let derivative = exposure_integral(e, 11., z, z+delta) / delta;
                 assert!((derivative - y).abs() < 0.001);
             }
         }

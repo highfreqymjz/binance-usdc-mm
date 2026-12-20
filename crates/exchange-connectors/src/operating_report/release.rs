@@ -15,6 +15,7 @@ pub struct InventoryRelease {
     pub quantity_weighted_observed_seconds: Option<f64>,
     pub multi_fill_batches: usize,
     pub sign_reversals: usize,
+    pub current_direction_observed_ns: Option<u64>,
     pub inherited_observed_ns: Option<u64>,
     pub inherited_released: Option<bool>,
     pub outstanding_observed_ns: Option<u64>,
@@ -29,6 +30,7 @@ pub(crate) struct Clock {
     start: u64,
     last: u64,
     onset: u64,
+    direction_since: u64,
     position: i64,
     initial: u64,
     inherited: bool,
@@ -44,6 +46,7 @@ impl Clock {
             start,
             last: start,
             onset: start,
+            direction_since: start,
             position,
             initial,
             inherited: initial != 0,
@@ -82,6 +85,7 @@ impl Clock {
         let prior = self.position.unsigned_abs();
         let after = next.unsigned_abs();
         let changed = self.position.signum() != next.signum();
+        if changed { self.direction_since = now; }
         let retained = if changed { 0 } else { prior.min(after) };
         self.out.released_quantity_atoms += u128::from(prior - retained);
         self.out.added_quantity_atoms += u128::from(after - retained);
@@ -118,6 +122,7 @@ impl Clock {
             return Err("booked inventory does not reconcile to operating cuts".into());
         }
         if position != 0 {
+            out.current_direction_observed_ns = Some(now - self.direction_since);
             out.outstanding_observed_ns = Some(now - self.onset);
             if self.inherited {
                 out.inherited_observed_ns = out.outstanding_observed_ns;
@@ -148,4 +153,16 @@ impl Clock {
         }
         Ok(self.out)
     }
+}
+
+#[test]
+fn reversal_changes_direction_without_fabricating_flat() {
+    let mut clock = Clock::new(0, 0);
+    clock.batch(1, 100, 1).unwrap();
+    clock.batch(6, -120, 1).unwrap();
+    let out = clock.finish(9, -20).unwrap();
+    assert_eq!((out.released_quantity_atoms, out.added_quantity_atoms), (100, 120));
+    assert_eq!((out.sign_reversals, out.completed_spells), (1, 0));
+    assert_eq!(out.current_direction_observed_ns, Some(3));
+    assert_eq!(out.outstanding_observed_ns, Some(8));
 }

@@ -18,14 +18,22 @@ struct Extent {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct BookingArchive {
+pub(crate) struct BookingArchive {
     extents: imbl::Vector<Extent>,
     pub(super) last: Option<u64>,
     count: usize,
 }
 
 impl BookingArchive {
-    pub(super) fn is_empty(&self) -> bool {
+    // A length or a sequence alone cannot distinguish two branched histories.
+    pub(crate) fn same_blocks(&self, other: &Self) -> bool {
+        self.count == other.count && self.last == other.last
+            && self.extents.len() == other.extents.len()
+            && self.extents.iter().zip(&other.extents).all(|(a,b)|
+                a.end == b.end && Arc::ptr_eq(&a.segment, &b.segment))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
         self.count == 0
     }
 

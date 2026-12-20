@@ -1,6 +1,25 @@
 use super::*;
 
 impl State {
+    /// Use the signed total and frozen instrument rules, never residual size.
+    /// The same command may already be present in the dispatch cut.
+    pub(super) fn check_passive_close(&self, id: u64, side: i8, price: i64, quantity: i64,
+        obligations: Obligations<'_>) -> Result<()> {
+        let side = i64::from(side);
+        if !self.position_confirmed || side != -self.ledger.position.signum() || side == 0 {
+            return Err("passive reduction requires opposing confirmed inventory".into());
+        }
+        let reserved = obligations.iter().filter(|(other, leg)| *other != id && leg.side == side)
+            .try_fold(0_i128, |total, (_, leg)| total.checked_add(leg.size))
+            .ok_or("passive reduction exposure overflow")?;
+        let closing = i128::from(self.ledger.position.unsigned_abs()) - reserved;
+        if i128::from(quantity) > closing ||
+            i128::from(price) * closing >= self.config.contract.limits.min_notional_product_atoms {
+            return Err("passive reduction no longer matches residual inventory".into());
+        }
+        Ok(())
+    }
+
     /// Check the command against current capabilities, generation and limits.
     /// Return its resulting order and optional (new, old) amendment prices.
     /// The active count includes earlier posts in the same plan.
@@ -27,7 +46,10 @@ impl State {
                     return Err("unsupported post or reused order identity".into());
                 }
                 let (price, quantity) = self.units(*price, *lots)?;
-                self.config.contract.limits.check(price, quantity, false)?;
+                if self.config.contract.maker_reduce_only(price, quantity)? {
+                    let pending = self.execution_obligations()?;
+                    self.check_passive_close(key.id, *side, price, quantity, Obligations::of(&pending))?;
+                }
                 Ok((ManagedOrder {
                     order: Order::new(i64::from(*side), quantity)?,
                     generation: key.generation,
@@ -58,6 +80,9 @@ impl State {
                 let (price, quantity) = self.units(*price, *total_lots)?;
                 self.config.contract.limits.check(price, quantity, false)?;
                 let mut order = self.orders.get(&key.id).ok_or("unknown amend order")?.clone();
+                if self.config.contract.limits.below_notional(order.price, order.order.total) {
+                    return Err("passive reduce-only must cancel before replacement".into());
+                }
                 if order.generation != key.generation || *new_generation <= key.generation {
                     return Err("stale amend generation".into());
                 }
