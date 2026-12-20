@@ -88,6 +88,7 @@ pub struct Fair {
     pub entry_clock_supported: [bool; 2],
     pub service_ns: u64,
     pub inventory_horizon_ns: u64,
+    pub inventory_qv: Option<f64>,
     pub entry_ns: [u64; 2],
     pub side_lag_ns: [u64; 2],
     pub ladder: Vec<LevelForecast>,
@@ -765,6 +766,7 @@ impl<'a> Projection<'a> {
             }
         };
         let impact_se_ticks = (impact_diagonal + impact_cross).max(0.).sqrt();
+        let mut inventory_qv = amend.map(|_| 0.);
         let mut side_lag_qv = [0.; 2];
         for (j, channel) in law.parameters.channels.iter().enumerate() {
             let Some(row) = channel.kind.impact_index() else {
@@ -774,6 +776,9 @@ impl<'a> Projection<'a> {
             let k = row % 2;
             contribution[k] += total[j] * c.jump_ticks;
             second[k] += total[j] * c.second;
+            if let Some(qv) = &mut inventory_qv {
+                *qv += terminal[j] * c.second;
+            }
             support[k] += total[j] * c.supported_mass;
             ordinary_lots[1 - k] += active[j] * c.ordinary_lots;
             if c.supported_mass > 0. {
@@ -784,6 +789,9 @@ impl<'a> Projection<'a> {
         }
         let raw = mid + contribution.iter().sum::<f64>();
         let horizon_qv = second.iter().sum::<f64>();
+        if let (Some(qv), Some(observed)) = (&mut inventory_qv, calibration.inventory_mid_qv(inventory_horizon_ns)) {
+            *qv = qv.max(observed);
+        }
         let total = aggregate(&total);
         if total.iter().any(|v| !v.is_finite() || *v <= 0.) {
             return Err("missing predicted trade exposure".into());
@@ -804,6 +812,7 @@ impl<'a> Projection<'a> {
             || lag_qv < 0.
             || !horizon_qv.is_finite()
             || horizon_qv < 0.
+            || inventory_qv.is_some_and(|v| !v.is_finite() || v < 0.)
             || flow_lots.iter().any(|x| !x.is_finite() || *x < 0.)
         {
             return Err("invalid conditional price moments".into());
@@ -818,6 +827,7 @@ impl<'a> Projection<'a> {
             entry_clock_supported,
             service_ns,
             inventory_horizon_ns,
+            inventory_qv,
             entry_ns,
             side_lag_ns,
             excitation_dominant,

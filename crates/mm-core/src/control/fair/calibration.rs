@@ -199,6 +199,14 @@ impl Calibration {
         Ok(())
     }
 
+    // Only an actual paired return on the release clock identifies its
+    // whole-book contribution. No neighboring horizon is substituted.
+    pub(super) fn inventory_mid_qv(&self, ns: u64) -> Option<f64> {
+        let score = self.scores.get(&ns)?;
+        score.objective(ns)?;
+        Some(score.mid_loss)
+    }
+
     pub(super) fn select(
         &self,
         model: &Model,

@@ -782,6 +782,7 @@ pub struct SideRisk {
     pub selection: Selection,
     pub curvature: f64,
     pub capital_lots: f64,
+    pub inventory_qv: f64,
     release_curve: Option<Exit>,
     pub reverse_lots_per_second: Option<f64>,
     pub queue_seconds: Option<f64>,
@@ -1033,8 +1034,22 @@ fn capital_cost(curve: Option<Exit>, horizon: f64, bound: f64, lo: f64, hi: f64)
         + exposure_integral(curve, horizon, 0., lo) * change
 }
 
+fn inventory_rate(short_variance: f64, short_ns: u64, inventory_qv: f64, inventory_ns: u64) -> f64 {
+    (short_variance / short_ns as f64).max(inventory_qv / inventory_ns as f64) * 1e9
+}
+
 fn coefficient(row: &SideRisk, fair: &Fair) -> f64 {
-    row.curvature * (row.calibrated_variance * 1e9 / fair.horizon_ns as f64).max(fair.error_rate)
+    // The feedback-adjusted short variance already includes paired MSE.
+    row.curvature * inventory_rate(row.calibrated_variance, fair.horizon_ns,
+        row.inventory_qv, fair.inventory_horizon_ns)
+}
+
+#[test]
+fn inventory_and_quote_clocks_are_compared_in_ticks_squared_per_second() {
+    let rate = |short, long| inventory_rate(short, 250_000_000, long, 10_000_000_000);
+    assert_eq!(rate(0.25, 10.), 1.);
+    assert_eq!(rate(0.25, 20.), 2.);
+    assert_eq!(rate(0.5, 1.), 2.);
 }
 
 fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair) -> f64 {
@@ -1179,6 +1194,7 @@ pub(crate) fn assess(
     let spare = i.joint_extra_lots.max(0) as f64;
     let margin_pressure = gross / (gross + spare).max(1.);
     let market = market_risk(f, &i.feedback, i.now_ns)?;
+    let inventory_qv = f.inventory_qv.ok_or("execution forecast missing release counts")?;
     let sides = [0usize, 1].map(|s| {
         let r = 1 - s;
         let held = old[s].map_or(0, |o| o.remaining_lots);
@@ -1226,6 +1242,7 @@ pub(crate) fn assess(
             selection,
             curvature,
             capital_lots,
+            inventory_qv,
             release_curve: reverse,
             reverse_lots_per_second: reverse.map(Exit::rate),
             queue_seconds: queue_time,
