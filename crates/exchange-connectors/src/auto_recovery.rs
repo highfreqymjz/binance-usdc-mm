@@ -41,11 +41,12 @@ pub fn history_since(policy: &Policy, state: &mm_core::engine::State, end_ms: u6
     let since = reconciled_through(state).map_or(policy.inception_ms, |through| {
         through.saturating_sub(OVERLAP_MS).max(policy.inception_ms)
     });
-    // A later history watermark cannot certify an older unresolved placement or amendment.
+    // A later history watermark cannot certify an older unresolved order command.
     // Bind the rewind to the reservation of the actual attempt.
     let since = state.outstanding_attempts().filter_map(|(command, intent)| {
         if !is_placement(intent) && !matches!(intent.command.action, mm_core::joint::control::Action::Amend { .. })
-            && !matches!(intent.origin, mm_core::engine::CommandOrigin::CrossedBook | mm_core::engine::CommandOrigin::Protective) {
+            && !(matches!(intent.command.action, mm_core::joint::control::Action::Cancel { .. })
+                && intent.origin != mm_core::engine::CommandOrigin::SafeExit) {
             return None;
         }
         state.requests.budget.reservations.get(&format!("core/{command}"))

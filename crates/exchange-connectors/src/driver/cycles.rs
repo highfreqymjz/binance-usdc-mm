@@ -44,7 +44,7 @@ impl Driver {
             let mm_core::joint::control::Action::Cancel { key } = intent.command.action else {
                 return None;
             };
-            if !matches!(intent.origin, CommandOrigin::CrossedBook | CommandOrigin::Protective) || intent.status != CommandStatus::Unknown
+            if intent.origin == CommandOrigin::SafeExit || intent.status != CommandStatus::Unknown
                 || intent.attempted_ns <= self.last_full_started_ns
                 || !state.orders.get(&key.id).is_some_and(|m| m.generation == key.generation
                     && m.order.terminal && m.order.filled == m.order.total)
