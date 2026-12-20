@@ -1630,8 +1630,13 @@ pub(crate) fn assess(
         let reducing = unwinds[s];
         let queue_time = reverse.map(|e| e.duration(e.ahead));
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
-        let opening_stress_ticks = opening_stress(s, f.marks[s], f.jump_ticks[s], reducing)
+        let mut opening_stress_ticks = opening_stress(s, f.marks[s], f.jump_ticks[s], reducing)
             .max(response_stress([1., -1.][s] * (f.price - f.mid), f.distinct_time_mass[s], reducing));
+        // A late fill can leave almost no exposure in the decision window.
+        // Compare the two scenarios on the same frozen fair, never sum them.
+        if !reducing && let Some(loss) = i.quality.receipt_stress(s, f.horizon_ns) {
+            opening_stress_ticks = opening_stress_ticks.max(loss);
+        }
         let half_width = (market_width + selection.premium_ticks).max(opening_stress_ticks);
         let risk_limit_lots = if reducing || f.distinct_time_mass.iter().any(|&d| d > 0.) {
             reachable_room(limits[s], before, reducing)

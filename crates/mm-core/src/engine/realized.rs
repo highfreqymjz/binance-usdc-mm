@@ -1,5 +1,5 @@
-//! Decision-horizon markouts are diagnostic. Only the separately paired,
-//! same-horizon excess error is read by the side risk controller.
+//! Receipt-relative markouts measure execution risk separately from
+//! decision-horizon forecast errors. Only matched residuals price exposure.
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,23 @@ pub struct Quality {
     pub hold_p99_ns_upper: Option<u64>,
     pub trading_wealth_18: Option<i128>,
 }
+impl Quality {
+    // Empirical stress across the session's actual maker executions.
+    // Horizon overlap weights transferability, never a count of independent hits.
+    pub(crate) fn receipt_stress(&self, side: usize, horizon: u64) -> Option<f64> {
+        let mut mass = 0.;
+        let mut loss = 0.;
+        for (&h, pair) in &self.maker_by_horizon_ns {
+            let row = &pair[side];
+            let Some(residual) = row.mean_signed_terminal_minus_fair_ticks else { continue };
+            let w = row.fair_quantity_atoms * h.min(horizon) as f64 / h.max(horizon) as f64;
+            mass += w;
+            loss -= w * residual;
+        }
+        (mass > 0.).then(|| (loss / mass).max(0.))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FillOrigin {
     side: usize,
@@ -61,7 +78,7 @@ struct FillOrigin {
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Realized {
     pub(super) feedback: crate::control::risk::Feedback,
-    report: Quality,
+    pub(super) report: Quality,
     // Ex ante public diagnostic horizon, independent of execution attribution.
     pub(super) diagnostic_clock: Option<(u64, u64, u64)>,
     pending: BTreeMap<u64, Vec<FillOrigin>>,
@@ -441,8 +458,11 @@ fn signed_fair_decomposition_uses_only_paired_quantity_on_each_side() {
             });
         }
     }
+    assert_eq!(r.report.receipt_stress(0, 5), None);
     r.report.pending_endpoints = 6;
     r.mark(7, Some((12., 8)), 1);
+    assert_eq!(r.report.receipt_stress(0, 5), Some(0.5));
+    assert_eq!(r.report.receipt_stress(1, 5), Some(0.));
     for (row, sign) in r.report.maker_by_horizon_ns[&5].iter().zip([1., -1.]) {
         assert_eq!(row.quantity_atoms, 13.);
         assert_eq!(row.fair_quantity_atoms, 4.);

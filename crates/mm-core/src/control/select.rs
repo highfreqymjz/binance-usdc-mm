@@ -18,6 +18,7 @@ pub struct ControlInputs<'a> {
     pub(crate) memory: Vec<Vec<f64>>,
     pub(crate) features: Option<Vec<f64>>,
     pub(crate) joint_extra_lots: i64,
+    pub(crate) quality: &'a crate::engine::realized::Quality,
     pub(crate) feedback: super::risk::Feedback,
     pub(crate) lattice: [i64; 2],
     pub(crate) entry: [bool; 2],
