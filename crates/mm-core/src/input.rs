@@ -125,6 +125,9 @@ pub struct AuthorityObservation {
     pub request_started_ns: Option<u64>,
     pub wall_time_ns: Option<u64>,
     pub valid_until_ns: Option<u64>,
+    /// Raw /time stamp between request start and receipt, for fill attribution only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_time_ms: Option<u64>,
     pub clock_offset_ms: Option<(i64, i64)>,
     /// Present on clock proofs issued by the write driver's clock monitor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,26 +154,26 @@ impl AuthorityObservation {
     }
 
 
-    /// A private print is known to precede receipt. Use signed server-local
-    /// offsets and only the slew that could have accrued by that receipt.
+    /// Difference of two venue millisecond bins has error < 1 ms in
+    /// either direction. The server sampled /time within the local RTT.
     pub(crate) fn fill_clock_bounds_ns(&self, ms: u64, receipt: u64) -> Option<(u64, u64)> {
         let started = self.request_started_ns?;
-        if started > self.receive_ns || receipt < self.receive_ns || receipt >= self.valid_until_ns? {
+        if self.endpoint != "/fapi/v1/time" || started > self.receive_ns
+            || receipt < self.receive_ns || receipt >= self.valid_until_ns?
+        {
             return None;
         }
-        let (lo, hi) = self.exchange_clock_bounds_ns(ms)?;
         let (a, b) = self.clock_offset_ms?;
         let total = i128::from(self.accounting_time_policy?.uncertainty_ms) * 1_000_000;
         let slew = (i128::from(receipt - started) * i128::from(CLOCK_SLEW_PPM) + 999_999) / 1_000_000;
-        // Keep the resolution term from calibration and the original
-        // timestamp/anchor rounding terms already included in lo and hi.
         let margin = 1_000_000 + slew;
-        if total < margin + i128::from(a.unsigned_abs().max(b.unsigned_abs())) * 1_000_000 {
+        if a > b || total < margin + i128::from(a.unsigned_abs().max(b.unsigned_abs())) * 1_000_000 {
             return None;
         }
-        let earliest = i128::from(lo) + total - i128::from(b) * 1_000_000 - margin;
-        let latest = i128::from(hi) - total - i128::from(a) * 1_000_000 + margin;
-        if earliest < i128::from(started) { return None; }
+        let delta = (i128::from(ms) - i128::from(self.server_time_ms?)) * 1_000_000;
+        if delta < margin { return None; }
+        let earliest = i128::from(started) + delta - margin;
+        let latest = i128::from(self.receive_ns) + delta + margin;
         Some((u64::try_from(earliest).ok()?, u64::try_from(latest).ok()?))
     }
 
@@ -859,20 +862,24 @@ fn unknown_prehistory_does_not_break_the_live_print_suffix() {
 }
 
 #[test]
-fn fill_clock_uses_signed_offset_and_elapsed_slew() {
+fn fill_clock_uses_venue_delta_and_elapsed_slew() {
     let mut proof = AuthorityObservation {
         endpoint: "/fapi/v1/time".into(), evidence_hash: String::new(),
         contract_sha256: String::new(), receive_ns: 105_000_000,
         request_started_ns: Some(100_000_000), wall_time_ns: Some(105_000_000),
         valid_until_ns: Some(12_100_000_000), clock_offset_ms: Some((0, 5)),
+        server_time_ms: Some(105),
         accounting_time_policy: Some(AccountingTimePolicy {
             uncertainty_ms: 12, admission_ms: 350, timeout_ms: 245,
         }),
         rate_limits: Default::default(), max_open_orders: None,
     };
-    assert_eq!(proof.fill_clock_bounds_ns(2000, 2_100_000_000), Some((1_991_000_000, 2_005_000_000)));
+    assert_eq!(proof.fill_clock_bounds_ns(2000, 2_100_000_000), Some((1_993_000_000, 2_002_000_000)));
     proof.clock_offset_ms = Some((-5, 0));
-    assert_eq!(proof.fill_clock_bounds_ns(2000, 2_100_000_000), Some((1_996_000_000, 2_010_000_000)));
+    proof.server_time_ms = Some(100);
+    assert_eq!(proof.fill_clock_bounds_ns(2000, 2_100_000_000), Some((1_998_000_000, 2_007_000_000)));
+    proof.wall_time_ns = Some(120_000_000);
+    assert_eq!(proof.fill_clock_bounds_ns(2000, 2_100_000_000), Some((1_998_000_000, 2_007_000_000)));
     assert_eq!(proof.fill_clock_bounds_ns(100, 2_100_000_000), None);
     assert_eq!(proof.fill_clock_bounds_ns(12000, 12_100_000_000), None);
 }

@@ -851,6 +851,7 @@ impl Session {
             wall_time_ns: None,
             valid_until_ns: Some(valid_until_ns),
             clock_offset_ms: None,
+            server_time_ms: None,
             accounting_time_policy: None,
             rate_limits,
             max_open_orders: Some(max_open_orders),

@@ -438,7 +438,9 @@ impl ClockCheck {
         };
         let observation = clock_observation(
             &engine.state().config.contract, &response.body, measured.receive_ns,
-            measured.request_started_ns, measured.anchor_wall_ns, valid_until, offset,
+            measured.request_started_ns, measured.anchor_wall_ns,
+            measured.received_ms.checked_add_signed(offset.0).ok_or("server timestamp overflow")?,
+            valid_until, offset,
             Some(uncertainty), self.admission, self.timeout,
         )?;
         // Durable accounting may have consumed the balance of the old lease.
@@ -492,6 +494,7 @@ pub(crate) fn clock_observation(
     receive_ns: u64,
     request_started_ns: u64,
     anchor_wall_ns: u64,
+    server_time_ms: u64,
     valid_until_ns: Option<u64>,
     offset: (i64, i64),
     uncertainty_ms: Option<u64>,
@@ -507,6 +510,7 @@ pub(crate) fn clock_observation(
         wall_time_ns: Some(anchor_wall_ns),
         valid_until_ns,
         clock_offset_ms: Some(offset),
+        server_time_ms: Some(server_time_ms),
         accounting_time_policy: match uncertainty_ms.filter(|_| crate::rest::check_binance_clock(offset).is_ok()) {
             Some(uncertainty_ms) => Some(mm_core::input::AccountingTimePolicy {
                 uncertainty_ms,
