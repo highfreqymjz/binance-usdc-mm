@@ -1189,6 +1189,21 @@ fn opening_stress(side: usize, expected: f64, jump: f64, reducing: bool) -> f64 
     (1. - expected).max(0.) * ([-1., 1.][side] * jump).max(0.)
 }
 
+// Without a signed response on the exposed side the opposite flow
+// cannot finance an entry through mid. No synthetic jump or fill rate.
+fn response_stress(tilt: f64, diversity: f64, reducing: bool) -> f64 {
+    if !reducing && diversity == 0. { tilt.max(0.) } else { 0. }
+}
+
+#[test]
+fn one_sided_forecast_cannot_spend_the_missing_sides_tilt() {
+    let tilt = 6005.695132582111 - 6005.5;
+    assert_eq!(response_stress(tilt, 0., false), tilt);
+    assert_eq!(response_stress(-tilt, 0., false), 0.);
+    assert_eq!(response_stress(tilt, 0., true), 0.);
+    assert_eq!(response_stress(tilt, 0.499397783972206, false), 0.);
+}
+
 // A flat sample supplies no curvature for scaling an opening position.
 // Keep the smallest legal exposure as a total, not a fresh allowance per fill.
 fn identified_room(room: i64, before: i64, minimum: i64, short: f64, long: f64) -> i64 {
@@ -1214,7 +1229,8 @@ fn flat_sample_does_not_maximize_or_replenish_opening_exposure() {
 // diversity allocates only the quadratic budget beyond that block.
 fn response_room(room: i64, before: i64, minimum: i64, diversity: f64) -> i64 {
     if before < 0 { return room; }
-    if !diversity.is_finite() || diversity <= 0. { return 0; }
+    if !diversity.is_finite() || diversity < 0. { return 0; }
+    if diversity == 0. { return room.min((minimum - before).max(0)); }
     let limit = before.saturating_add(room);
     if limit <= minimum || diversity >= 1. { return room; }
     let base = (minimum as f64).powi(2);
@@ -1229,7 +1245,11 @@ fn diversity_prices_expansion_without_refreshing_the_minimum() {
     assert_eq!(response_room(166, 4, 9, 3e-10), 5);
     assert_eq!(response_room(161, 9, 9, 3e-10), 0);
     assert_eq!(response_room(3, 0, 9, 3e-10), 3);
-    assert_eq!(response_room(100, 0, 9, 0.), 0);
+    assert_eq!(response_room(100, 0, 9, 0.), 9);
+    assert_eq!(response_room(100, 4, 9, 0.), 5);
+    assert_eq!(response_room(100, 9, 9, 0.), 0);
+    assert_eq!(response_room(4, 0, 9, 0.), 4);
+    assert_eq!(response_room(100, 0, 9, -0.1), 0);
     assert_eq!(response_room(100, 0, 9, f64::NAN), 0);
     assert_eq!(response_room(175, -175, 1, 0.), 175);
     assert_eq!(response_room(60, 40, 9, 0.25), 10);
@@ -1610,9 +1630,10 @@ pub(crate) fn assess(
         let reducing = unwinds[s];
         let queue_time = reverse.map(|e| e.duration(e.ahead));
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
-        let opening_stress_ticks = opening_stress(s, f.marks[s], f.jump_ticks[s], reducing);
+        let opening_stress_ticks = opening_stress(s, f.marks[s], f.jump_ticks[s], reducing)
+            .max(response_stress([1., -1.][s] * (f.price - f.mid), f.distinct_time_mass[s], reducing));
         let half_width = (market_width + selection.premium_ticks).max(opening_stress_ticks);
-        let risk_limit_lots = if reducing || f.distinct_time_mass[s] > 0. {
+        let risk_limit_lots = if reducing || f.distinct_time_mass.iter().any(|&d| d > 0.) {
             reachable_room(limits[s], before, reducing)
         } else { 0 };
         SideRisk {
