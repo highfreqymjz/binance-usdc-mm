@@ -498,6 +498,27 @@ pub(crate) fn stage_fills(
     })
 }
 
+// A missing receipt cannot establish an amendment outcome. A native
+// execution can, however, rule out the requested limit for that trade.
+fn previous_only(side: i64, fill: i64, old: i64, requested: i64) -> bool {
+    fill > 0 && old > 0 && requested > 0 && match side {
+        1 => requested < fill && fill <= old,
+        -1 => old <= fill && fill < requested,
+        _ => false,
+    }
+}
+
+#[test]
+fn execution_excludes_only_incompatible_replacement_prices() {
+    assert!(previous_only(1, 5990, 5990, 5989));
+    assert!(previous_only(-1, 5990, 5990, 5991));
+    assert!(!previous_only(1, 5989, 5990, 5989));
+    assert!(!previous_only(-1, 5991, 5990, 5991));
+    assert!(!previous_only(1, 5991, 5990, 5989));
+    assert!(!previous_only(1, 5990, 5990, 5990));
+    assert!(!previous_only(1, 5990, 5990, 0));
+}
+
 /// At an exchange millisecond boundary, all generations in the amendment
 /// chain are possible. A fill can exclude a generation by its limit price.
 pub(crate) fn order_generation(
@@ -510,15 +531,32 @@ pub(crate) fn order_generation(
     }) {
         return state.orders.get(&order_id).map(|order| order.generation);
     }
+    let mut post = None;
+    let mut excluded = None;
     let mut first_generation = None;
     let mut amendments = Vec::new();
     for intent in state.order_generation_commands(order_id) {
         match &intent.command.action {
             Action::Post { key, .. } if key.id == order_id => {
+                post = Some(key.generation);
                 first_generation = Some(first_generation.map_or(key.generation, |old: u64| old.min(key.generation)));
             }
             Action::Amend { key, new_generation, price, .. } if key.id == order_id => {
                 first_generation = Some(first_generation.map_or(key.generation, |old: u64| old.min(key.generation)));
+                if matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
+                    && intent.receipt.is_none()
+                {
+                    let (side, fill) = execution?;
+                    let managed = state.orders.get(&order_id)?;
+                    if managed.generation != key.generation || managed.order.side != side
+                        || intent.rule_version != state.config.contract.identity.rules_version
+                        || *new_generation <= key.generation || excluded.is_some()
+                        || !previous_only(side, fill, intent.previous_price?,
+                            price.checked_mul(state.config.contract.units().tick)?)
+                    { return None; }
+                    excluded = Some(key.generation);
+                    continue;
+                }
                 let receipt = match intent.status {
                     CommandStatus::Confirmed | CommandStatus::Attempted | CommandStatus::Unknown => intent.receipt.as_ref()?,
                     // Equal exhausted totals settle the exposure, not the
@@ -538,9 +576,16 @@ pub(crate) fn order_generation(
     }
     let mut generation = first_generation?;
     amendments.sort_unstable_by_key(|&(effective_ms, from, ..)| (effective_ms, from));
+    // Never reconstruct an unacknowledged amendment from a recovery suffix.
+    if excluded.is_some() && (post != Some(generation) || event_ms == 0) {
+        return None;
+    }
     let mut amendments = amendments.into_iter().peekable();
     while let Some((effective_ms, from_generation, new_generation, old_limit, new_ticks)) = amendments.next() {
         if from_generation != generation || new_generation <= from_generation {
+            return None;
+        }
+        if excluded.is_some() && (effective_ms == 0 || event_ms <= effective_ms) {
             return None;
         }
         if event_ms < effective_ms {
@@ -577,6 +622,6 @@ pub(crate) fn order_generation(
         }
         generation = new_generation;
     }
-    Some(generation)
+    excluded.is_none_or(|old| old == generation).then_some(generation)
 }
 
