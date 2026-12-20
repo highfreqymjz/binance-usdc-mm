@@ -12,6 +12,8 @@ pub struct SideQuality {
     pub mean_mid_move_ticks: f64,
     pub fair_quantity_atoms: f64,
     pub mean_fair_edge_ticks: Option<f64>,
+    /// Same matched quantity as fair edge. Their sum is matched gross markout.
+    pub mean_signed_terminal_minus_fair_ticks: Option<f64>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Quality {
@@ -137,8 +139,14 @@ impl Realized {
                     w * (sign * (terminal - r.mid) - s.mean_mid_move_ticks);
                 if let Some(fair) = r.fair {
                     s.fair_quantity_atoms += r.qty;
-                    let avg = s.mean_fair_edge_ticks.get_or_insert(0.);
-                    *avg += (r.qty / s.fair_quantity_atoms) * (sign * (fair - r.price) - *avg);
+                    let weight = r.qty / s.fair_quantity_atoms;
+                    for (mean, delta) in [
+                        (&mut s.mean_fair_edge_ticks, fair - r.price),
+                        (&mut s.mean_signed_terminal_minus_fair_ticks, terminal - fair),
+                    ] {
+                        let avg = mean.get_or_insert(0.);
+                        *avg += weight * (sign * delta - *avg);
+                    }
                 }
             }
         }
@@ -414,6 +422,28 @@ fn unassigned_execution_does_not_dilute_fair_edge() {
     assert_eq!(row.fair_quantity_atoms, 1.);
     assert_eq!(row.mean_markout_ticks, 2.);
     assert_eq!(row.mean_fair_edge_ticks, Some(1.));
+}
+
+#[test]
+fn signed_fair_decomposition_uses_only_paired_quantity_on_each_side() {
+    let mut r = Realized::default();
+    for side in 0..2 {
+        for (price, qty, fair) in [(10., 1., Some(11.)), (12., 3., Some(13.)), (20., 9., None)] {
+            r.pending.entry(7).or_default().push(FillOrigin {
+                side, price, qty, mid: 11., fair, horizon: 5,
+            });
+        }
+    }
+    r.report.pending_endpoints = 6;
+    r.mark(7, Some((12., 8)), 1);
+    for (row, sign) in r.report.maker_by_horizon_ns[&5].iter().zip([1., -1.]) {
+        assert_eq!(row.quantity_atoms, 13.);
+        assert_eq!(row.fair_quantity_atoms, 4.);
+        assert_eq!(row.mean_fair_edge_ticks, Some(sign));
+        assert_eq!(row.mean_signed_terminal_minus_fair_ticks, Some(-0.5 * sign));
+        assert_eq!(row.mean_fair_edge_ticks.unwrap()
+            + row.mean_signed_terminal_minus_fair_ticks.unwrap(), 0.5 * sign);
+    }
 }
 
 #[test]

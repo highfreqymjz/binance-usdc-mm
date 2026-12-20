@@ -205,6 +205,42 @@ struct Estimate {
     variance: f64,
     discount: f64,
 }
+impl Estimate {
+    // Each window contributes one price observation, weighted by executed
+    // atoms. The squared mass uses exactly the same units and overlap.
+    fn fill_share(&mut self, atoms: i128, age: f64, decay: f64, end: u64,
+        horizon: u64, starts: &[u64]) -> f64 {
+        let weight = atoms as f64 * age;
+        self.mass = self.mass * decay + weight;
+        // Out-of-order settlement can still overlap older windows.
+        self.overlap.retain(|(prior, _)| {
+            let n = starts.partition_point(|t| t < prior);
+            n > 0 && *prior - starts[n - 1] < horizon.saturating_mul(2)
+        });
+        let mut shared = 0.;
+        for (prior, w) in &mut self.overlap {
+            *w *= decay;
+            shared += *w * (horizon.saturating_sub(prior.abs_diff(end)) as f64 / horizon as f64);
+        }
+        self.mass2 = self.mass2 * decay * decay + weight * (weight + 2. * shared);
+        self.overlap.push_back((end, weight));
+        weight / self.mass
+    }
+}
+
+#[test]
+fn filled_atoms_weight_loss_without_counting_lots_as_independent_windows() {
+    for unit in [1, 1000] {
+        for (end, expected) in [(20, 1.6), (15, 16. / 13.), (10, 1.)] {
+            let mut v = Estimate::default();
+            assert_eq!(v.fill_share(unit, 1., 1., 10, 10, &[0]), 1.);
+            let share = v.fill_share(3 * unit, 1., 1., end, 10, &[0, end - 10]);
+            assert_eq!(share, 0.75);
+            assert_eq!(v.mass * v.mass / v.mass2, expected);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Selection {
     pub exposure_fair_skill: Option<f64>,
@@ -458,8 +494,8 @@ impl Feedback {
                     let v = &mut Arc::make_mut(samples)
                         .entry(o.horizon)
                         .or_default()[s];
-                    // Same sampling unit on both populations: one exposed
-                    // generation-window, regardless of partial-fill count.
+                    // Exposure bias includes zero-fill windows. Never use
+                    // future executed size to select the baseline.
                     let stamp = v.exposure_end.max(o.end);
                     let decay = |dt: u64| (-o.discount * dt as f64 * 1e-9).exp();
                     let w = decay(stamp - o.end);
@@ -476,27 +512,8 @@ impl Feedback {
                     let price_ticks = b.price;
                     let loss = [1., -1.][s] * (o.expected + bias - o.last);
                     let stamp = v.end.max(o.end);
-                    let weight = decay(stamp - o.end);
-                    let decay = decay(stamp - v.end);
-                    let old = v.mass * decay;
-                    v.mass = old + weight;
-                    let share = weight / v.mass;
-                    // Exact overlap fraction of equal-horizon intervals within
-                    // the same side and action, under a common continuous innovation.
-                    // Settlement may be out of order. Keep any endpoint
-                    // still overlapping an unresolved window in this cohort.
-                    let times = &starts[&o.horizon];
-                    v.overlap.retain(|(end, _)| {
-                        let n = times.partition_point(|t| t < end);
-                        n > 0 && *end - times[n - 1] < o.horizon.saturating_mul(2)
-                    });
-                    let mut shared = 0.;
-                    for (end, w) in &mut v.overlap {
-                        *w *= decay;
-                        shared += *w * o.horizon.saturating_sub(end.abs_diff(o.end)) as f64 / o.horizon as f64;
-                    }
-                    v.mass2 = v.mass2 * decay * decay + weight * (weight + 2. * shared);
-                    v.overlap.push_back((o.end, weight));
+                    let share = v.fill_share(quantity_atoms, decay(stamp - o.end),
+                        decay(stamp - v.end), o.end, o.horizon, &starts[&o.horizon]);
                     let gain = o.applied_premium * (2. * loss - o.applied_premium);
                     v.applied_premium_gain += (gain - v.applied_premium_gain) * share;
                     let squared = (loss - o.applied_premium).powi(2);
@@ -532,7 +549,7 @@ impl Feedback {
                     });
                     v.predicted_variance += (o.predicted_variance - v.predicted_variance) * share;
                     let diff = loss - v.mean;
-                    v.variance = old / v.mass * (v.variance + diff * diff * share);
+                    v.variance = (1. - share) * (v.variance + diff * diff * share);
                     v.mean += diff * share;
                     v.end = stamp;
                     v.discount = o.discount;
