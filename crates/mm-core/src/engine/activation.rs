@@ -91,7 +91,7 @@ impl State {
                 })?;
                 // Reserve both old and prospective price until definitive outcome.
                 let previous = order.price;
-                order.price = previous.max(price);
+                order.price = reserved_amend_price(previous, price);
                 Ok((order, Some((price, previous))))
             }
             Action::Reduce { side, lots, limit } => {

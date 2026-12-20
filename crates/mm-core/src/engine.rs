@@ -2221,6 +2221,12 @@ mod funding;
 mod decision_commit;
 mod quote_eligibility;
 mod activation;
+
+// A pending amendment reserves capital at the larger native price.
+// This bound does not identify the requested replacement price.
+fn reserved_amend_price(previous: i64, requested: i64) -> i64 {
+    previous.max(requested)
+}
 mod working_cut;
 mod settlement;
 mod operating_wealth;

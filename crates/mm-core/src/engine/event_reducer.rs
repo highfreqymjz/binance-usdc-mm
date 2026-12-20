@@ -31,6 +31,9 @@ fn unchanged_amend_requires_both_generations_exhausted() -> Result<()> {
     order.close_if_filled();
     assert!(check(&order, &fact));
     assert!(exhausted_terms(&order, Some(6043), Some(6044), Some(36), &fact));
+    assert!(exhausted_terms(&order, Some(6043), Some(6042), Some(36), &fact));
+    assert_eq!(reserved_amend_price(5990, 5989), 5990);
+    assert_eq!(reserved_amend_price(5994, 5995), 5995);
     assert!(!exhausted_terms(&order, Some(6044), Some(6043), Some(36), &fact));
     assert!(!exhausted_terms(&order, Some(6043), None, Some(36), &fact));
     assert!(!exhausted_terms(&order, Some(6043), Some(6043), Some(37), &fact));
@@ -69,19 +72,19 @@ impl State {
     fn reconcile_terminal(&mut self, snapshot: &crate::recovery::Snapshot) -> Result<crate::recovery::Report> {
         let mut staged = None;
         for fact in &snapshot.orders {
-            let Some((id, serial)) = self.exhausted_command(snapshot, fact)? else { continue };
+            let Some((id, serial, requested)) = self.exhausted_command(snapshot, fact)? else { continue };
             let next = staged.get_or_insert_with(|| self.clone());
             next.requests.budget.resolve(&format!("core/{id}"), serial)?;
             let managed = next.orders.get_mut(&fact.id).ok_or("missing exhausted order")?;
             let proof = match managed.order.pending {
                 Pending::UnknownAmend { new_total } if new_total < fact.total =>
                     format!("exhausted-before-shrink:{new_total}:{}", snapshot.evidence_hash),
-                Pending::UnknownAmend { .. } if managed.price != fact.price_atoms =>
-                    format!("exhausted-before-reprice:{}:{}", managed.price, snapshot.evidence_hash),
+                Pending::UnknownAmend { .. } if requested != fact.price_atoms =>
+                    format!("exhausted-before-reprice:{requested}:{}", snapshot.evidence_hash),
                 _ => format!("exhausted:{}", snapshot.evidence_hash),
             };
             managed.order.pending = Pending::None;
-            // Preparation stored the requested price. Restore the proven
+            // Preparation reserved the higher of both prices. Restore the proven
             // native terminal price only on the staged reconciliation copy.
             managed.price = fact.price_atoms;
             next.refresh_order_indexes(fact.id);
@@ -102,12 +105,12 @@ impl State {
     }
 
     fn exhausted_command(&self, snapshot: &crate::recovery::Snapshot,
-        fact: &crate::recovery::OrderFact) -> Result<Option<(u64, u64)>> {
+        fact: &crate::recovery::OrderFact) -> Result<Option<(u64, u64, i64)>> {
         if !fact.terminal || fact.filled != fact.total || fact.total <= 0 { return Ok(None); }
         let mut pending = self.pending_commands_for_order(fact.id);
         let Some((id, intent)) = pending.next() else { return Ok(None) };
         let Some(managed) = self.orders.get(&fact.id) else { return Ok(None) };
-        let key = match intent.command.action {
+        let (key, requested) = match intent.command.action {
             Action::Amend { key, new_generation, price, total_lots } => {
                 if new_generation <= key.generation || managed.reduce_only { return Ok(None); }
                 let terms = if intent.rule_version == self.config.contract.identity.rules_version {
@@ -133,12 +136,13 @@ impl State {
                     if !identical { return Ok(None); }
                     (intent.previous_price, Some(managed.order.total))
                 };
-                if terms.0 != Some(managed.price) || managed.order.side != fact.side
-                { return Ok(None); }
+                let Some(requested) = terms.0 else { return Ok(None) };
+                if managed.price != reserved_amend_price(fact.price_atoms, requested)
+                    || managed.order.side != fact.side { return Ok(None); }
                 if !exhausted_terms(&managed.order, intent.previous_price, terms.0, terms.1, fact) {
                     return Ok(None);
                 }
-                key
+                (key, requested)
             }
             // A fully executed resting order cannot be cancelled again.
             // Its terminal is evidence of exhaustion, not a successful cancel.
@@ -146,7 +150,7 @@ impl State {
                 && managed.order.pending == Pending::UnknownCancel
                 && managed.order.terminal && managed.order.total == fact.total
                 && managed.order.filled == fact.total && managed.price == fact.price_atoms
-                && !managed.reduce_only => key,
+                && !managed.reduce_only => (key, fact.price_atoms),
             _ => return Ok(None),
         };
         let Some(request) = self.requests.budget.reservations.get(&format!("core/{id}")) else { return Ok(None) };
@@ -181,7 +185,7 @@ impl State {
             { return Ok(None); }
             sum = sum.checked_add(qty).ok_or("execution sum overflow")?;
         }
-        Ok((sum == fact.total).then_some((id, request.serial)))
+        Ok((sum == fact.total).then_some((id, request.serial, requested)))
     }
 
     /// Roll back only unattempted work. A prepared amendment owns both
