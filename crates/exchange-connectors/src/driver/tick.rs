@@ -147,6 +147,7 @@ impl Driver {
         let protection_ready = self.protect_requests(engine)?;
         let reserve_published = engine.journal_fsyncs() != before_reserve;
         let protected_ns = self.clock.now_ns()?;
+        let before_clock = engine.journal_fsyncs();
         if self.dispatch.is_none()
             && !self.protection.write_pending()
             && self.last_renew.elapsed().as_millis() >= u128::from(self.config.lease_ms / 3)
@@ -167,6 +168,7 @@ impl Driver {
             self.lease_until_ns = lease.valid_until_ns;
             self.last_renew = Instant::now();
         }
+        let lease_done_ns = self.clock.now_ns()?;
         let timestamp = crate::rest::system_wall_ms()?;
         // A bounded worker owns the sending lock while its HTTP request is
         // in flight. It must not also suspend canonical timeout, clock-result
@@ -181,6 +183,8 @@ impl Driver {
             self.public_ready() && !mutation_inflight,
         )?;
         let now = self.clock.now_ns()?;
+        let clock_done_ns = now;
+        let clock_publications = engine.journal_fsyncs().saturating_sub(before_clock);
         for id in engine.state().expired_attempts(now) {
             // The active writer may already hold a timely answer. Its
             // bounded poll below owns both completion and timeout.
@@ -251,7 +255,10 @@ impl Driver {
             crate::bootstrap::commit(engine, &proof)?;
             self.bootstrap_proof = Some(proof);
         }
+        let windows_start_ns = self.clock.now_ns()?;
+        let before_windows = engine.journal_fsyncs();
         self.bootstrap_proof.as_ref().ok_or("bootstrap proof absent")?.ensure_windows(engine, time)?;
+        let windows_published = engine.journal_fsyncs() != before_windows;
         if !self.initial_clock_verified {
             return Ok(None);
         }
@@ -359,6 +366,7 @@ impl Driver {
             return Ok(None);
         }
         let admission = crate::execution::AdmissionTrace {
+            lease_done_ns, clock_done_ns, clock_publications, windows_start_ns, windows_published,
             driver_ns, reserve_start_ns, reserve_published, protected_ns, ready_ns: now, checked_ns,
             selected_ns: self.clock.now_ns()?, submit_ns: 0, prior_publications: publications,
         };

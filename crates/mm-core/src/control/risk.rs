@@ -1202,9 +1202,13 @@ fn capped_unwind_covers_each_hurdle_without_spending_opening_capacity() {
 // Stress a new exposure with one adverse same-side trade, net of
 // the expected count already priced in Fair. This is a scenario, not
 // a conditional fill probability or a claim of observed queue service.
-fn opening_stress(side: usize, expected: f64, jump: f64, reducing: bool) -> f64 {
-    if reducing { return 0.; }
-    (1. - expected).max(0.) * ([-1., 1.][side] * jump).max(0.)
+fn opening_stress(side: usize, expected: f64, jump: f64, second: Option<f64>, reducing: bool) -> f64 {
+    if reducing || expected >= 1. { return 0.; }
+    let Some(moment) = second else { return 0. };
+    // E[X+] = (E[X] + E[|X|])/2, with E[|X|] <= sqrt(E[X²]).
+    // Only for the identified projection, not a bound on all future fills.
+    let adverse = [-1., 1.][side] * jump;
+    (1. - expected) * (0.5 * (adverse + moment.sqrt())).max(0.)
 }
 
 // Without a signed response on the exposed side the opposite flow
@@ -1288,11 +1292,18 @@ impl SideRisk {
 
 #[test]
 fn adverse_mark_stress_only_charges_unpriced_opening_exposure() {
-    assert_eq!(opening_stress(0, 0.25, -1., false), 0.75);
-    assert_eq!(opening_stress(1, 0.25, 1., false), 0.75);
-    assert_eq!(opening_stress(0, 0.25, 1., false), 0.);
-    assert_eq!(opening_stress(1, 1.25, 1., false), 0.);
-    assert_eq!(opening_stress(0, 0.25, -1., true), 0.);
+    assert_eq!(opening_stress(1, 0., 0., Some(1.), false), 0.5);
+    assert_eq!(opening_stress(0, 0., 0., None, false), 0.);
+    let jump = 0.40069016770956306;
+    let n = 0.007969967265540324;
+    let ask = opening_stress(1, n, jump, Some(jump), false);
+    assert!(ask > 0.5);
+    assert_eq!(ask, opening_stress(0, n, -jump, Some(jump), false));
+    assert_eq!(opening_stress(0, 0.25, -1., Some(1.), false), 0.75);
+    assert_eq!(opening_stress(1, 0.25, 1., Some(1.), false), 0.75);
+    assert_eq!(opening_stress(0, 0.25, 1., Some(1.), false), 0.);
+    assert_eq!(opening_stress(1, 1.25, 1., Some(1.), false), 0.);
+    assert_eq!(opening_stress(0, 0.25, -1., Some(1.), true), 0.);
 }
 
 /// Renewal only changes timing and the decision-conditioned feedback.
@@ -1648,7 +1659,8 @@ pub(crate) fn assess(
         let reducing = unwinds[s];
         let queue_time = reverse.map(|e| e.duration(e.ahead));
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
-        let mut opening_stress_ticks = opening_stress(s, f.marks[s], f.jump_ticks[s], reducing)
+        let mut opening_stress_ticks = opening_stress(s, f.marks[s], f.jump_ticks[s],
+            f.jump_second_moment[s].filter(|_| f.distinct_time_mass[s] > 0.), reducing)
             .max(response_stress([1., -1.][s] * (f.price - f.mid), f.distinct_time_mass[s], reducing));
         // A late fill can leave almost no exposure in the decision window.
         // Compare the two scenarios on the same frozen fair, never sum them.
