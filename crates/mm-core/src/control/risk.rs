@@ -1073,7 +1073,24 @@ struct MarketRisk {
 // the measured validation error. Future market movement remains in the
 // latency and inventory clocks, even with a flat point forecast.
 fn center_charge(reducing: bool, validation: f64, estimator: f64, signed_tilt: f64) -> f64 {
-    if reducing { estimator.max(validation.min(signed_tilt.max(0.))) } else { validation }
+    let empirical = if reducing { validation.min(signed_tilt.max(0.)) } else { validation };
+    estimator.max(empirical)
+}
+
+#[test]
+fn opening_does_not_scale_on_tilt_inside_estimator_uncertainty() {
+    // e8236945: the first 83-lot SOLUSDC Ask, 24.390 s after startup.
+    let tilt = 6128.5 - 6124.974989970233;
+    let validation = 0.483153807836719;
+    let estimator = 5.247452128275052;
+    for sign in [1., -1.] {
+        let charge = center_charge(false, validation, estimator, sign * tilt);
+        assert_eq!(charge, estimator);
+        assert!(sign * tilt - charge < 0.);
+        assert_eq!(center_charge(false, estimator, validation, sign * tilt), estimator);
+    }
+    let width = estimator + 0.057672264041690804;
+    assert_eq!(super::quote::strict_passive(1, 6124.974989970233 + width, 6129).unwrap(), 6131);
 }
 
 #[test]
