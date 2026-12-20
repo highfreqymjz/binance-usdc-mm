@@ -540,9 +540,6 @@ impl PriceResponse {
         // Project only observed rows. An omitted regressor contributes
         // no signed forecast, not an observation of a zero price jump.
         // The live risk calculation also uses realized whole-market moves.
-        if !self.impacts.iter().any(Option::is_some) {
-            return Err("no observed price response".into());
-        }
         let mut moments=Vec::new();
         let mut ordinary_probabilities=Vec::new();
         let mut imbalance_slopes=Vec::with_capacity(self.classes.len());
@@ -559,6 +556,9 @@ impl PriceResponse {
                 continue;
             }
             let (moment,probs,ordinary)=aligned_row(row,features)?;
+            if self.impacts[i].is_none() && !probs.is_empty() {
+                return Err("aligned classes lack channel impact".into());
+            }
             // Differentiate the normalized class weights as well as the
             // event intensities. Intercept-only diagnostic laws have no z1.
             let slope=row.iter().zip(&probs).map(|(c,p)|
@@ -631,6 +631,10 @@ impl PriceResponse {
         Ok(ImpactCut{moments,terms,ordinary_probabilities,imbalance_slopes})
     }
     pub fn conditioned(&self, features: &[f64]) -> Result<Vec<ConditionalImpact>> {
+        // External diagnostics require an actual observed mark.
+        if !self.impacts.iter().any(Option::is_some) {
+            return Err("no observed price response".into());
+        }
         Ok(self.impact_cut(features)?.moments)
     }
 }
@@ -1622,6 +1626,18 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     let mut empty = sparse.clone();
     empty.impacts.fill(None);
     assert!(empty.impact_cut(&[1.]).is_err());
+    // No aligned marks, but real size observations. The public clock may
+    // track mid risk without issuing a measured response to diagnostics.
+    let mut sizes = published.clone();
+    sizes.impacts.fill(None);
+    sizes.classes[0].clear();
+    sizes.classes[1].clear();
+    sizes.normalized_cluster_products.clear();
+    sizes.validate().unwrap();
+    let cut = sizes.impact_cut(&[1.]).unwrap();
+    assert_eq!(cut.ordinary_probabilities[2], vec![1.]);
+    assert!(cut.moments.iter().all(|m| m.distinct_time_mass == 0. && m.supported_mass == 0.));
+    assert!(sizes.conditioned(&[1.]).is_err());
     sparse.impacts[0] = Some(impact);
     let cut = sparse.impact_cut(&[1.]).unwrap();
     assert_eq!(cut.moments[0].second, 10.);

@@ -429,7 +429,9 @@ impl Calibration {
                 Ok(slope) => Some(mix_sensitivity + slope),
                 Err(error) => { self.window_failure = Some((h, error)); None }
             };
-            if selected == Some(h) {
+            // An empty projection measures mid risk but has no mark law
+            // to freeze as the live/reference comparison.
+            if selected == Some(h) && response.impacts.iter().any(Option::is_some) {
                 live = Some(crate::control::evaluation::LiveForecast {
                     horizon: h, change: x, moments: op.moments_from_counts(&counts, marks)?,
                 });
