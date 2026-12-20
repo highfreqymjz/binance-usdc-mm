@@ -518,6 +518,14 @@ fn delivery_op(intent: &Intent) -> usize {
 }
 
 impl Intent {
+    fn recoverable_cancel(&self) -> bool {
+        self.previous_price.is_none() && match self.origin {
+            CommandOrigin::Economic => self.is_ordinary(),
+            CommandOrigin::Protective | CommandOrigin::CrossedBook => !self.is_ordinary(),
+            CommandOrigin::SafeExit => false,
+        }
+    }
+
     /// An ordinary command: one the economic decision made (it carries its
     /// decision certificate). It goes over the ordinary command connection
     /// (ws-fapi); a protective one (no certificate) over its own REST path.

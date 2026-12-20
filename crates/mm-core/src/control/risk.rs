@@ -785,6 +785,7 @@ impl Feedback {
 pub struct SideRisk {
     pub selection: Selection,
     pub curvature: f64,
+    pub capital_lots: f64,
     release_curve: Option<Exit>,
     pub reverse_lots_per_second: Option<f64>,
     pub queue_seconds: Option<f64>,
@@ -1022,18 +1023,18 @@ pub(crate) fn keep_risk(
     })
 }
 
-// Cost is expressed in ticks × lots. Invert z τ(z) analytically, with
-// the same delay and saturation point as Exit::integral.
-fn inverse_time(exit: Option<Exit>, horizon: f64, y: f64) -> f64 {
-    if y == 0. { return 0.; }
-    let Some(e) = exit else { return y / horizon; };
-    let end = e.through_ns as f64 * 1e-9;
-    let delay = e.delay_ns as f64 * 1e-9;
-    let last = e.available - e.ahead;
-    if y >= last * end { return y / end; }
-    let slope = (end - delay) / e.available;
-    let intercept = delay + e.ahead * slope;
-    y / (0.5 * intercept + (0.5 * intercept).hypot(slope.sqrt() * y.sqrt()))
+// Cost is a difference of potentials, independent of whether the block
+// is proposed or already resting. One lot is the inventory lattice step.
+// Beyond the funded boundary continue the multiplier on its tangent,
+// so a forced reduction still releases positive marginal cost.
+fn capital_cost(curve: Option<Exit>, horizon: f64, bound: f64, lo: f64, hi: f64) -> f64 {
+    let a = (bound - lo).max(0.) + 1.;
+    let b = (bound - hi).max(0.) + 1.;
+    let scale = (bound + 1.) * (1. / b + (hi - bound).max(0.));
+    let change = (bound + 1.) * ((hi.min(bound) - lo.min(bound)) / (a*b)
+        + (hi - lo.max(bound)).max(0.));
+    exposure_integral(curve, horizon, lo, hi) * scale
+        + exposure_integral(curve, horizon, 0., lo) * change
 }
 
 fn coefficient(row: &SideRisk, fair: &Fair) -> f64 {
@@ -1044,7 +1045,7 @@ fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair) -> f64 {
     let cost = |j: usize, lo: i64, hi: i64| {
         if lo == hi { return 0.; }
         let row = &risk[j];
-        coefficient(row, f) * exposure_integral(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9,
+        coefficient(row, f) * capital_cost(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9, row.capital_lots,
             lo as f64, hi as f64)
     };
     let closing = x.saturating_neg().max(0);
@@ -1101,13 +1102,7 @@ pub(super) fn priced_lots(
         let value = net(cap);
         return if value.is_finite() && value > 0. { cap } else { 0 };
     }
-    let row = &risk[if b < 0. { 1-s } else { s }];
-    let k = coefficient(row, f);
-    let z = if k == 0. { f64::INFINITY } else {
-        inverse_time(row.release_curve, f.inventory_horizon_ns as f64 * 1e-9, b.abs()/k)
-    };
-    let optimum = z.copysign(b) - x as f64;
-    integer_block(optimum, minimum, cap, net)
+    integer_block(minimum, cap, net)
 }
 
 fn unwind_capacity(x: i64, cap: i64) -> i64 {
@@ -1123,15 +1118,17 @@ fn ordinary_order_never_rounds_a_close_through_flat() {
     assert_eq!(unwind_capacity(0, 150), 150);
 }
 
-fn integer_block(optimum: f64, minimum: i64, cap: i64, value: impl Fn(i64) -> f64) -> i64 {
-    let lo = (optimum.floor() as i64).clamp(minimum, cap);
-    let hi = (optimum.ceil() as i64).clamp(minimum, cap);
-    let left = value(lo);
-    if hi != lo {
-        let right = value(hi);
-        if right.is_finite() && right > left.max(0.) { return hi; }
+fn integer_block(mut lo: i64, mut hi: i64, value: impl Fn(i64) -> f64) -> i64 {
+    // Discrete concavity gives a monotone marginal. Prefer less exposure
+    // on a tie and compare the winning legal block against no order.
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (a, b) = (value(mid), value(mid+1));
+        if !a.is_finite() || !b.is_finite() { return 0; }
+        if b > a { lo = mid+1; } else { hi = mid; }
     }
-    if left.is_finite() && left > 0. { lo } else { 0 }
+    let best = value(lo);
+    if best.is_finite() && best > 0. { lo } else { 0 }
 }
 
 fn reachable_room(limit: i64, before: i64, reducing: bool) -> i64 {
@@ -1220,10 +1217,10 @@ pub(crate) fn assess(
         } as f64;
         let bound = limits[s].max(1) as f64;
         let utilization = (exposed / bound).clamp(0., 1.);
-        // Inverse remaining wealth fraction. Margin and reachable position
-        // describe overlapping obligations, charge the tighter one only.
-        let remaining = (1. - utilization.max(margin_pressure)).max(1. / bound);
-        let curvature = cash / (wealth * remaining);
+        // G + J restores total capacity. Utilization of the current
+        // working set is diagnostic only, never a second inventory charge.
+        let capital_lots = bound.min(gross + spare);
+        let curvature = cash / wealth;
         let reducing = if s == 0 { q < 0 } else { q > 0 };
         let queue_time = reverse.map(|e| e.duration(e.ahead));
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
@@ -1232,6 +1229,7 @@ pub(crate) fn assess(
         SideRisk {
             selection,
             curvature,
+            capital_lots,
             release_curve: reverse,
             reverse_lots_per_second: reverse.map(Exit::rate),
             queue_seconds: queue_time,
@@ -1290,13 +1288,12 @@ fn inventory_charge_is_additive_across_queue_saturation() {
 }
 
 #[test]
-fn inverse_matches_marginal_across_release_segments() {
+fn exposure_matches_marginal_across_release_segments() {
     let curve = Exit { ahead: 1., available: 10., delay_ns: 1_000_000_000, through_ns: 11_000_000_000 };
     for e in [None, Some(curve), Some(Exit { ahead: 20., ..curve })] {
         {
             for z in [0., 1., 3., 4., 9., 11.] {
                 let y = z * e.map_or(11., |v| v.duration(v.ahead + z));
-                assert!((inverse_time(e, 11., y) - z).abs() < 1e-10);
                 let delta = 1e-5;
                 let derivative = exposure_integral(e, 11., z, z+delta) / delta;
                 assert!((derivative - y).abs() < 0.001);
@@ -1314,10 +1311,30 @@ fn integer_projection_compares_block_with_zero_and_respects_capacity() {
         (0., 5., 10, 50, 0), (0., 5.25, 10, 50, 10),
         (2., 30., 10, 17, 17), (4., 16.5, 10, 50, 12),
     ] {
-        let best = integer_block(b-x, min, cap, |n| {
+        let best = integer_block(min, cap, |n| {
             let n = n as f64;
             n * (b-x-n/2.)
         });
         assert_eq!(best, want);
+    }
+}
+
+#[test]
+fn capital_reservation_is_additive_and_convex_at_full_capacity() {
+    let curve = Exit { ahead: 2., available: 10., delay_ns: 1_000_000_000, through_ns: 11_000_000_000 };
+    for exit in [None, Some(curve)] {
+        let cost = |a, b| capital_cost(exit, 11., 180., a, b);
+        let mut last = 0.;
+        for n in 1..=185 {
+            let z = n as f64;
+            let marginal = cost(z-1., z);
+            assert!(marginal > last);
+            assert!((cost(0., z-1.) + marginal - cost(0., z)).abs() < 1e-6);
+            last = marginal;
+        }
+        let net = |n: i64| 5000. * n as f64 - cost(0., n as f64);
+        let best = integer_block(9, 180, net);
+        assert!((9..180).contains(&best));
+        assert!((9..=180).all(|n| net(n) <= net(best)));
     }
 }

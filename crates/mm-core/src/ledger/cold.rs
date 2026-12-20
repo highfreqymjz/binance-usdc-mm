@@ -328,11 +328,16 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
         Ok(())
     }
 
-    pub(crate) fn visit(&self, mut f: impl FnMut(&K, &V) -> Result<()>) -> Result<()> {
-        let mut stack = Vec::new();
-        if let Some(root) = self.root {
-            stack.push((root, None));
+    pub(crate) fn visit(&self, f: impl FnMut(&K, &V) -> Result<()>) -> Result<()> {
+        let stack = self.root.into_iter().map(|link| (link, None)).collect();
+        if self.visit_rows(stack, f)? != self.count {
+            return Err(storage_error("incomplete history index"));
         }
+        Ok(())
+    }
+
+    fn visit_rows(&self, mut stack: Vec<(Link, Option<u8>)>,
+        mut f: impl FnMut(&K, &V) -> Result<()>) -> Result<usize> {
         let mut count = 0usize;
         while let Some((link, prior)) = stack.pop() {
             match self.read(link)? {
@@ -349,11 +354,92 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
                 }
             }
         }
-        if count != self.count {
-            return Err(storage_error("incomplete history index"));
-        }
-        Ok(())
+        Ok(count)
     }
+}
+
+// Writer-local JSON fragments in canonical digest order. Split on the
+// first digest byte, bounding the directory to 256 entries. A changed
+// subtree is validated and encoded once; unchanged digests reuse checked
+// rows without deserializing their file-backed histories.
+#[derive(Default)]
+pub(crate) struct ArchiveEncoding {
+    blocks: std::collections::BTreeMap<[u8; 32], (usize, std::ops::Range<usize>)>,
+    image: Option<([u8; 32], usize, Arc<[u8]>)>,
+}
+
+impl ArchiveEncoding {
+    pub(crate) fn encode<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned>(
+        &mut self, index: &Index<K, V>,
+    ) -> Result<Arc<[u8]>> {
+        let Some(root) = index.root else {
+            if index.count != 0 { return Err(storage_error("missing archive root")); }
+            *self = Self::default();
+            return Ok(Arc::from(&b"[]"[..]));
+        };
+        if let Some((digest, count, bytes)) = &self.image
+            && *digest == root.digest && *count == index.count {
+            return Ok(Arc::clone(bytes));
+        }
+        let mut pending = vec![(root, None)];
+        let mut next = std::collections::BTreeMap::new();
+        let mut out = vec![b'['];
+        let mut count = 0usize;
+        while let Some((link, parent)) = pending.pop() {
+            let start = out.len() + usize::from(count > 0);
+            let before = count;
+            if let (Some((n, span)), Some((_, _, bytes))) =
+                (self.blocks.get(&link.digest), &self.image)
+            {
+                if count > 0 { out.push(b','); }
+                out.extend_from_slice(&bytes[span.clone()]);
+                count = count.checked_add(*n).ok_or("archive count overflow")?;
+            } else {
+                let mut row = |k: &K, v: &V| -> Result<()> {
+                    if out.len() > 1 { out.push(b','); }
+                    crate::finite::check(&(k, v))?;
+                    serde_json::to_writer(&mut out, &(k, v)).map_err(storage_error)
+                };
+                let n = match index.read(link)? {
+                    Node::Leaf(k, v) => { row(&k, &v)?; 1 }
+                    Node::Branch(bit, children) => {
+                        if parent.is_some_and(|p| p >= bit) {
+                            return Err(storage_error("invalid history index depth"));
+                        }
+                        let pair = [(children[1], Some(bit)), (children[0], Some(bit))];
+                        if bit < 8 {
+                            pending.extend(pair);
+                            continue;
+                        }
+                        index.visit_rows(pair.into(), row)?
+                    }
+                };
+                count = count.checked_add(n).ok_or("archive count overflow")?;
+            }
+            next.insert(link.digest, (count-before, start..out.len()));
+        }
+        if count != index.count { return Err(storage_error("incomplete history index")); }
+        out.push(b']');
+        let bytes = Arc::<[u8]>::from(out);
+        self.image = Some((root.digest, count, Arc::clone(&bytes)));
+        self.blocks = next;
+        Ok(bytes)
+    }
+}
+
+#[test]
+fn cached_archive_matches_canonical_rows_after_edits() -> Result<()> {
+    let mut index = Index::<u64,u64>::default();
+    let mut cache = ArchiveEncoding::default();
+    for i in 0..800 { index.insert(&i, &(i+1))?; }
+    for i in [0, 7, 405, 799] {
+        index.replace(&i, &999)?;
+        let bytes = cache.encode(&index)?;
+        assert_eq!(&*bytes, serde_json::to_vec(&index).unwrap().as_slice());
+        assert!(Arc::ptr_eq(&bytes, &cache.encode(&index)?));
+        assert!(cache.blocks.len() <= 256);
+    }
+    Ok(())
 }
 
 impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Serialize

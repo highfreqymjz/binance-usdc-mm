@@ -27,7 +27,7 @@ impl Driver {
     ///   in one health (`daemon::derive_network_timing`); the first may
     ///   be yielded to a write, as own activity under its reads would cost
     ///   it anyway, the last never. A periodic wave due to start is checked
-    ///   before opening any read, on the same health margin.
+    ///   before opening any read, retaining one full recovery cycle.
     /// - Booked basis after a Maker fill (no verified health): the write
     ///   is a pure unwind and goes first while the basis stays valid
     ///   through its admission bound (`maximum_admission_ms`) and one
@@ -51,8 +51,12 @@ impl Driver {
             .and_then(|ns| at.checked_add(ns)).ok_or("write and refresh margin overflow");
         let admitted = after_ms(now, self.config.maximum_admission_ms)?;
         let read_at = if state.health.is_some() {
-            let Some(wave) = wave_ns else { return Ok(None) };
-            admitted.max(after_ms(wave, recovery.refresh_ms)?)
+            // Only an already opened read consumed a cadence slot.
+            // A due but unopened wave can start right after admission.
+            match wave_ns {
+                Some(wave) => admitted.max(after_ms(wave, recovery.refresh_ms)?),
+                None => admitted,
+            }
         } else {
             admitted
         };
@@ -346,9 +350,9 @@ impl Driver {
         // Neither light reads nor a snapshot begun before the cancel
         // Attempt can settle it. Discard only the incomplete read set.
         if (self.refresh.is_some() || self.recovery.is_some())
-            && self.cancel_terminal_upper(engine.state()).is_some()
+            && self.terminal_request_upper(engine.state()).is_some()
         {
-            self.note_abandoned_in_flight(engine, "terminal cancel requires post-attempt evidence");
+            self.note_abandoned_in_flight(engine, "terminal order requires post-attempt evidence");
             self.reads.abandon(engine)?;
             self.recovery = None;
             self.refresh = None;
@@ -449,7 +453,7 @@ impl Driver {
                             && engine.state().health.is_some()
                             && let Some(command_id) = self.maker_write_ready(engine, now, risk_open,
                                 selected.filter(|_| engine.state().sequence == selected_at),
-                                Some(start.actual_ns))?
+                                None)?
                             && self.submit(engine, session, command_id, risk_open, &accounting_policy, time, timestamp)?
                         {
                             return Ok(None);

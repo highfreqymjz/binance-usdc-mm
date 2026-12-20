@@ -360,9 +360,7 @@ pub(crate) fn target(
     if prices[0] >= prices[1] {
         return Err("crossed passive quotes".into());
     }
-    let keep = if old.iter().any(Option::is_some) {
-        super::risk::keep_risk(i, &fair, &risk)
-    } else { risk };
+    let keep = super::risk::keep_risk(i, &fair, &risk);
     let mut renewal_lots = [None; 2];
     let mut entry_lots = [None; 2];
     for s in 0..2 {
@@ -461,6 +459,19 @@ pub(crate) fn target(
         // A safe same-price order already retained its slot above. For
         // an unsafe one the only valid same-price change is a reduction
         // that satisfies renewal too. All later projections only shrink.
+        // A change of identity must not make a target profitable only
+        // until it rests. Entry timing already covers cancel timing;
+        // only a worse measured renewal premium or variance needs pricing.
+        let economic_cap = if economic_cap > 0
+            && (keep[s].market_width + keep[s].selection.premium_ticks
+                > risk[s].market_width + risk[s].selection.premium_ticks
+                || (before[s] >= 0 && keep[s].calibrated_variance > risk[s].calibrated_variance)
+                || (before[s] < 0 && keep[1-s].calibrated_variance < risk[1-s].calibrated_variance))
+        {
+            economic_cap.min(super::risk::renewal_capacity(
+                &keep, s, before[s], prices[s], economic_cap, &fair,
+            ))
+        } else { economic_cap };
         entry_lots[s] = Some(economic_cap);
         let Some(maximum) = entry_limit(
             old[s].map(|o| o.price_ticks), prices[s], renewal_lots[s], limit.min(economic_cap),
@@ -536,9 +547,6 @@ pub(crate) fn target(
         // Do not give up a safe queue position for an improvement that
         // would already fail the next renewal on this same market cut.
         let retain = can_keep[s] && old[s].is_some_and(|o| {
-            let renew = super::risk::priced_lots(&keep, s, before[s], price, min, &fair);
-            if renew < min { return true; }
-            size[s] = size[s].min(renew);
             let p = match priority(&clock, i, &fair, s, price, o) {
                 Some(QueueComparison::Both(p)) => p,
                 Some(QueueComparison::OnlyCurrent) => return true,

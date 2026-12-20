@@ -37,12 +37,14 @@ impl Driver {
         Ok(false)
     }
     // A delayed fee or terminal event may complete an already Unknown
-    // cancel. The authoritative snapshot must start after Attempt.
-    pub(super) fn cancel_terminal_upper(&self, state: &mm_core::engine::State) -> Option<u64> {
+    // cancel or amendment. The authoritative snapshot must start after Attempt.
+    pub(super) fn terminal_request_upper(&self, state: &mm_core::engine::State) -> Option<u64> {
         state.outstanding_attempts().filter_map(|(id, intent)| {
             use mm_core::engine::{CommandOrigin, CommandStatus};
-            let mm_core::joint::control::Action::Cancel { key } = intent.command.action else {
-                return None;
+            use mm_core::joint::control::Action;
+            let key = match intent.command.action {
+                Action::Cancel { key } | Action::Amend { key, .. } => key,
+                _ => return None,
             };
             if intent.origin == CommandOrigin::SafeExit || intent.status != CommandStatus::Unknown
                 || intent.attempted_ns <= self.last_full_started_ns
@@ -75,7 +77,7 @@ impl Driver {
         // This changes scheduling only. No local evidence resolves a request.
         let scheduled = self.last_full_started_ns.is_none_or(|started|
             now.saturating_sub(started) >= spacing);
-        let terminal = self.cancel_terminal_upper(state);
+        let terminal = self.terminal_request_upper(state);
         // Both history windows are half-open. An earlier snapshot cannot
         // cover the charged request and would consume the only burst slot.
         if terminal.is_some_and(|upper| history_end_ms <= upper)

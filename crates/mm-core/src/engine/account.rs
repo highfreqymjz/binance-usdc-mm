@@ -105,7 +105,7 @@ pub(super) struct CommandEncoding {
     config: Cached<Arc<Config>>,
     services: Cached<Services>,
     terminals: Cached<Terminals>,
-    settled: Cached<Settled>,
+    settled: crate::ledger::cold::ArchiveEncoding,
     periods: Cached<imbl::Vector<Arc<crate::operating_ledger::ClosedPeriod>>>,
     sealed: Cached<crate::operating_ledger::BookingArchive>,
     bookings: Cached<imbl::OrdMap<u64, crate::operating_ledger::BookingBatch>>,
@@ -216,7 +216,7 @@ pub(super) fn encode(
         terminal_reports: component(&mut cache.terminals, &s.terminal_reports, |a, b| a.ptr_eq(b))?,
         // The archive compares count and authenticated root. An unchanged
         // index requires no cold segment reads to publish the next account.
-        settled_reports: component(&mut cache.settled, &s.settled_reports, |a, b| a == b)?,
+        settled_reports: cache.settled.encode(&s.settled_reports)?,
         commands,
         identity_watermarks: s.identity_watermarks,
         protective_cancel_ttl_ns: s.protective_cancel_ttl_ns,
@@ -440,8 +440,7 @@ pub(super) fn open(
                                 || (*price > 0 && reduced_atoms.is_some_and(|n|
                                     n < managed.order.filled && matches_atoms(*total_lots, units.lot, n))))
                             && intent.previous_price == Some(managed.price) => key,
-                    Action::Cancel { key } if identical && intent.origin == CommandOrigin::CrossedBook
-                        && !intent.is_ordinary() && intent.previous_price.is_none() => key,
+                    Action::Cancel { key } if identical && intent.recoverable_cancel() => key,
                     _ => return Err("invalid exhausted command terms".into()),
                 };
                 if managed.generation != key.generation

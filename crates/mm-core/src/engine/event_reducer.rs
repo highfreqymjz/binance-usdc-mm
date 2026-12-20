@@ -139,8 +139,7 @@ impl State {
             }
             // A fully executed resting order cannot be cancelled again.
             // Its terminal is evidence of exhaustion, not a successful cancel.
-            Action::Cancel { key } if intent.origin == CommandOrigin::CrossedBook
-                && !intent.is_ordinary() && intent.previous_price.is_none()
+            Action::Cancel { key } if intent.recoverable_cancel()
                 && managed.order.pending == Pending::UnknownCancel
                 && managed.order.terminal && managed.order.total == fact.total
                 && managed.order.filled == fact.total && managed.price == fact.price_atoms
