@@ -25,7 +25,7 @@ impl BatchScore {
         let mut rows=Vec::new();
         for i in 0..2*n+self.bases {
             let mut z=vec![0.;d];
-            z[weights+i]=if i<n {self.jacobian[i]} else if i<2*n {1.} else {-1.};
+            z[weights+i]=if i<n {self.jacobian[i]} else {-1.};
             for j in weights+i..d {
                 z[j]=(z[j]-(weights+i..j).map(|k|self.factor[k*d+j]*z[k]).sum::<f64>())/self.factor[j*d+j];
                 if !z[j].is_finite(){return Err("singular shape information".into());}
@@ -170,9 +170,10 @@ impl BatchScore {
         for (g, &v) in self.gradient.iter_mut().zip(&self.row) {
             *g += v;
         }
-        // Factor order: weights, y, log caps, log(beta_max/beta), A.
-        // The latter two blocks are constrained to the nonnegative orthant.
+        // Factor order: weights, y, log(pool/cap), log(beta_max/beta), A.
+        // The latter three blocks are constrained to the nonnegative orthant.
         for v in &mut self.row[b..b + self.bases] { *v = -*v; }
+        for v in self.row.iter_mut().rev().take(n) { *v = -*v; }
         self.row[b..].rotate_left(constrained);
         Qr::rank_one(&mut self.factor, &mut self.row);
         for j in 0..n {
@@ -197,24 +198,27 @@ impl BatchScore {
     pub(in crate::joint) fn direction(
         &mut self,
         x: &[f64],
-        rates: &[f64],
-        log_decay: &[f64],
+        max_log_cap: f64,
         max_log_beta: f64,
     ) -> Option<Vec<f64>> {
-        let n = rates.len();
+        let n = self.jacobian.len();
         let caps = x.len() - n;
         let constrained = self.bases * (1 + n * n);
         let b = caps - n - constrained;
-        if log_decay.len() != self.bases { return None; }
+        if !max_log_cap.is_finite() { return None; }
         let mut delta=self.gradient.clone();
         for v in &mut delta[b..b + self.bases] { *v = -*v; }
+        for v in &mut delta[caps..] { *v = -*v; }
         delta[b..].rotate_left(constrained);
         Qr::solve(&self.factor, &mut delta).ok()?;
-        let free = b + 2 * n;
-        let distance = |j: usize| if j < self.bases {
-            max_log_beta - x[b + j]
+        let free = b + n;
+        let constrained = constrained + n;
+        let distance = |j: usize| if j < n {
+            max_log_cap - x[caps + j]
+        } else if j < n + self.bases {
+            max_log_beta - x[b + j - n]
         } else {
-            x[b + j].powi(2)
+            x[b + j - n].powi(2)
         };
         if (0..constrained).any(|j| !distance(j).is_finite() || distance(j) < 0.) {
             return None;
@@ -237,7 +241,8 @@ impl BatchScore {
             for j in 0..constrained { projected[free + j] -= distance(j); }
             delta = projected;
         }
-        delta[b..].rotate_right(constrained);
+        delta[b..].rotate_right(constrained - n);
+        for v in &mut delta[caps..] { *v = -*v; }
         for v in &mut delta[b..b + self.bases] { *v = -*v; }
         Some(delta)
     }
@@ -340,9 +345,22 @@ fn fisher_projection_respects_cap_and_excitation_boundary() {
     let mut score = BatchScore::new(5, 1, 1).unwrap();
     score.reset(&x, &[(2., 2.)]);
     score.gradient.copy_from_slice(&[1., 2., -1., 0., -0.5]);
-    let delta = score.direction(&x, &[0.5], &[0.], 0.).unwrap();
+    let delta = score.direction(&x, 0., 0.).unwrap();
     assert_eq!(delta, [1., 0., -0.25, 0., -0.5]);
     assert!(score.ascent(&delta) > 0.);
+}
+
+#[test]
+fn cap_boundary_projects_correlated_weight_in_fisher_metric() {
+    let x = [0.; 5];
+    let mut score = BatchScore::new(5, 1, 1).unwrap();
+    score.reset(&x, &[(1., 1.)]);
+    // R couples the free intercept with log(pool/cap).
+    score.factor[2] = 1.;
+    score.gradient[0] = 1.;
+    score.gradient[4] = 1.;
+    let d = score.direction(&x, 0., 1.).unwrap();
+    assert_eq!(d, [1., 0., 0., 0., 0.]);
 }
 
 #[test]
@@ -351,7 +369,7 @@ fn feasible_small_decay_step_survives_distant_upper_bound() {
     let mut score = BatchScore::new(5, 1, 1).unwrap();
     score.reset(&x, &[(1., 1.)]);
     score.gradient[1] = f64::EPSILON;
-    let delta = score.direction(&x, &[0.5], &[0.], 32.).unwrap();
+    let delta = score.direction(&x, 0., 32.).unwrap();
     assert_eq!(delta[1], f64::EPSILON);
     assert!(score.ascent(&delta) > 0.);
 }
@@ -367,7 +385,7 @@ fn coupled_projection_solves_free_curvature_and_bound_kkt() {
     score.factor[4] = 1.;
     score.gradient[0] = 1.;
     score.gradient[2] = -1.;
-    let d = score.direction(&x, &[0.5], &[0.], 1.).unwrap();
+    let d = score.direction(&x, 0., 1.).unwrap();
     assert_eq!(d, [1., 0., 0., 0., 0.]);
     assert_eq!(d[0] + d[2] - score.gradient[0], 0.);
     assert!(d[0] + 2. * d[2] - score.gradient[2] >= 0.);
@@ -402,7 +420,6 @@ fn direct_history_sum_checks_packet_law_gradient_and_information() {
         .collect();
     let batches = prepare(0., &events[2..], &cuts[1..], vec![]).unwrap();
     let support = [(1., 3.), (1., 2.)];
-    let rates = [1., 1.5];
     let mut score = BatchScore::new(13, 2, 1).unwrap();
     let mut worst_grad = 0_f64;
     let mut worst_metric = 0_f64;
@@ -502,7 +519,7 @@ fn direct_history_sum_checks_packet_law_gradient_and_information() {
             for a in &mut internal[5..9] {
                 *a = a.sqrt();
             }
-            let delta = score.direction(&internal, &rates, &[0.], 5.).unwrap();
+            let delta = score.direction(&internal, 5., 5.).unwrap();
             assert!(score.ascent(&delta) >= 0.);
             for j in 0..13 {
                 let expected = rows.iter().map(|r| r[j]).sum::<f64>();
@@ -523,7 +540,7 @@ fn direct_history_sum_checks_packet_law_gradient_and_information() {
                     } else {
                         1.
                     };
-                    let sign = if (a == 4) != (b == 4) { -1. } else { 1. };
+                    let sign = if (a == 4 || a >= 11) != (b == 4 || b >= 11) { -1. } else { 1. };
                     let expected = prior + sign * rows.iter().map(|r| r[a] * r[b]).sum::<f64>();
                     let actual = (0..13)
                         .map(|k| score.factor[k * 13 + i] * score.factor[k * 13 + j])
@@ -536,7 +553,7 @@ fn direct_history_sum_checks_packet_law_gradient_and_information() {
                 assert!(end.is_finite() && residual.is_finite());
                 if (5..9).contains(&a) && end <= 1e-12 {
                     assert!(end >= -1e-12 && residual >= -1e-8);
-                } else if a == 4 && end >= 5. - 1e-12 {
+                } else if (a == 4 || a >= 11) && end >= 5. - 1e-12 {
                     assert!(end <= 5. + 1e-12 && residual <= 1e-8);
                 } else {
                     assert!(residual.abs() < 1e-8, "coordinate {a}, residual {residual}");

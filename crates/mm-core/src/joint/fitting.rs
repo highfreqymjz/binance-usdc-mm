@@ -464,6 +464,11 @@ pub fn fit_hawkes_batches(
     let edges = wn + bases;
     let scales = edges + n * n * bases;
     let caps = scales + n;
+    // Fit the background on the pooled observed packet clock. Without
+    // this domain a separated logistic fit can exchange an arbitrarily
+    // large cap for a negative intercept, then saturate on a new book.
+    // The endogenous Hawkes terms are not subject to this constraint.
+    let max_log_cap = (packets as f64 / exposure).ln();
     let decode = |x: &[f64]| -> Result<Parameters> {
         let beta: Vec<_> = x[wn..edges].iter().map(|v| v.exp()).collect();
         if beta.iter().any(|&v| v > decay_cap) || beta.windows(2).any(|w| w[0] >= w[1]) {
@@ -521,8 +526,7 @@ pub fn fit_hawkes_batches(
             Ok(acc + nll)
         })
     };
-    // Start every channel at its empirical rate at the sigmoid's centre:
-    // cap 2r, weights zero (the start does not constrain the optimum).
+    // Centre the starting sigmoid, with the same feasible domain as the solve.
     let mut start: Vec<f64> = std::iter::repeat_n(0.0, n * k).collect();
     start.extend(log_decay);
     // Split the initial branching mass across bases and account for
@@ -531,7 +535,7 @@ pub fn fit_hawkes_batches(
     start.extend(std::iter::repeat_n(initial_edge, n * n * bases));
     // Start each scale at the geometric midpoint of its observed quantities.
     start.extend(std::iter::repeat_n(0.0, n));
-    start.extend(rates.iter().map(|rate| (2.0 * rate).ln()));
+    start.extend(rates.iter().map(|rate| (2.0 * rate).ln().min(max_log_cap)));
     // The objective sums a term per event, per batch endpoint and per
     // covariate change: its rounding is at most that many unit roundoffs
     // of its magnitude.
@@ -556,7 +560,7 @@ pub fn fit_hawkes_batches(
     let mut trial = start.clone();
     let max_log_beta = decay_cap.ln().next_down();
     let termination = 'fisher: loop {
-        let delta = score.direction(&start, &rates, &log_decay, max_log_beta)
+        let delta = score.direction(&start, max_log_cap, max_log_beta)
             .ok_or("Unknown: projected Fisher solve failed")?;
         let gain = score.ascent(&delta);
         if !gain.is_finite() || gain < 0. { return Err("Unknown: invalid Fisher gain".into()); }
@@ -573,6 +577,9 @@ pub fn fit_hawkes_batches(
                     let a = start[j].powi(2);
                     let next = a + step * delta[j];
                     if next == a { start[j] } else { next.max(0.).sqrt() }
+                } else if j >= caps {
+                    // Keep a rounded boundary step feasible in log coordinates.
+                    (start[j] + step * delta[j]).min(max_log_cap)
                 } else {
                     start[j] + step * delta[j]
                 };
@@ -698,6 +705,7 @@ fn separated_directions_do_not_send_the_opposite_baseline_to_zero() {
     let bid = p.baseline(&[1.,-1.]).unwrap();
     assert!(ask[0] > bid[0] && bid[1] > ask[1]);
     for (i, channel) in p.channels.iter().enumerate() {
+        assert!(channel.cap <= fit.train_packets as f64 / p.book_exposure_seconds);
         assert!(ask[i].min(bid[i]) > 0. && ask[i].max(bid[i]) < channel.cap);
     }
 }
