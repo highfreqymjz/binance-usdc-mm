@@ -1,7 +1,7 @@
 use super::*;
 
 // A native full fill above the requested reduced total rules out the
-// amendment as the final terms. Equal totals require identical prices.
+// amendment as the final terms. Equal totals leave no residual even after repricing.
 fn exhausted_terms(order: &Order, original: Option<i64>, amended: Option<i64>,
     total: Option<i64>, fact: &crate::recovery::OrderFact) -> bool {
     fact.terminal && fact.total > 0 && fact.filled == fact.total
@@ -10,7 +10,7 @@ fn exhausted_terms(order: &Order, original: Option<i64>, amended: Option<i64>,
         && amended.is_some_and(|p| p > 0)
         && matches!(order.pending, Pending::UnknownAmend { new_total }
             if total == Some(new_total) && new_total > 0
-            && (new_total < fact.filled || (new_total == fact.total && amended == original)))
+            && new_total <= fact.filled)
 }
 
 #[test]
@@ -30,7 +30,9 @@ fn unchanged_amend_requires_both_generations_exhausted() -> Result<()> {
     order.fill(2, 1)?;
     order.close_if_filled();
     assert!(check(&order, &fact));
-    assert!(!exhausted_terms(&order, Some(6043), Some(6044), Some(36), &fact));
+    assert!(exhausted_terms(&order, Some(6043), Some(6044), Some(36), &fact));
+    assert!(!exhausted_terms(&order, Some(6044), Some(6043), Some(36), &fact));
+    assert!(!exhausted_terms(&order, Some(6043), None, Some(36), &fact));
     assert!(!exhausted_terms(&order, Some(6043), Some(6043), Some(37), &fact));
     fact.terminal = false;
     assert!(!check(&order, &fact));
@@ -74,6 +76,8 @@ impl State {
             let proof = match managed.order.pending {
                 Pending::UnknownAmend { new_total } if new_total < fact.total =>
                     format!("exhausted-before-shrink:{new_total}:{}", snapshot.evidence_hash),
+                Pending::UnknownAmend { .. } if managed.price != fact.price_atoms =>
+                    format!("exhausted-before-reprice:{}:{}", managed.price, snapshot.evidence_hash),
                 _ => format!("exhausted:{}", snapshot.evidence_hash),
             };
             managed.order.pending = Pending::None;
@@ -129,8 +133,7 @@ impl State {
                     if !identical { return Ok(None); }
                     (intent.previous_price, Some(managed.order.total))
                 };
-                if terms.1.is_some_and(|n| n < fact.total)
-                    && (terms.0 != Some(managed.price) || managed.order.side != fact.side)
+                if terms.0 != Some(managed.price) || managed.order.side != fact.side
                 { return Ok(None); }
                 if !exhausted_terms(&managed.order, intent.previous_price, terms.0, terms.1, fact) {
                     return Ok(None);

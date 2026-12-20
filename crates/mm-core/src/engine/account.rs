@@ -428,15 +428,20 @@ pub(super) fn open(
                 };
                 let evidence = intent.resolved_evidence.as_deref().ok_or("missing exhaustion proof")?;
                 let identical = evidence.strip_prefix("exhausted:").is_some_and(crate::control::model::is_sha256);
-                let reduced_atoms = evidence.strip_prefix("exhausted-before-shrink:")
+                let proven_atoms = |prefix: &str| evidence.strip_prefix(prefix)
                     .and_then(|e| e.split_once(':'))
                     .filter(|(_, hash)| crate::control::model::is_sha256(hash))
                     .and_then(|(n, _)| n.parse::<i64>().ok());
+                let reduced_atoms = proven_atoms("exhausted-before-shrink:");
+                let repriced_atoms = proven_atoms("exhausted-before-reprice:");
                 let key = match &intent.command.action {
                     Action::Amend { key, new_generation, price, total_lots }
                         if *new_generation > key.generation
                             && ((identical && matches_atoms(*total_lots, units.lot, managed.order.total)
                                 && matches_atoms(*price, units.tick, managed.price))
+                                || (matches_atoms(*total_lots, units.lot, managed.order.total)
+                                    && repriced_atoms.is_some_and(|p| p != managed.price
+                                        && matches_atoms(*price, units.tick, p)))
                                 || (*price > 0 && reduced_atoms.is_some_and(|n|
                                     n < managed.order.filled && matches_atoms(*total_lots, units.lot, n))))
                             && intent.previous_price == Some(managed.price) => key,
