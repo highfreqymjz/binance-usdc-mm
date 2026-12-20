@@ -254,6 +254,23 @@ fn positive_edge_inside_the_spread_stays_passive() {
     assert_eq!(strict_passive(1, 6008.1, 6011).unwrap(), 6011);
 }
 
+fn worth_resizing(held: f64, proposed: f64) -> bool {
+    proposed.is_finite() && proposed > held
+}
+
+#[test]
+fn unwind_resize_requires_strict_gain_and_funding_for_the_target() {
+    assert!(!worth_resizing(2., 2.));
+    assert!(!worth_resizing(2., f64::INFINITY));
+    assert!(worth_resizing(2., 3.));
+    // Long 154, ask already rests for nine. An optional resize must
+    // not be shrunk into an unpriced replacement of those nine lots.
+    let funded = |room| project_bounded([12,154], [9,154], [0,154], 1,
+        |_, _| None, |lots| Ok(lots[1] <= room)).unwrap();
+    assert_eq!(funded(153), [12,0]);
+    assert_eq!(funded(154), [12,154]);
+}
+
 // On a fixed-price order remaining quantity is the only execution
 // variable. The filled prefix cancels on both sides of the comparison.
 fn entry_limit(old_price: Option<i64>, price: i64, renewal: Option<i64>, entry: i64) -> Option<i64> {
@@ -376,6 +393,7 @@ pub(crate) fn target(
     let can_keep = [0, 1].map(|s| held[s] > 0 && renewal_lots[s].is_some_and(|limit| held[s] <= limit));
     let mut priority_checks = [None; 2];
     let mut minimum_lots = [None; 2];
+    let mut resize = [false; 2];
     let mut size = held;
     let mut sides = [Side::Hold; 2];
     let mut eligibility = [Eligibility::Ready; 2];
@@ -414,9 +432,12 @@ pub(crate) fn target(
                 continue;
             }
         }
-        // The other slot's vacancy says nothing about this order's
-        // priority. Evaluate improvements against the measured queue.
-        if can_keep[s] && old[s].is_some_and(|o| if s == 0 {
+        // A retained lot is evidence about that lot, not a ceiling on
+        // liquidating a larger position acquired on the opposite side.
+        resize[s] = can_keep[s] && held[s] < closing[s]
+            && i.contract.capabilities.amend_loses_priority
+            && old[s].is_some_and(|o| o.price_ticks == prices[s]);
+        if !resize[s] && can_keep[s] && old[s].is_some_and(|o| if s == 0 {
             o.price_ticks >= prices[s]
         } else {
             o.price_ticks <= prices[s]
@@ -457,13 +478,12 @@ pub(crate) fn target(
         }
         minimum_lots[s] = Some(minimum);
         let economic_cap = super::risk::priced_lots(&risk, s, before[s], prices[s], minimum, &fair);
-        // A safe same-price order already retained its slot above. For
-        // an unsafe one the only valid same-price change is a reduction
-        // that satisfies renewal too. All later projections only shrink.
+        // Price a same-level unwind on the entire proposed block. An
+        // unsafe resting order can still only shrink at its current price.
         // A change of identity must not make a target profitable only
         // until it rests. Entry timing already covers cancel timing;
         // only a worse measured renewal premium or variance needs pricing.
-        let economic_cap = if economic_cap > 0
+        let economic_cap = if !resize[s] && economic_cap > 0
             && (keep[s].required_width() > risk[s].required_width()
                 || (before[s] >= 0 && keep[s].calibrated_variance > risk[s].calibrated_variance)
                 || (before[s] < 0 && keep[1-s].calibrated_variance < risk[1-s].calibrated_variance))
@@ -473,6 +493,23 @@ pub(crate) fn target(
             ))
         } else { economic_cap };
         entry_lots[s] = Some(economic_cap);
+        if resize[s] {
+            let n = economic_cap.min(limit).min(closing[s]);
+            if n > held[s] && n >= minimum {
+                let renewed = super::risk::renewal_capacity(&keep, s, before[s], prices[s], n, &fair);
+                renewal_lots[s] = Some(renewed.max(held[s]));
+                if renewed >= n {
+                    // Reserve one complete target. If funding cannot carry
+                    // it, keep the old generation rather than chasing the
+                    // marginal changes of the available balance.
+                    minimum_lots[s] = Some(n);
+                    size[s] = n;
+                    continue;
+                }
+            }
+            eligibility[s] = Eligibility::RetainPriority;
+            continue;
+        }
         let Some(maximum) = entry_limit(
             old[s].map(|o| o.price_ticks), prices[s], renewal_lots[s], limit.min(economic_cap),
         ) else {
@@ -547,6 +584,11 @@ pub(crate) fn target(
         // Do not give up a safe queue position for an improvement that
         // would already fail the next renewal on this same market cut.
         let retain = can_keep[s] && old[s].is_some_and(|o| {
+            let block = if resize[s] { [held[s], size[s]] } else { [1, 1] };
+            let value = |terms, price, lots| super::risk::edge(terms, s, before[s], price, lots, &fair);
+            let current = value(&keep, o.price_ticks, block[0]);
+            let improved = value(&risk, price, block[1]);
+            if resize[s] && !worth_resizing(current, improved) { return true; }
             let p = match priority(&clock, i, &fair, s, price, o) {
                 Some(QueueComparison::Both(p)) => p,
                 Some(QueueComparison::OnlyCurrent) => return true,
@@ -558,10 +600,8 @@ pub(crate) fn target(
             if let Some([a,b]) = p.measured_wait_ratios {
                 wait = [wait[0].min(horizon) * a, wait[1].min(horizon) * b];
             }
-            // A first execution is a common one-lot economic comparison.
-            // Multiply across to avoid dividing by zero at the front.
-            let current = super::risk::edge(&keep, s, before[s], o.price_ticks, 1, &fair);
-            let improved = super::risk::edge(&risk, s, before[s], price, 1, &fair);
+            // First-service time is a queue cost proxy, not time to
+            // liquidate the whole order. Keep the old rank on a tie.
             current * wait[1] >= improved * wait[0]
         });
         sides[s] = if retain {
@@ -655,7 +695,11 @@ pub(crate) fn target(
         if eligibility[s] == Eligibility::Pending { continue; }
         risk[s].risk_limit_lots = limits[s];
         if size[s] <= limits[s] { continue; }
-        if let Side::Quote { price, .. } = original[s]
+        if resize[s] && held[s] <= limits[s] {
+            size[s] = held[s];
+            sides[s] = Side::Hold;
+            eligibility[s] = Eligibility::RetainPriority;
+        } else if let Side::Quote { price, .. } = original[s]
             && minimum_lots[s].is_some_and(|min| limits[s] >= min)
         {
             size[s] = limits[s];
