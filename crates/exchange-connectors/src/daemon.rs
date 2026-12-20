@@ -900,32 +900,25 @@ pub(crate) fn run_claimed(
                 // Stopped during startup: nothing was connected or sent, so
                 // there is no exit to wait for; the stop is judged at once
                 // (unclean while an account was never reconciled).
-                // The two serial sweeps precede a full reconciliation.
-                // Keep each request and cycle timeout unchanged. Leave room
-                // for the configured spacing and bounded retries if a read
-                // overlaps a private update or the connection is recovering.
-                // With inventory the stop reduces it to zero
-                // (reduce-only) and exits only once everything is
-                // reconciled; the unit's stop timeout ends a stop that cannot
-                // settle, and the watchdog keeps protecting what is left.
-                let deadline = if startup_interrupted {
-                    eprintln!("stop requested during startup; no connection was opened");
-                    Some(Instant::now())
-                } else if engine.state().ledger.position == 0 {
+                shutdown = Some((started_ns, None));
+                eprintln!("shutdown requested at core sequence {}", engine.state().sequence);
+            }
+            if let Some((started_ns, ref mut deadline)) = shutdown {
+                // A stop may begin with inventory. Arm the reconciliation
+                // budget at confirmed flat, not only on the stop edge.
+                // A late fill disarms it. Expiry never certifies a handback.
+                if startup_interrupted {
+                    *deadline = Some(Instant::now());
+                } else if engine.state().ledger.position != 0 || !engine.state().position_confirmed {
+                    *deadline = None;
+                } else if deadline.is_none() {
                     let grace = flat_stop_grace_ms(
                         execution.maximum_admission_ms, execution.recovery.maximum_cycle_ms,
                         execution.recovery.light.full_spacing_ms, execution.scheduling.maximum_unconverged_cycles,
                     )?;
-                    Some(Instant::now().checked_add(Duration::from_millis(grace))
-                        .ok_or("shutdown deadline overflow")?)
-                } else {
-                    // With inventory the service manager owns the stop deadline.
-                    None
-                };
-                shutdown = Some((started_ns, deadline));
-                eprintln!("shutdown requested at core sequence {}", engine.state().sequence);
-            }
-            if let Some((started_ns, deadline)) = shutdown {
+                    *deadline = Some(Instant::now().checked_add(Duration::from_millis(grace))
+                        .ok_or("shutdown deadline overflow")?);
+                }
                 clean_shutdown = shutdown_is_clean(
                     engine.state(), started_ns, driver.as_ref().is_none_or(|d| d.quiescent()),
                 );
