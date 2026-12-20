@@ -81,6 +81,24 @@ enum QueueComparison {
     Both(Priority),
 }
 
+// Called only for a safe incumbent and a strictly more aggressive
+// replacement. Inside the quoted spread or at touch, price priority is
+// observable directly. Outside the forecast grid we cannot price the
+// benefit of chasing a deeper level at the expense of FIFO.
+fn preserve_deep_rank(loses_rank: bool, closing: i64, distance: Option<usize>, levels: usize) -> bool {
+    loses_rank && closing == 0 && distance.is_some_and(|d| d > 0 && d >= levels)
+}
+
+#[test]
+fn unsupported_inward_chase_does_not_displace_a_safe_opening_order() {
+    // d327c02c: 33 proposed moves to depth one with only touch modeled.
+    assert!(preserve_deep_rank(true, 0, Some(1), 1));
+    assert!(!preserve_deep_rank(true, 9, Some(1), 1));
+    assert!(!preserve_deep_rank(true, 0, Some(0), 1));
+    assert!(!preserve_deep_rank(true, 0, Some(1), 2));
+    assert!(!preserve_deep_rank(false, 0, Some(1), 1));
+}
+
 fn priority(
     clock: &super::fair::ServiceClock<'_>,
     i: &ControlInputs<'_>,
@@ -622,7 +640,10 @@ pub(crate) fn target(
             let p = match priority(&clock, i, &fair, s, price, o) {
                 Some(QueueComparison::Both(p)) => p,
                 Some(QueueComparison::OnlyCurrent) => return true,
-                None => return false,
+                None => return preserve_deep_rank(
+                    i.contract.capabilities.amend_loses_priority, closing[s],
+                    super::risk::distance(i, s, price), fair.ladder.len(),
+                ),
             };
             priority_checks[s] = Some(p);
             let horizon = fair.horizon_ns as f64 * 1e-9;
