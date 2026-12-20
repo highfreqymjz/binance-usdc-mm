@@ -400,6 +400,7 @@ pub(crate) fn target(
         return Err("crossed passive quotes".into());
     }
     let keep = super::risk::keep_risk(i, &fair, &risk);
+    let mut resting_room = keep.map(|r| r.risk_limit_lots);
     let mut renewal_lots = [None; 2];
     let mut entry_lots = [None; 2];
     for s in 0..2 {
@@ -407,13 +408,13 @@ pub(crate) fn target(
         if !priced[s] { continue; }
         let Some(price) = o.price_ticks.checked_mul(tick) else { continue };
         if !i.depth.permits(s, price, top) { continue; }
-        let room = if before[s] >= 0 && keep[s].calibrated_variance == 0. && keep[s].inventory_qv == 0. {
+        if before[s] >= 0 {
             let Ok(m) = i.contract.minimum_post_lots(price) else { continue };
-            keep[s].sizing_room(before[s], m)
-        } else { keep[s].risk_limit_lots };
+            resting_room[s] = keep[s].sizing_room(before[s], m, fair.distinct_time_mass[s]);
+        }
         renewal_lots[s] = Some(super::risk::renewal_capacity(
             &keep, s, before[s], o.price_ticks, held[s], &fair,
-        ).min(room));
+        ).min(resting_room[s]));
     }
     let can_keep = [0, 1].map(|s| held[s] > 0 && renewal_lots[s].is_some_and(|limit| held[s] <= limit));
     let mut priority_checks = [None; 2];
@@ -502,8 +503,8 @@ pub(crate) fn target(
             continue;
         }
         minimum_lots[s] = Some(minimum);
-        risk[s].risk_limit_lots = risk[s].sizing_room(before[s], minimum)
-            .min(keep[s].sizing_room(before[s], minimum));
+        risk[s].risk_limit_lots = risk[s].sizing_room(before[s], minimum, fair.distinct_time_mass[s])
+            .min(keep[s].sizing_room(before[s], minimum, fair.distinct_time_mass[s]));
         let economic_cap = super::risk::priced_lots(&risk, s, before[s], prices[s], minimum, &fair);
         // Price a same-level unwind on the entire proposed block. An
         // unsafe resting order can still only shrink at its current price.
@@ -685,7 +686,7 @@ pub(crate) fn target(
     let original = sides;
     let limit_for = |s: usize, peer: Side| {
         let r = 1 - s;
-        let base = risk[s].risk_limit_lots;
+        let base = if eligibility[s] == Eligibility::RetainPriority { resting_room[s] } else { risk[s].risk_limit_lots };
         if size[s] == 0 || eligibility[s] == Eligibility::Pending
             || matches!(peer, Side::Hold)
             || (peer == Side::Withdraw && (old[r].is_none()
@@ -705,7 +706,7 @@ pub(crate) fn target(
             Side::Quote { .. } => Some(minimum_lots[s].expect("quoted minimum")),
             _ => None,
         };
-        super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, minimum, peer)
+        super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, minimum, peer).min(base)
     };
     let mut limits = [0, 1].map(|s| limit_for(s, original[1-s]));
     let blocked = [0, 1].map(|s| match original[s] {

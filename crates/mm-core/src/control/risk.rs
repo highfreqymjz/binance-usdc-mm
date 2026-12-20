@@ -1197,10 +1197,37 @@ fn flat_sample_does_not_maximize_or_replenish_opening_exposure() {
     assert_eq!(identified_room(119, 0, 9, 0.01, 0.), 119);
 }
 
+// The first legal block is priced on its own merits. Timestamp
+// diversity allocates only the quadratic budget beyond that block.
+fn response_room(room: i64, before: i64, minimum: i64, diversity: f64) -> i64 {
+    if before < 0 { return room; }
+    if !diversity.is_finite() || diversity <= 0. { return 0; }
+    let limit = before.saturating_add(room);
+    if limit <= minimum || diversity >= 1. { return room; }
+    let base = (minimum as f64).powi(2);
+    let funded = (base + diversity * ((limit as f64).powi(2) - base)).sqrt().floor() as i64;
+    (funded - before).clamp(0, room)
+}
+
+#[test]
+fn diversity_prices_expansion_without_refreshing_the_minimum() {
+    // 650a6ace: low but positive timestamp diversity, 170 lots available.
+    assert_eq!(response_room(170, 0, 9, 3e-10), 9);
+    assert_eq!(response_room(166, 4, 9, 3e-10), 5);
+    assert_eq!(response_room(161, 9, 9, 3e-10), 0);
+    assert_eq!(response_room(3, 0, 9, 3e-10), 3);
+    assert_eq!(response_room(100, 0, 9, 0.), 0);
+    assert_eq!(response_room(100, 0, 9, f64::NAN), 0);
+    assert_eq!(response_room(175, -175, 1, 0.), 175);
+    assert_eq!(response_room(60, 40, 9, 0.25), 10);
+    assert_eq!(response_room(60, 40, 9, 1.), 60);
+    assert_eq!(response_room(131, 46, 9, 0.000034637), 0);
+}
+
 impl SideRisk {
-    pub(super) fn sizing_room(&self, before: i64, minimum: i64) -> i64 {
-        identified_room(self.risk_limit_lots, before, minimum,
-            self.calibrated_variance, self.inventory_qv)
+    pub(super) fn sizing_room(&self, before: i64, minimum: i64, diversity: f64) -> i64 {
+        identified_room(response_room(self.risk_limit_lots, before, minimum, diversity),
+            before, minimum, self.calibrated_variance, self.inventory_qv)
     }
 
     pub(super) fn required_width(&self) -> f64 {
@@ -1474,32 +1501,6 @@ fn integer_block(mut lo: i64, mut hi: i64, value: impl Fn(i64) -> f64) -> i64 {
     if best.is_finite() && best > 0. { lo } else { 0 }
 }
 
-// Distinct timestamp mass is a concentration measure, not a profit probability.
-// Allocate that share of the full directional quadratic risk budget.
-// Charge the existing endpoint before offering additional lots, so a
-// sequence of partial fills cannot regenerate the same allowance.
-fn response_room(limit: i64, before: i64, reducing: bool, diversity: f64) -> i64 {
-    if reducing { return reachable_room(limit, before, true); }
-    if !diversity.is_finite() || diversity <= 0. { return 0; }
-    let funded = if diversity >= 1. { limit } else {
-        ((limit.max(0) as f64 * diversity.sqrt()).floor() as i64).min(limit)
-    };
-    reachable_room(funded, before.max(0), false)
-}
-
-#[test]
-fn directional_diversity_allocates_total_exposure_and_never_blocks_unwinds() {
-    assert_eq!(response_room(100, 0, false, 0.), 0);
-    assert_eq!(response_room(100, 0, false, 0.25), 50);
-    assert_eq!(response_room(100, 40, false, 0.25), 10);
-    assert_eq!(response_room(100, 50, false, 0.25), 0);
-    assert_eq!(response_room(100, 40, false, 1.), 60);
-    assert_eq!(response_room(177, 46, false, 0.000034637), 0);
-    assert_eq!(response_room(177, -175, true, 0.), 175);
-    assert_eq!(response_room(177, -175, true, f64::NAN), 175);
-    assert_eq!(response_room(177, 0, false, f64::NAN), 0);
-}
-
 fn reachable_room(limit: i64, before: i64, reducing: bool) -> i64 {
     let room = limit.saturating_sub(before).max(0);
     if reducing { room.min(before.saturating_neg().max(0)) } else { room }
@@ -1598,7 +1599,9 @@ pub(crate) fn assess(
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
         let opening_stress_ticks = opening_stress(s, f.marks[s], f.jump_ticks[s], reducing);
         let half_width = (market_width + selection.premium_ticks).max(opening_stress_ticks);
-        let risk_limit_lots = response_room(limits[s], before, reducing, f.distinct_time_mass[s]);
+        let risk_limit_lots = if reducing || f.distinct_time_mass[s] > 0. {
+            reachable_room(limits[s], before, reducing)
+        } else { 0 };
         SideRisk {
             touch_ticks: [i.touch.bid_ticks, i.touch.ask_ticks][s],
             selection,
