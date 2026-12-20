@@ -1003,8 +1003,33 @@ struct MarketRisk {
     calibrated_variance: f64,
 }
 
+// Only an unwind can release existing exposure. Charge uncertainty in
+// the estimator and allow the entire favorable tilt to disappear up to
+// the measured validation error. Future market movement remains in the
+// latency and inventory clocks, even with a flat point forecast.
+fn center_charge(reducing: bool, validation: f64, estimator: f64, signed_tilt: f64) -> f64 {
+    if reducing { estimator.max(validation.min(signed_tilt.max(0.))) } else { validation }
+}
+
+#[test]
+fn short_cover_keeps_estimator_risk_without_recharging_the_future_return() {
+    let fair = 5993.500580210702;
+    let validation = (1.9677488181809863_f64.powi(2)
+        + (3.93538023693285 - 1.9677488181809863_f64.powi(2)) / 1.0319161694267796).sqrt();
+    let estimator = 0.3225975297095712;
+    let width = |reducing| center_charge(reducing, validation, estimator, fair - 5993.5)
+        .max(0.151) - 0.2708;
+    assert_eq!(super::quote::strict_passive(0, fair - width(false), 5993).unwrap(), 5991);
+    assert_eq!(super::quote::strict_passive(0, fair - width(true), 5993).unwrap(), 5993);
+    assert_eq!(center_charge(true, validation, estimator, -1.), estimator);
+    assert_eq!(center_charge(true, validation, estimator, 1.), 1.);
+    assert_eq!(center_charge(true, validation, estimator, 3.), validation);
+    assert_eq!(center_charge(true, validation, 3., 0.), 3.);
+}
+
 fn market_risk(
     f: &Fair,
+    reducing: [bool; 2],
     feedback: &Feedback,
     now: u64,
 ) -> Result<[MarketRisk; 2]> {
@@ -1050,6 +1075,8 @@ fn market_risk(
         // Compare variances in tick² before the single conversion to ticks.
         let directional_var = (2. * f.side_lag_qv[s])
             .max(variance * f.side_lag_ns[s] as f64 * 1e-9);
+        let center_error = center_charge(reducing[s], center_error, f.uncertainty_ticks,
+            [1., -1.][s] * (f.price - f.mid));
         let resting_uncertainty_ticks = cancel.uncertainty_ticks[s].max(center_error);
         let uncertainty = uncertainty_by_side[s].max(center_error);
         let entry_var = directional_var.max(timing_risk[s]);
@@ -1428,7 +1455,9 @@ pub(crate) fn assess(
     let gross = q.unsigned_abs() as f64 + high as f64 - low as f64;
     let spare = i.joint_extra_lots.max(0) as f64;
     let margin_pressure = gross / (gross + spare).max(1.);
-    let market = market_risk(f, &i.feedback, i.now_ns)?;
+    // The same mask selects the no-crossing capacity and the price charge.
+    let unwinds = [q < 0, q > 0];
+    let market = market_risk(f, unwinds, &i.feedback, i.now_ns)?;
     let inventory_qv = f.inventory_qv.ok_or("execution forecast missing release counts")?;
     let sides = [0usize, 1].map(|s| {
         let r = 1 - s;
@@ -1468,7 +1497,7 @@ pub(crate) fn assess(
         // working set is diagnostic only, never a second inventory charge.
         let capital_lots = bound.min(gross + spare);
         let curvature = cash / wealth;
-        let reducing = if s == 0 { q < 0 } else { q > 0 };
+        let reducing = unwinds[s];
         let queue_time = reverse.map(|e| e.duration(e.ahead));
         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
         let opening_stress_ticks = opening_stress(s, f.marks[s], f.jump_ticks[s], reducing);
