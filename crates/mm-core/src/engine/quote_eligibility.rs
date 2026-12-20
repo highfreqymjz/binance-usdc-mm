@@ -373,7 +373,7 @@ impl State {
             overlay.push((id, display));
         }
         let Some(risk) = risk else { return Ok(()) };
-        let obligations = Obligations { base, overlay };
+        let obligations = Obligations { base, overlay, retired: None };
         if let Some(work) = review { work.check_deadline()?; }
         self.support_gate(model, market)?;
         for quote in quotes.into_iter().flatten() {

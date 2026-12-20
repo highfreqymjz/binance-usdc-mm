@@ -1469,12 +1469,13 @@ impl OwnPrices {
 struct Obligations<'a> {
     base: &'a BTreeMap<u64, OwnDisplay>,
     overlay: &'a [(u64, OwnDisplay)],
-
+    // Only the resting risk review can carry a retired leg as a liability.
+    retired: Option<u64>,
 }
 
 impl<'a> Obligations<'a> {
     fn of(base: &'a BTreeMap<u64, OwnDisplay>) -> Self {
-        Self { base, overlay: &[] }
+        Self { base, overlay: &[], retired: None }
     }
 
     fn iter(self) -> impl Iterator<Item = (u64, &'a OwnDisplay)> {

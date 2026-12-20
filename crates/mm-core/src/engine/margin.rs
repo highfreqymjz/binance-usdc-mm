@@ -56,7 +56,8 @@ impl State {
                 return Ok((0, "generation or price changed"));
             } else if !matches!(current.order.pending, Pending::None | Pending::Cancel) {
                 return Ok((0, "unconfirmed order change"));
-            } else if current.order.terminal || current.reduce_only || current.order.side != side
+            } else if current.order.terminal != (obligations.retired == Some(bound.id))
+                || current.reduce_only || current.order.side != side
                 || current.order.total.checked_sub(current.order.filled) != Some(bound.remaining)
             {
                 return Ok((0, "order state or remaining changed"));
@@ -134,11 +135,37 @@ impl State {
         Ok(ControlAccountCut { depth: ExitDepth::default(), obligations, reachable, funded_account })
     }
 
+    // Retain the whole reconciled pair for a hold-only check. At flat,
+    // removing an unfilled leg leaves a subset of the pair's fill paths.
+    // Keep charging both legs at current marks and exit depth. Never split
+    // the frozen principal, increase free cash or expose it to admission.
+    fn retired_sibling(&self, health: &AccountHealth, live: &BTreeMap<u64, OwnDisplay>)
+        -> Option<(u64, OwnDisplay)>
+    {
+        if self.ledger.position != 0 || live.len() != 1 || self.active_orders().len() != 1
+            || self.pending_commands().next().is_some() || self.has_unsettled_terminal_reports()
+        { return None; }
+        let (&id, display) = live.first_key_value()?;
+        let slot = usize::from(display.side < 0);
+        let proof = health.reserved_orders?;
+        let survivor = proof.sides[slot]?;
+        let retired = proof.sides[1 - slot]?;
+        if id != survivor.id || retired.id == id
+            || survivor.display(display.side, self.orders.get(&id)?, false)? != *display
+        { return None; }
+        Some((retired.id, retired.display(-display.side, self.orders.get(&retired.id)?, true)?))
+    }
+
     pub fn check_risk(&self, now: u64) -> Result<()> {
-        let obligations = self.execution_obligations()?;
+        let mut obligations = self.execution_obligations()?;
         self.model.as_ref().ok_or("Unknown: no installed model for live risk")?;
         let cut = self.risk_cut(now, ExitDepth::default())?;
-        self.check_risk_at(&cut, now, Obligations::of(&obligations), self.active_orders().len()).map(|_| ())
+        let retired = self.retired_sibling(&cut.health, &obligations).map(|(id, display)| {
+            obligations.insert(id, display);
+            id
+        });
+        let review = Obligations { base: &obligations, overlay: &[], retired };
+        self.check_risk_at(&cut, now, review, self.active_orders().len()).map(|_| ())
     }
 
     /// The candidate-independent part of the risk gate at `now`: the
@@ -594,9 +621,36 @@ impl QuoteFunding<'_> {
                 used += 1;
             }
             let active = count + posts as usize;
-            let obligations = Obligations { base: &self.obligations, overlay: &overlay[..used] };
+            let obligations = Obligations { base: &self.obligations, overlay: &overlay[..used], retired: None };
             if active.max(obligations.len()) > order_limit { return Ok(false); }
             Ok(matches!(state.funding_at(&cut, now, obligations, active)?, Funding::Funded(_)))
         })
     }
+}
+
+impl ReservedGeneration {
+    fn display(self, side: i64, current: &ManagedOrder, terminal: bool) -> Option<OwnDisplay> {
+        let order = &current.order;
+        (self.remaining > 0 && !current.reduce_only && self.generation == current.generation
+            && self.price == current.price && order.side == side && order.terminal == terminal
+            && order.pending == Pending::None && order.total.checked_sub(order.filled)? == self.remaining)
+            .then_some(OwnDisplay { side, size: self.remaining.into(), prices: OwnPrices::one(self.price) })
+    }
+}
+
+#[test]
+fn retired_leg_requires_exact_unfilled_generation() {
+    let bound = ReservedGeneration { id: 4, generation: 2, price: 70, remaining: 10 };
+    let mut leg = ManagedOrder { order: Order::new(-1, 10).unwrap(), generation: 2, price: 70, reduce_only: false };
+    leg.order.pending = Pending::None;
+    assert!(bound.display(-1, &leg, false).is_some());
+    assert!(bound.display(-1, &leg, true).is_none());
+    leg.order.terminal = true;
+    assert_eq!(bound.display(-1, &leg, true).unwrap().size, 10);
+    assert!(bound.display(1, &leg, true).is_none());
+    leg.generation += 1;
+    assert!(bound.display(-1, &leg, true).is_none());
+    leg.generation -= 1;
+    leg.order.filled = 1;
+    assert!(bound.display(-1, &leg, true).is_none());
 }
