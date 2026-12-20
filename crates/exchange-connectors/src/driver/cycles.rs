@@ -19,6 +19,26 @@ fn urgent_read(terminal: Option<u64>, stopping: bool, ledger_halt: bool) -> bool
     terminal.is_some() || (stopping && ledger_halt)
 }
 
+// Advance one ordinary start per clean reconciliation. An abandoned
+// attempt consumes the advance too. Never borrow a terminal/sweep slot.
+fn advance_account_read(halted: bool, last_start: Option<u64>, clean: Option<u64>) -> bool {
+    halted && last_start.zip(clean).is_some_and(|(start, completed)| start < completed)
+}
+
+#[test]
+fn account_trip_can_spend_only_an_available_ordinary_start() {
+    let ms = 1_000_000u64;
+    let starts = [705, 12023].map(|t| t * ms).into();
+    assert!(advance_account_read(true, Some(12023), Some(12252)));
+    assert!(!advance_account_read(false, Some(12023), Some(12252)));
+    assert!(!advance_account_read(true, Some(19917), Some(12252)));
+    assert!(!advance_account_read(true, Some(12023), None));
+    assert!(full_slot_available(&starts, 19917 * ms, 60000, 15001, false).unwrap());
+    let consumed = [705, 12023, 19917, 34919].map(|t| t * ms).into();
+    assert!(!full_slot_available(&consumed, 35000 * ms, 60000, 15001, false).unwrap());
+    assert!(full_slot_available(&consumed, 35000 * ms, 60000, 15001, true).unwrap());
+}
+
 fn full_slot_available(
     starts: &std::collections::VecDeque<u64>, now: u64, window_ms: u64, spacing_ms: u64, urgent: bool,
 ) -> Result<bool> {
@@ -151,7 +171,12 @@ impl Driver {
         // Count all starts, even expired/abandoned ones. Advancing may use
         // unused slots, never increase the validated load in any window.
         // Stop and sweep explicitly clear last_full_started_ns for a mandatory read.
-        let mut full_ready = (scheduled || urgent) && self.backoff.ready(now);
+        let advance = advance_account_read(
+            state.halted.contains("account_refresh_required"),
+            self.last_full_started_ns,
+            state.recovery.as_ref().filter(|r| r.issues.is_empty()).map(|r| r.completed_ns),
+        );
+        let mut full_ready = (scheduled || urgent || advance) && self.backoff.ready(now);
         if full_ready && self.last_full_started_ns.is_some() {
             let query = state.requests.command_costs.get("query").ok_or("missing query costs")?;
             for (name, limit) in &state.requests.budget.limits {
@@ -168,7 +193,7 @@ impl Driver {
             return Ok(None);
         }
         let read_rules = full_ready && self.rules_due(engine, now)?;
-        if urgent || self.full_required || read_rules
+        if urgent || advance || self.full_required || read_rules
             || (full_ready && crate::auto_recovery::full_refresh_due(engine.state(), &self.config.recovery, now))
         {
             return Ok(full_ready.then_some(Cycle::Full { read_rules }));
