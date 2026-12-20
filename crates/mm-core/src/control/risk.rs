@@ -852,6 +852,7 @@ impl Feedback {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SideRisk {
+    pub touch_ticks: i64,
     pub selection: Selection,
     pub curvature: f64,
     pub capital_lots: f64,
@@ -1255,12 +1256,47 @@ pub(super) fn priced_lots(
     // nonnegative cost. On a pure unwind with nonnegative gross edge,
     // both the spread contribution and released cost increase up to cap.
     if x >= 0 && b <= 0. { return 0; }
-    let net = |n| b * n as f64 - block_cost(risk, s, x, n, f);
+    let depth = outward_ticks(s, x, risk[s].touch_ticks, price);
+    let net = |n| sizing_credit(b, depth, minimum, n) - block_cost(risk, s, x, n, f);
     if cap == minimum || (x < 0 && b >= 0.) {
         let value = net(cap);
         return if value.is_finite() && value > 0. { cap } else { 0 };
     }
     integer_block(minimum, cap, net)
+}
+
+// The mandatory block must clear at the executable price. Beyond it,
+// retreating another tick cannot by itself justify more opening lots.
+fn outward_ticks(s: usize, x: i64, touch: i64, price: i64) -> f64 {
+    if x < 0 { return 0.; }
+    let delta = if s == 0 { touch - price } else { price - touch };
+    delta.max(0) as f64
+}
+
+fn sizing_credit(edge: f64, depth: f64, minimum: i64, n: i64) -> f64 {
+    edge * minimum as f64 + (edge - depth) * (n - minimum) as f64
+}
+
+#[test]
+fn passive_rounding_cannot_fund_incremental_opening_size() {
+    // fbeaf3e8, first real Post. The ask mirror must have identical economics.
+    let horizon = 21.27585278;
+    let rate = inventory_rate(8.899761058820551e-5, 51066735, 0.03791407094609239, 21275852780);
+    let k = inventory_coefficient(rate, 2.3872169640220922e-6, 174., horizon);
+    let cost = |n| k * capital_cost(None, horizon, None, 174., 0., n as f64);
+    let b = 5989.499911002389 - 5988. - 0.4999110023894118;
+    assert_eq!(integer_block(9, 123, |n| b * n as f64 - cost(n)), 123);
+    for (s, touch, price) in [(0,5989,5988),(1,5990,5991)] {
+        for d in 1..=3 {
+            let p = touch + d * (price - touch);
+            let depth = outward_ticks(s, 0, touch, p);
+            let value = |n| sizing_credit(b + (d-1) as f64, depth, 9, n) - cost(n);
+            assert_eq!(integer_block(9, 123, value), 9);
+            assert!((10..=123).all(|n| value(n) < value(9)));
+            assert_eq!(outward_ticks(s, -20, touch, p), 0.);
+        }
+        assert_eq!(outward_ticks(s, 10, touch, touch), 0.);
+    }
 }
 
 fn unwind_capacity(x: i64, cap: i64) -> i64 {
@@ -1413,6 +1449,7 @@ pub(crate) fn assess(
         let half_width = (market_width + selection.premium_ticks).max(opening_stress_ticks);
         let risk_limit_lots = response_room(limits[s], before, reducing, f.distinct_time_mass[s]);
         SideRisk {
+            touch_ticks: [i.touch.bid_ticks, i.touch.ask_ticks][s],
             selection,
             curvature,
             capital_lots,

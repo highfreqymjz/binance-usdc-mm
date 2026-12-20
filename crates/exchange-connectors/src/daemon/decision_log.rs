@@ -80,6 +80,9 @@ pub(super) fn record_decisions(
                     let preparation = json!({
                             "cancel_filter": cancel_filter,
                             "quantity_limits": record.decision.target.as_ref().map(|t| json!({
+                                "touch_ticks": t.risk.map(|r| r.touch_ticks),
+                                "inventory_width_ticks": t.risk.map(|r| r.inventory_width),
+                                "half_width_ticks": t.risk.map(|r| r.half_width),
                                 "renewal_lots": t.renewal_lots,
                                 "renewal_premium_ticks": t.renewal_premium_ticks,
                                 "fair_ticks": t.fair.price,
