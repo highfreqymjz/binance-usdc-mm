@@ -3021,14 +3021,10 @@ fn market_law(
             super::public_learner::CandidateEvidence::Online(e) => e.information.clone(),
             super::public_learner::CandidateEvidence::Warmup(_) => Vec::new(),
         },
-        excitation_changes: match &candidate.evidence {
-            super::public_learner::CandidateEvidence::Online(e)=>candidate.parameters.excitation_changes(&e.seed_parameters),
-            super::public_learner::CandidateEvidence::Warmup(_)=>Vec::new(),
-        },
-        adaptive_updates: match &candidate.evidence {
-            super::public_learner::CandidateEvidence::Online(e) => if e.frozen {0} else {e.updates},
-            super::public_learner::CandidateEvidence::Warmup(_) => 0,
-        },
+        // The only publishable parameters are the batch seed itself.
+        // Online information updates do not displace any excitation row.
+        excitation_changes: vec![0.; candidate.parameters.channels.len()],
+        adaptive_updates: 0,
         memory_initialization: None,
         prehistory_cut: None,
     }

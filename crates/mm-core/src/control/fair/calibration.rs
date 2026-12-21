@@ -82,8 +82,31 @@ pub(crate) struct Calibration {
     opened: Option<(u64, u64, f64, f64)>,
 }
 
+// Only the research panel holds origin parameters. Receiver state may
+// evolve during the window, but subsequent model publications cannot
+// change the mark law used by this counterfactual.
+#[derive(Debug, Clone, PartialEq)]
+struct PathAudit {
+    classes: std::sync::Arc<Vec<Vec<crate::joint::response::QuantityImpact>>>,
+    stationary: f64,
+    dynamic: Option<f64>,
+}
+
+impl PathAudit {
+    fn trade(&mut self, row: usize, features: Option<&[f64]>) {
+        self.dynamic = self.dynamic.and_then(|total| {
+            let classes = self.classes.get(row)?;
+            if !classes.iter().any(|c| c.jump_weight > 0.) { return None; }
+            let (mark, _, _) = crate::joint::response::aligned_row(classes, features?).ok()?;
+            Some(total + mark.jump_ticks)
+        });
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Origin {
+    #[serde(skip)]
+    audit: Option<PathAudit>,
     end: u64,
     valid_until: u64,
     start: f64,
@@ -452,7 +475,7 @@ impl Calibration {
 
     // Frozen jump contributions are indexed by market row. A new aligned
     // quantity class within the same basis cannot change an open label.
-    pub(crate) fn trade(&mut self, side: i8, row: Option<usize>, now: u64, normal: Option<i64>) -> Result<()> {
+    pub(crate) fn trade(&mut self, side: i8, row: Option<usize>, now: u64, normal: Option<i64>, features: Option<&[f64]>) -> Result<()> {
         if let Some(study) = &mut self.study { study.trade(side); }
         for o in self.pending.values_mut().chain(self.probes.values_mut()).filter(|o| now <= o.end) {
             // EventKind::impact_index uses Ask then Bid at every level.
@@ -462,6 +485,7 @@ impl Calibration {
             *volume = volume.zip(normal).and_then(|(v, q)| v.checked_add(q));
             o.before_consumption[side_index].get_or_insert(o.last);
             let Some(row) = row else { continue };
+            if let Some(audit) = &mut o.audit { audit.trade(row, features); }
             let jump = o.jumps.get(row).ok_or("missing frozen trade impact")?;
             *o.errors
                 .get_mut(row)
@@ -613,6 +637,7 @@ impl Calibration {
         // selected origin directly to evaluation, never across cuts.
         let selected = self.select(model, support).ok().map(|(h, _)| h);
         let identified = marks.iter().any(|c| c.distinct_time_mass > 0.);
+        let audit = self.research.as_ref().map(|_| std::sync::Arc::new(response.classes.clone()));
         let mut live = None;
         for h in due {
             let pricing = self.public_ns.contains(&h) && !self.pending.contains_key(&h);
@@ -625,6 +650,7 @@ impl Calibration {
             let mut raw = 0.;
             let mut qv = 0.;
             let mut mix_sensitivity = 0.;
+            let mut stationary_shift = 0.;
             let mut contribution = [0.; 2];
             for (i, (channel, n)) in law.parameters.channels.iter().zip(counts.iter().copied()).enumerate() {
                 if let Some(j) = channel.kind.impact_index() {
@@ -632,6 +658,9 @@ impl Calibration {
                     // Count innovations above still use gross exposure.
                     let directional = excess(n, stationary[i], h);
                     let shift = directional * jumps[j];
+                    if audit.is_some() {
+                        stationary_shift += stationary[i] * jumps[j] * (h as f64 * 1e-9);
+                    }
                     contribution[j % 2] += shift;
                     if pricing && selected == Some(h) {
                         count[j % 2] += n;
@@ -655,6 +684,9 @@ impl Calibration {
                 });
             }
             let origin = Origin {
+                    audit: audit.as_ref().map(|classes| PathAudit {
+                        classes: classes.clone(), stationary: stationary_shift, dynamic: identified.then_some(0.),
+                    }),
                     end: now.checked_add(h).ok_or("forecast clock overflow")?,
                     valid_until: until,
                     start: mid,
@@ -760,7 +792,9 @@ impl Calibration {
                                     "start_ns":o.start_ns,"end_ns":o.end,"available_ns":now,"mid":o.start,
                                     "x":o.x,"published":o.published,"micro":o.micro_change,"identified":o.identified,
                                     "y":y,"imbalance":o.imbalance,
-                                    "e_n":count_error,"e_j":y-o.x-count_error,
+                                    "e_n":count_error,
+                                    "stationary_ticks":o.audit.as_ref().map(|a|a.stationary),
+                                    "dynamic_ticks":o.audit.as_ref().and_then(|a|a.dynamic),
                                     "before_consumption":o.before_consumption
                                 })
         };
@@ -835,6 +869,7 @@ fn negative_skill_remains_visible_in_diagnostics() {
 fn zero_displacement_beats_harmful_displacement() {
     let mut scores = Scores::default();
     let mut origin = Origin {
+        audit: None,
         end: 10, valid_until: 11, start: 100., last: 101., x: 0., discount: 0.,
         micro_change: None, start_ns: 0, identified:true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
         jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
@@ -858,17 +893,18 @@ fn zero_displacement_beats_harmful_displacement() {
 fn common_origins_do_not_impute_missing_prices_or_double_count_consumption() {
     let mut c = Calibration::default();
     c.pending.insert(10, Origin {
+        audit: None,
         end: 10, valid_until: 20, start: 100., last: 100., x: 0.5, discount: 0.,
         micro_change: Some(0.25), start_ns: 1, identified: true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
         jumps: vec![0., 0.], errors: vec![0., 0.], imbalance: 0., last_imbalance: None, sensitivity: None,
     });
-    c.trade(1,Some(0),1, Some(1)).unwrap();
-    c.trade(-1,None,2, Some(1)).unwrap();
+    c.trade(1,Some(0),1, Some(1), None).unwrap();
+    c.trade(-1,None,2, Some(1), None).unwrap();
     assert_eq!(c.pending[&10].before_consumption,[Some(100.),None]);
     c.pending.get_mut(&10).unwrap().last = 99.5;
-    c.trade(-1,Some(1),3, Some(1)).unwrap();
+    c.trade(-1,Some(1),3, Some(1), None).unwrap();
     assert_eq!(c.pending[&10].before_consumption[0], Some(100.));
-    c.trade(1,Some(0),11, Some(1)).unwrap();
+    c.trade(1,Some(0),11, Some(1), None).unwrap();
     let mut missing = c.pending[&10].clone();
     assert_eq!(c.drain_research(), serde_json::json!([]));
     c.advance_labels(10,99.,20,None);
@@ -910,6 +946,7 @@ fn common_origins_do_not_impute_missing_prices_or_double_count_consumption() {
 fn horizon_energy_tracks_published_displacement_after_forgetting() {
     let mid = 6003.5;
     let mut o = Origin {
+        audit: None,
         end: 1_000_000_000, valid_until: u64::MAX, start: mid, last: mid, x: 1., discount: 0.,
         micro_change: None, start_ns: 0, identified:true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
         jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
@@ -933,6 +970,7 @@ fn horizon_energy_tracks_published_displacement_after_forgetting() {
 fn consumption_uses_frozen_direction_even_when_realized_sign_reverses() {
     let mut s = Scores::default();
     let mut o = Origin {
+        audit: None,
         end: 10, valid_until: 11, start: 100., last: 102., x: 0.5, discount: 0.,
         micro_change: Some(-0.25), start_ns: 0, identified: true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None,Some(100.)],
         jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
@@ -1130,4 +1168,27 @@ fn masked_quantity_is_separate_and_later_quotes_cannot_backfill() {
     c.advance_labels(11, 110., 30, Some(0.));
     assert_eq!((c.masked.windows, c.masked.squared), (1, 1.));
     assert!(c.scores.is_empty());
+}
+
+
+#[test]
+fn dynamic_audit_conditions_on_features_but_never_imputes_unknown_rows() {
+    let class = |category, tilt, jump| crate::joint::response::QuantityImpact {
+        category, lower_lots: 1, weight: 1., tilt: vec![tilt], mean_lots: 1.,
+        excitation_strength: 0., jump_weight: 1., effective_jump_events: 1.,
+        jump_ticks: jump, jump_ticks_squared: jump*jump, touch_weight: 1.,
+        touch_changed_weight: 1., forecast_weight: 0., forecast_error_ticks: 0.,
+        forecast_error_ticks_squared: 0.,
+    };
+    let mut audit = PathAudit {
+        classes: std::sync::Arc::new(vec![vec![class(1, 0., -1.), class(2, 1., 1.)], vec![]]),
+        stationary: 2., dynamic: Some(0.),
+    };
+    audit.trade(0, Some(&[0.]));
+    assert_eq!(audit.dynamic, Some(0.));
+    audit.trade(0, Some(&[3f64.ln()]));
+    assert!((audit.dynamic.unwrap()-0.5).abs() < 1e-12);
+    audit.trade(1, Some(&[0.]));
+    audit.trade(0, Some(&[0.]));
+    assert_eq!(audit.dynamic, None);
 }

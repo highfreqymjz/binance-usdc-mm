@@ -318,6 +318,7 @@ impl ProjectedNaturalGradient {
         let mut released_at = f64::INFINITY;
         let singular = !Self::full_rank(r, n);
         loop {
+            let _face = super::timing::FACE.start();
             // z: the minimizer with the held coordinates at 0.
             offset.clear();
             offset.resize(n, 0.0);
@@ -486,7 +487,7 @@ impl ProjectedNaturalGradient {
         let tol = f64::EPSILON * n as f64 * r.iter().fold(0f64, |a,b|a.max(b.abs()));
         (0..n).all(|i| r[i*n+i] > tol)
     }
-    fn solve_validated(r: &[f64], b: &mut [f64]) -> Result<f64> {
+    pub(super) fn solve_validated(r: &[f64], b: &mut [f64]) -> Result<f64> {
         let n = b.len();
         for i in 0..n {
             let cross = (0..i).map(|j| r[j * n + i] * b[j]).sum::<f64>();
@@ -1833,6 +1834,7 @@ impl Identified {
         }
         Self {q,triangle}
     }
+    pub(super) fn rank(&self) -> usize { self.q.len() }
     fn dot(x:&[f64],y:&[f64])->f64 { x.iter().zip(y).map(|(a,b)|a*b).sum() }
     pub(crate) fn reject(&self,b:&[f64])->Vec<f64>{
         let mut residual = b.to_vec();
@@ -1949,4 +1951,27 @@ fn tiny_positive_rate_scores_before_inverting_it() {
         &[vec![1],vec![]],&mut StepWorkspace::default()).unwrap();
     assert!(fit.forgetting.forward_log_likelihood.is_finite());
     assert!(fit.online_cross[0][0].is_finite());
+}
+
+#[test]
+fn frozen_packets_move_memory_and_information_without_reestimating_the_seed() {
+    let mut p = crate::joint::response::conditional_flow_tests::parameters();
+    let seed = super::controller::fingerprint(&p).unwrap();
+    let mut filter = OnlineFilter::new(&p, "receipt").unwrap();
+    filter.freeze_parameters();
+    filter.observe(&p, 0., &[], Some(&[0.]), 1).unwrap();
+    for i in 1..=3 {
+        let now = i as f64;
+        let events = [(0,1), (1,4)];
+        filter.collect_learning_events(&mut p, now, &events).unwrap();
+        filter.observe(&p, now, &events, Some(&[0.25]), i+1).unwrap();
+        filter.finish_learning_interval(&mut p).unwrap();
+        assert_eq!(super::controller::fingerprint(&p).unwrap(), seed);
+        assert_eq!(filter.stats.estimator.updates, i);
+        assert_eq!(filter.completed_learning_exposure(), Some(now));
+        let memory = filter.stats.memory.as_ref().unwrap();
+        assert_eq!(memory.time, now);
+        assert!(memory.h.iter().flatten().any(|&h| h > 0.));
+        assert!(filter.stats.estimator.information_factors.iter().flatten().any(|&x| x != 0.));
+    }
 }

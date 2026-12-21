@@ -495,7 +495,7 @@ pub struct ConditionalImpact {
 
 // Conditional moments on aligned observations. Counts of unaligned prints
 // remain in the size law; they do not constitute zero price jumps.
-fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(ConditionalImpact, Vec<f64>, Vec<f64>)> {
+pub(crate) fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Result<(ConditionalImpact, Vec<f64>, Vec<f64>)> {
     if classes.iter().any(|c| c.tilt.len() != features.len()) {
         return Err("conditional size covariates changed".into());
     }

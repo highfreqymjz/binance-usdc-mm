@@ -40,6 +40,11 @@ impl Drop for Span {
         self.0.calls.fetch_add(1, Relaxed);
     }
 }
+pub(super) static FISHER: Cost = Cost::new();
+pub(super) static BACKTRACK: Cost = Cost::new();
+pub(super) static DIRECTION: Cost = Cost::new();
+pub(super) static FACE: Cost = Cost::new();
+pub(super) static SHAPE: Cost = Cost::new();
 pub(super) static FIT: Cost = Cost::new();
 pub(super) static UPDATE: Cost = Cost::new();
 pub(super) static CROSS: Cost = Cost::new();
@@ -47,7 +52,10 @@ pub(super) static PROPAGATE: Cost = Cost::new();
 pub(super) static CONTRACT: Cost = Cost::new();
 
 pub fn snapshot() -> serde_json::Value {
-    serde_json::json!({"fit":FIT.snapshot(), "update":UPDATE.snapshot(),
+    serde_json::json!({"fit":FIT.snapshot(),
+        "fisher_pass":FISHER.snapshot(), "backtrack_likelihood":BACKTRACK.snapshot(),
+        "fisher_direction":DIRECTION.snapshot(), "face_in_direction":FACE.snapshot(),
+        "shape_covariance":SHAPE.snapshot(), "update":UPDATE.snapshot(),
         "cross_in_update":CROSS.snapshot(), "propagate":PROPAGATE.snapshot(),
         "contract_in_propagate":CONTRACT.snapshot()})
 }

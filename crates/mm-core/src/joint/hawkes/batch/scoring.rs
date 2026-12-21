@@ -5,6 +5,7 @@ use crate::joint::{numeric::sigmoid_pair, online::ProjectedNaturalGradient as Qr
 
 pub(in crate::joint) struct BatchScore {
     pub(super) bases: usize,
+    pub(in crate::joint) final_rank: usize,
     gradient: Vec<f64>,
     factor: Vec<f64>,
     row: Vec<f64>,
@@ -22,14 +23,19 @@ impl BatchScore {
     // In factor coordinates the shape pullback B is diagonal on the
     // shape columns. Store B' G^+ B and the nonzero rows of P_null B.
     pub(in crate::joint) fn shape_covariance(
-        &self, weights: usize,
+        &mut self, weights: usize,
     ) -> crate::Result<(Vec<Vec<f64>>, Vec<Vec<f64>>)> {
+        let _timing = crate::joint::timing::SHAPE.start();
         let d = self.gradient.len();
+        if self.factor.iter().any(|v| !v.is_finite()) || (0..d).any(|i| self.factor[i*d+i] < 0.) {
+            return Err("invalid shape information factor".into());
+        }
         let mut jac = self.jacobian.clone();
         jac.resize(2 * jac.len() + self.bases, -1.);
         let mut covariance = vec![vec![0.; jac.len()]; jac.len()];
         let basis = (!Qr::full_rank(&self.factor, d))
             .then(|| crate::joint::online::Identified::new(&self.factor, d));
+        self.final_rank = basis.as_ref().map_or(d, |b| b.rank());
         let mut null = vec![vec![0.; jac.len()]; if basis.is_some() { d } else { 0 }];
         for (i, &scale) in jac.iter().enumerate() {
             if scale == 0. { continue; }
@@ -39,7 +45,8 @@ impl BatchScore {
                 for (row, v) in null.iter_mut().zip(basis.reject(&b)) { row[i] = v; }
                 basis.apply(&mut b)?;
             } else {
-                Qr::solve_identified(&self.factor, &mut b)?;
+                // The same full-rank factor was validated once for all columns.
+                Qr::solve_validated(&self.factor, &mut b)?;
             }
             for j in 0..=i {
                 let v = b[weights+j] * jac[j];
@@ -59,6 +66,7 @@ impl BatchScore {
         let coordinates = n.checked_mul(bases)?;
         Some(Self {
             bases,
+            final_rank: 0,
             gradient: vec![0.; d],
             factor,
             row: vec![0.; d],
@@ -207,6 +215,7 @@ impl BatchScore {
         max_log_cap: f64,
         max_log_beta: f64,
     ) -> Option<Vec<f64>> {
+        let _timing = crate::joint::timing::DIRECTION.start();
         let n = self.jacobian.len();
         let caps = x.len() - n;
         let constrained = self.bases * (1 + n * n);

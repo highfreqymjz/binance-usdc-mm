@@ -25,6 +25,7 @@ fn report(engine: &mut Engine, lifecycle: &Lifecycle, out: &mut impl Write) -> R
     value["intervals"] = intervals;
     let status = lifecycle.study_status();
     value["pipeline"] = serde_json::json!({
+        "fit_diagnostics": status.learning.as_ref().and_then(|v|v.study_fit.as_ref()),
         "published": status.published_hawkes,
         "installed": status.installed_hawkes,
         "parameter_installs": status.hawkes_parameter_installs,

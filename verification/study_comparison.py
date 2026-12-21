@@ -124,6 +124,10 @@ def load_capture(root, probe_ms=None, diagnostics=None):
                  M3=current["total"] if current else None,
                  M3_frozen=fixed["total"] if fixed else None,
                  joint=current, joint_frozen=fixed)
+    for row, prediction in zip(labels, residual_forecasts(labels), strict=True):
+        row["M1_residual"] = prediction
+        row["gross"] = (row["x"] + row["stationary_ticks"]
+                        if row.get("stationary_ticks") is not None else None)
     return first, published, beta, labels
 
 
@@ -132,17 +136,58 @@ def skill(loss, reference):
 
 
 def attribution(rows):
-    # e_N^2 + 2e_N e_J + e_J^2 is the M2 loss, including any negative cross term.
     if not rows:
         return None
-    def mean(f):
-        return fsum(f(r) for r in rows)/len(rows)
-    result = dict(n=len(rows), count=mean(lambda r:r["e_n"]**2),
-                  response=mean(lambda r:r["e_j"]**2),
-                  cross=mean(lambda r:2*r["e_n"]*r["e_j"]),
-                  mse=mean(lambda r:(r["y"]-r["x"])**2))
-    result["identity_max_abs_error"] = max(abs(r["e_n"]+r["e_j"]-(r["y"]-r["x"])) for r in rows)
+    errors = [r["y"] - r["x"] for r in rows]
+    result = dict(n=len(rows), mse=fsum(e*e for e in errors)/len(rows),
+                  count=fsum(r["e_n"]**2 for r in rows)/len(rows))
+    parts = []
+    for r, error in zip(rows, errors):
+        d, stationary = r.get("dynamic_ticks"), r.get("stationary_ticks")
+        if d is None or stationary is None:
+            continue
+        count = r["e_n"]
+        parts.append((count, d - stationary - r["x"] - count, stationary, r["y"] - d, error))
+    result["identified_n"] = len(parts)
+    if not parts:
+        return result
+    names = ["count", "state", "stationary", "remainder"]
+    terms = {name: fsum(row[i]**2 for row in parts)/len(parts)
+             for i, name in enumerate(names)}
+    for i, a in enumerate(names):
+        for j in range(i+1, len(names)):
+            terms[a+"__"+names[j]] = 2*fsum(row[i]*row[j] for row in parts)/len(parts)
+    result.update(terms=terms, identified_mse=fsum(row[4]**2 for row in parts)/len(parts),
+                  identity_max_abs_error=max(abs(fsum(row[:4])-row[4]) for row in parts))
     return result
+
+
+def residual_forecasts(rows):
+    """Two sequential projections. Freeze each innovation before its label matures."""
+    pending = []
+    ii = ix = zz = zr = 0.
+    for n, r in enumerate(rows):
+        while pending and pending[0][0] <= r["start_ns"]:
+            _, _, i, x, z, residual = heappop(pending)
+            ii += i*i
+            ix += i*x
+            if z is not None and residual is not None:
+                zz += z*z
+                zr += z*residual
+        i, x, m = r["imbalance"], r["M2"], r["M1"]
+        z = x - i*(ix/ii) if ii else None
+        yield m + z*(zr/zz) if m is not None and z is not None and zz else None
+        heappush(pending, (r["available_ns"], n, i, x, z, r["y"]-m if m is not None else None))
+
+
+def movement_panel(rows, model):
+    # Ex-post magnitude strata only. Keep all observed tick magnitudes.
+    groups = defaultdict(list)
+    for r in rows:
+        x, y = r[model], r["y"]
+        groups[y].append((x, 2*x*y-x*x))
+    return [dict(move_ticks=y, n=len(v), mean_prediction=fsum(x for x,_ in v)/len(v),
+                 gain_ticks2=fsum(g for _,g in v)) for y,v in sorted(groups.items())]
 
 
 def calibration(rows, model):
@@ -191,10 +236,17 @@ def paired(rows, m1="M1"):
         parts = [r[key] for r in rows if r.get(key)]
         if parts:
             out[key] = {k:fsum(p[k] for p in parts)/len(parts) for k in parts[0]}
+    if m1 == "M1":
+        for key, base in [("M1_residual", "M1"), ("gross", "M2"), ("published", "M0")]:
+            sample = [r for r in rows if r.get(key) is not None and r.get(base) is not None]
+            loss = fsum((r["y"]-r[key])**2 for r in sample)
+            reference = fsum((r["y"]-r[base])**2 for r in sample)
+            out["direct"][key+"_vs_"+base] = dict(n=len(sample), skill=skill(loss, reference),
+                                                   gain_ticks2=reference-loss if sample else None)
     if not common:
         return out
     losses = {k:fsum((r["y"]-r[k])**2 for r in common) for k in models}
-    out.update(mse={k:v/len(common) for k,v in losses.items()},
+    out["common"] = dict(n=len(common), models=models, mse={k:v/len(common) for k,v in losses.items()},
                vs_mid={k:skill(losses[k],losses["M0"]) for k in models[1:]},
                M2_vs_M1=skill(losses["M2"], losses[m1]),
                M3_vs_M2=skill(losses["M3"], losses["M2"]),
@@ -218,7 +270,9 @@ def summary(root, probe_ms=None):
         if not independent or r["start_ns"] >= independent[-1]["end_ns"]:
             independent.append(r)
     _, *other = load(root, rows)
+    shared = [r for r in rows if r["M1"] is not None]
     return dict(m3_missing=missing, probe_ms=probe_ms, price_moves=sum(r["y"] != 0 for r in rows), adverse=study(rows,*other), first_report_ns=first, beta_known_ns=published, beta_per_second=beta,
+                paired_movement={k:movement_panel(shared,k) for k in ("M1","M2")},
                 selected_attribution=attribution(rows), total=paired(rows), nonoverlap=paired(independent),
                 identified=paired([r for r in rows if r["identified"]]), pooled_horizons=paired(rows, "M1_pooled"),
                 blocks=[dict(start_min=5*k, **paired(grouped[k])) for k in sorted(grouped)])

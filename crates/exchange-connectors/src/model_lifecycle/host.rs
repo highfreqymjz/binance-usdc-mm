@@ -756,6 +756,7 @@ pub struct LearningStatus {
     pub resynchronizations: u64,
     pub last_resynchronized_failure: Option<String>,
     pub fit_running: bool,
+    pub study_fit: Option<serde_json::Value>,
     pub solve_running: bool,
     pub solves: u64,
     pub solve_failures: u64,
@@ -1035,7 +1036,7 @@ impl Driver {
                 if generation != self.generation {
                     return Ok(());
                 }
-                self.learning.public.adopt(outcome);
+                self.learning.public.adopt(outcome, self.public_only);
             }
             Outcome::Solved {
                 generation, publication, refusal, awaits, measured,
@@ -1361,6 +1362,7 @@ impl Driver {
         if self.status_written.is_none_or(|at| at.elapsed() >= public_learner::STATUS_INTERVAL) {
             self.status_written = Some(Instant::now());
             let started = Instant::now();
+            if self.public_only { self.status.study_fit = Some(self.learning.public.study_fit()); }
             let encoded = self.learning.public.status(&self.contract, self.learning.started_at);
             self.learning.note_status_encoding(started);
             if let Ok(bytes) = encoded {

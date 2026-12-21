@@ -86,6 +86,8 @@ pub struct HawkesRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HawkesFit {
+    pub fisher_rank: usize,
+    pub backtracks: usize,
     pub shape_null: Vec<Vec<f64>>,
     pub shape_covariance: Vec<Vec<f64>>,
     pub status: String,
@@ -360,6 +362,7 @@ pub fn fit_hawkes_batches(
         }
     }
     let empty = |note: &str| HawkesFit {
+        fisher_rank: 0, backtracks: 0,
         shape_null: Vec::new(),
         shape_covariance: Vec::new(),
         status: NO_DATA.into(),
@@ -520,11 +523,13 @@ pub fn fit_hawkes_batches(
         Ok(p)
     };
     use super::hawkes::batch::BatchScore;
-    let nll = |p: &Parameters, score: &mut BatchScore| -> Result<f64> {
+    let nll = |p: &Parameters, mut score: Option<&mut BatchScore>| -> Result<f64> {
+        let _timing = if score.is_some() { super::timing::FISHER.start() }
+                      else { super::timing::BACKTRACK.start() };
         parts.iter().try_fold(0.0, |acc, part| {
             let nll = super::hawkes::batch::nll(
                 p, part.window.start, &part.initial_features, &part.warmup, &part.events, &part.prepared,
-                Some(&mut *score),
+                score.as_deref_mut(),
             )?;
             Ok(acc + nll)
         })
@@ -548,7 +553,7 @@ pub fn fit_hawkes_batches(
         between_evaluations();
         let law = decode(x)?;
         score.reset(x, &scale_support);
-        Ok((nll(&law, score)?, law))
+        Ok((nll(&law, Some(score))?, law))
     };
     // Each candidate is scored at its own memory basis. An accepted trial
     // already has the next Fisher factor; rejected trials cannot change the
@@ -556,6 +561,7 @@ pub fn fit_hawkes_batches(
     let mut score = BatchScore::new(start.len(), n, bases)
         .ok_or("Unknown: Fisher factor allocation failed")?;
     let mut current_factor=true;
+    let mut backtracks = 0;
     let (mut best, mut parameters) = evaluate(&start, &mut score)?;
     if !best.is_finite() { return Err("non-finite initial objective".into()); }
     let mut evaluations = 1;
@@ -597,10 +603,27 @@ pub fn fit_hawkes_batches(
                 break 'fisher reason;
             }
             evaluations += 1;
-            current_factor=false;
-            if let Ok((value, law)) = evaluate(&trial, &mut score)
+            // Keep the common full step single-pass. Shortened trial points
+            // need only the likelihood until accepted. Avoid a QR update per
+            // packet for every rejected point along the same search ray.
+            let proposal = if step == 1. {
+                current_factor = false;
+                evaluate(&trial, &mut score)
+            } else {
+                backtracks += 1;
+                between_evaluations();
+                decode(&trial).and_then(|law| Ok((nll(&law, None)?, law)))
+            };
+            if let Ok((value, law)) = proposal
                 && value.is_finite() && value < best - resolution * best.abs()
             {
+                if step != 1. {
+                    score.reset(&trial, &scale_support);
+                    let checked = nll(&law, Some(&mut score))?;
+                    if checked != value {
+                        return Err("inconsistent likelihood on accepted backtrack".into());
+                    }
+                }
                 std::mem::swap(&mut start, &mut trial);
                 current_factor=true;
                 parameters = law;
@@ -639,6 +662,7 @@ pub fn fit_hawkes_batches(
     let (shape_covariance, shape_null)=score.shape_covariance(n*k)?;
     let fit = Fit { parameters: start, objective: best, evaluations, termination };
     Ok(HawkesFit {
+        fisher_rank: score.final_rank, backtracks,
         shape_covariance,
         shape_null,
         status: FITTED.into(),

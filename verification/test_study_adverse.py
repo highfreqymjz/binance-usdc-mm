@@ -40,3 +40,17 @@ class Adverse(unittest.TestCase):
         self.assertEqual(bid['paired_warnings']['M2']['warned']['n'],1)
         self.assertEqual(bid['paired_warnings']['M3']['other']['n'],1)
         self.assertEqual(bid['paired_warnings']['M3']['warned']['n'],0)
+
+
+class QuantityLoss(unittest.TestCase):
+    def test_concentration_and_empty_side(self):
+        if __package__:
+            from .study_adverse import volume
+        else:
+            from study_adverse import volume
+        r=volume([(1., -1., 2., -.5, 1, 0.),(3., -2., 3., -1.5, 1, 0.)])
+        self.assertEqual(r['largest_loss_share'], .9)
+        self.assertEqual(r['public_weighted_downside_ticks'], 1.25)
+        self.assertEqual(r['effective_volume_windows'], 1.6)
+        empty=volume([(0.,-2.,3.,-1.,1,0.)])
+        self.assertIsNone(empty['public_weighted_downside_ticks'])

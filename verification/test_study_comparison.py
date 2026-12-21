@@ -64,3 +64,39 @@ class ComparisonClock(unittest.TestCase):
                 self.assertAlmostEqual(prediction,r['imbalance']*xy/xx)
             else:
                 self.assertIsNone(prediction)
+
+
+class Counterfactuals(unittest.TestCase):
+    def test_common_and_pairwise_denominators(self):
+        if __package__:
+            from .study_comparison import paired
+        else:
+            from study_comparison import paired
+        row = dict(y=1., x=.5, M2=.5, M0=0., M1=0., micro=None, e_n=0.)
+        out = paired([dict(row, M3=0.), dict(row, M3=None, y=-1.)])
+        self.assertEqual(out['common']['n'], 1)
+        self.assertEqual(out['pairwise']['M1']['n'], 2)
+        self.assertNotEqual(out['common']['M2_vs_M1'], out['pairwise']['M1']['M2_skill'])
+
+    def test_four_components_preserve_signed_cross_terms(self):
+        if __package__:
+            from .study_comparison import attribution
+        else:
+            from study_comparison import attribution
+        row = dict(y=1., x=2., e_n=3., stationary_ticks=2., dynamic_ticks=4.)
+        out = attribution([row,dict(row,dynamic_ticks=None)])
+        self.assertEqual(out['identified_n'],1)
+        self.assertEqual(len(out['terms']),10)
+        self.assertEqual(out['terms']['count__state'],-18.)
+        self.assertEqual(sum(out['terms'].values()),out['identified_mse'])
+        self.assertNotIn('terms',attribution([dict(y=1.,x=2.,e_n=3.)]))
+
+    def test_delayed_residual_cannot_train_earlier_predictions(self):
+        if __package__:
+            from .study_comparison import residual_forecasts
+        else:
+            from study_comparison import residual_forecasts
+        def row(t, seen, x, y):
+            return dict(start_ns=t,available_ns=seen,M1=0.,M2=x,imbalance=1.,y=y)
+        data=[row(0,1,0.,0.),row(1,4,1.,2.),row(2,6,2.,100.),row(4,5,2.,3.)]
+        self.assertEqual(list(residual_forecasts(data)),[None,None,None,3.])

@@ -73,7 +73,13 @@ def volume(rows):
     ev, ey = fmean(v), fmean(y)
     evy = fmean(a*b for a,b in zip(v,y))
     cov = evy-ev*ey
+    # Public quantity at the original touch, never a synthetic private fill.
+    loss = [a*max(-b, 0.) for a,b in zip(v,edge)]
     return dict(n=len(v), consuming=sum(a>0 for a in v), mean_v=ev, mean_y=ey,
+                public_weighted_move_ticks=evy/ev if ev else None,
+                public_weighted_downside_ticks=fmean(loss)/ev if ev else None,
+                largest_loss_share=max(loss)/sum(loss) if sum(loss) else None,
+                effective_volume_windows=sum(v)**2/sum(a*a for a in v) if ev else None,
                 mean_vy=evy, cov_vy=cov,
                 adverse_residual_ticks=sign[0]*fmean(a*(b-c) for a,b,c in zip(v,x,y))/ev if ev else None,
                 mean_v_mid_end=fmean(a*(b+c) for a,b,c in zip(v,mid,y)),
