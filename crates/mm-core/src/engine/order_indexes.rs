@@ -126,7 +126,7 @@ impl State {
                 Action::Cancel { .. } | Action::Reduce { .. } => None,
             };
             if let Some(key) = proposed {
-                self.realized.feedback.abandon_entry(key, sequence);
+                self.realized.attribution.abandon_entry(key, sequence);
             }
         }
         // Only retirement consumes delivery evidence. A proven local

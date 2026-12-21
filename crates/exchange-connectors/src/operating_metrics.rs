@@ -1245,8 +1245,11 @@ impl OperatingMetrics {
                 // and booking cuts, including a fill with an unchanged prior touch.
                 let ticker = state.economic_bbo_at(now_ns).ok().flatten();
                 let prices = ticker.map(|t| [t.bid,t.ask]);
-                let source = state.public_sources.get(mm_core::input::PublicStream::BookTicker.source())
-                    .filter(|p| p.gap.is_none() && ticker.is_some_and(|t| t.receive_ns == p.last_receive_ns))
+                // economic_bbo_at already verifies the BookTicker receive
+                // stamp and rejects identified gaps. InitialHistory refers
+                // to pre-subscription events, not to this native update.
+                let source = ticker.and_then(|_| state.public_sources
+                    .get(mm_core::input::PublicStream::BookTicker.source()))
                     .and_then(|p| p.last.as_ref()).filter(|o| !o.historical);
                 let key = prices.map(|px| (px, source.map(|o| (o.epoch, o.connection))));
                 let fills = self.run.economics.fills();

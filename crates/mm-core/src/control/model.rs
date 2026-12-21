@@ -1047,13 +1047,6 @@ impl ScoreGain {
         })
     }
 
-    /// Predictable log likelihoods in nats. Naming one scale among K
-    /// monitored depths costs ln(K); more challengers are not free trials.
-    pub fn supports_depth_change(&self, scales: usize) -> bool {
-        scales > 1 && self.standard_error()
-            .is_some_and(|se| self.sum - se > (scales as f64).ln())
-    }
-
     /// Whether the gain is positive beyond its standard error.
     pub fn established(&self) -> bool {
         self.standard_error().is_some_and(|error| self.sum > 0.0 && self.sum > error)
@@ -1486,18 +1479,6 @@ impl Model {
     pub fn model_time(&self, at_ns: u64) -> Result<f64> {
         self.market.model_time(at_ns)
     }
-}
-
-#[test]
-fn depth_change_needs_evidence_for_identifying_the_selected_scale() {
-    let mut gain = ScoreGain::default();
-    gain.add(1, 1e-8, 0.);
-    gain.add(2, 1e-8, 0.);
-    assert!(gain.established());
-    assert!(!gain.supports_depth_change(8));
-    for at in 3..20 { gain.add(at, 0.5, 0.); }
-    assert!(gain.supports_depth_change(8));
-    assert!(!gain.supports_depth_change(1));
 }
 
 #[test]

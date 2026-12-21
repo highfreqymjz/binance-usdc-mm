@@ -591,7 +591,10 @@ impl State {
                 }
                 // A genuine recovery establishes a fresh observation origin.
                 self.public_prints.restart(self.sequence.saturating_add(1));
-                let market = MarketState::new(&model, model.sha256()?, *now_ns)?;
+                let mut market = MarketState::new(&model, model.sha256()?, *now_ns)?;
+                if let Some(previous) = self.market.as_deref() {
+                    market.calibration.carry_measurements(&previous.calibration);
+                }
                 self.market = Some(Arc::new(market));
                 self.model_since_ns = Some(*now_ns);
                 self.model_unavailable = None;
@@ -1452,7 +1455,7 @@ impl State {
                     let command = self.commands.get_mut(command_id).ok_or("missing command")?;
                     command.status = CommandStatus::Attempted;
                     command.attempted_ns = Some(*now_ns);
-                    self.realized.feedback.exposure_bound(&command.command.action, command.decision_sequence, *now_ns);
+                    self.realized.attribution.exposure_bound(&command.command.action, command.decision_sequence, *now_ns);
                     command.request_serial = Some(serial);
                     let order_id = Self::command_order_id(&command.command);
                     self.refresh_own_displayed(order_id);
@@ -1464,7 +1467,7 @@ impl State {
                     return Err("socket handoff does not follow the command's one attempt".into());
                 }
                 intent.sent_ns = Some(*sent_ns);
-                self.realized.feedback.exposure_bound(&intent.command.action, intent.decision_sequence, *sent_ns);
+                self.realized.attribution.exposure_bound(&intent.command.action, intent.decision_sequence, *sent_ns);
             }
             Event::Timeout { command_id } => {
                 let intent = self.commands.get_mut(command_id).ok_or("unknown command")?;
@@ -1710,8 +1713,12 @@ impl State {
                     approved_config_sha256: approved_config_sha256.clone(),
                 });
             }
-            Event::BeginWarmup => {
-                if self.service_identity.is_none() || self.position_confirmed || self.recovery.is_some()
+            Event::BeginWarmup | Event::BeginPublicStudy => {
+                let public = matches!(event, Event::BeginPublicStudy);
+                if public && (self.config.mandate.operating.is_some() || self.adapter_binding.is_none()) {
+                    return Err("public study requires a bound adapter without operating authority".into());
+                }
+                if self.service_identity.is_some() == public || self.position_confirmed || self.recovery.is_some()
                     || !self.halted.contains("reconciliation_required") || self.model.is_some()
                     || self.control.is_some() || self.learning_origin.is_some()
                 {

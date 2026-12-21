@@ -35,6 +35,11 @@ pub struct LearningCost {
     pub queue_capacity: u64,
     pub observed_records: u64,
     pub observe_total_ns: u64,
+    pub fit_prepare_ns: u64,
+    pub candidate_track_ns: u64,
+    pub control_observe_ns: u64,
+    pub public_observe_ns: u64,
+    pub discarded_gap_prefix: u64,
     pub observe_maximum_ns: u64,
     /// Copying the statistics for the last solve only.
     pub last_snapshot_ns: Option<u64>,
@@ -92,17 +97,23 @@ impl Learning {
                 return Err("learning record does not follow its observed WAL cut".into());
             }
         }
-        if matches!(event, Event::BeginWarmup) {
+        if matches!(event, Event::BeginWarmup | Event::BeginPublicStudy) {
             if self.control.observed().is_some() {
                 let mut next=Self::new(Arc::clone(&self.config))?;
                 next.control.carry_measurements(&self.control);
                 *self=next;
             }
         } else {
+            let started = Instant::now();
             self.control.track_candidate(self.public.incumbent(), before);
+            self.cost.candidate_track_ns = self.cost.candidate_track_ns.saturating_add(started.elapsed().as_nanos() as u64);
         }
+        let started = Instant::now();
         self.control.observe(&self.config, sequence, hash, before, event, after)?;
+        self.cost.control_observe_ns = self.cost.control_observe_ns.saturating_add(started.elapsed().as_nanos() as u64);
+        let started = Instant::now();
         self.public.observe(&self.spec, sequence, hash, before, event, after)?;
+        self.cost.public_observe_ns = self.cost.public_observe_ns.saturating_add(started.elapsed().as_nanos() as u64);
         Ok(())
     }
 
@@ -125,6 +136,7 @@ impl Learning {
                 policy, contract, &self.config.binding.contract.identity.instrument, frame.receive_ns,
             ).map(Box::new);
         }
+        self.cost.fit_prepare_ns = self.cost.fit_prepare_ns.saturating_add(started.elapsed().as_nanos() as u64);
         if let Err(reason) = self.observe_record(sequence, hash, before, event, after) {
             self.failure = Some(format!("learning stopped at WAL record {sequence}: {reason}"));
         }
@@ -291,7 +303,7 @@ enum Job {
 /// itself a reason to solve (final design §6.2: publication driven by evidence).
 #[derive(PartialEq)]
 struct Dependencies {
-    incumbent: Option<(String, u64, usize, bool)>,
+    incumbent: Option<(String, u64, bool)>,
     installed_parameters: Option<String>,
     mark_receipt: Option<u64>,
     covered_mark_start: Option<u64>,
@@ -312,7 +324,7 @@ struct Dependencies {
     model_available: bool,
     memory_formation: Option<u64>,
     /// The own-order statistics behind the command and queue laws.
-    execution: ExecutionInputs,
+    execution: Option<ExecutionInputs>,
     /// The touch counts since those behind the solver's model refute its
     /// touch laws; this holds the evidence they were refuted against.
     touch_due: Option<super::learner::TouchEvidence>,
@@ -331,7 +343,7 @@ struct Dependencies {
 impl Dependencies {
     fn at(
         state: &State, learning: &Learning, touch_evaluated: Option<super::learner::TouchEvidence>,
-        pending: Option<&Publication>,
+        pending: Option<&Publication>, public_only: bool,
     ) -> Result<Self> {
         let current = learning.control.touch_evidence();
         let touch_due = match touch_evaluated {
@@ -342,7 +354,7 @@ impl Dependencies {
             installed_parameters: state.model.as_ref().map(|model| model.market.parameters_sha256.clone()),
             incumbent: learning.public.incumbent().map(|candidate| {
                 (candidate.parameters_sha256.clone(), candidate.time_origin_ns,
-                    candidate.imbalance_levels, candidate.prospective.is_some())
+                    candidate.prospective.is_some())
             }),
             candidate_stays: learning.public.incumbent().is_some_and(|candidate|
                 learning.control.has_candidate_stays(candidate, state)),
@@ -351,26 +363,26 @@ impl Dependencies {
             due_review: pending.map(|p| p.model.review_at_ns)
                 .or_else(|| state.model.as_ref().map(|m| m.review_at_ns))
                 .filter(|&held| state.clock_ns >= held
-                    && (state.control.is_some() || pending.is_some_and(|p| p.snapshot.is_some()))
+                    && (public_only || state.control.is_some() || pending.is_some_and(|p| p.snapshot.is_some()))
                     && learning.public.review_at_ns(state.clock_ns).is_some_and(|next| next > held)),
             touch: state.last_ticker.as_ref().map(|b| [b.bid, b.bid_quantity, b.ask, b.ask_quantity]),
             external_touch: state.external_touch().ok(),
-            order_root: state.release_order_root()?,
+            order_root: if public_only { None } else { state.release_order_root()? },
             booked_trades: state.ledger.trade_count(),
             last_print_id: state.last_public_trade.as_ref().map(|t| t.trade_id),
             impact_evidence: learning.public.official_mark().impact_evidence(),
             memory_formation: state.model_since_ns,
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
                 && state.model.is_some(),
-            execution: learning.control.execution_inputs(),
+            execution: (!public_only).then(|| learning.control.execution_inputs()),
             touch_due,
-            queue_filter_budget_due: (state.model.as_ref().is_some_and(|model| model.queue_filter_budget.is_none())
+            queue_filter_budget_due: (!public_only && state.model.as_ref().is_some_and(|model| model.queue_filter_budget.is_none())
                 && pending.is_none_or(|publication| publication.model.queue_filter_budget.is_none())
                 && super::resource_pressure::unreserved_memory_headroom().is_some()
                 && super::resource_pressure::queue_filter_share_ns(crate::runlog::application_window()).is_some())
                 .then(|| (super::resource_pressure::queue_filter_probes() == 0)
                     .then(|| state.last_public_trade.as_ref().map(|trade| trade.trade_id)).flatten()),
-            wealth: state.reconciled_economic_wealth().ok(),
+            wealth: if public_only { None } else { state.reconciled_economic_wealth().ok() },
         })
     }
 
@@ -552,6 +564,7 @@ enum Outcome {
 type StatusSlot = Arc<Mutex<Option<(PathBuf, Vec<u8>)>>>;
 
 fn work(
+    public_only: bool,
     config: Arc<ConfigFile>,
     jobs: mpsc::Receiver<Job>,
     outcomes: mpsc::Sender<Control>,
@@ -561,6 +574,7 @@ fn work(
     // Lower scheduling priority without requiring an idle host.
     background::enter_learning_thread();
     let mut thread = LearningThread {
+        public_only,
         status_path: crate::daemon::state_dir(&config).join(super::learner::STATUS_FILE),
         config, outcomes, flow, status,
         solver: QuotePublisher::default(),
@@ -645,6 +659,7 @@ fn serve_waiting(
 /// The learning thread's own state: the solver it keeps across passes of
 /// one learning generation and where its results go.
 struct LearningThread {
+    public_only: bool,
     config: Arc<ConfigFile>,
     outcomes: mpsc::Sender<Control>,
     flow: Arc<Flow>,
@@ -669,7 +684,7 @@ impl LearningThread {
                 let solver = &mut self.solver;
                 let SolveJob { started, mut statistics, spread, incumbent, review_at_ns, official_mark, public_service, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
-                    &self.config, &mut statistics, spread, incumbent.as_ref(), review_at_ns, &official_mark, public_service,
+                    self.public_only, &self.config, &mut statistics, spread, incumbent.as_ref(), review_at_ns, &official_mark, public_service,
                     memory_continuity_interrupted, started, self.flow.renewal_lead_ns.load(Ordering::Acquire),
                     self.flow.publication_reserve_ns.load(Ordering::Relaxed),
                 );
@@ -848,6 +863,7 @@ struct Report {
 /// The observation thread's state: the statistics, its copy of the Core
 /// state at the cut they stand at, and the background work it starts.
 struct Driver {
+    public_only: bool,
     config: Arc<ConfigFile>,
     /// The public learner identity of this configuration.
     contract: String,
@@ -987,6 +1003,14 @@ impl Driver {
         let Record { sequence, hash, event, after, .. } = record;
         let previous = self.follower.cut().0;
         if sequence <= previous { return false; }
+        // After an actual overflow nothing up to the last dropped record
+        // can reach a publishable cut (Host::tick fences that prefix).
+        // Release its charged slots above. Adopt the first later state via
+        // the ordinary discontinuity path below, never as a contiguous event.
+        if self.public_only && sequence <= self.flow.last_gap.load(Ordering::Acquire) {
+            self.learning.cost.discarded_gap_prefix += 1;
+            return false;
+        }
         if let Some(before) = self.follower.adopt(sequence, hash, Arc::clone(&after)) {
             self.learning.observe(sequence, hash, &before, &event, &after, &self.contract);
         } else {
@@ -1152,12 +1176,20 @@ impl Driver {
         // The need for a pass is judged here, on this thread, once per pass
         // over the records: never on the event thread.
         let state = Arc::clone(self.follower.state());
-        let confirmed = state.position_confirmed && state.health.is_some();
+        // A public model cut has no account continuation to solve. Its
+        // session was admitted by BeginPublicStudy without an operating mandate.
+        let eligible = if self.public_only {
+            // Before the first law, only observation and fitting can advance
+            // the study. Keep both running without building empty solve jobs.
+            state.public_study() && (state.model.is_some() || self.learning.public.incumbent().is_some())
+        } else {
+            state.position_confirmed && state.health.is_some()
+        };
         // An empty, flat epoch cannot form a release through a known
         // trade gap. Observation and independent protection keep running.
         let cold_gap = state.model.is_none() && state.session_settled()
             && state.ledger.missing_fees() == 0 && state.has_model_input_gap();
-        if self.learning.failure.is_none() && confirmed && !cold_gap
+        if self.learning.failure.is_none() && eligible && !cold_gap
             && let Some(cut) = self.learning.control.observed()
             && cut == self.follower.cut()
         {
@@ -1167,15 +1199,20 @@ impl Driver {
             // review bounds no use, and the release's own H is checked at
             // installation.
             let dependencies = Dependencies::at(
-                &state, &self.learning, self.touch_evaluated, self.latest.as_deref(),
+                &state, &self.learning, self.touch_evaluated, self.latest.as_deref(), self.public_only,
             )?;
-            let installed = state.applicable_installed_control(now_ns);
-            let lead_ns = self.flow.renewal_lead_ns.load(Ordering::Acquire);
-            let reference = Reference::at(&state, &installed, self.latest.as_deref(), lead_ns);
-            Self::watch(
-                &mut self.status.reference, &mut self.watched_control, &mut self.requests.notes, self.solving,
-                &state, &installed, reference,
-            );
+            let (reference, installed) = if self.public_only {
+                (Reference::Unserved, None)
+            } else {
+                let installed = state.applicable_installed_control(now_ns);
+                let lead_ns = self.flow.renewal_lead_ns.load(Ordering::Acquire);
+                let reference = Reference::at(&state, &installed, self.latest.as_deref(), lead_ns);
+                Self::watch(
+                    &mut self.status.reference, &mut self.watched_control, &mut self.requests.notes, self.solving,
+                    &state, &installed, reference,
+                );
+                (reference, installed.ok())
+            };
             // What makes a pass due. An input the last pass did not read at
             // its value now; a newer model the solver holds without a control
             // of its own (once per model: the renewal put the bundle in force
@@ -1187,11 +1224,18 @@ impl Driver {
                 None => Some("first"),
                 // A measured own command can identify a required clock
                 // even when a previous solve was waiting on public inputs.
-                Some(last) if (dependencies.execution.commands != last.dependencies.execution.commands
-                    || dependencies.execution.channel_samples != last.dependencies.execution.channel_samples)
+                Some(last) if dependencies.execution.as_ref().zip(last.dependencies.execution.as_ref())
+                    .is_some_and(|(new, old)| new.commands != old.commands || new.channel_samples != old.channel_samples)
                     && state.model.as_ref().is_some_and(|m| !m.placement_evidence()) =>
                     Some("placement_clock"),
                 Some(_) if awaiting && self.awaiting == Some(Awaits::MarketLaw) => None,
+                // No private event can release a study wait. New public
+                // attribution and a scored fit must reach the solver even
+                // while the previous publication is still being installed.
+                Some(last) if self.public_only && last.dependencies.impact_evidence != dependencies.impact_evidence =>
+                    Some("trade_attribution"),
+                Some(last) if self.public_only && last.dependencies.incumbent != dependencies.incumbent =>
+                    Some("market_law"),
                 Some(last) if awaiting && matches!(self.awaiting, Some(Awaits::Installation { .. })) => {
                     // A changed basis or a new execution obligation matters.
                     // BBO churn alone cannot install the pending publication.
@@ -1241,6 +1285,9 @@ impl Driver {
                     .or_else(|| (!awaiting && last.cut != cut).then(|| match reference {
                         Reference::Serving => None,
                         Reference::RenewalDue => Some("renewal"),
+                        // A study never requests an inventory reference.
+                        // Market-law and impact changes above still wake it.
+                        Reference::Unserved if self.public_only => None,
                         Reference::Unserved => Some("unserved"),
                     }).flatten()),
             };
@@ -1261,7 +1308,7 @@ impl Driver {
                     self.requests.start();
                     *self.status.reference.passes_started.entry(trigger.to_owned()).or_default() += 1;
                     self.renewing = trigger == "renewal";
-                    if self.renewing && let Ok(control) = &installed {
+                    if self.renewing && let Some(control) = installed {
                         let lead_ns = control.valid_until_ns.saturating_sub(now_ns);
                         let reported = &mut self.status.reference;
                         reported.renewals_started += 1;
@@ -1391,7 +1438,11 @@ impl Driver {
                 let Ok(record) = records.try_recv() else { break };
                 progressed |= self.take(record);
             }
-            if self.follower.cut().0 < target {
+            if self.follower.cut().0 < target
+                || (self.public_only && self.follower.cut().0 < self.flow.last_gap.load(Ordering::Acquire))
+            {
+                // A gap may have arisen while draining the pass. A fit or
+                // solve on its invalidated prefix can no longer be installed.
                 // An overflow at the tail has no following record yet.
                 // Do not publish an older result while waiting for a live cut.
                 self.latest = None;
@@ -1456,9 +1507,18 @@ impl Host {
 
     /// Start a fresh learning epoch after service identity and before ingress.
     pub(crate) fn start(config: Arc<ConfigFile>, engine: &mut Engine) -> Result<Self> {
+        Self::start_learning(config, engine, false)
+    }
+
+    pub(crate) fn public_research(config: Arc<ConfigFile>, engine: &mut Engine) -> Result<Self> {
+        Self::start_learning(config, engine, true)
+    }
+
+    fn start_learning(config: Arc<ConfigFile>, engine: &mut Engine, public_only: bool) -> Result<Self> {
         super::resource_pressure::start_observer();
         let before = engine.shared_state();
-        engine.apply(Event::BeginWarmup)?;
+        let origin = if public_only { Event::BeginPublicStudy } else { Event::BeginWarmup };
+        engine.apply(origin.clone())?;
         engine.commit_pending()?;
         let (sequence, hash) = engine.committed_watermark();
         let hash = mm_core::journal::parse_hex(&hash).ok_or("invalid Core head hash")?;
@@ -1466,7 +1526,7 @@ impl Host {
         let contract = public_learner::identity(policy, &config.binding)?;
         let forming = Instant::now();
         let mut learning = Learning::new(Arc::clone(&config))?;
-        learning.observe_record(sequence, hash, &before, &Event::BeginWarmup, &engine.shared_state())?;
+        learning.observe_record(sequence, hash, &before, &origin, &engine.shared_state())?;
         let measured=learning.control.measurement_counts();
         learning.started_at = sequence;
         let state = engine.shared_state();
@@ -1493,10 +1553,11 @@ impl Host {
             .spawn(move || {
                 super::placement::leave_event_core();
                 let _exit = ThreadExit(Arc::clone(&worker_flow));
-                work(worker_config, receiver, worker_outcomes, worker_flow, worker_status)
+                work(public_only, worker_config, receiver, worker_outcomes, worker_flow, worker_status)
             })
             .map_err(|error| format!("learning thread: {error}"))?;
         let driver = Driver {
+            public_only,
             config,
             contract,
             learning,

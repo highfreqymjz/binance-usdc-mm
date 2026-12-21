@@ -1,20 +1,19 @@
-# 真实订单反馈
+# 成交归因与公开研究操作说明
 
-公共外部中价残差独立于订单动作。私有成交通过已提交账本改变库存、权益和持仓段计时。匹配到冻结决策的真实 Maker 成交另用于分侧风险补偿和数量校准，不改写公共公允价值。每张订单按身份、代际和可核实的命令生效时间追踪。撤单或改单在确认前保留原责任，确认后才改变排位。时间归属不明的成交不用于推定服务率。
+数学和生产权限以 [最终设计](FINAL_SYSTEM_DESIGN.md) 为准。
 
-学习器的 decision_exposures 按订单生成观察窗口，记录零成交、部分成交、全部成交、执行现金和服务。命令提前结束窗口时按实际生效时间截断。未发送的副本计划不生成私人成交标签。命令时延影响 L，普通成交分配影响服务量，真实库存释放影响库存中心。成交量与净财富另按[经营合同](HFT_VOLUME.md)核算。详见[实现合同](QUOTE_IMPLEMENTATION.md)。
+订单代际由 engine/decision_commit.rs 冻结。engine/fill_attribution.rs 和 engine/realized.rs 关联真实成交及可识别端点。迟报不能覆盖当前代际，缺少归因不妨碍真实账务。成交后的残差、持仓时长和 Markout 仅供统计。verification/fill_markout.py 独立计算多期限诊断，分别使用交易所时间、行情接收时间与本地观察时间。跨时钟不可直接相减，缺失端点不得补零。
 
-## 生产风险反馈
+## 隔离研究
 
-决策在 decision_commit.rs 冻结本侧价格、代际、公共方差、已应用补偿和匹配暴露偏差。事件在 event_commit.rs 进入账本，realized.rs 只采用首次获得完整身份的普通 Maker 成交。risk.rs 用官方时钟区间和回报上界判断成交归属。时间跨界使该样本失去资格，库存和现金照常入账。
+使用 Node 22 及以上版本和 Linux 构建的连接器。CONFIG 为完整 ConfigFile JSON，包含匹配的合约单位、公开学习和模型策略。NEW_DIR 必须尚不存在。三个正整数分别限制传输超时、缓冲字节和单包字节。仅使用公开行情，live 是行情环境枚举。research 单独访问无签名的 /fapi/v1/time 获取真实时钟证据，不加载交易密钥，不恢复生产账本，不创建订单执行通道。
 
-公开终点与私人结算独立。中间中价缺口使此前价格失效，终点前恢复可继续计分，终点无覆盖则删失。实时未匹配见 unmatched_by_reason，后到证据匹配单列 late_matched_maker_reports。终点后保留原价，允许迟到成交回填。settled_native_terminals 提供精确代际终态。无问题的完整核账可以合并相交或相邻的 fill_history_ms 证明。合并前取交易所时间映射的内界。缺口不填补。两者都没有时窗口仍然删失。价格中断不得补造终点。当前路径没有自行发起核账或制造订单。
+```sh
+set -o pipefail
+node verification/public_feed.mjs SOLUSDC "$TRANSPORT_TIMEOUT_MS" "$MAX_BUFFER_BYTES" |
+  exchange-connectors --venue binance --environment live --symbol SOLUSDC --maximum-bytes "$MAX_PACKET_BYTES" research --config "$CONFIG" --output "$NEW_DIR" > "$REPORT_JSONL"
+```
 
-每个确实在场或已成交的窗口更新对应暴露基线，包括零成交。新单与续期采用不同样本池，按方向和实际期限匹配。首次样本只学习基线。已有冻结基线的命中窗口更新分侧补偿和方差校准，结果进入下一次报价宽度与风险数量。同代新单与续期窗口不重叠。已关联订单且可能命中的成交身份待补齐时，相关窗口暂缓结算。账本成交按真实键计一次。
+REPORT_JSONL 应指向独立的新文件。研究时钟记录管道读入时间，包含上游排队。断线后需要新快照。若订单簿失效并退出，该段不能拼接为连续观测。按基底和期限读取 fair_calibration，累计报告不可逐行相加。比较共同样本及中价发生变化的子集，同时披露总覆盖和缺失原因。公开消耗事件为事后标签，不能作为起点特征或真实成交替代。冻结版本后另取未参与选择的时段复核。
 
-核对 selection.exposure_mass、exposure_bias_ticks、effective_windows、premium_ticks、variance_weight 与已应用提案的配对改善。完整公式见[唯一设计](FINAL_SYSTEM_DESIGN.md)。不把没有可识别样本解释为无逆向选择。
-
-
-每次提交事件后按仍在场的非减仓专用订单键标记实际暴露，撤改在途保留原代际的在场证据。未在场且未成交的窗口不作为零成交样本。新挂和续期按买卖两侧分四个池，按校准索引预算限制待结算窗口数。超限移出最早未决窗口，不结算其损失，不删除账务。该上限不含可变长证明和重叠记录。
-
-外部价格终点与公共学习共用有效领先 ticker 标签。价格中断前已完整覆盖终点的样本仍可等候私人结算。selection.exposure_fair_skill 在相同侧、激发状态、期限和订单池内比较所有成熟暴露的冻结 F 与起点中价，分母无变化时留空。其样本受当前执行策略选择，不能作为全部行情上的定价成绩或实际收益。
+对同一研究进程的完整 JSONL 使用 `python3 -B verification/research_segments.py 300 < "$REPORT_JSONL"` 。300 秒为报告分段长度，不参与决策。第一条报告为计时起点，按报告终点分段，边界误差取决于报告间隔。最后一段可能不完整。基底变化或成熟计数回退时单独起算。快照之间若恰好跨基底，前一基底未记录的尾部不能恢复。单独比较 common、moving 和 study 三个样本集合，不能混用分母。公开消耗修正的 correction_skill 以同侧有历史估计的未调整残差平方和为分母。

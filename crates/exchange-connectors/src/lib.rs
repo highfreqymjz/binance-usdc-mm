@@ -118,6 +118,7 @@ pub mod status_server;
 pub mod stream;
 
 pub mod daemon;
+pub mod research;
 
 pub(crate) mod clock_check;
 pub mod control;

@@ -158,8 +158,6 @@ impl State {
             external_ladder,
             calibration: market.calibration.clone(),
             joint_extra_lots,
-            quality: &self.realized.report,
-            feedback:self.realized.feedback.for_basis(&model.market_basis_sha256()?),
             memory,features,
             lattice: [*lattice.start(),*lattice.end()],
             next_order_id: self.next_order_id()?,

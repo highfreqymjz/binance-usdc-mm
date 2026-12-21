@@ -1,0 +1,192 @@
+//! Public JSONL input plus unsigned Binance time measurements. No daemon, driver, authority, keys, account
+//! reconciliation or execution transport. A run cannot resume an older cut.
+use crate::{
+    Result,
+    daemon::ConfigFile,
+    model_lifecycle::{Lifecycle, host::Host},
+    protocol::market::Scope,
+    session::Session,
+};
+use mm_core::engine::Engine;
+use std::{
+    io::{BufRead, Read, Write},
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
+
+fn report(engine: &mut Engine, lifecycle: &Lifecycle, out: &mut impl Write) -> Result<()> {
+    let intervals = engine.drain_research();
+    let state = engine.state();
+    let now = state.clock_ns;
+    let mut value = state.hawkes_diagnostics(now);
+    value["intervals"] = intervals;
+    let status = lifecycle.study_status();
+    value["pipeline"] = serde_json::json!({
+        "published": status.published_hawkes,
+        "installed": status.installed_hawkes,
+        "parameter_installs": status.hawkes_parameter_installs,
+        "model_installs": status.installs,
+        "control_installs": status.control_installs,
+        "refusal": status.refusal,
+        "cost": status.learning.as_ref().map(|v| &v.cost),
+        "resynchronizations": status.learning.as_ref().map(|v| v.resynchronizations),
+        "solves": status.learning.as_ref().map(|v|v.solves),
+        "awaits": status.learning.as_ref().and_then(|v| v.solve_awaits.as_ref()),
+        "last_error": status.learning.as_ref().and_then(|v| v.last_solve_error.as_ref()),
+    });
+    value["study_inputs"] = serde_json::json!({
+        "reference": state.reference_price.is_some(),
+        "mark": state.current_official_mark().is_some(),
+        "mark_until_ns": state.current_mark_until_ns(now),
+        "depth_coverage": state.has_current_depth_coverage(),
+        "depth_until_ns": state.current_depth_until_ns(now),
+        "book_health": state.system_health.as_ref().map(|h| &h.book),
+        "clock_until_ns": state.authority_sources.get("/fapi/v1/time").and_then(|p| p.valid_until_ns),
+        "authority_faults": &state.authority_faults,
+    });
+    serde_json::to_writer(&mut *out, &value).map_err(|e| e.to_string())?;
+    out.write_all(b"\n")
+        .and_then(|_| out.flush())
+        .map_err(|e| e.to_string())
+}
+
+pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
+    // The config supplies the same contract, units, support and resource
+    // budgets as the production parser. Never load an approved service file
+    // via its launch path or follow any configured service-state path.
+    let mut policy = config
+        .model_lifecycle
+        .clone()
+        .ok_or("missing model policy")?;
+    policy.recovery = None;
+    config.model_lifecycle = Some(policy.clone());
+    config.core.mandate.operating = None;
+    config.control_socket = None;
+    config.status_socket = None;
+    config
+        .public_learning
+        .as_ref()
+        .ok_or("missing public policy")?
+        .spec(&config.core.contract.limits)?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(output)
+        .map_err(|e| format!("fresh study directory: {e}"))?;
+    config.core_wal = output.join("public-study.wal");
+    config.stop_file = output.join("stop");
+    let mut engine = Engine::create(
+        &config.core_wal,
+        config.core.clone(),
+        config.maximum_record_bytes,
+    )?;
+    engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
+    config.binding.bind_engine(&mut engine)?;
+    let binding = config.binding.clone();
+    let scope = Scope::new(&binding.contract.identity, *binding.contract.units());
+    crate::network::arm(output)?;
+    let admission = std::time::Duration::from_millis(config.execution.maximum_admission_ms);
+    let timeout = std::time::Duration::from_millis(config.execution.network_timeout_ms()?);
+    let client = crate::rest::Client::new(binding.venue, binding.environment, timeout, limit)?;
+    let host = Host::public_research(Arc::new(config), &mut engine)?;
+    let mut session = Session::new(binding.clone(), &engine)?;
+    session.defer_economic_review();
+    session.configure_model(&policy);
+    let mut lifecycle = Lifecycle::start(policy, &binding, output, Some(host))?;
+    let mut input = std::io::stdin().lock();
+    let mut out = std::io::stdout().lock();
+    let mut line = String::new();
+    let mut snapshot_due = true;
+    let mut last_report = Instant::now();
+    // Stdin receipt time is not the upstream socket or exchange time.
+    // Keep study time monotonic even if the wall clock is adjusted.
+    let start = Instant::now();
+    let origin = crate::rest::system_wall_ns()?;
+    let elapsed = || -> Result<u64> {
+        origin.checked_add(u64::try_from(start.elapsed().as_nanos()).map_err(|_| "study elapsed clock overflow")?)
+            .ok_or_else(|| "study clock overflow".into())
+    };
+    let mut refresh_at = origin;
+    loop {
+        line.clear();
+        let bytes = (&mut input)
+            .take(limit as u64 + 1)
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        if bytes == 0 {
+            break;
+        }
+        if bytes > limit {
+            return Err("study packet exceeds --maximum-bytes".into());
+        }
+        let raw = line.trim_end();
+        if raw == "disconnect" {
+            session.disconnect_public(&mut engine, "study public transport disconnected")?;
+            engine.commit_pending()?;
+            snapshot_due = true;
+            continue;
+        }
+        let mut now = elapsed()?;
+        if now >= refresh_at {
+            let (response, sent, received) = client.binance_server_time()?;
+            let receipt = elapsed()?;
+            if response.status != 200 || !response.complete {
+                return Err(format!("public time response incomplete or HTTP {}",response.status));
+            }
+            let offset = crate::rest::binance_clock_offset(sent, received, &response.body)?;
+            crate::rest::check_binance_clock(offset)?;
+            let (uncertainty, life_ms) = crate::clock_check::calibrate(offset)?;
+            let until = life_ms.checked_mul(1_000_000).and_then(|life|now.checked_add(life))
+                .filter(|&end| end>receipt).ok_or("expired public clock proof")?;
+            let proof = crate::clock_check::clock_observation(
+                &engine.state().config.contract, &response.body, receipt, now,
+                crate::rest::system_wall_ms()?.checked_mul(1_000_000).ok_or("clock anchor overflow")?,
+                received.checked_add_signed(offset.0).ok_or("server timestamp overflow")?,
+                Some(until), offset, Some(uncertainty), admission, timeout)?;
+            engine.apply(mm_core::engine::Event::AuthorityObservation(proof))?;
+            engine.commit_pending()?;
+            refresh_at = until.saturating_sub(receipt-now);
+            now = elapsed()?;
+        }
+        let wall = crate::rest::system_wall_ns()?;
+        let frame = if snapshot_due {
+            scope.snapshot(raw.as_bytes())?
+        } else {
+            scope.frame(raw, now)?
+        };
+        if frame.event.is_err() {
+            return Err("invalid public study packet".into());
+        }
+        session.public_decoded_at(
+            &mut engine,
+            frame,
+            now,
+            now,
+            // Explicit disconnect already advances the canonical ingress
+            // epoch. The pipe does not supply a socket connection ID.
+            None,
+            Some(wall),
+            Some(now),
+        )?;
+        if let Some(reason) = engine.state().book.invalid.as_ref() {
+            return Err(format!(
+                "invalid study book, fresh bridge required: {reason}"
+            ));
+        }
+        snapshot_due = false;
+        engine.commit_pending()?;
+        let previous = lifecycle.study_status().hawkes_parameter_installs;
+        lifecycle.tick(&mut engine, &mut session, now)?;
+        engine.commit_pending()?;
+        if previous != lifecycle.study_status().hawkes_parameter_installs
+            || last_report.elapsed() >= crate::model_lifecycle::STUDY_REPORT_INTERVAL
+        {
+            lifecycle.publish_status();
+            report(&mut engine, &lifecycle, &mut out)?;
+            last_report = Instant::now();
+        }
+    }
+    lifecycle.publish_status();
+    report(&mut engine, &lifecycle, &mut out)
+}

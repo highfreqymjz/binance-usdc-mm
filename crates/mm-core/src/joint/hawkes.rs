@@ -483,8 +483,21 @@ impl Parameters {
     /// elimination with partial pivoting; a law whose mean rates are not
     /// finite and nonnegative (not subcritical under B) is refused.
     pub fn stationary_mean_memory(&self, features: &[f64]) -> Result<Vec<Vec<f64>>> {
+        let (rates, strength, _) = self.stationary_components(self.baseline(features)?)?;
+        Ok(rates.iter().zip(&strength).map(|(rate, g)| vec![rate * g; self.beta.len()]).collect())
+    }
+
+    /// The conditional response operator relaxes the baseline towards the
+    /// measured mean, so this is its long-run mark rate, not packet rate.
+    pub(crate) fn stationary_mark_rates(&self) -> Result<Vec<f64>> {
+        let (mut rates, _, k) = self.stationary_components(self.mean_baseline.clone())?;
+        for r in &mut rates { *r *= k; }
+        Ok(rates)
+    }
+
+    fn stationary_components(&self, mu: Vec<f64>) -> Result<(Vec<f64>, Vec<f64>, f64)> {
         let n = self.channels.len();
-        let mu = self.baseline(features)?;
+        if mu.len() != n { return Err("invalid stationary baseline dimension".into()); }
         let k = self.packet_mean()?;
         let strength = self.channels.iter().map(|channel| channel.marks.mean_strength(channel.mark_scale).map(|g| g * k)).collect::<Result<Vec<f64>>>()?;
         // (I − B) Λ = μ.
@@ -517,7 +530,7 @@ impl Parameters {
         if rates.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0)) {
             return Err("the Hawkes law is not subcritical at its mean strength".into());
         }
-        Ok(rates.iter().zip(&strength).map(|(rate, g)| vec![rate * g; self.beta.len()]).collect())
+        Ok((rates, strength, k))
     }
 
     pub fn baseline(&self, features: &[f64]) -> Result<Vec<f64>> {

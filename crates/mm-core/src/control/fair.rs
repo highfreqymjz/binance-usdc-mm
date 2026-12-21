@@ -3,6 +3,12 @@ use super::{model::Model, select::ControlInputs, snapshot::LocalContinuation};
 use crate::Result;
 mod calibration;
 
+/// Only excess marks displace the mid. The recurrent background carries
+/// turnover and quadratic variation even when its directional surprise is zero.
+fn excess(n: f64, rate: f64, ns: u64) -> f64 {
+    (-rate).mul_add(ns as f64 * 1e-9, n)
+}
+
 fn support_ns(seconds:f64)->Result<u64>{
     if !(seconds.is_finite() && seconds>0.) {return Err("invalid response support".into());}
     let mut ns=(seconds*1e9).floor() as u64;
@@ -478,6 +484,7 @@ impl<'a> Projection<'a> {
         let cut = response.impact_cut(features)?;
         let conditional = &cut.moments;
         op.numerical_check(memory, &base, conditional)?;
+        let stationary = &op.stationary;
         let mut timing = Vec::new();
         let mut side_lag_ns = [0; 2];
         let mut early = vec![0.; base.len()];
@@ -556,8 +563,8 @@ impl<'a> Projection<'a> {
                     for (j, n) in counts.iter().copied().enumerate() {
                         integrated[j] += probability * n;
                         if let Some(row) = law.parameters.channels[j].kind.impact_index() {
-                            exposure[row] = n;
-                            change += n * conditional[row].jump_ticks;
+                            exposure[row] = excess(n, stationary[j], supported);
+                            change += exposure[row] * conditional[row].jump_ticks;
                             qv += probability * n * conditional[row].second;
                         }
                     }
@@ -748,6 +755,7 @@ impl<'a> Projection<'a> {
         }
         // Contract each trade row with its own moments before reporting side totals.
         let mut contribution = [0.; 2];
+        let mut gross_jump = [0.; 2];
         let mut second = [0.; 2];
         let mut support = [0.; 2];
         let mut diversity = [0.; 2];
@@ -759,9 +767,9 @@ impl<'a> Projection<'a> {
             Some(impact) => impact,
             None => {
                 let mut counts = vec![0.; conditional.len()];
-                for (channel, &n) in law.parameters.channels.iter().zip(total.iter()) {
+                for (j, (channel, &n)) in law.parameters.channels.iter().zip(total.iter()).enumerate() {
                     if let Some(row) = channel.kind.impact_index() {
-                        counts[row] = n;
+                        counts[row] = excess(n, stationary[j], horizon_ns);
                     }
                 }
                 cut.variance(&counts)?
@@ -776,7 +784,9 @@ impl<'a> Projection<'a> {
             };
             let c = conditional[row];
             let k = row % 2;
-            contribution[k] += total[j] * c.jump_ticks;
+            let directional = excess(total[j], stationary[j], horizon_ns);
+            gross_jump[k] += total[j] * c.jump_ticks;
+            contribution[k] += directional * c.jump_ticks;
             second[k] += total[j] * c.second;
             if let Some(qv) = &mut inventory_qv {
                 *qv += terminal[j] * c.second;
@@ -786,7 +796,7 @@ impl<'a> Projection<'a> {
             ordinary_lots[1 - k] += active[j] * c.ordinary_lots;
             if c.supported_mass > 0. {
                 let measured = response.impacts[row].as_ref().ok_or("aligned mark lacks observed impact")?;
-                class_adjustment_ticks[1 - k] += total[j] * (c.jump_ticks - measured.jump_ticks);
+                class_adjustment_ticks[1 - k] += directional * (c.jump_ticks - measured.jump_ticks);
             }
             side_lag_qv[1 - k] += early[j] * c.second;
         }
@@ -858,7 +868,7 @@ impl<'a> Projection<'a> {
             intensity: channels.map(|j| intensity[j]),
             baseline: channels.map(|j| baseline[j]),
             marks: channels.map(|j| total[j]),
-            jump_ticks: channels.map(|j| contribution[j] / total[j]),
+            jump_ticks: channels.map(|j| gross_jump[j] / total[j]),
             raw_contribution_ticks: channels.map(|j| contribution[j]),
             class_adjustment_ticks,
             jump_second_moment: channels.map(|j| {

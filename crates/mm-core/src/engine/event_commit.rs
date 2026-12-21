@@ -83,9 +83,9 @@ impl State {
             _ => None,
         };
         let closed = covered.is_some() || !self.settled_native_terminals.is_empty();
-        if closed { self.realized.feedback.reconcile(&self.settled_native_terminals, covered); }
+        if closed { self.realized.attribution.reconcile(&self.settled_native_terminals, covered); }
         let live = self.live_quality_keys();
-        self.realized.feedback.acknowledge(live, self.clock_ns);
+        self.realized.attribution.acknowledge(live, self.clock_ns);
         if advanced.is_some() || receipt.is_some() || closed {self.observe_quality(receipt);}
         Ok(())
     }

@@ -716,6 +716,10 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// BookTicker observations back to one entry before the oldest open trade.
     quotes: std::collections::VecDeque<TouchQuote>,
     quote_ms: Option<u64>,
+    // Both queue endpoints must follow the last ambiguous cut, including
+    // earlier prints not yet settled when the cut was encountered.
+    #[serde(deserialize_with = "Option::deserialize")]
+    service_cut_ms: Option<u64>,
     trade_ms: Option<u64>,
     /// A discarded partial millisecond cannot later become a singleton.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -794,6 +798,18 @@ pub(in crate::model_lifecycle) struct AttributionCounts {
     refused: std::collections::BTreeMap<String, u64>,
     /// Open trades dropped by an interrupt before their node settled.
     discarded_open: u64,
+    discarded_interrupt: u64,
+    discarded_refusal: u64,
+    discarded_basis: u64,
+    discarded_memory: u64,
+    censored_prints: u64,
+    price_only_receipts: u64,
+    unidentified_external_quotes: u64,
+    regressed_quotes: u64,
+    nodes_same_ms_zero: [u64; 2],
+    nodes_same_ms_move: [u64; 2],
+    nodes_no_update: [u64; 2],
+    nodes_without_weight: [u64; 2],
     /// Sums started again under a new market observation basis.
     basis_resets: u64,
     /// Settled nodes, by side of their first trade: without a quote before
@@ -1171,11 +1187,11 @@ impl TradeImpacts {
         let (best, end) = if side == 0 { (before.1, at.1) } else { (before.2, at.2) };
         let distance = if side == 0 { best - price } else { price - best };
         if distance != (trade.row / 2) as i64 { return; }
-        let initial = if distance == 0 { before.3.map(|q| q[side]) } else { trade.prior_level_atoms };
+        let (Some(before_qty), Some(after_qty)) = (before.3, at.3) else { return };
+        let initial = if distance == 0 { Some(before_qty[side]) } else { trade.prior_level_atoms };
         let Some(initial) = initial.filter(|v| *v > 0) else { return };
         let remaining = if price == end {
-            let Some(q) = at.3 else { return };
-            q[side]
+            after_qty[side]
         } else if (side == 0 && price > end) || (side == 1 && price < end) {
             0
         } else { return };
@@ -1206,11 +1222,13 @@ impl TradeImpacts {
 
     fn interrupt(&mut self, discarded_trade_ms: Option<u64>) {
         self.attribution.discarded_open += self.open.len() as u64;
+        self.attribution.discarded_interrupt += self.open.len() as u64;
         self.break_identification();
         self.censored_trade_ms = self.censored_trade_ms.max(self.trade_ms).max(discarded_trade_ms);
         self.open.clear();
         self.quotes.clear();
         self.quote_ms = None;
+        self.service_cut_ms = None;
         self.trade_ms = None;
         self.features_before = None;
     }
@@ -1288,8 +1306,28 @@ impl TradeImpacts {
         }
     }
 
+    // Keep the native price stream across ambiguous depth cuts. Never
+    // splice quantities or FIFO blocks across the same boundary.
+    fn suspend_service(&mut self) {
+        self.break_identification();
+        self.features_before = None;
+        self.service_cut_ms = self.service_cut_ms.max(self.quote_ms).max(self.trade_ms);
+    }
+
+    fn external_prices(ticker: &mm_core::facts::Ticker, lot: i64,
+                       own: &std::collections::BTreeMap<(i64, i64), i128>) -> bool {
+        lot > 0 && [(1, ticker.bid, ticker.bid_quantity), (-1, ticker.ask, ticker.ask_quantity)]
+            .into_iter().all(|(side, price, shown)| {
+                let upper = own.get(&(side, price)).copied().unwrap_or(0);
+                i128::from(shown) - upper >= i128::from(lot)
+            })
+    }
+
     /// One committed bookTicker at exchange time `ms`.
-    fn observe_quote(&mut self, ticker: &mm_core::facts::Ticker, ms: Option<u64>, tick: i64, forgetting_rate: Option<f64>) {
+    fn observe_quote(&mut self, ticker: &mm_core::facts::Ticker, ms: Option<u64>, tick: i64, forgetting_rate: Option<f64>, price_only: bool) {
+        if ms.zip(self.quote_ms).is_some_and(|(now, last)| now < last) {
+            self.attribution.regressed_quotes += 1;
+        }
         let Some(ms) = ms.filter(|ms| {
             tick > 0 && ticker.bid > 0 && ticker.ask > ticker.bid
                 && ticker.bid % tick == 0 && ticker.ask % tick == 0
@@ -1300,7 +1338,7 @@ impl TradeImpacts {
         };
         self.discount(ticker.receive_ns, forgetting_rate);
         let (bid, ask) = (ticker.bid / tick, ticker.ask / tick);
-        let quantities = (ticker.bid_quantity > 0 && ticker.ask_quantity > 0)
+        let quantities = (!price_only && ticker.bid_quantity > 0 && ticker.ask_quantity > 0)
             .then_some([ticker.bid_quantity, ticker.ask_quantity]);
         self.quote_ms = Some(ms);
         if let Some((last_bid, last_ask)) = self.last_best {
@@ -1332,7 +1370,7 @@ impl TradeImpacts {
     }
 
     fn observe_trade(
-        &mut self, state: &State, trade: &mm_core::facts::PublicTrade, ms: Option<u64>, forgetting_rate: Option<f64>,
+        &mut self, state: &State, trade: &mm_core::facts::PublicTrade, ms: Option<u64>, forgetting_rate: Option<f64>, price_only: bool,
     ) {
         let observed = (|| -> Result<(String, (OpenTrade, f64, f64, usize))> {
             let model = state.model.as_ref().filter(|_| state.model_fault.is_none() && state.model_unavailable.is_none())
@@ -1363,7 +1401,7 @@ impl TradeImpacts {
             let aligned_quantities = (tick > 0 && trade.price % tick == 0)
                 .then(|| (trade.quantity / lot, keyed, trade.price / tick));
             let prior_level_atoms = (|| {
-                if distance == 0 || state.execution.depth_rebased || state.execution.depth_ms? >= ms {
+                if price_only || distance == 0 || state.execution.depth_rebased || state.execution.depth_ms? >= ms {
                     return None;
                 }
                 let sign = if trade.side < 0 { 1 } else { -1 };
@@ -1385,10 +1423,14 @@ impl TradeImpacts {
                     self.discount(trade.receive_ns, forgetting_rate);
                     self.settle();
                     self.censored_trade_ms = Some(self.censored_trade_ms.map_or(t, |old| old.max(t)));
-                    self.attribution.discarded_open += self.open.len() as u64;
-                    self.open.clear();
-                    self.break_identification();
-                    self.features_before = None;
+                    // A lagging ticker may still close strictly older price
+                    // nodes. Only the refused millisecond is unidentifiable.
+                    while self.open.back().is_some_and(|trade| trade.ms == t) {
+                        self.open.pop_back();
+                        self.attribution.discarded_open += 1;
+                        self.attribution.discarded_refusal += 1;
+                    }
+                    self.suspend_service();
                 } else {
                     self.interrupt(ms);
                 }
@@ -1400,15 +1442,17 @@ impl TradeImpacts {
             let mut attribution = std::mem::take(&mut self.attribution);
             attribution.basis_resets += 1;
             attribution.discarded_open += self.open.len() as u64;
+            attribution.discarded_basis += self.open.len() as u64;
             // Committed native ticks do not depend on mark bins or excitation scales.
             let quotes = std::mem::take(&mut self.quotes);
             let quote_ms = self.quote_ms;
+            let service_cut_ms = self.service_cut_ms;
             let identified_events = std::mem::take(&mut self.identified_events);
             let (pending_break, refused, without_quote) =
                 (self.pending_break, self.identified_services_refused, self.identified_without_quote);
             *self = Self {
                 market_basis_sha256: Some(basis), censored_trade_ms, identified_events, pending_break,
-                quotes, quote_ms,
+                quotes, quote_ms, service_cut_ms,
                 identified_services_refused: refused, identified_without_quote: without_quote,
                 attribution,
                 ..Self::default()
@@ -1446,6 +1490,8 @@ impl TradeImpacts {
         self.trade_ms = Some(current.ms);
         if self.censored_trade_ms.is_none_or(|censored| current.ms > censored) {
             self.open.push_back(current);
+        } else {
+            self.attribution.censored_prints += 1;
         }
         self.settle();
     }
@@ -1507,10 +1553,13 @@ impl TradeImpacts {
                 Some(quote) if quote.0 < ms => Some(quote),
                 _ => quotes.find(|quote| quote.0 < ms),
             };
-            let (Some(before), Some(at)) = (before, at) else {
+            let (Some(mut before), Some(at)) = (before, at) else {
                 self.attribution.nodes_without_quote += 1;
                 continue;
             };
+            if self.service_cut_ms.is_some_and(|cut| before.0 <= cut) {
+                before.3 = None;
+            }
             let side = node[0].side;
             let alignable = node.iter().all(|trade| trade.side == side && trade.aligned_quantities
                 .is_some_and(|(_, ordinary, _)| trade.category.is_some() || ordinary.is_none()));
@@ -1533,10 +1582,18 @@ impl TradeImpacts {
                     if unique { self.record_identified_service(&trade, before, at); }
                     let (total_lots, ordinary_lots, _) = trade.aligned_quantities.expect("alignable");
                     let last = position + 1 == order.len();
+                    // Partition the observed net displacement. A sweep may refill
+                    // before the final ticker. Do not invent an outward jump and
+                    // its reversal from print prices alone.
+                    let endpoint = if side == 0 { at.1 } else { at.2 };
                     let next_best = if last {
-                        if side == 0 { at.1 } else { at.2 }
+                        endpoint
                     } else {
-                        node[order[position + 1]].aligned_quantities.expect("alignable").2
+                        let price = node[order[position + 1]].price;
+                        let ticks = node[order[position + 1]].aligned_quantities.expect("alignable").2;
+                        if price == trade.price { resting_best }
+                        else if side == 0 { ticks.min(resting_best).max(endpoint.min(resting_best)) }
+                        else { ticks.max(resting_best).min(endpoint.max(resting_best)) }
                     };
                     let other_change = if last {
                         if side == 0 { at.2.checked_sub(before.2) } else { at.1.checked_sub(before.1) }
@@ -1571,7 +1628,7 @@ impl TradeImpacts {
                         class.observe_aligned(mm_core::joint::response::AlignedTradeMark {
                             total_lots, ordinary_lots,
                             price_offset_ticks, bid_change_ticks, ask_change_ticks,
-                            touch_quantities: if single {
+                            touch_quantities: if single && at.0 == ms {
                                 before.3.zip(at.3).map(|(before, after)| {
                                     mm_core::joint::response::TouchQuantities { before, after }
                                 })
@@ -1604,7 +1661,6 @@ impl TradeImpacts {
                 self.attribution.nodes_unclassed[side] += 1;
                 continue;
             }
-            self.attribution.nodes_attributed[side] += 1;
             let mut cluster=std::collections::BTreeMap::new();
             let shared = node.len() > 1;
             for (index, trade) in node.iter().enumerate() {
@@ -1613,10 +1669,13 @@ impl TradeImpacts {
                 let weight = trade.joint_weight;
                 if weight <= 0. { continue; }
                 let sum = self.sum(trade.row, category);
-                // Score the forecast this J had before it enters the mean.
+                // All prints in the same exchange node share the pre-node
+                // forecast. Never score one print using a sibling's label.
+                let (entry, prior) = cluster.entry((trade.row, category))
+                    .or_insert(([sum[JUMP_WEIGHT], 0., 0.], sum[JUMP]));
                 let mut next = *sum;
-                if sum[JUMP_WEIGHT] > 0.0 {
-                    let error = jump - sum[JUMP] / sum[JUMP_WEIGHT];
+                if entry[0] > 0.0 {
+                    let error = jump - *prior / entry[0];
                     next[SCORED] += weight;
                     next[ERROR] += weight * error;
                     next[ERROR_SQUARED] += weight * error * error;
@@ -1627,20 +1686,31 @@ impl TradeImpacts {
                     next[SHARED] += weight;
                 }
                 if next.iter().all(|value| value.is_finite()) {
-                    let entry = cluster.entry((trade.row, category))
-                        .or_insert([sum[JUMP_WEIGHT], 0., 0.]);
                     *sum = next;
                     entry[1] += weight;
                     entry[2] += weight * jump;
                 }
             }
-            if cluster.is_empty() { continue; }
+            if cluster.is_empty() {
+                self.attribution.nodes_without_weight[side] += 1;
+                continue;
+            }
+            self.attribution.nodes_attributed[side] += 1;
+            // Both streams have passed ms. Within a continuous price run,
+            // no update means unchanged end price, not a service observation.
+            if at.0 < ms {
+                self.attribution.nodes_no_update[side] += 1;
+            } else if jump == 0. {
+                self.attribution.nodes_same_ms_zero[side] += 1;
+            } else {
+                self.attribution.nodes_same_ms_move[side] += 1;
+            }
             // For class a, r_a = W_old / (W_old + w_node).
             // The normalized Gram update is D_r G D_r + z zᵀ, where
             // z_a = (w_node, sum(w J)_node) / (W_old + w_node).
             // No further multiplication on quiet ticks. This preserves the
             // single-node identity exactly even for very old sparse rows.
-            for [old, w, x] in cluster.values_mut() {
+            for ([old, w, x], _) in cluster.values_mut() {
                 let total = *old + *w;
                 *old /= total;
                 *w /= total;
@@ -1648,14 +1718,14 @@ impl TradeImpacts {
             }
             self.normalized_cluster_products.retain_mut(|(keys, products)| {
                 for key in keys {
-                    if let Some([ratio, _, _]) = cluster.get(key) {
+                    if let Some(([ratio, _, _], _)) = cluster.get(key) {
                         for value in products.iter_mut() { *value *= *ratio; }
                     }
                 }
                 products[0] > 0.
             });
-            for (&a, &[_, w, x]) in &cluster {
-                for (&b, &[_, v, y]) in cluster.range(a..) {
+            for (&a, &([_, w, x], _)) in &cluster {
+                for (&b, &([_, v, y], _)) in cluster.range(a..) {
                     if w*v == 0. { continue; }
                     let key=[a,b];
                     let i=match self.normalized_cluster_products.binary_search_by_key(&key, |pair|pair.0) {
@@ -1680,6 +1750,8 @@ impl TradeImpacts {
         if (!self.open.is_empty() || self.quotes.len() > 1) && memory_short() {
             // The trades already contributed to their frequencies. Drop the
             // incomplete association window without assigning it an outcome.
+            self.attribution.discarded_open += self.open.len() as u64;
+            self.attribution.discarded_memory += self.open.len() as u64;
             self.break_identification();
             self.censored_trade_ms = self.censored_trade_ms.max(self.trade_ms);
             self.open.clear();
@@ -2071,24 +2143,36 @@ impl Learning {
     /// Each public aggressive trade of a covered batch contributes its
     /// event marks once, and each bookTicker the mid they are read on. A
     /// batch excluded from training ends the run.
-    pub(super) fn observe_trades(&mut self, batch: &LearningReceipt<'_>, forgetting_rate: Option<f64>) {
+    pub(super) fn observe_trades(&mut self, batch: &LearningReceipt<'_>, forgetting_rate: Option<f64>, price_only: bool) {
         if self.through.as_ref().is_some_and(|cut| batch.record_sequence <= cut.sequence) { return }
-        if batch.training_exclusion.is_some() || batch.causal_gap.is_some() {
-            self.interrupt_trades_for_receipt(batch);
-            return;
+        // Only the assembler admits receipts here. Exclusions, gaps and
+        // epoch transitions already terminated the previous price stream.
+        if price_only {
+            self.trade_impacts.attribution.price_only_receipts += 1;
+            self.trade_impacts.suspend_service();
         }
         let ms = Self::transaction_ms(batch);
         for fact in &batch.frame.facts {
             match fact {
                 mm_core::input::Fact::PublicTrade(trade) => {
-                    self.trade_impacts.observe_trade(batch.applied_state, trade, ms, forgetting_rate);
+                    self.trade_impacts.observe_trade(batch.applied_state, trade, ms, forgetting_rate, price_only);
                 }
-                mm_core::input::Fact::Ticker(ticker) => self.trade_impacts.observe_quote(
-                    ticker, ms, batch.applied_state.config.contract.units().tick, forgetting_rate,
-                ),
+                mm_core::input::Fact::Ticker(ticker) => {
+                    let state = batch.applied_state;
+                    let units = state.config.contract.units();
+                    if !state.own_displayed_bounds().is_ok_and(|own|
+                        TradeImpacts::external_prices(ticker, units.lot, own))
+                    {
+                        self.trade_impacts.attribution.unidentified_external_quotes += 1;
+                        self.interrupt_trades_for_receipt(batch);
+                        return;
+                    }
+                    self.trade_impacts.observe_quote(ticker, ms, units.tick, forgetting_rate, price_only);
+                }
                 _ => {}
             }
         }
+        if price_only { return; }
         // The covariates this batch left are the state the next batch's
         // trades arrive in.
         self.trade_impacts.features_before = batch.applied_state.market.as_ref()
@@ -2649,6 +2733,89 @@ fn feature_coordinates(features: &[f64], bid_rate: f64, ask_rate: f64) -> Result
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+    #[test]
+    fn external_prices_require_one_residual_lot_on_each_side() {
+        let ticker = mm_core::facts::Ticker {
+            bid: 100, ask: 101, bid_quantity: 10, ask_quantity: 12, receive_ns: 1,
+        };
+        let mut upper = std::collections::BTreeMap::from([((1,100), 8), ((-1,101), 10)]);
+        assert!(TradeImpacts::external_prices(&ticker, 2, &upper));
+        upper.insert((1,100), 9);
+        assert!(!TradeImpacts::external_prices(&ticker, 2, &upper));
+        upper.insert((1,100), 0);
+        upper.insert((-1,101), 12);
+        assert!(!TradeImpacts::external_prices(&ticker, 2, &upper));
+    }
+
+    fn pending_node() -> TradeImpacts {
+        let mut x = TradeImpacts::default();
+        x.sums.resize_with(2, Vec::new);
+        x.joint_sums.resize_with(2, Vec::new);
+        x.quotes.push_back(TouchQuote(99, 10, 11, Some([5, 5]), false));
+        x.quote_ms = Some(99);
+        x.trade_ms = Some(100);
+        x.open.push_back(OpenTrade {
+            row: 0, side: 0, category: Some(0), total_category: None,
+            aligned_quantities: Some((1, Some(1), 10)), prior_level_atoms: None,
+            joint_weight: 1., price: 10, ms: 100, receive_ns: 1, trade_id: 1, trade_ids: None,
+        });
+        x
+    }
+
+    #[test]
+    fn sweep_only_owns_observed_displacement_and_scores_before_node() {
+        for (price, end_bid) in [(8, 10), (8, 9), (10, 9)] {
+            let mut x = pending_node();
+            let mut next = x.open[0];
+            next.price = price;
+            next.aligned_quantities = Some((1, Some(1), price));
+            next.trade_id = 2;
+            x.open.push_back(next);
+            x.quotes.push_back(TouchQuote(100, end_bid, 11, None, false));
+            x.quote_ms = Some(101);
+            x.trade_ms = Some(101);
+            x.settle();
+            let sum = x.sums[0][0];
+            let displacement = (end_bid - 10) as f64 / 2.;
+            assert_eq!(sum[JUMP], displacement);
+            assert_eq!(sum[JUMP_SQUARED], displacement * displacement);
+            assert_eq!(sum[SCORED], 0.);
+        }
+    }
+
+    #[test]
+    fn quantity_break_does_not_erase_price_or_create_service() {
+        let mut x = pending_node();
+        x.suspend_service();
+        x.quotes.push_back(TouchQuote(100, 9, 10, Some([5, 5]), false));
+        x.quote_ms = Some(101);
+        x.trade_ms = Some(101);
+        x.settle();
+        assert_eq!(x.sums[0][0][JUMP], -1.);
+        assert_eq!(x.attribution.nodes_same_ms_move, [1, 0]);
+        assert_eq!(x.drain_identified_events(), [IdentifiedEvent::Break]);
+    }
+
+    #[test]
+    fn zero_update_and_missing_endpoint_are_distinct() {
+        for same_ms in [true, false] {
+            let mut x = pending_node();
+            if same_ms { x.quotes.push_back(TouchQuote(100, 10, 11, None, false)); }
+            x.quote_ms = Some(101);
+            x.trade_ms = Some(101);
+            x.settle();
+            assert_eq!(x.attribution.nodes_no_update[0], u64::from(!same_ms));
+            assert_eq!(x.attribution.nodes_same_ms_zero[0], u64::from(same_ms));
+            assert_eq!(x.sums[0][0][JUMP_WEIGHT], 1.);
+            assert_eq!(x.sums[0][0][JUMP], 0.);
+        }
+        let mut x = pending_node();
+        x.interrupt(None);
+        assert!(x.open.is_empty() && x.quotes.is_empty());
+        assert_eq!(x.attribution.discarded_interrupt, 1);
+        assert_eq!(x.attribution.nodes_attributed, [0, 0]);
+    }
+
     #[test]
     fn ticker_leading_first_print_preserves_strict_predecessor() {
         let mut impacts = TradeImpacts::default();

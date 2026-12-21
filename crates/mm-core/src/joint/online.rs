@@ -596,6 +596,10 @@ impl ProjectedNaturalGradient {
         free.extend((0..n).filter(|&j| !held[j]));
         factor.clear();
         factor.extend_from_slice(r);
+        // R is upper triangular. Before the first held column every
+        // column is already pivoted. Every subsequent rotation mixes
+        // rows whose entries in that prefix are identically zero.
+        let prefix = held.iter().position(|&h| h).unwrap_or(n);
         for (i, &column) in free.iter().enumerate() {
             for k in (i+1..=column).rev() {
                 let b = factor[k*n+column];
@@ -603,10 +607,12 @@ impl ProjectedNaturalGradient {
                 let a = factor[i*n+column];
                 let norm = a.hypot(b);
                 let (c, s) = (a / norm, b / norm);
-                for j in 0..n {
-                    let (u, v) = (factor[i*n+j], factor[k*n+j]);
-                    factor[i*n+j] = c.mul_add(u, s*v);
-                    factor[k*n+j] = c.mul_add(v, -s*u);
+                let (top, bottom) = factor.split_at_mut(k*n);
+                let pivot_row = &mut top[i*n+prefix..(i+1)*n];
+                for (x, y) in pivot_row.iter_mut().zip(&mut bottom[prefix..n]) {
+                    let (u, v) = (*x, *y);
+                    *x = c.mul_add(u, s*v);
+                    *y = c.mul_add(v, -s*u);
                 }
                 factor[i*n+column] = norm;
                 factor[k*n+column] = 0.0;
@@ -931,24 +937,25 @@ impl ProjectedNaturalGradient {
                 channel.weights.iter().chain(candidate.excitation[target].iter().flatten())
                     .zip(direction).map(|(value, delta)| value + delta),
             );
-            if proposal.iter().any(|value| !value.is_finite()) {
-                return Err("online estimator: excitation overflow".into());
-            }
             let clamped = &mut clamped[target];
             Self::project(r, weights, proposal, projected, clamped, information, factor, free, offset)?;
             if clamped.contains(&true) {
                 // dc on the free coordinates, the held set fixed:
                 // I_FF dc = D_FZ y_Z + I_FZ (v + dA)_Z − D_FF c, c = Π(y)_F − y_F.
                 offset.clear();
-                offset.extend((0..n).map(|f| {
-                    (0..n).map(|k| {
-                        if clamped[k] {
-                            sensitivity[f * n + k] * proposal[k]
-                        } else {
-                            -sensitivity[f * n + k] * (projected[k] - proposal[k])
-                        }
-                    }).sum::<f64>()
+                // Only the free rows enter the tangent solve. Reuse the
+                // same displacement vector across rows of D.
+                offset.resize(n, 0.);
+                information.clear();
+                information.extend((0..n).map(|k| if clamped[k] {
+                    proposal[k]
+                } else {
+                    proposal[k] - projected[k]
                 }));
+                for &f in free.iter() {
+                    offset[f] = sensitivity[f*n..(f+1)*n].iter()
+                        .zip(information.iter()).map(|(d, x)| d*x).sum();
+                }
                 Self::solve_free(factor, clamped, free, offset, |k| v[k] + correction[k])?;
                 for (j, tangent) in correction.iter_mut().enumerate() {
                     if !clamped[j] {
@@ -982,21 +989,25 @@ impl ProjectedNaturalGradient {
             let (mut log, mut sum) = (0., 0.);
             let mut mono_rate = None;
             for (i, channel) in law.channels.iter().enumerate() {
-                // Only the incumbent has the frozen endpoint. Recompute every
-                // trial, including all backtracks, under its own parameters.
-                let (b, rate) = if let Some(points) = frozen {
-                    (points[i].baseline, points[i].rate)
-                } else {
-                    let b = channel.baseline(features)?;
-                    (b, intensity(&law.excitation[i], endpoint_h, b))
+                let b = match frozen {
+                    Some(points) => points[i].baseline,
+                    None => channel.baseline(features)?,
                 };
-                sum += rate;
-                if same == Some(i) { mono_rate = Some(rate); }
                 let mean = intensity(&law.excitation[i], integrated_h, b * dt);
                 if !mean.is_finite() || mean < 0. { return Err("invalid integrated intensity".into()); }
                 log -= mean;
+                // A silent interval has only a compensator. A singleton
+                // needs only its own rate. Only multi-mark packets depend
+                // on the sum of all endpoint intensities.
+                if extra == 0. && counts[i] == 0 { continue; }
+                let rate = match frozen {
+                    Some(points) => points[i].rate,
+                    None => intensity(&law.excitation[i], endpoint_h, b),
+                };
+                sum += rate;
                 if counts[i] == 0 { continue; }
-                if same != Some(i) { log += counts[i] as f64 * rate.ln(); }
+                if same == Some(i) { mono_rate = Some(rate); }
+                else { log += counts[i] as f64 * rate.ln(); }
                 let m = &channel.marks;
                 for (bin, &count) in m.bins.iter().zip(&mark_counts[i]) {
                     if count > 0 { log += count as f64 * bin.probability.ln(); }
@@ -1671,7 +1682,7 @@ impl OnlineFilter {
             if !(seconds.is_finite() && seconds > 0. && refresh.is_finite()) {
                 return Err("invalid covered book exposure".into());
             }
-            let baseline = parameters.baseline(&group.features)?;
+            parameters.check_baseline_features(&group.features)?;
             let stepped = staged.step(
                 parameters,
                 &group.start_memory,
@@ -1701,8 +1712,10 @@ impl OnlineFilter {
             }
             parameters.book_exposure_seconds = seconds;
             parameters.book_refresh_hz = refresh;
-            for (mean, rate) in parameters.mean_baseline.iter_mut().zip(baseline) {
-                *mean += (rate - *mean) * (dt / seconds);
+            // The step freezes every left-limit baseline before either
+            // acceptance or rejection. Do not evaluate the sigmoid twice.
+            for (mean, point) in parameters.mean_baseline.iter_mut().zip(&self.workspace.step.endpoint) {
+                *mean += (point.baseline - *mean) * (dt / seconds);
             }
             self.workspace.interval = self.pending_learning.take();
         }

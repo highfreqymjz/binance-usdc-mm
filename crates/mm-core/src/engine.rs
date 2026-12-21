@@ -1339,6 +1339,8 @@ pub enum EventOf<C, M, D, R, F> {
         mono_gap_ns: u64,
         wall_gap_ns: i64,
     },
+    /// Statistical origin for public-only learning with no execution mandate.
+    BeginPublicStudy,
 }
 /// Halt latched when the service is asked to stop.
 pub const SHUTDOWN_HALT: &str = "shutdown_requested";
@@ -2213,6 +2215,7 @@ mod margin;
 mod plan_preparation;
 mod model_contract;
 mod market_refresh;
+pub mod fill_attribution;
 pub mod realized;
 mod external_depth;
 mod decision_inputs;
@@ -2705,6 +2708,14 @@ impl Engine {
     /// See `Journal::fit_to_disk`.
     pub fn fit_journal_to_disk(&mut self, configured: u64) -> Result<()> {
         self.journal.fit_to_disk(configured)
+    }
+    /// Research-only, consumes diagnostic deltas without changing the estimator.
+    pub fn drain_research(&mut self) -> serde_json::Value {
+        let state = Arc::make_mut(&mut self.state);
+        match state.market.as_mut() {
+            Some(m) => Arc::make_mut(m).calibration.drain_research(),
+            None => serde_json::Value::Array(Vec::new()),
+        }
     }
     pub fn state(&self) -> &State {
         &self.state

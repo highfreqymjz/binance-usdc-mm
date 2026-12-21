@@ -95,6 +95,26 @@ impl State {
         Ok(((pair.0 as f64+pair.1 as f64)*0.5,until,ticker,evidence))
     }
 
+    // The baseline is defined only on exact external sizes. Never use the
+    // upper or lower endpoint of an ambiguous display as a point estimate.
+    fn external_microprice(&self, t: &crate::facts::Ticker, mid: f64) -> Option<f64> {
+        let own = self.own_displayed_index().ok()?;
+        let units = self.config.contract.units();
+        let external = |side, price, quantity: i64| {
+            let key = (side, price);
+            let upper = own.totals.get(&key).copied().unwrap_or(0);
+            if upper != own.certain.get(&key).copied().unwrap_or(0) { return None; }
+            let depth = i128::from(quantity) - upper;
+            (depth >= i128::from(units.lot)).then_some(depth as f64)
+        };
+        let bid = (t.bid / units.tick) as f64;
+        let ask = (t.ask / units.tick) as f64;
+        if (bid + ask) * 0.5 != mid { return None; }
+        let b = external(1, t.bid, t.bid_quantity)?;
+        let a = external(-1, t.ask, t.ask_quantity)?;
+        Some(mid + (ask - bid) * 0.5 * ((b - a) / (b + a)))
+    }
+
     pub(super) fn public_mid(&self, now: u64) -> Result<(f64, u64)> {
         self.public_cut(now).map(|(mid, until, _, _)| (mid, until))
     }
@@ -128,7 +148,7 @@ impl State {
             let features = observed.as_ref().ok().and_then(|v| v.as_deref());
             calibration.advance_labels(now, mid, until, features.and_then(|z| z.get(1)).copied());
             let update = observed.as_ref().map_err(Clone::clone).and_then(|v| v.as_deref().ok_or_else(|| "missing market features".to_owned()))
-                .and_then(|z| calibration.observe(model, now, mid, until, z, &memory));
+                .and_then(|z| calibration.observe(model, now, mid, until, self.external_microprice(ticker, mid), z, &memory));
             let live = match update {
                 Ok(live) => live,
                 Err(reason) => { calibration.refuse(reason); None }

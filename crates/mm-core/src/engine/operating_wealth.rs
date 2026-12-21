@@ -186,6 +186,17 @@ impl State {
         projection.record(sequence, before, event, self);
         self.operating_ledger = projection;
     }
+    // Only BeginPublicStudy can establish a learning origin without
+    // a service identity. No authority or account state may accompany it.
+    pub fn public_study(&self) -> bool {
+        self.learning_origin.is_some() && self.service_identity.is_none()
+            && self.config.mandate.operating.is_none() && self.adapter_binding.is_some()
+            && self.halted.contains("reconciliation_required")
+            && !self.position_confirmed && self.recovery.is_none()
+            && self.control.is_none() && self.ledger.position == 0
+            && self.ledger.trade_count() == 0
+    }
+
     /// Require settled facts before removing the model used by protection.
     pub fn check_model_retirement(&self, now_ns: u64) -> Result<()> {
         // Inventory may be carried across epochs: the ledger and the
@@ -198,6 +209,9 @@ impl State {
         if !self.execution_settled() {
             return Err("model epoch retirement requires settled execution".into());
         }
+        // Study epochs replace only market memory. The execution check
+        // above applies even here. No production account gate changes.
+        if self.public_study() { return Ok(()); }
         if !self.position_confirmed
                 || self
                     .recovery

@@ -119,8 +119,11 @@ impl MarketState {
         }
         if let Some(distance) = distance {
             let kind = crate::joint::hawkes::EventKind::trade(trade.side < 0, distance);
-            if let Some(channel) = law.parameters.channel_index(kind) {
-                self.calibration.trade(kind.impact_index().ok_or("invalid trade impact row")?,trade.receive_ns)?;
+            // A sweep consumes its side even beyond the modeled event ladder.
+            let channel = law.parameters.channel_index(kind);
+            let row = channel.map(|_| kind.impact_index().ok_or("invalid trade impact row")).transpose()?;
+            self.calibration.trade(trade.side, row, trade.receive_ns)?;
+            if let Some(channel) = channel {
                 self.evaluation.trade(trade.side);
                 self.memory.excite(&law.parameters, channel, &Mark { quantity: trade.quantity / lot, offset: 0 })?;
             }
@@ -170,7 +173,7 @@ impl MarketState {
     }
     pub fn degrade(&mut self, reason: impl Into<String>) {
         self.features = None;
-        self.calibration = Default::default();
+        self.calibration.reset_basis();
         self.evaluation = Default::default();
         self.degraded = Some(reason.into());
     }
@@ -193,28 +196,13 @@ pub fn depth_imbalance(
     Ok(depth.imbalance(levels).flatten())
 }
 
-/// External cumulative imbalance at dyadic scales plus the installed
-/// scale. Missing coverage has no entry. Ambiguous coverage has None.
-pub fn depth_imbalances(
+/// Same external touch as the fitted covariate, with independent own bounds.
+pub fn touch_imbalance(
     book: &Book,
     own_displayed: &BTreeMap<(i64, i64), i128>,
     certain: &BTreeMap<(i64, i64), i128>,
-    installed: usize,
-) -> BTreeMap<usize, Option<f64>> {
-    let mut out = BTreeMap::new();
-    let Some(depth) = DepthView::new(book, own_displayed, certain) else { return out };
-    let mut k = 1usize;
-    while let Some(value) = depth.imbalance(k) {
-        out.insert(k, value);
-        let Some(next) = k.checked_mul(2) else { break };
-        k = next;
-    }
-    if installed > 0 && !installed.is_power_of_two()
-        && let Some(value) = depth.imbalance(installed)
-    {
-        out.insert(installed, value);
-    }
-    out
+) -> Option<f64> {
+    DepthView::new(book, own_displayed, certain)?.imbalance(1).flatten()
 }
 
 type Display = BTreeMap<(i64, i64), i128>;

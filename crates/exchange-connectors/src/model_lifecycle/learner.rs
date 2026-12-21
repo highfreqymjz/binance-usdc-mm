@@ -2005,6 +2005,7 @@ impl ExecutionStatistics {
 
     fn law(
         &self,
+        public_only: bool,
         now:u64,
         market: &MarketStatistics,
         spread: Option<i64>,
@@ -2043,7 +2044,9 @@ impl ExecutionStatistics {
         Ok(ExecutionLaw {
             service: None,
             queue_removal,
-            confirmation_latency: Some(self.commands.law()?),
+            // No authenticated requests or operation clocks exist in a
+            // public study. Absence is explicit and cannot authorize quotes.
+            confirmation_latency: if public_only { None } else { Some(self.commands.law()?) },
             // Attached by the host from the disposal depth statistics.
             disposal_depth: None,
             touch_depth: None,
@@ -2855,18 +2858,34 @@ impl LearnerState {
         after: &Arc<State>,
     ) -> Result<()> {
         config.public_learning.as_ref().ok_or("execution learning requires a public policy")?;
-        if matches!(event, Event::BeginWarmup) {
+        if matches!(event, Event::BeginWarmup | Event::BeginPublicStudy) {
             self.execution.interrupt(after);
             self.previous = Some((sequence, hash));
             return Ok(());
         }
-        let authorization = config.core.mandate.operating.as_ref();
-        let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
-        let previous = self.previous;
         self.memory_continuity_interrupted |= matches!(event, Event::ClockDiscontinuity { .. }
             | Event::PublicHistoryOrigin { .. } | Event::MarketRecovered { .. })
             || after.has_model_input_gap();
 
+        let clock_interrupted = matches!(event, Event::ClockDiscontinuity { .. })
+            || after.clock_ns < before.clock_ns;
+        let after_covered = private_calibration::covered(after);
+        let public_continuous = !clock_interrupted && after_covered && private_calibration::covered(before);
+        if after.calibration_index_budget_bytes() < before.calibration_index_budget_bytes() {
+            self.restore_index_budgets(after);
+        }
+        // A public study never creates a decision, order, private fill,
+        // funded continuation, or liquidation obligation. Preserve the
+        // identical market exposure update and exact WAL identity.
+        if after.public_study() {
+            self.statistics.observe(before, after, event, sequence, public_continuous);
+            self.previous = Some((sequence, hash));
+            return Ok(());
+        }
+
+        let authorization = config.core.mandate.operating.as_ref();
+        let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
+        let previous = self.previous;
         // State sequence is not a WAL identity. Bind both queue entry and
         // label formation to the very same committed observation, including
         // decisions evaluated asynchronously before subsequent records.
@@ -2886,15 +2905,8 @@ impl LearnerState {
             None
         };
 
-        if after.calibration_index_budget_bytes() < before.calibration_index_budget_bytes() {
-            self.restore_index_budgets(after);
-        }
         let execution = &mut self.execution;
 
-        let clock_interrupted = matches!(event, Event::ClockDiscontinuity { .. })
-            || after.clock_ns < before.clock_ns;
-        let after_covered = private_calibration::covered(after);
-        let public_continuous = !clock_interrupted && after_covered && private_calibration::covered(before);
         let rows = mm_core::learning::committed_fills(before, event, after)?;
         let (fills, repeated_history_fills) = queue_entry::booked_fills(&rows, after, |key| {
             execution.entry.needs_fill_history(key)
@@ -2906,7 +2918,7 @@ impl LearnerState {
         execution.entry.observe(before, event, after, cut.as_deref(), &fills, &zero_fill_terminals);
         execution.entry.observe_censored_fills(after, &repeated_history_fills);
         execution.observe_execution(before, event, after);
-        execution.queue_removal.observe_pure(before, after, event, public_continuous && !clock_interrupted);
+        execution.queue_removal.observe_pure(before, after, event, public_continuous);
         execution.queue_removal.observe_pending_fills(&repeated_history_fills);
         execution.queue_removal.observe(
             before, event, after, &execution.entry, public_continuous, &fills, &zero_fill_terminals,
@@ -2963,7 +2975,7 @@ impl LearnerState {
 fn candidate_shares_basis(market: &MarketLaw, candidate: &super::public_learner::MarketCandidate) -> bool {
     market.matches_memory_basis(
         &candidate.instrument, candidate.time_origin_ns,
-        &MarketFeature::law(candidate.imbalance_levels), &candidate.parameters,
+        &MarketFeature::law(crate::learning_window::TOUCH_LEVELS), &candidate.parameters,
     )
 }
 
@@ -2987,7 +2999,7 @@ fn market_law(
         parameters: candidate.parameters.clone(),
         parameters_sha256: candidate.parameters_sha256.clone(),
         conditional_exposure,
-        features: MarketFeature::law(candidate.imbalance_levels).to_vec(),
+        features: MarketFeature::law(crate::learning_window::TOUCH_LEVELS).to_vec(),
         trained_through: Watermark {
             sequence: candidate.trained_through.sequence,
             chain_sha256: candidate.trained_through.chain_hash.clone(),
@@ -3304,6 +3316,7 @@ impl QuotePublisher {
     /// release, if any, for the lifecycle to install on the event thread.
     pub(super) fn solve(
         &mut self,
+        public_only: bool,
         config: &ConfigFile,
         current: &mut LearnerState,
         spread: Option<i64>,
@@ -3417,8 +3430,13 @@ impl QuotePublisher {
         // One prospective law for this immutable live cut. Only a pending
         // replacement requires materialization before the renewal decision.
         let mut checked_market = None;
+        // Public studies have no control continuation to overwrite a stale
+        // refusal. Report the disposition of this cut's candidate only.
+        if public_only { current.last_refusal = None; }
+        let mut deferred = None;
         let candidate = incumbent.filter(|candidate| {
             if pinned.is_some_and(|installed| !candidate_shares_basis(&installed.market, candidate)) {
+                deferred = Some("market basis pinned by obligations or unqualified replacement");
                 return false;
             }
             let Some(through) = exposure_through.as_ref() else { return false };
@@ -3429,6 +3447,7 @@ impl QuotePublisher {
                     || !candidate_shares_basis(&installed.market, candidate))
                 && !current.has_candidate_stays(candidate, state)
             {
+                deferred = Some("market parameters await covered exposure on candidate basis");
                 // A new fit replaces the installed parameters only with stays
                 // observed on its memory basis: the installed ones when it
                 // shares that basis, else its own (`CandidateExposure`,
@@ -3448,7 +3467,10 @@ impl QuotePublisher {
                     && (latest.sequence > prior.sequence
                         || (latest.sequence == prior.sequence && latest.chain_hash == prior.chain_sha256))
             });
-            if !covers_prior { return false; }
+            if !covers_prior {
+                deferred = Some("market candidate does not cover prior evidence");
+                return false;
+            }
             if replacement.is_some() {
                 let law = market_law(candidate, current.statistics.condition_exposure_for(
                     candidate, observed_state.and_then(|state| state.model.as_deref()).map(|m| &m.market),
@@ -3459,6 +3481,7 @@ impl QuotePublisher {
             }
             true
         });
+        if public_only { current.last_refusal = deferred.map(str::to_owned); }
         let mut revised_market = None;
         // The model whose control this pass solves.
         let cold_start_needs_memory = |market: &MarketLaw, sequence: u64, state: &State| {
@@ -3502,7 +3525,7 @@ impl QuotePublisher {
             let needs_model = model.as_ref().is_none_or(|(m, _)| {
                 m.market.parameters_sha256 != candidate.parameters_sha256
                     || m.market.time_origin_ns != candidate.time_origin_ns
-                    || m.market.features.as_slice() != MarketFeature::law(candidate.imbalance_levels).as_slice()
+                    || m.market.features.as_slice() != MarketFeature::law(crate::learning_window::TOUCH_LEVELS).as_slice()
                     // A review reads the public evidence. Restamping the
                     // same observations at a later WAL cut would invalidate
                     // useful generator rows without changing that evidence.
@@ -3680,7 +3703,7 @@ impl QuotePublisher {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
             let refreshed = match &withheld {
                 Some(reason) => Err(format!("incomplete execution evidence: {reason}")),
-                None => current.execution.law(state.clock_ns,&current.statistics, spread, through.clone()),
+                None => current.execution.law(public_only, state.clock_ns,&current.statistics, spread, through.clone()),
             }
                 .and_then(|mut law| {
                     law.disposal_depth = current.exit_depth.published();
@@ -3798,7 +3821,7 @@ impl QuotePublisher {
             // current authoritative account and market cut independently.
             // The continuation, its model and the release all stand at the
             // snapshot's cut: the event thread hands over confirmed cuts only.
-            let solve_cut = current.position.clone();
+            let solve_cut = if public_only { None } else { current.position.clone() };
             // The disposal depth law tracks the inventories this funded
             // continuation can hold (#407 K4/K6), not the model's support.
             // This solve runs on a copy: the host applies the requirement to
@@ -3842,11 +3865,13 @@ impl QuotePublisher {
             // A replacement with observed stays is a model-only request
             // until Core atomically installs its reconstructed memory. Never decay the old coordinates with the new betas,
             // channel scales, feature schema or time origin.
-            let same_epoch = solve_cut.as_ref().is_some_and(|(_, _, state)| state.model.as_ref()
+            let same_epoch = current.position.as_ref().is_some_and(|(_, _, state)| state.model.as_ref()
                 .is_some_and(|installed| installed.market.shares_memory_basis(&m.market)));
             if !same_epoch {
                 snapshot = None;
-                current.last_refusal = Some("Unknown: awaiting installation of the market memory basis".into());
+                if !public_only {
+                    current.last_refusal = Some("Unknown: awaiting installation of the market memory basis".into());
+                }
             }
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| same_epoch && !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };

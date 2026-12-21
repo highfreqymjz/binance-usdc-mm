@@ -164,6 +164,8 @@ impl State {
             && old.market_basis_sha256()? == model.market_basis_sha256()? {
             market.calibration=previous.calibration.clone();
             market.evaluation=previous.evaluation.clone();
+        } else if let Some(previous) = self.market.as_deref() {
+            market.calibration.carry_measurements(&previous.calibration);
         }
         if replacing {
             model.market.prehistory_cut_at(Some(formed_ns), now_ns)?;

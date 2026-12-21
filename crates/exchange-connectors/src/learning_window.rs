@@ -110,8 +110,6 @@ pub(crate) struct PublicRun {
 pub(crate) struct PublicPiece {
     pub start: f64,
     pub continues: bool,
-    /// The depth imbalance at each sampled count, keyed by level count.
-    pub imbalances: Arc<BTreeMap<usize, Option<f64>>>,
     pub event: PublicEvent,
 }
 
@@ -119,31 +117,17 @@ fn count(map: &mut BTreeMap<String, u64>, key: &str) {
     *map.entry(key.to_owned()).or_default() += 1;
 }
 
-// One persistent book root. Own bounds are part of the key because
-// private receipts can reclassify displayed lots without a depth event.
-#[derive(Clone)]
-struct DepthSample {
-    book: mm_core::facts::Book,
-    levels: usize,
-    own: BTreeMap<(i64, i64), i128>,
-    certain: BTreeMap<(i64, i64), i128>,
-    values: Arc<BTreeMap<usize, Option<f64>>>,
-}
+/// Both sides of the external best quote define the covariate.
+pub(crate) const TOUCH_LEVELS: usize = 1;
 
 /// Applies the receipt gates to committed public batches and keeps the
 /// coverage boundary: a batch the gates refuse ends the run.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Assembler {
-    #[serde(skip)]
-    depth: Option<Arc<DepthSample>>,
-    #[serde(skip)]
-    depth_short: bool,
     spec: Spec,
-    /// Book levels per side of the depth imbalance covariate in force
-    /// (the public learner's choice, `public_learner::DepthLevels`).
-    levels: usize,
     last_time: Option<f64>,
     breaks: BTreeMap<String, u64>,
+    pub(crate) missing_inputs: BTreeMap<String, u64>,
     /// Coverage origin of the open run.
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     public_start: Option<f64>,
@@ -152,49 +136,28 @@ pub(crate) struct Assembler {
 }
 
 impl Assembler {
-    pub(crate) fn new(spec: Spec, levels: usize) -> Result<Self> {
+    pub(crate) fn new(spec: Spec) -> Result<Self> {
         spec.validate()?;
-        if levels == 0 {
-            return Err("the depth imbalance needs at least one level".into());
-        }
         Ok(Self {
-            depth: None,
-            depth_short: false,
             spec,
-            levels,
             last_time: None,
             breaks: BTreeMap::new(),
+            missing_inputs: BTreeMap::new(),
             public_start: None,
             epoch_by_source: BTreeMap::new(),
         })
     }
-    /// Only after all other gates have passed at this receipt. Never
-    /// substitute a shorter observation into the incumbent feature.
-    pub(crate) fn shorter_depth(&self) -> Option<&BTreeMap<usize, Option<f64>>> {
-        if !self.depth_short { return None; }
-        self.depth.as_deref().map(|d| d.values.as_ref())
-    }
-
-    /// A new level count for the records from now on.
-    pub(crate) fn set_levels(&mut self, levels: usize) -> Result<()> {
-        if levels == 0 {
-            return Err("the depth imbalance needs at least one level".into());
-        }
-        self.levels = levels;
-        Ok(())
-    }
-    /// The level count in force.
-    pub(crate) fn levels(&self) -> usize {
-        self.levels
-    }
     pub(crate) fn breaks(&self) -> &BTreeMap<String, u64> {
         &self.breaks
+    }
+    pub(crate) fn source_changed(&self, batch: &crate::session::LearningReceipt<'_>) -> bool {
+        self.epoch_by_source.get(&batch.frame.source).is_some_and(|previous| *previous != batch.frame.epoch)
     }
     pub(crate) fn has_open_run(&self) -> bool {
         self.public_start.is_some()
     }
     pub(crate) fn end(&mut self, reason: &str) {
-        count(&mut self.breaks, reason);
+        if self.public_start.is_some() { count(&mut self.breaks, reason); }
         self.public_start = None;
         self.last_time = None;
     }
@@ -205,14 +168,16 @@ impl Assembler {
         batch: &crate::session::LearningReceipt<'_>,
         core_trade_clock_rejected: bool,
         last_tick: usize,
-    ) -> Result<Option<PublicPiece>> {
-        self.depth_short = false;
+    ) -> Result<(Option<PublicPiece>, bool)> {
         let frame = batch.frame;
         let observation = frame.facts.iter().find_map(|fact| match fact {
             mm_core::input::Fact::PublicObservation(value) => Some(value),
             _ => None,
         });
-        let sample = match self.accept(state, batch) {
+        // Keep native price continuity separate from depth covariates.
+        // Neither an epoch change nor a causal gap may cross this boundary.
+        let mut price_only = false;
+        let sample = match self.accept(state, batch, &mut price_only) {
             Ok(sample) => sample,
             Err(reason) => {
                 self.end(&reason);
@@ -220,8 +185,8 @@ impl Assembler {
             }
         };
         self.epoch_by_source.insert(frame.source.clone(), frame.epoch);
-        let Some((start, end, covariates, continues, imbalances)) = sample else {
-            return Ok(None);
+        let Some((start, end, covariates, continues)) = sample else {
+            return Ok((None, price_only));
         };
         let trade = if let Some(trade) = frame.joint_aggregate_trade()? {
             let lot = state.config.contract.units().lot;
@@ -245,7 +210,7 @@ impl Assembler {
         if let Some(print) = trade {
             let Some(d) = state.public_prints.trade_distance else {
                 self.end("unidentified_trade_distance");
-                return Ok(None);
+                return Ok((None, price_only));
             };
             if d <= last_tick as u64 {
                 marks.push((EventKind::trade(print.side < 0, d), print.lots));
@@ -258,10 +223,9 @@ impl Assembler {
                 matches!(kind, EventKind::NetDepth { ticks, .. } if *ticks <= last_tick as u64)
             }));
         }
-        Ok(Some(PublicPiece {
+        Ok((Some(PublicPiece {
             start,
             continues,
-            imbalances,
             event: PublicEvent {
                 clock_divisor:frame.receive_ns,
                 end,
@@ -271,16 +235,18 @@ impl Assembler {
                 trade, marks,
                 covariates,
             },
-        }))
+        }), false))
     }
-    /// The gates, in order: exclusion, identified gap, source epoch, own
+    /// The gates, in order after the caller checks the source epoch:
+    /// exclusion, identified gap, own
     /// display ambiguity, market inputs, freshness, support, causal cut,
     /// monotone clock.
     fn accept(
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
-    ) -> Result<Option<(f64, f64, [f64; mm_core::control::model::MARKET_COVARIATES], bool, Arc<BTreeMap<usize, Option<f64>>>)>> {
+        price_only: &mut bool,
+    ) -> Result<Option<(f64, f64, [f64; mm_core::control::model::MARKET_COVARIATES], bool)>> {
         let frame = batch.frame;
         if let Some(reason) = &batch.training_exclusion {
             return Err(format!("training receipt excluded: {reason}"));
@@ -288,28 +254,26 @@ impl Assembler {
         if let Some(reason) = &batch.causal_gap {
             return Err(format!("causal history gap: {reason}"));
         }
-        if self
-            .epoch_by_source
-            .get(&frame.source)
-            .is_some_and(|previous| *previous != frame.epoch)
-        {
-            self.end("source_epoch_changed");
-        }
+
         // A level where an own order may or may not show (the Core's two
         // bounds differ: an order in flight, an unresolved amendment) cannot
         // tell own from external quantity: its changes are no public event
         // and its quantity is no external liquidity. Where the touch or the
         // imbalance levels read one, this observation ends.
-        if own_ambiguous_within(state, self.levels)? {
+        if own_ambiguous_within(state, TOUCH_LEVELS)? {
+            *price_only = state.current_depth_until_ns(batch.apply_ns).is_some()
+                && !state.public_sources.values().any(|c| c.last_receive_ns > frame.receive_ns);
             return Err(OWN_AMBIGUOUS.into());
         }
         let mark = state.current_official_mark();
-        let inputs = state.reference_price.is_some()
-            && mark.is_some()
-            && state.current_mark_until_ns(batch.apply_ns).is_some()
-            && state.current_depth_until_ns(batch.apply_ns).is_some();
-        if !inputs {
-            self.end("market_inputs_unavailable");
+        let missing = if state.reference_price.is_none() { Some("reference") }
+            else if mark.is_none() { Some("mark") }
+            else if state.current_mark_until_ns(batch.apply_ns).is_none() { Some("mark_validity") }
+            else if state.current_depth_until_ns(batch.apply_ns).is_none() { Some("depth_validity") }
+            else { None };
+        if let Some(reason) = missing {
+            count(&mut self.missing_inputs, reason);
+            self.end(reason);
             return Ok(None);
         }
         let mark = mark.expect("checked");
@@ -350,25 +314,12 @@ impl Assembler {
         }
         self.last_time = Some(time);
         let certain = state.own_displayed_certain()?;
-        if !self.depth.as_ref().is_some_and(|last| last.levels == self.levels
-            && last.book.epoch == state.book.epoch && last.book.shares_queue_depth(&state.book)
-            && &last.own == own && &last.certain == certain) {
-            self.depth = Some(Arc::new(DepthSample {
-                book: state.book.clone(), levels: self.levels, own: own.clone(), certain: certain.clone(),
-                values: Arc::new(mm_core::control::market::depth_imbalances(&state.book, own, certain, self.levels)),
-            }));
-        }
-        let imbalances = self.depth.as_ref().ok_or("depth sample unavailable")?.values.clone();
-        self.depth_short = !imbalances.contains_key(&self.levels)
-            && imbalances.values().any(Option::is_some);
-        let imbalance = imbalances.get(&self.levels).copied().flatten()
-            .ok_or("traded market depth imbalance unavailable")?;
+        let imbalance = mm_core::control::market::touch_imbalance(&state.book, own, certain)
+            .ok_or("external touch imbalance unavailable")?;
         let continues = self.public_start.is_some();
         let start = *self.public_start.get_or_insert(time);
-        if !continues {
-            count(&mut self.breaks, "prior");
-        }
-        Ok(Some((start, time, [imbalance], continues, imbalances)))
+
+        Ok(Some((start, time, [imbalance], continues)))
     }
 }
 
@@ -376,9 +327,9 @@ impl Assembler {
 /// own and external quantity.
 pub(crate) const OWN_AMBIGUOUS: &str = "own display ambiguous at the touch or the imbalance levels";
 
-/// Touch consumes two external levels. The imbalance can reach deeper.
+/// Reject ambiguity only inside the observed feature support.
 pub(crate) fn own_ambiguous_within(state: &mm_core::engine::State, levels: usize) -> Result<bool> {
     Ok(mm_core::control::market::ambiguous_depth(
-        &state.book, state.own_displayed_bounds()?, state.own_displayed_certain()?, levels.max(2),
+        &state.book, state.own_displayed_bounds()?, state.own_displayed_certain()?, levels,
     ))
 }

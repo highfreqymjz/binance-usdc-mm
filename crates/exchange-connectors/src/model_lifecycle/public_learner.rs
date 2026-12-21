@@ -28,9 +28,8 @@ use mm_core::{
 };
 
 pub(in crate::model_lifecycle) mod official_mark;
-pub(in crate::model_lifecycle) mod depth_levels;
 
-const WINDOW_FORMAT: &str = "joint-ladder-runs-v6";
+const WINDOW_FORMAT: &str = "joint-ladder-touch-v7";
 const BATCH_OBSERVATION: &str = "joint-ladder-packets-v9";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -80,9 +79,6 @@ pub struct MarketCandidate {
     pub trained_through: CoreWatermark,
     pub evidence: CandidateEvidence,
     pub prospective: Option<ProspectiveEvidence>,
-    /// Book levels per side of its depth imbalance covariate: the count in
-    /// force when its window was collected (`depth_levels::DepthLevels`).
-    pub imbalance_levels: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +221,8 @@ impl ProspectiveScore {
     fn observe(
         &mut self,
         record: &PublicEvent,
+        events: &[(usize, i64)],
+        imbalance: f64,
         seed: Option<&Parameters>,
         ordinal: u64,
         watermark: u64,
@@ -253,11 +251,6 @@ impl ProspectiveScore {
                 return;
             }
         }
-        // Project onto the installed event domain. Out-of-domain prints
-        // are never reassigned to the touch.
-        let packet:Vec<_>=record.marks.iter().filter_map(|&(kind,lots)|
-            learned.channel_index(kind).map(|channel|(channel,lots))).collect();
-        let events = packet.as_slice();
         if let Err(reason) = self.filter.collect_learning_events(learned, time, events)
         {
             self.failure = Some(reason);
@@ -270,7 +263,7 @@ impl ProspectiveScore {
             learned,
             time,
             events,
-            Some(&record.covariates),
+            Some(&[imbalance]),
             watermark,
         ) {
             self.failure = Some(reason);
@@ -317,6 +310,7 @@ pub(super) struct PublicState {
     last_deep_record:u64,
     window_channels:Vec<u64>,
     compacted_records:u64,
+    observation_ns: [u64; 4],
     /// The records the window held when the running fit started.
     fit_read: u64,
     incumbent: Option<MarketCandidate>,
@@ -324,7 +318,7 @@ pub(super) struct PublicState {
     trainer: Option<(Scored, Parameters)>,
     /// At least one complete covered packet has been scored after adoption.
     qualified: bool,
-    // One outstanding job until its result is drained. A depth change
+    // One outstanding job until its result is drained. A reduced memory budget
     // signals cancellation without admitting a second copy of the window.
     adopting: Option<Arc<std::sync::atomic::AtomicBool>>,
     fits_started: u64,
@@ -340,8 +334,6 @@ pub(super) struct PublicState {
     /// fit starts only after its preceding trainer has been retired.
     #[serde(deserialize_with = "Option::deserialize")]
     mark_discount: Option<f64>,
-    /// The depth imbalance's level count and its evidence.
-    depth_levels: depth_levels::DepthLevels,
 }
 
 #[derive(Serialize)]
@@ -384,7 +376,6 @@ pub(super) struct FitJob {
     last_run_serial: Option<u64>,
     mark_bins: MarkBins,
     mark_forgetting_per_second: Option<f64>,
-    imbalance_levels: usize,
     last_tick: usize,
     /// The window's span: from its first record's receipt to its last
     /// before the cut (ns).
@@ -408,7 +399,7 @@ impl FitJob {
     pub(super) fn run(self, between: &mut dyn FnMut()) -> Result<Scored> {
         fit(
             &self.policy, &self.contract, &self.instrument, self.runs, self.window_evicted_records,
-            self.cut, self.last_run_serial, &self.mark_bins, self.mark_forgetting_per_second, self.imbalance_levels, self.last_tick,
+            self.cut, self.last_run_serial, &self.mark_bins, self.mark_forgetting_per_second, self.last_tick,
             self.deadline, &self.cancelled, between,
         )
     }
@@ -431,6 +422,9 @@ struct Status<'a> {
     window_aggressor_events: [u64; 2],
     window_channel_counts:Vec<(EventKind,u64)>,
     compacted_records:u64,
+    missing_inputs: Option<&'a std::collections::BTreeMap<String,u64>>,
+    window_starts: u64,
+    observation_ns: [u64; 4],
     fit_running: bool,
     fits_started: u64,
     fits_refused: u64,
@@ -458,27 +452,8 @@ struct Status<'a> {
     /// counters and the identified services the Official-Mark learner could
     /// not record.
     public_service: PublicServiceReport,
-    /// The depth imbalance's level count: in force, the candidates held,
-    /// those dropped under a memory shortage, the covered-count losses, the
-    /// changes, and the leading accumulated gain with its standard error.
-    depth_levels: DepthLevelsReport,
     /// None of this is an order outcome or an economic qualification.
     economic_qualification: &'static str,
-}
-
-#[derive(Serialize)]
-struct DepthLevelsReport {
-    in_force: usize,
-    candidates: usize,
-    dropped: Vec<usize>,
-    uncovered: u64,
-    changes: u64,
-    /// Seconds from the last change to the latest receipt, while no fit
-    /// with the new count has been adopted (the window collecting for it:
-    /// `window_records`, `window_aggressor_events`); None otherwise.
-    collecting_since_change_seconds: Option<f64>,
-    leading: Option<(usize, f64, Option<f64>, f64)>,
-    scoring: &'static str,
 }
 
 fn adaptive_evidence(seed:&Parameters, learned: &Parameters, stats: &mm_core::joint::online::OnlineStats) -> bool {
@@ -524,7 +499,6 @@ impl PublicState {
     }
 
     fn interrupt_scores(&mut self) -> Result<()> {
-        self.depth_levels.interrupt();
         if self.adopting.is_some() && !self.qualified {
             return Ok(());
         }
@@ -550,22 +524,6 @@ impl PublicState {
             )
     }
 
-    fn restart_depth_fit(&mut self, levels: usize, receive_ns: u64, reason: &str) -> Result<()> {
-        let gate = self.gate.as_mut().ok_or("public gate was not opened")?;
-        gate.set_levels(levels)?;
-        self.depth_levels.switch(levels, receive_ns);
-        gate.end("depth_levels_changed");
-        self.cancel_work();
-        if let Some((trainer,_)) = &self.trainer {
-            self.mark_discount = Some(trainer.score.filter.stats.estimator.forgetting.rate);
-        }
-        self.trainer = None;
-        self.qualified = false;
-        self.clear_window();
-        self.last_decision = Some(format!("depth imbalance levels {levels} selected by {reason}; collecting a new fit"));
-        Ok(())
-    }
-
     /// Takes one committed public batch through the gates, and what they
     /// accept into the window and the scores.
     fn consume(
@@ -576,32 +534,33 @@ impl PublicState {
     ) -> Result<()> {
         let state = batch.applied_state;
         if self.gate.is_none() {
-            self.gate = Some(Assembler::new(spec.clone(), self.depth_levels.in_force)?);
+            self.gate = Some(Assembler::new(spec.clone())?);
         }
         let last_tick = self.last_tick();
         let gate = self.gate.as_mut().ok_or("public gate was not opened")?;
         let receive_ns = batch.frame.receive_ns;
         if receive_ns < self.last_receive_ns {
             gate.end("receive_clock_regressed");
+            self.official_mark.interrupt_trades();
         }
         // The score uses only installed channels. The batch window also
         // observes the next physical tick, independent of the imbalance rank.
         let windowing = fisher_bytes(last_tick) <= state.calibration_index_budget_bytes() as usize
             || !self.qualified;
-        let piece = gate.push_public(state, batch, core_trade_clock_rejected, last_tick)?;
-        let coverage_open = gate.has_open_run();
-        let mut selected_depth = None;
-        if let Some(samples) = gate.shorter_depth()
-            && let Some(levels) = self.depth_levels.shorten(samples) {
-            self.restart_depth_fit(levels, receive_ns, "observed coverage")?;
+        if gate.source_changed(batch) {
+            gate.end("source_epoch_changed");
+            self.official_mark.interrupt_trades();
         }
+        let start = std::time::Instant::now();
+        let (piece, price_only) = gate.push_public(state, batch, core_trade_clock_rejected, last_tick)?;
+        self.observation_ns[0] += start.elapsed().as_nanos() as u64;
+        let coverage_open = piece.is_some();
         if !windowing && self.held != 0 {
             self.clear_window();
         }
         if let Some(piece) = piece {
             if !piece.continues || self.run_serial == 0 {
                 self.official_mark.interrupt(batch.record_sequence, "public conditioning run changed");
-                self.official_mark.interrupt_trades();
                 self.run_serial += 1;
                 if windowing {
                     // A run that never held a record leaves nothing behind.
@@ -628,32 +587,25 @@ impl PublicState {
                     events: Default::default(),
                 }));
             }
-            // Score only the trainer's closed interval. The current
-            // receipt has not yet changed its covariates or packet counts.
-            if !piece.continues || self.adopting.is_some() {
-                self.depth_levels.interrupt();
-            }
-            if self.adopting.is_none() && let Some((trainer, learned)) = &self.trainer {
-                selected_depth = self.depth_levels.observe(
-                    &piece.event, self.run_serial, batch.record_sequence, &piece.imbalances,
-                    learned, &trainer.score,
-                )?;
-            }
-            let mut event = piece.event;
+            let event = &piece.event;
             self.collected = self.collected.saturating_add(1);
-            let ordinal = self.run_serial;
             if (self.adopting.is_none() || self.qualified) && let Some((trainer, learned)) = &mut self.trainer {
+                let packet: Vec<_> = event.marks.iter().filter_map(|&(kind, lots)|
+                    learned.channel_index(kind).map(|channel| (channel, lots))).collect();
+                let start = std::time::Instant::now();
                 trainer.score.observe(
-                    &event,
+                    event, &packet, event.covariates[0],
                     Some(&trainer.candidate.parameters),
-                    ordinal,
+                    self.run_serial,
                     batch.record_sequence,
                     learned,
                 );
+                self.observation_ns[1] += start.elapsed().as_nanos() as u64;
                 if let Some(reason) = &trainer.score.failure {
                     return Err(reason.clone());
                 }
             }
+            let mut event = piece.event;
             if windowing {
                 // A failed or repeatedly rejected fit must not grow
                 // its next input indefinitely. Retain the rolling suffix,
@@ -707,18 +659,21 @@ impl PublicState {
                 }
             }
         }
+        let start = std::time::Instant::now();
         if !coverage_open {
             self.interrupt_scores()?;
             self.official_mark.interrupt(batch.record_sequence, "public conditioning coverage closed");
-            self.official_mark.interrupt_trades_for_receipt(batch);
+            if !price_only {
+                self.official_mark.interrupt_trades_for_receipt(batch);
+            }
         }
         // The trade stream's own learned forgetting rate (1/s), when an
         // online estimator of it is running.
         let forgetting_rate = self.active_candidates().find_map(|(_, filter)| {
             Some(filter?.stats.estimator.forgetting.rate)
         });
-        if coverage_open {
-            self.official_mark.observe_trades(batch, forgetting_rate);
+        if coverage_open || price_only {
+            self.official_mark.observe_trades(batch, forgetting_rate, price_only);
         }
         // Every batch hands the identification stream over in node order:
         // the identified services, the moves of the resting best that end a
@@ -756,11 +711,7 @@ impl PublicState {
             );
         }
         self.last_receive_ns = receive_ns;
-        // A depth switch must not drop this receipt from service,
-        // official mark or the current trial's event stream.
-        if self.qualified && let Some(levels) = selected_depth {
-            self.restart_depth_fit(levels, receive_ns, "prospective evidence")?;
-        }
+        self.observation_ns[2] += start.elapsed().as_nanos() as u64;
         Ok(())
     }
 
@@ -884,8 +835,14 @@ impl PublicState {
                 && let Ok(next) = mm_core::control::model::model_time(spec.time_origin_ns, frame.receive_ns)
                 && seed.score.filter.stats.memory.as_ref().is_none_or(|memory| next > memory.time)
             {
+                // Challengers close the preceding interval inside observe.
+                // Charge this earlier trainer close to the same trainer timer.
+                let close = std::time::Instant::now();
                 seed.score.filter.finish_learning_interval(learned)?;
+                self.observation_ns[1] += close.elapsed().as_nanos() as u64;
+                let publication = std::time::Instant::now();
                 self.publish()?;
+                self.observation_ns[3] += publication.elapsed().as_nanos() as u64;
             }
             self.consume(
                 spec,
@@ -1020,7 +977,6 @@ impl PublicState {
             // the rate the bins' evidence ages at (0 before one exists).
             mark_forgetting_per_second: self.mark_discount,
             last_tick: self.last_tick(),
-            imbalance_levels: self.gate.as_ref().map_or(self.depth_levels.in_force, crate::learning_window::Assembler::levels),
             window_ns,
             deadline: None,
         })
@@ -1037,10 +993,6 @@ impl PublicState {
             Err(reason) => { self.refuse_fit(reason); return; }
         };
         let mut learned = trainer.candidate.parameters.clone();
-        if trainer.candidate.imbalance_levels != self.depth_levels.in_force {
-            self.refuse_fit("depth coverage changed while fitting".into());
-            return;
-        }
         if self.qualified && self.incumbent.as_ref().is_some_and(|c|
             c.parameters.channels.len() >= learned.channels.len()) {
             self.refuse_fit("no wider causal channel support".into());
@@ -1060,7 +1012,6 @@ impl PublicState {
         if let CandidateEvidence::Warmup(warmup) = &candidate.evidence {
             self.mark_bins = warmup.mark_bins.clone();
         }
-        self.depth_levels.reset_fit();
         self.qualified = false;
         self.trainer = Some((trainer, learned));
         self.last_refusal = None;
@@ -1137,7 +1088,6 @@ impl PublicState {
             parameters: learned.clone(),
             parameters_sha256: identity,
             trained_through: cut,
-            imbalance_levels: seed.candidate.imbalance_levels,
             evidence: CandidateEvidence::Online(OnlineEvidence {
                 seed_parameters_sha256: seed.candidate.parameters_sha256.clone(),
                 seed_parameters: seed.candidate.parameters.clone(),
@@ -1171,7 +1121,6 @@ impl PublicState {
     /// later observations. No synthetic model or publication is counted.
     fn refute_trial(&mut self, reason: String) -> Result<()> {
         let (seed, _) = self.trainer.take().ok_or("public trial without a trainer")?;
-        self.depth_levels.reset_fit();
         self.mark_discount = Some(seed.score.filter.stats.estimator.forgetting.rate);
         if self.qualified {
             self.incumbent = None;
@@ -1217,20 +1166,6 @@ impl PublicState {
         breaks.truncate(16);
         super::learner::encode_status(
             &Status {
-                depth_levels: DepthLevelsReport {
-                    in_force: self.depth_levels.in_force,
-                    candidates: self.depth_levels.candidates(),
-                    dropped: self.depth_levels.dropped.clone(),
-                    uncovered: self.depth_levels.uncovered,
-                    changes: self.depth_levels.changes,
-                    collecting_since_change_seconds: self.depth_levels.changed_ns
-                        .filter(|_| self.trainer.is_none() && !self.qualified)
-                        .map(|changed| self.last_receive_ns.saturating_sub(changed) as f64 / 1e9),
-                    // (count, gain, standard error, effective samples)
-                    leading: self.depth_levels.gains.iter().max_by(|a, b| a.1.sum.total_cmp(&b.1.sum))
-                        .map(|(levels, gain)| (*levels, gain.sum, gain.standard_error(), gain.effective_samples())),
-                    scoring: "paired online marked Hawkes likelihood with independent parameters and memory per depth",
-                },
                 official_mark: self.official_mark.status(),
                 started_at,
                 contract,
@@ -1245,6 +1180,9 @@ impl PublicState {
                 window_breaks: breaks.into_iter().collect(),
                 window_aggressor_events: self.aggressors,
                 compacted_records:self.compacted_records,
+                window_starts:self.run_serial,
+                missing_inputs:self.gate.as_ref().map(|g| &g.missing_inputs),
+                observation_ns:self.observation_ns,
                 window_channel_counts:EventKind::ladder(self.last_tick()).zip(self.window_channels.iter().copied()).collect(),
                 fit_running,
                 fits_started: self.fits_started,
@@ -1338,7 +1276,7 @@ fn fit_public_market(
             .start_covariates
             .map(|covariates| public_segment(run.start, covariates));
         for event in run.events.iter() {
-            if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("depth fit superseded".into()); }
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("market fit superseded".into()); }
             if event.trade.is_some() && !event.batch_trade_time(&mut previous_sample) {
                 if let Some(window) = segment.take().filter(|window| window.end > window.start) {
                     windows.push(window);
@@ -1423,7 +1361,7 @@ fn fit_public_market(
         super::resource_pressure::host_shortage().filter(|cause| !cause.is_cpu()).map(|_| Termination::ResourceRefused)
     };
     let fit = fitting::fit_hawkes_batches(&request, &endpoints, super::background::yield_to_foreground, &mut stop)?;
-    if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("depth fit superseded".into()); }
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("market fit superseded".into()); }
     let open_segment = open_window_index
         .map(|index| &request.windows[index])
         .or(open_zero_duration.as_ref());
@@ -1431,7 +1369,7 @@ fn fit_public_market(
         use mm_core::joint::hawkes::{Mark, Memory};
         let mut memory = Memory::empty(parameters, window.start)?;
         for &(time, channel, quantity) in &window.events {
-            if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("depth fit superseded".into()); }
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("market fit superseded".into()); }
             if time > memory.time {
                 memory.advance(parameters, time)?;
             }
@@ -1484,7 +1422,6 @@ fn fit(
     last_run_serial: Option<u64>,
     mark_bins: &MarkBins,
     mark_forgetting_per_second: Option<f64>,
-    imbalance_levels: usize,
     last_tick: usize,
     deadline: Option<std::time::Instant>,
     cancelled: &std::sync::atomic::AtomicBool,
@@ -1546,7 +1483,6 @@ fn fit(
         parameters,
         trained_through: cut,
         prospective: None,
-        imbalance_levels,
         evidence: CandidateEvidence::Warmup(WarmupEvidence {
             shape_covariance: fit.shape_covariance,
             window_sha256,

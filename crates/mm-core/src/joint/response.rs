@@ -844,6 +844,7 @@ struct Node {
 /// cᵀ∫₀ᵛe^{Ds}ds on the dyadic nodes v₀2^m, with D and c for the remainder
 /// below v₀. Coordinates are (channel j, decay k) ↦ j·K + k.
 pub struct ResponseOperator {
+    pub(crate) stationary: Vec<f64>,
     // Immutable operator owns the cache. Only the adjoint is reusable:
     // information roots, observations, service and risk are read every cut.
     adjoint:std::sync::Mutex<Option<Arc<Adjoint>>>,
@@ -1324,6 +1325,7 @@ impl ResponseOperator {
             propagator, counts: integrate(&integral),
         }).chain(std::iter::once(terminal)).collect();
         let op = Self {
+            stationary: law.stationary_mark_rates()?,
             adjoint:Default::default(),
             directions,
             beta: law.beta.clone(), excitation: law.excitation.clone(), multiplicity,

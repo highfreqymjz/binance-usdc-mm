@@ -38,7 +38,6 @@ fn revalidation_never_reprices_or_enlarges_the_signed_order() {
 pub struct Target {
     pub price_ticks: [i64; 2],
     pub size_lots: [i64; 2],
-    pub renewal_premium_ticks: [f64; 2],
     pub renewal_lots: [Option<i64>; 2],
     pub entry_lots: [Option<i64>; 2],
     pub headroom_lots: [i64; 2],
@@ -71,7 +70,6 @@ pub enum Eligibility {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Priority {
-    pub measured_wait_ratios: Option<[f64; 2]>,
     pub keep_seconds: f64,
     pub replace_seconds: f64,
 }
@@ -120,7 +118,6 @@ fn priority(
         new.passage(clock, s, true, new.projected_depth[s]? + 1.)
     ).filter(|t| t.is_finite()) else { return Some(QueueComparison::OnlyCurrent) };
     Some(QueueComparison::Both(Priority {
-        measured_wait_ratios: i.feedback.wait_ratios(s, f),
         keep_seconds,
         replace_seconds,
     }))
@@ -415,26 +412,17 @@ pub(crate) fn target(
     let pending = [0, 1].map(|s| i.locked[s]
         || old[s].is_some_and(|o| !o.resting || o.command_pending));
     let priced = [0, 1].map(|s| !pending[s] && risk[s].risk_limit_lots > 0);
-    let mut keep = super::risk::keep_risk(i, &fair, &risk, before);
+    let mut keep = super::risk::keep_risk(&risk);
     let mut prices = passive;
     for s in 0..2 {
         if !priced[s] { continue; }
         let reference = passive[s].max(1).checked_mul(tick).ok_or("block price overflow")?;
         let m = i.contract.minimum_maker_lots(reference, closing[s])?;
         let cost = super::risk::reservation_cost(&risk, s, before[s], m, &fair);
-        // Opening increases this side's inventory potential. Closing
-        // releases the opposite potential. Reuse the integral only when
-        // the relevant calibrated variance is unchanged.
-        let j = if before[s] < 0 { 1-s } else { s };
-        let renewal_cost = if risk[j].calibrated_variance == keep[j].calibrated_variance {
-            cost
-        } else {
-            super::risk::reservation_cost(&keep, s, before[s], m, &fair)
-        };
         risk[s].inventory_width = cost;
-        risk[s].half_width = risk[s].required_width(before[s]) + cost;
-        keep[s].inventory_width = renewal_cost;
-        keep[s].half_width = keep[s].required_width(before[s]) + renewal_cost;
+        risk[s].half_width = risk[s].required_width() + cost;
+        keep[s].inventory_width = cost;
+        keep[s].half_width = keep[s].required_width() + cost;
         prices[s] = sustainable_price(s, fair.price, risk[s].half_width, keep[s].half_width, passive[s])?;
     }
     if let Some(o) = old[1] {
@@ -450,7 +438,7 @@ pub(crate) fn target(
     if crossed_targets(priced, prices) {
         return Err("crossed passive quotes".into());
     }
-    let mut resting_room = keep.map(|r| r.risk_limit_lots);
+    let resting_room = keep.map(|r| r.risk_limit_lots);
     let mut renewal_lots = [None; 2];
     let mut entry_lots = [None; 2];
     for s in 0..2 {
@@ -458,10 +446,6 @@ pub(crate) fn target(
         if !priced[s] { continue; }
         let Some(price) = o.price_ticks.checked_mul(tick) else { continue };
         if !i.depth.permits(s, price, top) { continue; }
-        if before[s] >= 0 {
-            let Ok(m) = i.contract.minimum_post_lots(price) else { continue };
-            resting_room[s] = keep[s].sizing_room(before[s], m, fair.distinct_time_mass[s]);
-        }
         renewal_lots[s] = Some(super::risk::renewal_capacity(
             &keep, s, before[s], o.price_ticks, held[s], &fair,
         ).min(resting_room[s]));
@@ -553,23 +537,8 @@ pub(crate) fn target(
             continue;
         }
         minimum_lots[s] = Some(minimum);
-        risk[s].risk_limit_lots = risk[s].sizing_room(before[s], minimum, fair.distinct_time_mass[s])
-            .min(keep[s].sizing_room(before[s], minimum, fair.distinct_time_mass[s]));
         let economic_cap = super::risk::priced_lots(&risk, s, before[s], prices[s], minimum, &fair);
-        // Price a same-level unwind on the entire proposed block. An
-        // unsafe resting order can still only shrink at its current price.
-        // A change of identity must not make a target profitable only
-        // until it rests. Entry timing already covers cancel timing;
-        // only a worse measured renewal premium or variance needs pricing.
-        let economic_cap = if !resize[s] && economic_cap > 0
-            && (keep[s].required_width(before[s]) > risk[s].required_width(before[s])
-                || (before[s] >= 0 && keep[s].calibrated_variance > risk[s].calibrated_variance)
-                || (before[s] < 0 && keep[1-s].calibrated_variance < risk[1-s].calibrated_variance))
-        {
-            economic_cap.min(super::risk::renewal_capacity(
-                &keep, s, before[s], prices[s], economic_cap, &fair,
-            ))
-        } else { economic_cap };
+        // Entry already includes cancellation risk and the same inventory cost.
         entry_lots[s] = Some(economic_cap);
         if resize[s] {
             let n = economic_cap.min(limit).min(closing[s]);
@@ -678,14 +647,9 @@ pub(crate) fn target(
                 ),
             };
             priority_checks[s] = Some(p);
-            let horizon = fair.horizon_ns as f64 * 1e-9;
-            let mut wait = [p.keep_seconds, p.replace_seconds];
-            if let Some([a,b]) = p.measured_wait_ratios {
-                wait = [wait[0].min(horizon) * a, wait[1].min(horizon) * b];
-            }
             // First-service time is a queue cost proxy, not time to
             // liquidate the whole order. Keep the old rank on a tie.
-            current * wait[1] >= improved * wait[0]
+            current * p.replace_seconds >= improved * p.keep_seconds
         });
         sides[s] = if retain {
             eligibility[s] = Eligibility::RetainPriority;
@@ -820,7 +784,6 @@ pub(crate) fn target(
         priority: priority_checks,
         price_ticks: prices,
         size_lots: size,
-        renewal_premium_ticks: keep.map(|r| r.selection.premium_ticks),
         renewal_lots,
         entry_lots,
         headroom_lots: cap,

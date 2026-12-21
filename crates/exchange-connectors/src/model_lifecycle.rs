@@ -1116,8 +1116,10 @@ impl Lifecycle {
             self.status.refusal = Some(reason);
         }
     }
+    pub(crate) fn study_status(&self) -> &Status { &self.status }
     pub fn publish_status(&mut self) {
         self.writer.publish(&self.status);
     }
 
 }
+pub(crate) const STUDY_REPORT_INTERVAL: std::time::Duration = public_learner::STATUS_INTERVAL;

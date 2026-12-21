@@ -19,6 +19,7 @@ pub struct SideQuality {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Quality {
     pub matched_windows: u64,
+    pub last_attribution: [Option<super::fill_attribution::Attribution>; 2],
     pub matched_reports: u64,
     pub mean_first_receipt_wait_ns: Option<f64>,
     pub bbo_seconds: f64,
@@ -30,7 +31,7 @@ pub struct Quality {
     pub maker_lots_per_resting_second: [Option<f64>; 2],
     pub hold_p95_ns_upper: Option<u64>,
     pub unmatched_maker_reports: u64,
-    pub(crate) unmatched_by_reason: BTreeMap<crate::control::risk::FillMiss, u64>,
+    pub(crate) unmatched_by_reason: BTreeMap<super::fill_attribution::FillMiss, u64>,
     pub late_matched_maker_reports: u64,
     pub maker_by_horizon_ns: BTreeMap<u64, [SideQuality; 2]>,
     pub retired_markout_horizons: u64,
@@ -49,35 +50,6 @@ pub struct Quality {
     pub hold_p99_ns_upper: Option<u64>,
     pub trading_wealth_18: Option<i128>,
 }
-impl Quality {
-    // Empirical stress across the session's actual maker executions.
-    // Horizon overlap weights transferability, never a count of independent hits.
-    pub(crate) fn receipt_stress(&self, side: usize, horizon: u64, signed_tilt: f64) -> Option<f64> {
-        let mut mass = [0.; 2];
-        let mut loss = [0.; 2];
-        for (&h, pair) in &self.maker_by_horizon_ns {
-            let row = &pair[side];
-            let relevance = h.min(horizon) as f64 / h.max(horizon) as f64;
-            for (i, (atoms, movement)) in [
-                (row.fair_quantity_atoms, row.mean_signed_terminal_minus_fair_ticks),
-                (row.mid_quantity_atoms, row.mean_mid_move_ticks),
-            ].into_iter().enumerate() {
-                if let Some(delta) = movement {
-                    // Normalize by paired volume, not overlap-weighted volume.
-                    // Otherwise a single distant cohort gets full influence.
-                    mass[i] += atoms;
-                    loss[i] -= atoms * relevance * delta;
-                }
-            }
-        }
-        // Require edge relative to each observed anchor. For the mid
-        // scenario s(F-P) = s(M-P) + s(F-M). Never assign F to a miss.
-        [0., signed_tilt].into_iter().enumerate()
-            .filter(|(i, _)| mass[*i] > 0.)
-            .map(|(i, tilt)| (loss[i] / mass[i] + tilt).max(0.))
-            .reduce(f64::max)
-    }
-}
 
 #[derive(Clone, Debug)]
 struct FillOrigin {
@@ -90,7 +62,7 @@ struct FillOrigin {
 }
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Realized {
-    pub(super) feedback: crate::control::risk::Feedback,
+    pub(super) attribution: super::fill_attribution::FillAttribution,
     pub(super) report: Quality,
     // Ex ante public diagnostic horizon, independent of execution attribution.
     pub(super) diagnostic_clock: Option<(u64, u64, u64)>,
@@ -229,7 +201,7 @@ impl Realized {
                 }
             }
         }
-        self.feedback.residence.transition(to, position, after);
+
         if position == 0 && after != 0 {
             self.started = Some(to);
         } else if position != 0 && after == 0 {
@@ -286,7 +258,7 @@ impl State {
                 });
                 // A terminal quantity may arrive before attribution. Resolve
                 // each identity before settling any window from this frame.
-                self.realized.feedback.identify(t, origin, bounds);
+                self.realized.attribution.identify(t, origin, bounds);
                 if t.maker != Some(true) || t.forced_close_reason.is_some()
                     || prev.is_some_and(identified) || tick <= 0 || origin > now
                 {
@@ -298,20 +270,19 @@ impl State {
                 // a first private receipt or its contemporaneous mid.
                 let direct = realtime && prev.is_none();
                 let matched = match (t.managed_order_id, t.managed_order_generation, t.execution_ms) {
-                    (Some(id), Some(generation), Some(ms)) => self.realized.feedback.fill(
+                    (Some(id), Some(generation), Some(ms)) => self.realized.attribution.fill(
                         side,
                         crate::joint::control::OrderKey { id, generation },
                         origin,
                         ms,
                         bounds,
-                        direct,
                         price,
                         t.quantity,
                         if direct { pre_mid } else { None },
                         ledger.position,
                         self.ledger.position,
                     ),
-                    _ => Err(crate::control::risk::FillMiss::MissingIdentity),
+                    _ => Err(super::fill_attribution::FillMiss::MissingIdentity),
                 };
                 if !direct {
                     if matched.is_ok() {
@@ -368,12 +339,12 @@ impl State {
                 }
             }
         }
-        let live = self.live_quality_keys();
-        self.realized.feedback.advance(basis.as_deref(), now, cut, live);
+        self.realized.attribution.advance(basis.as_deref(), now, cut);
     }
     pub(crate) fn quality(&self) -> Quality {
         let q = &self.realized;
         let mut r = q.report.clone();
+        r.last_attribution = q.attribution.last_attribution;
         let percentile = |pct: u128| {
             let mut sum = 0u128;
             q.durations.iter().find_map(|(&t, &count)| {
@@ -471,13 +442,8 @@ fn signed_fair_decomposition_uses_only_paired_quantity_on_each_side() {
             });
         }
     }
-    assert_eq!(r.report.receipt_stress(0, 5, 0.), None);
     r.report.pending_endpoints = 6;
     r.mark(7, Some((12., 8)), 1);
-    assert_eq!(r.report.receipt_stress(0, 5, 0.), Some(0.5));
-    assert_eq!(r.report.receipt_stress(1, 5, 0.), Some(1.));
-    assert_eq!(r.report.receipt_stress(1, 100, 0.), Some(0.05));
-    assert_eq!(r.report.receipt_stress(1, 1, 0.), Some(0.2));
     for (row, sign) in r.report.maker_by_horizon_ns[&5].iter().zip([1., -1.]) {
         assert_eq!(row.quantity_atoms, 13.);
         assert_eq!(row.fair_quantity_atoms, 4.);
@@ -501,7 +467,7 @@ fn reversal_is_not_a_completed_flat_excursion() {
 }
 
 #[test]
-fn unmatched_receipt_prices_only_observed_mid_displacement() {
+fn unmatched_receipt_records_only_observed_mid_displacement() {
     let mut r = Realized::default();
     r.pending.insert(7, vec![
         FillOrigin { side: 0, price: 5986., qty: 9., mid: Some(5986.5), fair: None, horizon: 5 },
@@ -512,7 +478,7 @@ fn unmatched_receipt_prices_only_observed_mid_displacement() {
     let row = &r.report.maker_by_horizon_ns[&5][0];
     assert_eq!(row.fair_quantity_atoms, 0.);
     assert_eq!(row.mid_quantity_atoms, 9.);
-    assert_eq!(r.report.receipt_stress(0, 5, -0.25), Some(0.75));
-    assert_eq!(r.report.receipt_stress(0, 5, 0.25), Some(1.25));
-    assert_eq!(r.report.receipt_stress(1, 5, 0.25), None);
+    assert_eq!(row.mean_mid_move_ticks, Some(-1.));
+
+
 }

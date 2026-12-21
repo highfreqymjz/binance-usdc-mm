@@ -28,6 +28,13 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Mode {
+    /// Public-only JSONL input from stdin. Writes fresh research state, never connects to an account.
+    Research {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Independently fence and recover a failed owner into an emergency Core WAL.
     Watchdog {
         #[arg(long)]
@@ -239,6 +246,13 @@ impl Cli {
 fn run_cli(cli: Cli) -> Result<()> {
     exchange_connectors::validate_symbol(&cli.symbol)?;
     match &cli.command {
+        Mode::Research { config, output } => {
+            let limit = cli.byte_limit()?;
+            let data = exchange_connectors::daemon::read_bounded_file(config, limit as u64, "study configuration")?;
+            let config = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+            cli.check_identity(&config)?;
+            exchange_connectors::research::run(config, output, limit)
+        }
         Mode::Watchdog {
             config,
             approved_config_sha256,
