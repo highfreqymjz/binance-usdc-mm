@@ -10,9 +10,9 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-/// Version 104 stores empirical score roots and paired target blocks.
-/// Damped roots have different semantics and cannot be used as observations.
-pub const MODEL_SCHEMA_VERSION: u32 = 104;
+/// Version 105 measures exchange-node jumps from the strict predecessor.
+/// Receipt residuals have different first and second moments.
+pub const MODEL_SCHEMA_VERSION: u32 = 105;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

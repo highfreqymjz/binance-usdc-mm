@@ -807,7 +807,7 @@ pub(in crate::model_lifecycle) struct AttributionCounts {
     unidentified_external_quotes: u64,
     regressed_quotes: u64,
     nodes_visible_before_print: [u64; 2],
-    nodes_partial_sweep_censored: [u64; 2],
+    nodes_split_visibility: [u64; 2],
     nodes_same_ms_zero: [u64; 2],
     nodes_same_ms_move: [u64; 2],
     nodes_no_update: [u64; 2],
@@ -1681,30 +1681,14 @@ impl TradeImpacts {
                 self.attribution.nodes_unclassed[side] += 1;
                 continue;
             }
-            // The service and matching statistics above use the whole
-            // venue move. Directional learning only owns the remainder
-            // visible after receipt. Never allocate an ambiguous partial
-            // sweep across price levels using hindsight.
-            // If the ticker arrived between sibling prints, the last
-            // print's visible price cannot be assigned to the whole sweep.
+            // Learn the mark of a future exchange event, measured from
+            // its strict predecessor. The receipt order is diagnostic only.
+            // Fair applies marks to future excess counts, never this node.
             if node.iter().any(|trade| trade.visible != node[0].visible) {
-                self.attribution.nodes_partial_sweep_censored[side] += 1;
-                continue;
+                self.attribution.nodes_split_visibility[side] += 1;
             }
-            if let Some([bid, ask]) = node[0].visible {
+            if node[0].visible.is_some() {
                 self.attribution.nodes_visible_before_print[side] += 1;
-                if (bid, ask) == (at.1, at.2) {
-                    for change in changes.iter_mut().flatten() {
-                        *change = (0., false);
-                    }
-                } else if node.len() == 1 {
-                    if let Some(change) = &mut changes[0] {
-                        *change = (((at.1 - bid) as f64 + (at.2 - ask) as f64) * 0.5, true);
-                    }
-                } else {
-                    self.attribution.nodes_partial_sweep_censored[side] += 1;
-                    continue;
-                }
             }
             let mut cluster=std::collections::BTreeMap::new();
             let shared = node.len() > 1;
@@ -2897,7 +2881,7 @@ mod receipt_tests {
     }
 
     #[test]
-    fn ticker_between_siblings_does_not_impute_a_zero_jump() {
+    fn ticker_between_siblings_preserves_one_node_displacement() {
         let mut x = pending_node();
         let mut next = x.open[0];
         next.trade_id += 1;
@@ -2907,13 +2891,16 @@ mod receipt_tests {
         x.quote_ms = Some(101);
         x.trade_ms = Some(101);
         x.settle();
-        assert_eq!(x.attribution.nodes_partial_sweep_censored, [1, 0]);
-        assert_eq!(x.attribution.nodes_attributed, [0, 0]);
+        assert_eq!(x.attribution.nodes_split_visibility, [1, 0]);
+        assert_eq!(x.attribution.nodes_attributed, [1, 0]);
+        assert_eq!(x.sums[0][0][JUMP], -0.5);
+        assert_eq!(x.sums[0][0][JUMP_WEIGHT], 2.);
     }
 
     #[test]
-    fn late_print_cannot_reprice_a_visible_move() {
-        for (visible, expected) in [(None, -1.), (Some([9,11]), -0.5), (Some([9,10]), 0.)] {
+    fn exchange_mark_is_invariant_to_receipt_order() {
+        for visible in [None, Some([9,11]), Some([9,10])] {
+            let expected = -1.;
             let mut x = pending_node();
             x.open[0].visible = visible;
             x.quotes.push_back(TouchQuote(100, 9, 10, None, false));

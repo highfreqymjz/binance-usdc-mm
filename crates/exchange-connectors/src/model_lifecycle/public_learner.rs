@@ -20,7 +20,7 @@ const WINDOW_FORMAT: &str = "joint-ladder-touch-v7";
 const BATCH_OBSERVATION: &str = "joint-ladder-packets-v9";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 45;
+const CANDIDATE_VERSION: u32 = 46;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
