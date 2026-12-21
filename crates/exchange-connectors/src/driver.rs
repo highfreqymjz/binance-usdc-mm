@@ -122,6 +122,7 @@ struct IdentityAnswer {
 
 pub struct Driver {
     bootstrap_proof: Option<crate::bootstrap::Proof>,
+    public_route_count: u64,
     recovery: Option<crate::auto_recovery::Recovery>,
     /// The light refresh in progress (`recovery.light`).
     refresh: Option<crate::auto_recovery::Refresh>,
@@ -344,6 +345,9 @@ impl Driver {
         config.recovery.validate()?;
         Ok(Self {
             bootstrap_proof: None,
+            public_route_count: u64::try_from(binding.venue.public_websocket_routes(
+                &binding.contract.identity.instrument,
+            )?.len()).map_err(|_| "public route count overflow")?,
             recovery: None,
             refresh: None,
             full_required: true,
@@ -1178,26 +1182,38 @@ impl Driver {
         }
         Ok(waits)
     }
-    pub fn public_ready(&self) -> bool {
-        self.bootstrap_proof.is_some()
-    }
-    /// Do not repeatedly create listen keys while the connection pool
-    /// is unknown. This is a hint only. Each write still needs its permit.
-    pub(crate) fn stream_ready(&self, state: &mm_core::engine::State, private: bool) -> bool {
-        if !self.public_ready() || (private && !self.initial_clock_verified) { return false; }
-        let budget = &state.requests.budget;
-        let Ok(wall) = crate::rest::system_wall_ms() else { return false };
-        let now = wall.saturating_sub(crate::clock_check::uncertainty_ms(state))
-            .max(budget.latest_server_lower_ms);
-        if now < budget.blocked_until_ms { return false; }
-        let operation = if private { "ws_connect" } else { "public_read" };
-        state.requests.command_costs.get(operation).is_some_and(|costs| costs.iter().all(|(key, cost)| {
-            let Some(limit) = budget.limits.get(key) else { return false };
-            let start = now / limit.window_ms * limit.window_ms;
-            budget.usage.get(key).and_then(|windows| windows.get(&start))
-                .and_then(|usage| usage.upper_bound().ok())
-                .is_some_and(|used| used.saturating_add(*cost) <= limit.capacity)
-        }))
+    /// A worker needs its entire setup, not just its first permit. This
+    /// read-only hint never replaces durable admission for each wire action.
+    pub(crate) fn stream_gates(&self, state: &mm_core::engine::State) -> (bool, bool) {
+        let requests = &state.requests;
+        let budget = &requests.budget;
+        if self.bootstrap_proof.is_none() || !budget.ready { return (false, false); }
+        let range = self.accounting_policy(state)
+            .and_then(|policy| policy.range(crate::rest::system_wall_ms()?))
+            .and_then(|time| time.admitted(budget.latest_server_lower_ms));
+        let Ok(time) = range else { return (false, false) };
+        if time.lower_ms < budget.blocked_until_ms { return (false, false); }
+        let Some(connect) = requests.command_costs.get(Kind::WsConnect.cost_key()) else {
+            return (false, false);
+        };
+        let ready = |kind: Kind, links: u64| {
+            let Some(setup) = requests.command_costs.get(kind.cost_key()) else { return false };
+            if links == 0 || setup.is_empty() || connect.is_empty() { return false; }
+            connect.keys().chain(setup.keys().filter(|key| !connect.contains_key(*key))).all(|key| {
+                let Some(cost) = connect.get(key).copied().unwrap_or(0).checked_mul(links)
+                    .and_then(|n| n.checked_add(setup.get(key).copied().unwrap_or(0)))
+                else { return false };
+                let Some(limit) = budget.limits.get(key) else { return false };
+                let Some(windows) = budget.usage.get(key) else { return false };
+                budget.window_starts(key, time).is_ok_and(|mut starts| starts.all(|start| {
+                    windows.get(&start).and_then(|u| u.upper_bound().ok())
+                        .and_then(|used| used.checked_add(cost))
+                        .is_some_and(|total| total <= limit.capacity)
+                }))
+            })
+        };
+        (ready(Kind::PublicRead, self.public_route_count),
+            self.initial_clock_verified && ready(Kind::ListenKey, 1))
     }
     pub fn quiescent(&self) -> bool {
         !self.mutation_inflight()

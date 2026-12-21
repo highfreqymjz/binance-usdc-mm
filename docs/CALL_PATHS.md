@@ -40,7 +40,7 @@
 | --- | --- |
 | Status、Control、ClearHalt | `main.rs` 各分支、`status_server.rs`、`control.rs` |
 | WsLimits、Query | `main.rs` 查询分支、`Client::prepare_query` 生成请求，`Client::query` 将实际发送的请求与响应一并返回给 CLI |
-| WalVerify | `Engine::verify_offline`、`Engine::inspect_state`、`State::certified_stop` |
+| WalVerify | `Engine::inspect_verified`、`State::certified_stop` |
 | OperatingReport | `operating_report::run`、核心经营账本 |
 | Versions、ValidateExecution | 版本输出和执行配置校验分支 |
 

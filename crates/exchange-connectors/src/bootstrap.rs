@@ -1,6 +1,6 @@
 //! Bind the exclusive writer to persisted usage. Only unknown overlapping
 //! windows start exhausted. Each dimension reopens at its own boundary.
-use crate::Result;
+use crate::{Result, binance_request_load::STREAM_CONNECT_POOL};
 use mm_core::{
     engine::{Engine, Event},
     request_budget::{CounterSnapshot, TimeRange},
@@ -67,9 +67,11 @@ pub fn prepare(
         return Err("invalid provisioning counter time or scope".into());
     }
     let mut exclusive_since_ms = time.upper_ms.saturating_add(1);
-    if budget.latest_server_lower_ms != 0 && budget.last_serial != 0 {
-        exclusive_since_ms = exclusive_since_ms.min(budget.latest_server_lower_ms
-            .saturating_add(mm_core::request_budget::MAXIMUM_ACCOUNTING_RANGE_MS).saturating_add(1));
+    let cut = budget.latest_server_lower_ms;
+    let drained = cut.checked_add(mm_core::request_budget::MAXIMUM_ACCOUNTING_RANGE_MS)
+        .and_then(|ms| ms.checked_add(1)).filter(|_| cut != 0);
+    if budget.last_serial != 0 && let Some(since) = drained {
+        exclusive_since_ms = exclusive_since_ms.min(since);
     }
     if let Some(last) = policy.readings.iter().map(|r| r.received_ms).max()
         && last <= time.upper_ms
@@ -82,8 +84,23 @@ pub fn prepare(
             // Existing WAL buckets include reservations and actual debits.
             // Reassert only their observed component. Provisioning counts
             // already include the GETs, handshake and session.status.
-            let persisted = budget.usage.get(dimension).and_then(|windows| windows.get(&start));
+            let windows = budget.usage.get(dimension);
+            let persisted = windows.and_then(|buckets| buckets.get(&start));
             let mut observed = persisted.map(|usage| usage.observed);
+            // Stream handshakes have no REST/ws-fapi counter. A certified
+            // predecessor's cut (or this WAL) covers every possible debit,
+            // including requests straddling a boundary. A known window at
+            // the cut proves ownership before the next reset. Without that
+            // evidence, even a future bucket must be beyond the drain bound.
+            // Provisioning never opens a market or user-data stream.
+            if dimension == STREAM_CONNECT_POOL && observed.is_none() && cut != 0 && start > cut {
+                let previous = cut / limit.window_ms * limit.window_ms;
+                if windows.is_some_and(|buckets| buckets.contains_key(&previous))
+                    || drained.is_some_and(|since| start >= since)
+                {
+                    observed = Some(0);
+                }
+            }
             // Inclusive observations merge by maximum, including when
             // a fresh provisioning response advances a WAL counter.
             for reading in &policy.readings {

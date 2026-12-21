@@ -448,7 +448,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     let mut limits = load::parse_limits(&payload)?;
                     // USD-M connection attempts per IP and inbound messages per socket.
                     // Sharing one message window across links covers each individual socket.
-                    limits.insert("ws-connect-local".into(), load::WS_CONNECT_LIMIT);
+                    limits.insert(load::STREAM_CONNECT_POOL.into(), load::WS_CONNECT_LIMIT);
                     limits.insert("ws-message-local".into(), load::WS_MESSAGE_LIMIT);
                     Some(serde_json::json!({
                         "rules": spec.rules, "market_rules": spec.market_rules,
@@ -524,14 +524,35 @@ fn run_cli(cli: Cli) -> Result<()> {
             write_json(&mut std::io::stdout().lock(), &cleared)
         }
         Mode::WalVerify { wal, require_clean_stop } => {
-            let report = mm_core::engine::Engine::verify_offline(wal)?;
+            let (report, state) = mm_core::engine::Engine::inspect_verified(wal, std::time::Duration::ZERO)?;
             if report.instrument != cli.symbol {
                 return Err("WAL identity mismatch".into());
             }
             if *require_clean_stop && !report.certified_stop {
                 return Err("no final clean stop on the protected ledger".into());
             }
-            write_json(&mut std::io::stdout().lock(), &report)
+            let mut output = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            if *require_clean_stop {
+                use exchange_connectors::binance_request_load::STREAM_CONNECT_POOL;
+                let budget = &state.requests.budget;
+                let mut windows = std::collections::BTreeMap::new();
+                if let Some(retained) = budget.usage.get(STREAM_CONNECT_POOL) {
+                    for (&start, usage) in retained {
+                        // A new account owns no old reservation IDs. Carry their
+                        // entire upper bound once as non-refundable usage.
+                        windows.insert(start, usage.upper_bound()?);
+                    }
+                }
+                output["stream_cut"] = serde_json::json!({
+                    "pool": STREAM_CONNECT_POOL,
+                    "limit": budget.limits.get(STREAM_CONNECT_POOL),
+                    "windows": windows,
+                    "lower_ms": budget.latest_server_lower_ms,
+                    "blocked_until_ms": budget.blocked_until_ms,
+                    "throttle_streak": budget.throttle_streak,
+                });
+            }
+            write_json(&mut std::io::stdout().lock(), &output)
         }
         Mode::OperatingReport { config, ledger, volume_evidence } => {
             let config = cli.load_config(config)?;

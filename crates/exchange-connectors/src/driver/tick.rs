@@ -180,7 +180,7 @@ impl Driver {
             session,
             Instant::now(),
             timestamp,
-            self.public_ready() && !mutation_inflight,
+            self.bootstrap_proof.is_some() && !mutation_inflight,
         )?;
         let now = self.clock.now_ns()?;
         let clock_done_ns = now;
