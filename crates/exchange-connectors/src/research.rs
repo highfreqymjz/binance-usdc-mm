@@ -21,6 +21,7 @@ fn report(engine: &mut Engine, lifecycle: &Lifecycle, out: &mut impl Write) -> R
     let state = engine.state();
     let now = state.clock_ns;
     let mut value = state.hawkes_diagnostics(now);
+    value["math_cost"] = mm_core::joint::timing::snapshot();
     value["intervals"] = intervals;
     let status = lifecycle.study_status();
     value["pipeline"] = serde_json::json!({
@@ -31,6 +32,7 @@ fn report(engine: &mut Engine, lifecycle: &Lifecycle, out: &mut impl Write) -> R
         "control_installs": status.control_installs,
         "refusal": status.refusal,
         "cost": status.learning.as_ref().map(|v| &v.cost),
+        "last_resync_error": status.learning.as_ref().and_then(|v| v.last_resynchronized_failure.as_ref()),
         "resynchronizations": status.learning.as_ref().map(|v| v.resynchronizations),
         "solves": status.learning.as_ref().map(|v|v.solves),
         "awaits": status.learning.as_ref().and_then(|v| v.solve_awaits.as_ref()),
@@ -93,10 +95,16 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
     let mut session = Session::new(binding.clone(), &engine)?;
     session.defer_economic_review();
     session.configure_model(&policy);
+    mm_core::joint::timing::enable();
     let mut lifecycle = Lifecycle::start(policy, &binding, output, Some(host))?;
     let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
     let mut line = String::new();
+    // One line per accepted input including the bridge. Never reconstruct
+    // local visibility by sorting exchange timestamps across streams.
+    let mut tape = std::io::BufWriter::new(std::fs::File::create_new(output.join("visibility.tsv"))
+        .map_err(|e| e.to_string())?);
+    let mut depth_seq = None;
     let mut snapshot_due = true;
     let mut last_report = Instant::now();
     // Stdin receipt time is not the upstream socket or exchange time.
@@ -127,7 +135,8 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
             snapshot_due = true;
             continue;
         }
-        let mut now = elapsed()?;
+        let read_ns = elapsed()?;
+        let mut now = read_ns;
         if now >= refresh_at {
             let (response, sent, received) = client.binance_server_time()?;
             let receipt = elapsed()?;
@@ -174,6 +183,17 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
                 "invalid study book, fresh bridge required: {reason}"
             ));
         }
+        let mut events = [0u64;4];
+        if let Some((seq, _, marks)) = &engine.state().public_prints.depth_packet
+            && depth_seq != Some(*seq)
+        {
+            depth_seq = Some(*seq);
+            for (kind, _) in marks.iter() {
+                if let Some(i @ 2..=5) = kind.ladder_index() { events[i-2] += 1; }
+            }
+        }
+        writeln!(tape, "{read_ns}\t{now}\t{wall}\t{}\t{}\t{}\t{}",events[0],events[1],events[2],events[3])
+            .map_err(|e|e.to_string())?;
         snapshot_due = false;
         engine.commit_pending()?;
         let previous = lifecycle.study_status().hawkes_parameter_installs;
@@ -187,6 +207,7 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
             last_report = Instant::now();
         }
     }
+    tape.flush().map_err(|e|e.to_string())?;
     lifecycle.publish_status();
     report(&mut engine, &lifecycle, &mut out)
 }

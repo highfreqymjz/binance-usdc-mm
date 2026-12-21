@@ -1,9 +1,8 @@
 //! Joint marked-flow and price forecast. The state is [h, μ, 1].
 //! With M = E[K], λ = μ + Ah, the drift of h_jk is
-//! β_k (M E[g_j] λ_j - h_jk). Covered book refreshes at rate ν
-//! replace μ with a draw of mean μ̄, so dE[μ]/dt = ν(μ̄ - E[μ]).
-//! This is an empirical renewal model for the book, with exogenous
-//! refresh times. It does not infer causal order from feed arrival times.
+//! β_k (M E[g_j] λ_j - h_jk). Baseline relaxation follows the measured
+//! Dirichlet energy of imbalance, not the frequency of book updates.
+//! It does not infer causal order from feed arrival times.
 //! Both live decisions and prospective scores integrate M λ on this state.
 //!
 //! Numerical method. D is never inverted. With the smallest node v₀ chosen
@@ -226,8 +225,8 @@ pub struct JointQuantityImpact {
     /// Exact total-quantity frequencies, including trades without aligned quotes.
     pub quantity_weights: Vec<(i64, f64)>,
     /// Weight whose exact quantity was not retained (a quantity not
-    /// tracked under a memory shortage). Class weight that no entry
-    /// represents is also bounded as unresolved (`total_weight_upper`).
+    /// tracked under a memory shortage). Together with retained quantities
+    /// this accounts for the full class weight.
     pub unresolved_quantity_weight: f64,
 }
 
@@ -283,9 +282,8 @@ impl JointQuantityImpact {
             }), "quantity weight entry"),
             ({
                 let represented = self.quantity_weights.iter().map(|entry| entry.1).sum::<f64>() + self.unresolved_quantity_weight;
-                represented.is_finite()
-                    && represented <= self.weight * (1.0 + f64::EPSILON * (self.quantity_weights.len() + 2) as f64)
-            }, "represented quantity weight above weight"),
+                represented == self.weight
+            }, "quantity ledger differs from class weight"),
             (self.aligned_marks.windows(2).all(|pair| pair[0].0 < pair[1].0), "aligned marks out of order"),
             (self.aligned_marks.iter().all(|(mark, weight)| {
                 *weight > 0.0 && weight.is_finite()
@@ -303,9 +301,24 @@ impl JointQuantityImpact {
                         _ => false,
                     }
             }), "aligned mark entry"),
-            (self.aligned_marks.iter().map(|(_, weight)| weight).sum::<f64>()
-                <= self.touch_weight * (1.0 + f64::EPSILON * (self.aligned_marks.len() + 2) as f64),
-                "aligned mark weight above touch weight"),
+            // Match the ledger's lot order and partition. Adding nonnegative
+            // residuals to either bucket cannot lower its accumulated mass.
+            ({
+                let mut touched = 0.;
+                let mut changed = 0.;
+                let mut quantities = self.quantity_weights.iter().peekable();
+                self.aligned_marks.chunk_by(|a,b| a.0.total_lots == b.0.total_lots).all(|group| {
+                    let lots = group[0].0.total_lots;
+                    while quantities.peek().is_some_and(|q| q.0 < lots) { quantities.next(); }
+                    let mut mass = [0.;2];
+                    for (mark, w) in group {
+                        mass[usize::from(mark.bid_change_ticks != 0 || mark.ask_change_ticks != 0)] += w;
+                    }
+                    changed += mass[1];
+                    touched += mass[0] + mass[1];
+                    quantities.next().is_some_and(|&(q, weight)| q == lots && mass[0] + mass[1] <= weight)
+                }) && touched <= self.touch_weight && changed <= self.touch_changed_weight
+            }, "aligned marks exceed their quantity or touch partition"),
         ];
         checks.iter().find(|(holds, _)| !holds).map(|(_, what)| *what)
     }
@@ -819,7 +832,7 @@ impl PriceResponse {
         // quantity distributions on every observation.
         if op.channel_rows.len() != self.impacts.len()
             || op.maximum_seconds != self.maximum_seconds || op.beta != law.beta
-            || op.refresh != law.book_refresh_hz || op.mean_baseline != law.mean_baseline
+            || op.refresh != law.imbalance_memory.rate()? || op.mean_baseline != law.mean_baseline
             || op.excitation != law.excitation || op.multiplicity != law.packet_mean()?
             || law.channels.len() != op.rates.len()
             || law.channels.iter().zip(&op.directions).any(|(c,d)| c.kind.impact_index() != *d)
@@ -991,22 +1004,75 @@ fn compensated_dot(a: &[f64], b: &[f64]) -> f64 {
     sum + residual
 }
 
-// Online information has the form RᵀR = Id + Σ w score scoreᵀ.
-// Split the response to observed score perturbations from the solver
-// metric. The latter measures unresolved sensitivity, not sampling error.
-fn score_risk(r: &[f64], z: &mut [f64]) -> Result<(f64, f64)> {
-    let metric = super::online::ProjectedNaturalGradient::solve(r, z)?;
-    let unresolved = z.iter().map(|x| x*x).sum::<f64>();
-    if !metric.is_finite() || !unresolved.is_finite() {
-        return Err("nonfinite Hawkes score sensitivity".into());
+// G_i=Σw f_i f_iᵀ determines u_i=G_i⁺g_i. Each packet affects every
+// target, so the sandwich uses J_ij=Σw² f_i f_jᵀ, including its diagonal.
+fn paired_score_variance(rows: &[Vec<f64>], u: &[f64], dim: usize) -> Result<f64> {
+    let _cost = super::timing::CONTRACT.start();
+    if dim == 0 || !u.len().is_multiple_of(dim) { return Err("invalid score coordinates".into()); }
+    let n = u.len()/dim;
+    if rows.len() != n*(n+1)/2 { return Err("missing paired scores".into()); }
+    let mut value = 0.;
+    let mut residual = 0.;
+    // A zero block of the projected gradient annihilates both its diagonal
+    // and every cross term. Do not touch the potentially large score payload.
+    let active: Vec<_> = u.chunks_exact(dim).map(|v| v.iter().any(|&x| x != 0.)).collect();
+    for (i, left) in u.chunks_exact(dim).enumerate() {
+        for (j, right) in u[..(i+1)*dim].chunks_exact(dim).enumerate() {
+            let block = &rows[i*(i+1)/2+j];
+            if block.len() != dim*dim { return Err("invalid score block".into()); }
+            if !active[i] || !active[j] { continue; }
+            let copies = if i == j { 1. } else { 2. };
+            for (&a, row) in left.iter().zip(block.chunks_exact(dim)) {
+                if a == 0. { continue; }
+                let alpha = copies*a;
+                let dot = compensated_dot(row,right);
+                let term = alpha*dot;
+                let next = value + term;
+                let part = next - value;
+                residual += ((value-(next-part))+(term-part))+alpha.mul_add(dot,-term);
+                value = next;
+
+            }
+        }
     }
-    Ok(((metric-unresolved).max(0.), unresolved))
+    value += residual;
+    if !value.is_finite() { return Err("nonfinite paired Hawkes score variance".into()); }
+    if value >= 0. { return Ok(value); }
+    // Only a negative result needs a roundoff bound. Avoid a second traversal
+    // of every dense block on each ordinary positive risk calculation.
+    let mut magnitude = 0.;
+    for (i, left) in u.chunks_exact(dim).enumerate() {
+        for (j, right) in u[..(i+1)*dim].chunks_exact(dim).enumerate() {
+            if !active[i] || !active[j] { continue; }
+            let block = &rows[i*(i+1)/2+j];
+            let copies = if i == j { 1. } else { 2. };
+            for (&a, row) in left.iter().zip(block.chunks_exact(dim)) {
+                if a != 0. {
+                    magnitude += copies*a.abs()*row.iter().zip(right).map(|(x,y)|(x*y).abs()).sum::<f64>();
+                }
+            }
+        }
+    }
+    if !magnitude.is_finite() || value < -f64::EPSILON * (rows.len()+dim) as f64 * magnitude {
+        return Err("invalid paired Hawkes score variance".into());
+    }
+    Ok(value.max(0.))
 }
 
 #[test]
-fn damping_is_not_a_score_observation() {
-    assert_eq!(score_risk(&[1.], &mut [2.]).unwrap(), (0., 4.));
-    assert_eq!(score_risk(&[2.], &mut [4.]).unwrap(), (3., 1.));
+fn paired_scores_preserve_reinforcement_and_cancellation() {
+    let blocks = [vec![1.],vec![1.],vec![1.]];
+    assert_eq!(paired_score_variance(&blocks, &[1.,1.],1).unwrap(),4.);
+    assert_eq!(paired_score_variance(&blocks, &[0.,2.],1).unwrap(),4.);
+    assert_eq!(paired_score_variance(&blocks, &[0.,0.],1).unwrap(),0.);
+    assert_eq!(paired_score_variance(&[vec![1.],vec![1.+f64::EPSILON],vec![1.]], &[1.,-1.],1).unwrap(),0.);
+    assert_eq!(paired_score_variance(&blocks, &[1.,-1.],1).unwrap(),0.);
+    assert!(paired_score_variance(&[vec![1.],vec![2.],vec![1.]], &[1.,-1.],1).is_err());
+    assert!(paired_score_variance(&[], &[1.,-1.],1).is_err());
+    let matrix = [vec![0.,0.,0.,1.], vec![0.,1.,0.,0.], vec![1.,0.,0.,0.]];
+    assert_eq!(paired_score_variance(&matrix, &[0.,1.,1.,0.],2).unwrap(),4.);
+    // One score f=1, w=1/4, g=1. G⁺=4 but J=1/16 gives variance 1.
+    assert_eq!(paired_score_variance(&[vec![0.0625]], &[4.],1).unwrap(),1.);
 }
 
 impl ResponseOperator {
@@ -1038,6 +1104,7 @@ impl ResponseOperator {
     pub(crate) fn parameter_variance(&self, law: &crate::control::model::MarketLaw,
         memory: &[Vec<f64>], features: &[f64], base: &[f64], ns: u64,
         impacts: &[ConditionalImpact]) -> Result<([f64;4], f64)> {
+    let _cost = super::timing::PROPAGATE.start();
         let n = self.rates[0].len();
         let m = n + 1;
         let h = self.beta.len() * self.rates.len();
@@ -1049,6 +1116,12 @@ impl ResponseOperator {
             || base.len()!=self.rates.len() || memory.len()!=base.len()
             || memory.iter().any(|r| r.len()!=self.beta.len()) {
             return Err("incomplete Hawkes sensitivity coordinates".into());
+        }
+        // At fixed J=0, d[Jᵀ(N-rH)]/dθ vanishes exactly. This is not
+        // cancellation of a nonzero J against one particular flow. The
+        // caller still contracts dJ with excess counts and charges QV.
+        if impacts.iter().all(|c| c.jump_ticks == 0.) {
+            return Ok(([0.;4], 0.));
         }
         let jump = |i:usize| self.directions[i].map_or(0., |k| impacts[k].jump_ticks);
         let coordinates = || memory.iter().flatten().chain(base).copied().chain([1.]);
@@ -1146,12 +1219,16 @@ impl ResponseOperator {
         let g=&adjoint.derivative;
         let channels=self.rates.len();
         let mut shape=vec![0.;2*channels+self.beta.len()];
-        let mut variance=0.;
         let mut unresolved=0.;
         let mut marks=0.;
+        // For w=(I-B)^(-T)J and r=k(I-B)^(-1)μ̄, with μ̄ held
+        // at its observed value, d(Jᵀr)=wᵀ(dB r + μ̄ dk).
+        let w = law.parameters.stationary_adjoint((0..channels).map(jump).collect())?;
+        let seconds = ns as f64 * 1e-9;
         let mut packet_grad=0.;
         let dim=features.len()+h;
         let mut z=Vec::with_capacity(dim);
+        let mut projected = Vec::with_capacity(channels*dim);
         for (i,r) in law.information.iter().enumerate() {
             let c=&law.parameters.channels[i];
             if r.len()!=dim*dim || c.weights.len()!=features.len() {
@@ -1172,11 +1249,15 @@ impl ResponseOperator {
                 shape[2*channels+k]+=dot(row,&self.drift[row*n..(row+1)*n]);
                 strength_grad+=b*dot(row,&self.rates[i]);
             }
+            let influence = w.iter().zip(&self.excitation)
+                .map(|(weight,row)| weight * row[i].iter().sum::<f64>()).sum::<f64>();
+            strength_grad -= seconds*self.multiplicity*self.stationary[i]*influence;
             let (var,derivative)=c.marks.strength_risk(c.mark_scale)?;
             marks+=strength_grad.powi(2)*var;
             shape[i]=strength_grad*derivative;
             shape[channels+i]=adjoint.baseline_gradient[i]*base[i];
-            packet_grad+=(jump(i)*dot(n,&self.rates[i])+strength_grad*self.strengths[i])/self.multiplicity;
+            packet_grad+=(jump(i)*dot(n,&self.rates[i])+strength_grad*self.strengths[i]
+                - seconds*jump(i)*self.stationary[i])/self.multiplicity;
             z.extend(features.iter().map(|f| slope*f));
             z.extend(g[n*m..n*m+h].iter().map(|value| jump(i)*value));
             let excitation = &mut z[features.len()..];
@@ -1187,11 +1268,25 @@ impl ResponseOperator {
                     *d += gain*value;
                 }
             }
-            for d in excitation { *d *= self.multiplicity; }
-            let (observed, damping) = score_risk(r, &mut z)?;
-            variance += observed;
-            unresolved += damping;
+            for (j, block) in excitation.chunks_exact_mut(self.beta.len()).enumerate() {
+                let stationary = seconds*w[i]*self.strengths[j]*self.stationary[j];
+                for d in block { *d = self.multiplicity*(*d-stationary); }
+            }
+            if z.iter().all(|&v| v == 0.) {
+                projected.extend_from_slice(&z);
+                continue;
+            }
+            let sensitivity = compensated_dot(&z,&z);
+            let (_, null) = super::online::ProjectedNaturalGradient::solve_identified(r, &mut z)?;
+            projected.extend_from_slice(&z);
+            if !sensitivity.is_finite() || !null.is_finite() {
+                return Err("nonfinite online null sensitivity".into());
+            }
+            if null > (dim as f64*f64::EPSILON).powi(2)*sensitivity {
+                unresolved += null;
+            }
         }
+        let variance = paired_score_variance(&law.online_cross,&projected,dim)?;
         let packets=law.parameters.packet_totals()?.0 as f64;
         if packets<=1. {return Err("insufficient packet observations".into());}
         let packet=packet_grad.powi(2)*law.parameters.packet_sizes.iter().map(|&(k,w)|
@@ -1202,6 +1297,22 @@ impl ResponseOperator {
         z.clear();
         z.extend(law.shape_covariance.iter().map(|row| compensated_dot(&shape, row)));
         let fixed = compensated_dot(&shape, &z);
+        // These rows are columns of the batch null projection restricted
+        // to shape, transposed. Compare the full residual to the input scale;
+        // testing individual near-zero rows against themselves would veto
+        // an identified shape due solely to QR roundoff.
+        let mut missing = 0.;
+        for row in &law.shape_null {
+            if row.len() != shape.len() { return Err("missing shape null coordinates".into()); }
+            missing += compensated_dot(row,&shape).powi(2);
+        }
+        let scale = compensated_dot(&shape,&shape);
+        if !scale.is_finite() || !missing.is_finite() {
+            return Err("nonfinite batch null sensitivity".into());
+        }
+        if missing > (law.shape_null.len().max(shape.len()) as f64*f64::EPSILON).powi(2)*scale {
+            unresolved += missing;
+        }
         let parts=[variance,marks,packet,fixed];
         if !unresolved.is_finite() || parts.iter().any(|v|!v.is_finite() || *v<0.) {return Err("invalid Hawkes uncertainty".into());}
         Ok((parts, unresolved))
@@ -1228,7 +1339,6 @@ impl ResponseOperator {
         let channels = law.channels.len();
         let decays = law.beta.len();
         if !law.joint_support() || decays < 2 || law.mean_baseline.len() != channels
-            || !(law.book_refresh_hz.is_finite() && law.book_refresh_hz > 0.)
         {
             return Err("missing multiscale book response".into());
         }
@@ -1250,14 +1360,15 @@ impl ResponseOperator {
             row[memory + i] = multiplicity;
             row
         }).collect();
+        let relaxation = law.imbalance_memory.rate()?;
         let mut strengths = Vec::with_capacity(channels);
         for j in 0..channels {
             let source = &law.channels[j];
             let strength = source.marks.mean_strength(source.mark_scale)?;
             strengths.push(strength);
             let baseline = memory + j;
-            drift[baseline * n + baseline] = -law.book_refresh_hz;
-            drift[baseline * n + n - 1] = law.book_refresh_hz * law.mean_baseline[j];
+            drift[baseline * n + baseline] = -relaxation;
+            drift[baseline * n + n - 1] = relaxation * law.mean_baseline[j];
             for k in 0..decays {
                 let row = j * decays + k;
                 drift[row * n + row] -= law.beta[k];
@@ -1330,7 +1441,7 @@ impl ResponseOperator {
             directions,
             beta: law.beta.clone(), excitation: law.excitation.clone(), multiplicity,
             strengths,
-            refresh: law.book_refresh_hz, mean_baseline: law.mean_baseline.clone(), rates,
+            refresh: relaxation, mean_baseline: law.mean_baseline.clone(), rates,
             step_seconds, nodes, drift, maximum_seconds, defect,
             horizon_error, horizon_rounding, channel_rows,
         };
@@ -1339,20 +1450,20 @@ impl ResponseOperator {
 
     pub(crate) fn forecast_moments(&self,memory:&[Vec<f64>],base:&[f64],ns:u64,marks:&[ConditionalImpact])
         ->Result<([f64;2],f64,f64)> {
-        self.moments_from_counts(&self.conditional_marks(memory, base, ns)?, marks)
+        self.moments_from_counts(&self.conditional_marks(memory, base, ns)?, marks, ns)
     }
 
-    pub(crate) fn moments_from_counts(&self, counts: &[f64], marks: &[ConditionalImpact])
+    pub(crate) fn moments_from_counts(&self, counts: &[f64], marks: &[ConditionalImpact], ns: u64)
         -> Result<([f64; 2], f64, f64)> {
         if marks.len()!=self.channel_rows.len() || counts.len()!=self.directions.len() {
             return Err("impact ladder changed".into());
         }
         let mut count=[0.;2];
         let (mut shift,mut qv)=(0.,0.);
-        for (&n,i) in counts.iter().zip(&self.directions){
+        for ((&n,i), rate) in counts.iter().zip(&self.directions).zip(&self.stationary){
             let Some(i)=*i else{continue};
             let m=marks.get(i).ok_or("missing forecast impact")?;
-            count[i%2]+=n;shift+=n*m.jump_ticks;qv+=n*m.second;
+            count[i%2]+=n;shift+=(-rate).mul_add(ns as f64*1e-9,n)*m.jump_ticks;qv+=n*m.second;
         }
         Ok((count,shift,qv))
     }
@@ -1523,7 +1634,7 @@ pub(crate) mod conditional_flow_tests {
             fit_events: 2.,
         };
         Parameters {
-            book_exposure_seconds: 1., book_refresh_hz: 1., mean_baseline: vec![2.; 2],
+            book_exposure_seconds: 1., imbalance_memory: { let mut m=crate::joint::hawkes::ImbalanceMemory::default(); m.observe(-1.,1.,1.,0.,1.);m.observe(1.,1.,1.,1.,1.);m }, mean_baseline: vec![2.; 2],
             packet_sizes: vec![(2, 1)], shared_direction: 0., beta: vec![1.],
             excitation: vec![vec![vec![0.]; 2]; 2],
             channels: [EventKind::ConsumeAsk, EventKind::ConsumeBid].map(|kind| Channel {
@@ -1656,4 +1767,49 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     assert!((diag+cross-1.).abs()<1e-12 && (side[0]-1.).abs()<1e-12);
     r.normalized_cluster_products.retain(|(key,_)| key[0] != (2,0));
     assert!(r.impact_cut(&[1.]).is_err());
+}
+
+
+#[test]
+fn stationary_price_adjoint_tracks_asymmetric_excitation() {
+    let mut p = conditional_flow_tests::parameters();
+    p.excitation[0][1][0] = 0.1;
+    p.excitation[1][0][0] = 0.2;
+    let r = p.stationary_mark_rates().unwrap();
+    let w = p.stationary_adjoint(vec![1.,-1.]).unwrap();
+    let c = &p.channels[1];
+    let d = w[0]*p.packet_mean().unwrap()*c.marks.mean_strength(c.mark_scale).unwrap()*r[1];
+    let price = |value| {
+        let mut q = p.clone();
+        q.excitation[0][1][0] = value;
+        let r = q.stationary_mark_rates().unwrap();
+        r[0]-r[1]
+    };
+    assert!(((price(0.100001)-price(0.099999))/2e-6-d).abs() < 1e-8);
+}
+
+#[test]
+fn aligned_mass_cannot_borrow_from_another_size_or_unchanged_touch() {
+    let mark = AlignedTradeMark {
+        total_lots: 1, ordinary_lots: None, price_offset_ticks: 0,
+        bid_change_ticks: 1, ask_change_ticks: 0, touch_quantities: None,
+    };
+    let mut class = JointQuantityImpact {
+        total_lower_lots: 1, total_upper_lots: None,
+        ordinary_lower_lots: None, ordinary_upper_lots: None,
+        weight: 2., tilt: vec![], excitation_strength: 0.5,
+        jump_weight: 2., jump_ticks: 0.25, jump_ticks_squared: 0.125,
+        touch_weight: 2., touch_changed_weight: 1.,
+        aligned_marks: vec![(mark, 1.)], quantity_weights: vec![(1, 1.), (2, 1.)],
+        unresolved_quantity_weight: 0.,
+    };
+    assert_eq!(class.failure(), None);
+    class.quantity_weights = vec![(1, 0.5), (2, 1.5)];
+    assert!(class.failure().is_some());
+    class.quantity_weights = vec![(1, 1.), (2, 1.)];
+    class.touch_changed_weight = 0.;
+    assert!(class.failure().is_some());
+    class.touch_changed_weight = 1.;
+    class.weight = 2_f64.next_up();
+    assert!(class.failure().is_some());
 }

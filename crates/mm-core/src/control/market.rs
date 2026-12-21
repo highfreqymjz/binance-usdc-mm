@@ -179,32 +179,6 @@ impl MarketState {
     }
 }
 
-/// Signed depth imbalance over `levels` price levels per side of the
-/// canonical book, excluding own displayed quantity: (bid − ask)/(bid + ask).
-/// None when a side is empty within coverage or the book is invalid.
-pub fn depth_imbalance(
-    book: &Book,
-    levels: usize,
-    own_displayed: &BTreeMap<(i64, i64), i128>,
-) -> Result<Option<f64>> {
-    if levels == 0 {
-        return Err("depth imbalance needs at least one level".into());
-    }
-    let Some(depth) = DepthView::new(book, own_displayed, own_displayed) else {
-        return Ok(None);
-    };
-    Ok(depth.imbalance(levels).flatten())
-}
-
-/// Same external touch as the fitted covariate, with independent own bounds.
-pub fn touch_imbalance(
-    book: &Book,
-    own_displayed: &BTreeMap<(i64, i64), i128>,
-    certain: &BTreeMap<(i64, i64), i128>,
-) -> Option<f64> {
-    DepthView::new(book, own_displayed, certain)?.imbalance(1).flatten()
-}
-
 type Display = BTreeMap<(i64, i64), i128>;
 
 struct Adjustment {
@@ -348,6 +322,13 @@ pub struct Touch {
     pub margin_mark_atoms: i64,
 }
 impl Touch {
+    pub(crate) fn imbalance_of(pair: [i64; 2]) -> f64 {
+        let [bid,ask] = pair.map(|v| v as f64);
+        (bid-ask)/(bid+ask)
+    }
+    pub fn imbalance(&self) -> f64 { Self::imbalance_of(self.depth_lots) }
+    pub fn public_features(&self) -> Vec<f64> { vec![1., self.imbalance()] }
+
     pub fn spread_ticks(&self) -> i64 {
         self.ask_ticks - self.bid_ticks
     }

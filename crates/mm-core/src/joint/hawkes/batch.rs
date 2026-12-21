@@ -282,7 +282,7 @@ pub(in crate::joint) fn nll(
 #[test]
 fn empty_batches_preserve_hazard_memory_and_predictable_features() {
     let law = Parameters {
-        book_exposure_seconds: 1., book_refresh_hz: 1., mean_baseline: vec![1.],
+        book_exposure_seconds: 1., imbalance_memory: Default::default(), mean_baseline: vec![1.],
         packet_sizes: vec![(1, 1)], shared_direction: 0.,
         beta: vec![2.], excitation: vec![vec![vec![0.25]]],
         channels: vec![super::Channel {

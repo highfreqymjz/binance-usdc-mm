@@ -84,7 +84,7 @@ impl super::State {
             })),
             "family": "hawkes", "has_excitation": excited, "has_covariate_effect": covariates,
             "channel_count": channels.len(), "channels": channels, "feature_schema": law.features,
-            "book_refresh_hz": p.book_refresh_hz, "mean_baseline_per_second": p.mean_baseline,
+            "imbalance_relaxation_hz": p.imbalance_memory.rate().ok(), "mean_baseline_per_second": p.mean_baseline,
             "beta_per_second": p.beta, "excitation_target_source_decay": p.excitation,
             "prospective": score,
             "score_missing": law.qualification.is_none().then_some("installed law has no prospective score"),

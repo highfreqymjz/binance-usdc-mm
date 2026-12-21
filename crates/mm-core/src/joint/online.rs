@@ -20,62 +20,11 @@ use super::numeric::StabilityWorkspace;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const ONLINE_STATS_VERSION: u32 = 16;
+pub const ONLINE_STATS_VERSION: u32 = 17;
 
-/// Time-discounted information and the forgetting rate κ (1/s) learned from
-/// the frozen forward likelihood.
-///
-/// Per target e with parameters θ (baseline weights, then excitation) and a
-/// covered interval with integrated intensity μ and packet log density L:
-///
-/// ```text
-///   ρ  = exp(−κ Δt)
-///   I' = ρ I + (1 − ρ) I₀ + J,         J = f fᵀ, f = ∇(L − μ), I₀ = identity
-///   D' = ρ D − Δt ρ (I − I₀) + dJ[v],  D = ∂I/∂κ, dJ[v] = (∂f v) fᵀ + f (∂f v)ᵀ
-///   A  = I'⁻¹ g,                        g = f
-///   dA = I'⁻¹ (dg − D' A),              dg = ∇f v
-///   y  = θ + A
-///   Π(y) = argmin (x − y)ᵀ I' (x − y) over excitation coordinates ≥ 0
-///   θ' = (1 − α) θ + α Π(y)
-///   v' = v + α (dA + dc) on free coordinates, (1 − α) v on those held at 0
-/// ```
-///
-/// A is the unconstrained minimizer of the step's quadratic model
-/// −gᵀ(x − θ) + ½ (x − θ)ᵀ I' (x − θ), which equals ½ (x − y)ᵀ I' (x − y) up
-/// to a constant: Π(y), the projection of y in the information metric, is
-/// that model's minimizer over the nonnegative excitation. It is not the
-/// coordinatewise clamp unless I' is diagonal across the held coordinates.
-/// With the coordinates Z held at 0 and the others F free,
-/// Π(y)_F = y_F + c, I'_FF c = I'_FZ y_Z, and
-/// I'_FF dc = D'_FZ y_Z + I'_FZ (v + dA)_Z − D'_FF c.
-///
-/// ∇g and ∂f are exact for this packet likelihood: the memory h does not
-/// depend on θ (only on β and the mark scale), μ is linear in the
-/// excitation and logistic in the baseline weights. α is the accepted
-/// stability backtrack fraction and is held fixed (no derivative through
-/// the backtrack search), and so is the set Z the projection holds at 0.
-/// The stable domain is not part of Π: the backtrack along θ → Π(y) proves
-/// only that its accepted point is certified, not that it is the model's
-/// minimizer over that domain.
-///
-/// Category and tail counts use m′=ρm+n, ∂m′/∂κ=ρ(∂m/∂κ−Δt m).
-///
-/// The forward score s_t = ∂ℓ_t(θ_t, m_t)/∂κ of the next interval's arrival
-/// and mark log-likelihood under the parameters frozen before it is the
-/// κ-gradient. The squared forward score accumulates with the same
-/// discount, H' = ρ H + s_t². Its reciprocal scales the bounded step.
-///
-/// ```text
-///   τ = max(information age, covered book exposure, Δt)
-///   κ' = max(0, κ + clamp(s_t / H', −Δt/τ², Δt/τ²))
-/// ```
-///
-/// The trust region limits the change of log survival over one horizon
-/// in proportion to elapsed time, independently of receipt frequency.
-///
-/// The sensitivities differentiate with κ held constant along the stream
-/// (real-time recurrent learning): the history of κ itself is not
-/// differentiated.
+/// κ is learned only from frozen forward conditional mark scores.
+/// Differentiating inverse arrival information across changing rank and
+/// active sets is not justified. Arrival likelihood remains an independent score.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forgetting {
@@ -83,13 +32,6 @@ pub struct Forgetting {
     pub rate: f64,
     /// Discounted Fisher information of the forward likelihood along κ (s²).
     pub rate_information: f64,
-    /// Per target D = ∂I/∂κ, dense n×n row major.
-    pub information_sensitivity: Vec<Vec<f64>>,
-    /// Per target Σ age · tr(J) of the retained information (s), whose
-    /// ratio to tr(I − I₀) is its information-weighted mean age.
-    pub information_age: Vec<f64>,
-    /// Per target v = ∂θ/∂κ in the information's parameter order.
-    pub parameter_sensitivity: Vec<Vec<f64>>,
     /// ∂m/∂κ for the corresponding masses.
     pub mark_category_sensitivity: Vec<Vec<f64>>,
     /// Frozen packet log density up to κ-independent constants, including
@@ -105,10 +47,6 @@ impl Forgetting {
         Self {
             rate: 0.0,
             rate_information: 0.0,
-            information_sensitivity: estimator.information_factors.iter().map(|r| zeros(r)).collect(),
-            information_age: vec![0.0; estimator.information_factors.len()],
-            parameter_sensitivity: estimator.information_factors.iter()
-                .map(|r| vec![0.0; (r.len() as f64).sqrt() as usize]).collect(),
             mark_category_sensitivity: estimator.mark_category_mass.iter().map(|mass| zeros(mass)).collect(),
             forward_log_likelihood: 0.0,
             forward_rate_score: 0.0,
@@ -120,18 +58,12 @@ impl Forgetting {
         let Self {
             rate,
             rate_information,
-            information_sensitivity,
-            information_age,
-            parameter_sensitivity,
             mark_category_sensitivity,
             forward_log_likelihood,
             forward_rate_score,
         } = source;
         self.rate = *rate;
         self.rate_information = *rate_information;
-        self.information_sensitivity.clone_from(information_sensitivity);
-        self.information_age.clone_from(information_age);
-        self.parameter_sensitivity.clone_from(parameter_sensitivity);
         self.mark_category_sensitivity.clone_from(mark_category_sensitivity);
         self.forward_log_likelihood = *forward_log_likelihood;
         self.forward_rate_score = *forward_rate_score;
@@ -146,18 +78,6 @@ impl Forgetting {
             && self.rate_information >= 0.0
             && self.forward_log_likelihood.is_finite()
             && self.forward_rate_score.is_finite()
-            && self.information_sensitivity.len() == estimator.information_factors.len()
-            && self.information_age.len() == estimator.information_factors.len()
-            && self.parameter_sensitivity.len() == estimator.information_factors.len()
-            && estimator.information_factors.iter().enumerate().all(|(target, r)| {
-                let n = self.parameter_sensitivity[target].len();
-                n.checked_mul(n) == Some(r.len())
-                    && self.information_sensitivity[target].len() == r.len()
-                    && finite(&self.information_sensitivity[target])
-                    && finite(&self.parameter_sensitivity[target])
-                    && self.information_age[target].is_finite()
-                    && self.information_age[target] >= 0.0
-            })
             && self.mark_category_sensitivity.len() == channels
             && (0..channels).all(|channel| {
                 let mass = &estimator.mark_category_mass[channel];
@@ -200,7 +120,9 @@ impl Forgetting {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectedNaturalGradient {
+    frozen: bool,
     pub updates: u64,
+    feature_scale: Vec<f64>,
     /// Time actually used in accepted parameter updates.
     accepted_exposure: f64,
     /// Covered time since the last accepted update. Rejection rolls back
@@ -212,9 +134,11 @@ pub struct ProjectedNaturalGradient {
     /// Fixed for the life of this estimator, within one session.
     stability_weights: Vec<f64>,
     /// Per target, upper triangular R with RᵀR = I_t, the time-discounted
-    /// information of `Forgetting`. With κ = 0 this is the initial metric
-    /// plus all accumulated batch Fisher information.
+    /// information of `Forgetting`. With κ = 0 this contains only
+    /// accumulated scores, with no numerical prior.
     pub information_factors: Vec<Vec<f64>>,
+    /// Sandwich middle matrix, J′=ρ²J+ffᵀ. Block (i,j), i≥j, row major at i(i+1)/2+j.
+    pub online_cross: Vec<Vec<f64>>,
     /// Discounted observed masses for the mark categories, including the
     /// open class as the final category for each channel.
     pub mark_category_mass: Vec<Vec<f64>>,
@@ -236,15 +160,10 @@ impl ProjectedNaturalGradient {
     /// filter built at that cut (`OnlineFilter::from_observed_state` with
     /// the cut memory). Adoption interrupts the filter before live scoring.
     fn new(parameters: &Parameters, stability_weights: Vec<f64>) -> Self {
-        let information_factors = Self::dimensions(parameters)
-            .map(|n| {
-                let mut factor = vec![0.0; n * n];
-                for i in 0..n {
-                    factor[i * n + i] = 1.0;
-                }
-                factor
-            })
-            .collect();
+        let dims: Vec<_> = Self::dimensions(parameters).collect();
+        let information_factors = dims.iter().map(|&n| vec![0.; n*n]).collect();
+        let online_cross = dims.iter().enumerate().flat_map(|(i,&n)|
+            dims[..=i].iter().map(move |&m| vec![0.; n*m])).collect();
         let channels = parameters.channels.len();
         let mut mark_category_mass = Vec::with_capacity(channels);
         for channel in &parameters.channels {
@@ -253,12 +172,15 @@ impl ProjectedNaturalGradient {
                 .chain(std::iter::once(marks.fit_events * marks.tail_probability)).collect());
         }
         let mut estimator = Self {
+            frozen: false,
             updates: 0,
+            feature_scale: vec![0.; parameters.channels[0].weights.len()],
             accepted_exposure: 0.0,
             deferred_decay: 0.0,
             observed_sizes: parameters.packet_sizes.clone(),
             stability_weights,
             information_factors,
+            online_cross,
             mark_category_mass,
             mark_clocks: vec![[0.; 2]; channels],
             forgetting: Forgetting::default(),
@@ -297,118 +219,36 @@ impl ProjectedNaturalGradient {
                         && n.checked_mul(n) == Some(r.len())
                         && r.iter().all(|v| v.is_finite())
                         && (0..n).all(|i| {
-                            r[i * n + i] > 0.0 && r[i * n..i * n + i].iter().all(|v| *v == 0.0)
+                            r[i * n + i] >= 0.0 && r[i * n..i * n + i].iter().all(|v| *v == 0.0)
                         })
                 })
+            && self.online_cross.len() == parameters.channels.len()*(parameters.channels.len()+1)/2
+            && Self::dimensions(parameters).enumerate().all(|(i,n)|
+                Self::dimensions(parameters).take(i+1).enumerate().all(|(j,m)| {
+                    let block = &self.online_cross[i*(i+1)/2+j];
+                    block.len()==n*m && block.iter().all(|v| v.is_finite())
+                }))
             && self.forgetting.valid_for(self)
     }
-    /// The Wald distance of the law `published` from `estimate`, the law this
-    /// estimator holds, in the estimator's own information metric, and its
-    /// degrees of freedom. Per target, ‖R (θ − θ₀)‖² with RᵀR the retained
-    /// information of the baseline weights and excitation; per channel the
-    /// multinomial Fisher form M Σ (p − p₀)²/p over empirical lots.
-    /// Coarse classes are functions of those lots and are not charged twice.
-    pub fn information_distance(
-        &self,
-        estimate: &Parameters,
-        published: &Parameters,
-    ) -> Result<(f64, usize)> {
-        if !self.valid_for(estimate)
-            || published.channels.len() != estimate.channels.len()
-            || published.excitation.len() != estimate.excitation.len()
-        {
-            return Err("information distance between laws of different structure".into());
-        }
-        let mut statistic = 0.0;
-        let mut degrees = 0usize;
-        let (packets, _) = estimate.packet_totals()?;
-        let (prior, _) = published.packet_totals()?;
-        if estimate
-            .packet_sizes
-            .iter()
-            .map(|x| x.0)
-            .ne(published.packet_sizes.iter().map(|x| x.0))
-        {
-            return Ok((f64::INFINITY, 1));
-        }
-        for ((_, n), (_, old)) in estimate.packet_sizes.iter().zip(&published.packet_sizes) {
-            let p = *n as f64 / packets as f64;
-            let q = *old as f64 / prior as f64;
-            statistic += packets as f64 * (p - q).powi(2) / p;
-        }
-        degrees += estimate.packet_sizes.len() - 1;
-        for (target, r) in self.information_factors.iter().enumerate() {
-            let (channel, base) = (&estimate.channels[target], &published.channels[target]);
-            if channel.weights.len() != base.weights.len()
-                || estimate.excitation[target].len() != published.excitation[target].len()
-                || estimate.excitation[target]
-                    .iter()
-                    .zip(&published.excitation[target])
-                    .any(|(a, b)| a.len() != b.len())
-            {
-                return Err("information distance between laws of different structure".into());
-            }
-            let difference: Vec<f64> = channel
-                .weights
-                .iter()
-                .chain(estimate.excitation[target].iter().flatten())
-                .zip(
-                    base.weights
-                        .iter()
-                        .chain(published.excitation[target].iter().flatten()),
-                )
-                .map(|(value, reference)| value - reference)
-                .collect();
-            let n = difference.len();
-            if n * n != r.len() {
-                return Err("information distance dimension mismatch".into());
-            }
-            for i in 0..n {
-                let projected = (i..n).map(|j| r[i * n + j] * difference[j]).sum::<f64>();
-                statistic += projected * projected;
-            }
-            degrees += n;
-        }
-        for (channel, base) in estimate.channels.iter().zip(&published.channels) {
-            let (m, r) = (&channel.marks, &base.marks);
-            if !m.same_support(r) {
-                return Err("changed mark partition".into());
-            }
-            if r.quantities
-                .iter()
-                .any(|(q, p)| *p > 0. && !m.quantities.contains_key(q))
-            {
-                return Ok((f64::INFINITY, degrees));
-            }
-            for (q, &p) in &m.quantities {
-                let previous = r.quantities.get(q).copied().unwrap_or(0.);
-                if p > 0. {
-                    statistic += m.fit_events * (p - previous).powi(2) / p;
-                } else if previous > 0. {
-                    return Ok((f64::INFINITY, degrees));
-                }
-            }
-            degrees += m.quantities.len().saturating_sub(1);
-        }
-        if statistic.is_nan() {
-            return Err("information distance is undefined".into());
-        }
-        Ok((statistic, degrees))
-    }
-    /// Copy `source` into this estimator's storage.
+    /// Copy the proposal state. Score blocks move once at step entry.
     fn assign(&mut self, source: &Self) {
         let Self {
+            frozen,
             updates,
+            feature_scale,
             accepted_exposure,
             deferred_decay,
             observed_sizes,
             stability_weights,
             information_factors,
+            online_cross: _,
             mark_category_mass,
             mark_clocks,
             forgetting,
         } = source;
+        self.frozen=*frozen;
         self.updates = *updates;
+        self.feature_scale.clone_from(feature_scale);
         self.accepted_exposure = *accepted_exposure;
         self.deferred_decay = *deferred_decay;
         self.observed_sizes.clone_from(observed_sizes);
@@ -418,41 +258,10 @@ impl ProjectedNaturalGradient {
         self.mark_category_mass.clone_from(mark_category_mass);
         self.forgetting.assign(forgetting);
     }
-    /// RᵀR − I₀, dense row major.
-    fn excess_information(r: &[f64], n: usize, excess: &mut Vec<f64>) {
-        // Accumulate only the upper triangle in contiguous row slices.
-        // Keep the original increasing-k order for every dot product.
-        excess.clear();
-        excess.resize(n * n, 0.);
-        for i in 0..n {
-            let upper = &mut excess[i * n + i..(i + 1) * n];
-            for k in 0..=i {
-                let row = &r[k * n + i..(k + 1) * n];
-                for (sum, &x) in upper.iter_mut().zip(row) {
-                    *sum += row[0] * x;
-                }
-            }
-            excess[i * n + i] -= 1.;
-            for j in i + 1..n {
-                excess[j * n + i] = excess[i * n + j];
-            }
-        }
-    }
-    /// RᵀR becomes ρ RᵀR + (1 − ρ) I₀, I₀ the identity, by scaling R and
-    /// stacking the prior rows.
-    fn discount_information(r: &mut [f64], n: usize, rho: f64, row: &mut Vec<f64>) {
-        if rho < 1.0 {
+    fn discount_information(r: &mut [f64], rho: f64) {
+        if rho < 1. {
             let scale = rho.sqrt();
-            r.iter_mut().for_each(|value| *value *= scale);
-            let prior = (1.0 - rho).sqrt();
-            row.resize(n, 0.);
-            for i in 0..n {
-                // The stacked identity row starts at i. Earlier rotations
-                // have zero input, so their scratch prefix is never read.
-                row[i] = prior;
-                row[i+1..].fill(0.);
-                Self::rank_one_from(r, row, i);
-            }
+            r.iter_mut().for_each(|v| *v *= scale);
         }
     }
     /// Stack a row below R and restore the triangle by plane rotations:
@@ -492,7 +301,7 @@ impl ProjectedNaturalGradient {
         factor: &mut Vec<f64>,
         free: &mut Vec<usize>,
         offset: &mut Vec<f64>,
-    ) -> Result<()> {
+    ) -> Result<Option<Identified>> {
         let n = y.len();
         if y.iter().any(|v| !v.is_finite()) {
             return Err("online estimator: nonfinite projection input".into());
@@ -502,19 +311,39 @@ impl ProjectedNaturalGradient {
         held.clear();
         held.extend(y.iter().enumerate().map(|(j, value)| j >= unconstrained && *value < 0.0));
         if !held.contains(&true) {
-            return Ok(());
+            return Ok(None);
         }
         // The model value at the last point a held coordinate was released
         // from: a release that does not lower it is rounding, not descent.
         let mut released_at = f64::INFINITY;
+        let singular = !Self::full_rank(r, n);
         loop {
             // z: the minimizer with the held coordinates at 0.
-            Self::factor_free(r, held, factor, free)?;
             offset.clear();
             offset.resize(n, 0.0);
-            // The projection has zero information RHS. T⁻ᵀ0 is already
-            // in offset; only the tangent requires forward substitution.
-            Self::backsolve_free(factor, held, free, offset, |k| y[k])?;
+            let face = if singular {
+                // Minimum change in free coordinates solving
+                // R_F offset = R_held y_held in least squares.
+                factor.clear();
+                factor.extend_from_slice(r);
+                for (row, original) in factor.chunks_exact_mut(n).zip(r.chunks_exact(n)) {
+                    let mut target = 0.;
+                    for k in 0..n {
+                        if held[k] {
+                            target += original[k]*y[k];
+                            row[k] = 0.;
+                        }
+                    }
+                    for (v, &a) in offset.iter_mut().zip(row.iter()) { *v += a*target; }
+                }
+                let basis = Identified::new(factor,n);
+                basis.apply(offset)?;
+                Some(basis)
+            } else {
+                Self::factor_free(r, held, factor, free)?;
+                Self::backsolve_free(factor, held, free, offset, |k| y[k])?;
+                None
+            };
             // The first bound the segment x → z meets.
             let mut step = 1.0;
             let mut blocking = None;
@@ -582,14 +411,14 @@ impl ProjectedNaturalGradient {
                     released_at = value;
                     held[a] = false;
                 }
-                _ => return Ok(()),
+                _ => return Ok(face),
             }
         }
     }
     /// Orthogonal row rotations on the existing square root. With F
     /// the free coordinates and Z the held ones, Q R_F = [T; 0].
-    /// Apply the same rotations to R_Z for both projection and tangent.
-    /// T retains positive pivots even when forming RᵀR would lose the prior.
+    /// Apply the same rotations to R_Z for projection.
+    /// Factor the free columns directly to avoid squaring the condition number.
     fn factor_free(r: &[f64], held: &[bool], factor: &mut Vec<f64>, free: &mut Vec<usize>) -> Result<()> {
         let n = held.len();
         free.clear();
@@ -625,19 +454,6 @@ impl ProjectedNaturalGradient {
         Ok(())
     }
 
-    /// T u = T⁻ᵀ b + (Q R_Z)_top z. For projection b=0. For its
-    /// derivative b contains only the information sensitivity terms.
-    fn solve_free(
-        factor: &[f64], held: &[bool], free: &[usize], b: &mut [f64],
-        z: impl Fn(usize) -> f64,
-    ) -> Result<()> {
-        let n = held.len();
-        for (i, &f) in free.iter().enumerate() {
-            let cross = (0..i).map(|k| factor[k*n+f] * b[free[k]]).sum::<f64>();
-            b[f] = (b[f] - cross) / factor[i*n+f];
-        }
-        Self::backsolve_free(factor, held, free, b, z)
-    }
     fn backsolve_free(
         factor: &[f64], held: &[bool], free: &[usize], b: &mut [f64],
         z: impl Fn(usize) -> f64,
@@ -654,13 +470,21 @@ impl ProjectedNaturalGradient {
     /// Solve RᵀR x = b in place by triangular substitution.
     /// The returned squared whitened norm equals the original bᵀ(RᵀR)⁻¹b.
     #[inline]
-    pub(super) fn solve(r: &[f64], b: &mut [f64]) -> Result<f64> {
+    pub(crate) fn solve_identified(r: &[f64], b: &mut [f64]) -> Result<(f64,f64)> {
         let n = b.len();
-        if n.checked_mul(n) != Some(r.len()) || r.iter().any(|v| !v.is_finite())
-            || (0..n).any(|i| r[i*n+i] <= 0.) {
+        if n==0 || n.checked_mul(n) != Some(r.len()) || r.iter().chain(b.iter()).any(|v| !v.is_finite())
+            || (0..n).any(|i| r[i*n+i] < 0.) {
             return Err("online estimator: invalid information factor".into());
         }
-        Self::solve_validated(r, b)
+        if Self::full_rank(r, n) {
+            return Ok((Self::solve_validated(r,b)?, 0.));
+        }
+        let basis = Identified::new(r,n);
+        basis.solve(b)
+    }
+    pub(crate) fn full_rank(r:&[f64], n:usize) -> bool {
+        let tol = f64::EPSILON * n as f64 * r.iter().fold(0f64, |a,b|a.max(b.abs()));
+        (0..n).all(|i| r[i*n+i] > tol)
     }
     fn solve_validated(r: &[f64], b: &mut [f64]) -> Result<f64> {
         let n = b.len();
@@ -678,6 +502,23 @@ impl ProjectedNaturalGradient {
         }
         Ok(metric)
     }
+    // Every closed packet updates the same sandwich matrix, including
+    // declined parameter steps. Defer mutation until no fallible work remains
+    // so the caller can transfer ownership instead of copying O(N²D²).
+    fn commit_scores(&mut self, scores: &[Vec<f64>], rho: f64) {
+        let _cost = super::timing::CROSS.start();
+        let weight = rho * rho;
+        for (i, score) in scores.iter().enumerate() {
+            for (j, previous) in scores[..=i].iter().enumerate() {
+                let block = &mut self.online_cross[i*(i+1)/2+j];
+                for (row,&f) in block.chunks_exact_mut(previous.len()).zip(score) {
+                    if weight == 1. && f == 0. { continue; }
+                    for (v,&g) in row.iter_mut().zip(previous) { *v = weight * *v + f*g; }
+                }
+            }
+        }
+    }
+
     /// Apply to a staged estimator. Publish the parameters only after validation.
     ///
     /// Each proposal must improve or preserve the frozen packet score
@@ -706,9 +547,9 @@ impl ProjectedNaturalGradient {
         if !elapsed.is_finite() {
             return Err("online estimator: decay clock overflow".into());
         }
-        let exponent = -kappa * elapsed;
+        let exponent = -kappa * dt;
         let rho = exponent.exp();
-        let elapsed_rho = elapsed * rho;
+
 
         if !(0.0..=1.0).contains(&rho) {
             return Err("online estimator: invalid forgetting factor".into());
@@ -721,21 +562,11 @@ impl ProjectedNaturalGradient {
             decay,
             endpoint,
             endpoint_h,
-            gradient,
             fisher_row,
             integrated_h,
-            fisher_tangent,
-            excess,
-            row,
-            tangents,
-            clamped,
-            proposal,
-            projected,
-            information,
-            factor,
-            free,
-            offset,
+            scores,
         } = workspace;
+        let _cost = super::timing::UPDATE.start();
         let candidate = match candidate {
             Some(candidate) => {
                 copy_law(candidate, parameters);
@@ -756,6 +587,7 @@ impl ProjectedNaturalGradient {
         // is evaluated once below by the same function as the line search.
         let mut score = 0.0;
         for (channel_index, channel) in candidate.channels.iter_mut().enumerate() {
+            if self.frozen {break;}
             let observed = &mark_counts[channel_index];
             if observed.len() != channel.marks.bins.len() + 1 {
                 return Err("online estimator: invalid mark category counts".into());
@@ -822,12 +654,12 @@ impl ProjectedNaturalGradient {
         let intensity = |row: &[Vec<f64>], h: &[f64], base: f64| {
             row.iter().flatten().zip(h).fold(base, |sum, (a, x)| sum + a * x)
         };
-        // Freeze every channel and its κ tangent before updating any block.
+        // Freeze every channel  before updating any block.
         // Given packet size K>0, L = Σ n_i log λ_i - (K-1) log Σ λ_i
         // up to the unordered mark mass. Empty exposure contributes only -Σμ.
         let size = counts.iter().try_fold(0u64, |a,&b| a.checked_add(b)).ok_or("packet size overflow")?;
         let extra = size.saturating_sub(1) as f64;
-        if size != 0 {
+        if !self.frozen && size != 0 {
             match self.observed_sizes.binary_search_by_key(&size, |x| x.0) {
                 Ok(i) => self.observed_sizes[i].1 = self.observed_sizes[i].1.checked_add(1).ok_or("packet count overflow")?,
                 Err(i) => self.observed_sizes.insert(i, (size, 1)),
@@ -836,138 +668,92 @@ impl ProjectedNaturalGradient {
         candidate.packet_sizes.clone_from(&self.observed_sizes);
         candidate.packet_totals()?;
         endpoint.clear();
-        let (mut total, mut total_v) = (0., 0.);
+        let mut total = 0.;
         for (i, channel) in parameters.channels.iter().enumerate() {
             let (fraction, complement) = channel.baseline_fractions(features)?;
             let b = channel.cap * fraction;
             let rate = intensity(&parameters.excitation[i], endpoint_h, b);
-            let v = &forgetting.parameter_sensitivity[i];
             let slope = b * complement;
-            let baseline_v = slope * features.iter().zip(v).map(|(x,y)| x*y).sum::<f64>();
-            let mut tangent = baseline_v;
-            for (h, weights) in endpoint_h.chunks_exact(decay.len()).zip(v[features.len()..].chunks_exact(decay.len())) {
-                tangent += h.iter().zip(weights).map(|(x, w)| x * w).sum::<f64>();
-            }
             if !rate.is_finite() || rate < 0. || (counts[i] > 0 && rate == 0.) {
-                return Err("invalid packet endpoint intensity".into());
+                let eta = channel.weights.iter().zip(features).map(|(w,x)|w*x).sum::<f64>();
+                return Err(format!("invalid packet endpoint intensity channel={i} eta={eta} base={b} rate={rate} count={}", counts[i]));
             }
             total += rate;
-            total_v += tangent;
             endpoint.push(FrozenEndpoint {
-                rate, tangent, baseline: b, slope, bend_v: baseline_v * (complement - fraction),
+                rate, baseline: b, slope,
             });
         }
         if !total.is_finite() || (extra > 0. && total <= 0.) { return Err("invalid packet rate".into()); }
         let same = if size > 1 { counts.iter().position(|&n| n == size) } else { None };
-        let (_, shared, independent) = super::hawkes::packet::mixture(candidate.shared_direction, size,
+        let (_, _, independent) = super::hawkes::packet::mixture(candidate.shared_direction, size,
             same.map(|i| endpoint[i].rate), total);
         // d log mixture is the posterior mean of the two scores.
-        // Differentiate that posterior as well for the forgetting tangent.
-        let shared_v = same.map_or(0., |i| shared * independent * extra
-            * (total_v / total - endpoint[i].tangent / endpoint[i].rate));
-        let common = if extra > 0. { extra * independent / total } else { 0. };
-        let common_v = if extra > 0. { common * (total_v / total) + extra * shared_v / total } else { 0. };
-        // Per target: ∂A/∂κ and which coordinates the projection clamped.
-        tangents.resize_with(channels, Vec::new);
-        clamped.resize_with(channels, Vec::new);
+        let common = extra * independent;
+        if self.feature_scale.len()!=features.len(){return Err("feature scale dimension mismatch".into());}
+        for (m,x) in self.feature_scale.iter_mut().zip(features){*m=m.max(x.abs());}
+        scores.resize_with(channels, Vec::new);
         for (target, &observed) in counts.iter().enumerate() {
             let channel = &mut candidate.channels[target];
             let weights = channel.weights.len();
             let n = weights + endpoint_h.len();
-            let v = &forgetting.parameter_sensitivity[target];
-            if v.len() != n || features.len() != weights {
+            if features.len() != weights {
                 return Err("online estimator: information dimension mismatch".into());
             }
-            let FrozenEndpoint { rate, tangent: rate_v, slope, bend_v, .. } = endpoint[target];
+            let FrozenEndpoint { rate, slope, .. } = endpoint[target];
             let effective = if same == Some(target) { 1. + extra * independent } else { observed as f64 };
-            let own = if observed > 0 { effective / rate } else { 0. };
-            let factor_rate = own - common;
-            let tangent_rate = common_v - if observed > 0 { own * (rate_v / rate) + extra * shared_v / rate } else { 0. };
             fisher_row.clear();
-            fisher_tangent.clear();
             for i in 0..n {
-                let (derivative, integrated, tangent) = if i < weights {
+                let (derivative, integrated) = if i < weights {
                     let derivative = slope * features[i];
-                    (derivative, derivative * dt, bend_v * features[i])
+                    (derivative, derivative * dt)
                 } else {
                     let j = i - weights;
-                    (endpoint_h[j], integrated_h[j], 0.)
+                    (endpoint_h[j], integrated_h[j])
                 };
-                // The unpenalized score and its tangent feed the information update.
-                fisher_row.push(factor_rate * derivative - integrated);
-                fisher_tangent.push(tangent_rate * derivative + (factor_rate - dt) * tangent);
+                // Divide before multiplying. A small rate can still have a finite log score.
+                let own = if observed > 0 { effective * (derivative/rate) } else { 0. };
+                let shared = if common > 0. { common * (derivative/total) } else { 0. };
+                let g = own - shared - integrated;
+                if !(g*g).is_finite() {return Err(format!("nonrepresentable information channel={target} coordinate={i} rate={rate}"));}
+                fisher_row.push(g);
             }
-            score += fisher_row.iter().zip(v).map(|(a,b)| a*b).sum::<f64>();
-            let informative = fisher_row.iter().any(|&f| f != 0.);
-            // D' = ρ D − Δt ρ (I − I₀) + (∂f v) fᵀ + f (∂f v)ᵀ.
             let r = &mut self.information_factors[target];
-            Self::excess_information(r, n, excess);
-            let sensitivity = &mut forgetting.information_sensitivity[target];
-            for i in 0..n {
-                for j in 0..n {
-                    let index = i * n + j;
-                    sensitivity[index] = rho * sensitivity[index] - elapsed_rho * excess[index]
-                        + fisher_tangent[i] * fisher_row[j] + fisher_row[i] * fisher_tangent[j];
-                }
+            Self::discount_information(r, rho);
+            scores[target].clone_from(fisher_row);
+            if fisher_row.iter().all(|&x|x==0.){continue;}
+            Self::rank_one(r, fisher_row);
+            if self.frozen { continue; }
+            // D = empirical feature envelope, unit coordinates for dimensionless
+            // excitation. In u=Dθ coordinates G <= tr(G) Id for G=D^-1 R'R D^-1.
+            // Maximize the resulting separable quadratic minorant. A step in
+            // baseline log odds is additionally bounded by the score's L1 norm
+            // in this metric so a nearly silent first packet cannot saturate it.
+            let scale = |j:usize| if j<weights { self.feature_scale[j] } else {1.};
+            let mut trace=0.;
+            let mut norm=0.;
+            for (j,&g) in scores[target].iter().enumerate(){
+                let d=scale(j);
+                if d==0. {continue;}
+                norm+=(g/d).abs();
+                for k in 0..=j { trace+=(r[k*n+j]/d).powi(2); }
             }
-            forgetting.information_age[target] = rho * forgetting.information_age[target]
-                + elapsed_rho * (0..n).map(|i| excess[i * n + i]).sum::<f64>().max(0.0);
-            // Discount information, never the fitted parameter toward zero.
-            gradient.clear();
-            gradient.extend_from_slice(&fisher_row[..n]);
-            // I' = ρ I + (1 − ρ) I₀ + J by rotations of the triangular factor.
-            Self::discount_information(r, n, rho, row);
-            if informative {
-                // The Fisher row is not read again: the rotations may use it up.
-                Self::rank_one(r, fisher_row);
+            let curvature=trace.max(norm);
+            if !(curvature.is_finite() && curvature>0.){return Err(format!("invalid scaled information channel={target} trace={trace} norm={norm}"));}
+            for (j,x) in channel.weights.iter_mut().chain(candidate.excitation[target].iter_mut().flatten()).enumerate(){
+                let d=scale(j);
+                if d==0. {continue;}
+                *x+=((scores[target][j]/d)/curvature)/d;
+                if j>=weights {*x=x.max(0.);}
             }
-            Self::solve(r, gradient)?;
-            let direction = &*gradient;
-            let correction = &mut tangents[target];
-            correction.clear();
-            correction.extend((0..n).map(|i| {
-                fisher_tangent[i]
-                    - (0..n).map(|j| sensitivity[i * n + j] * direction[j]).sum::<f64>()
-            }));
-            // Same immutable factor and dimension as the gradient above.
-            Self::solve_validated(r, correction)?;
-            // y = θ + A, then its projection in the information metric.
-            proposal.clear();
-            proposal.extend(
-                channel.weights.iter().chain(candidate.excitation[target].iter().flatten())
-                    .zip(direction).map(|(value, delta)| value + delta),
-            );
-            let clamped = &mut clamped[target];
-            Self::project(r, weights, proposal, projected, clamped, information, factor, free, offset)?;
-            if clamped.contains(&true) {
-                // dc on the free coordinates, the held set fixed:
-                // I_FF dc = D_FZ y_Z + I_FZ (v + dA)_Z − D_FF c, c = Π(y)_F − y_F.
-                offset.clear();
-                // Only the free rows enter the tangent solve. Reuse the
-                // same displacement vector across rows of D.
-                offset.resize(n, 0.);
-                information.clear();
-                information.extend((0..n).map(|k| if clamped[k] {
-                    proposal[k]
-                } else {
-                    proposal[k] - projected[k]
-                }));
-                for &f in free.iter() {
-                    offset[f] = sensitivity[f*n..(f+1)*n].iter()
-                        .zip(information.iter()).map(|(d, x)| d*x).sum();
-                }
-                Self::solve_free(factor, clamped, free, offset, |k| v[k] + correction[k])?;
-                for (j, tangent) in correction.iter_mut().enumerate() {
-                    if !clamped[j] {
-                        *tangent += offset[j];
-                    }
-                }
-            }
-            let (baseline, excitation) = projected.split_at(weights);
-            channel.weights.copy_from_slice(baseline);
-            for (coefficient, value) in candidate.excitation[target].iter_mut().flatten().zip(excitation) {
-                *coefficient = *value;
-            }
+        }
+        if self.frozen {
+            // Information about a fixed law accumulates without fitting new
+            // coefficients, marks, packet distribution or forgetting rate.
+            self.accepted_exposure+=dt;
+            self.forgetting=forgetting;
+            self.updates=self.updates.saturating_add(1);
+            self.commit_scores(scores,rho);
+            return Ok(true);
         }
         if candidate
             .channels
@@ -1031,8 +817,7 @@ impl ProjectedNaturalGradient {
         forgetting.forward_rate_score += score;
         // Score evidence advances on every completed forecast, so it
         // discounts by dt alone even if the parameter step was declined.
-        let score_decay = if elapsed == dt { rho } else { (-kappa * dt).exp() };
-        forgetting.rate_information = score_decay * forgetting.rate_information + score * score;
+        forgetting.rate_information = rho * forgetting.rate_information + score * score;
         if !forgetting.forward_log_likelihood.is_finite()
             || !forgetting.forward_rate_score.is_finite()
             || !forgetting.rate_information.is_finite()
@@ -1049,12 +834,11 @@ impl ProjectedNaturalGradient {
         let old_k = parameters.packet_upper()?;
         let new_k = candidate.packet_upper()?;
         let mut anchor = None;
-        let mut scale = 1.;
         if new_k > old_k {
             let mut base = parameters.clone();
             base.packet_sizes.clone_from(&candidate.packet_sizes);
             if base.validate_online(&self.stability_weights, stability).is_err() {
-                scale = (old_k / new_k).next_down();
+                let scale = (old_k / new_k).next_down();
                 for a in base.excitation.iter_mut().flatten().flatten() {
                     *a = (*a * scale).next_down().max(0.);
                 }
@@ -1066,7 +850,6 @@ impl ProjectedNaturalGradient {
         let objective = if anchor.is_some() { likelihood(origin, None)? } else { initial };
         let mut admissible = |law: &Parameters| likelihood(law, None).is_ok_and(|l| l >= objective)
             && law.validate_online(&self.stability_weights, stability).is_ok();
-        let mut accepted = 1.0;
         if !admissible(candidate) {
             // Only coefficients move during backtracking. Keep the proposed
             // marks, packet counts and basis in candidate, including at zero.
@@ -1081,7 +864,6 @@ impl ProjectedNaturalGradient {
                     *value = if stepped { (1.0 - fraction) * base + fraction * target } else { base };
                 }
                 if admissible(candidate) {
-                    accepted = if stepped { fraction } else { 0.0 };
                     break;
                 }
                 if !stepped {
@@ -1091,33 +873,14 @@ impl ProjectedNaturalGradient {
                     parameters.validate_online(&self.stability_weights, stability)?;
                     self.deferred_decay = elapsed;
                     self.forgetting = forgetting;
+                    self.commit_scores(scores,rho);
                     return Ok(false);
                 }
                 fraction *= 0.5;
             }
         }
-        // v' = v + α (dA + dc); a held coordinate is (1 − α) θ + α·0.
-        for (i, ((v, tangent), clamped)) in forgetting.parameter_sensitivity.iter_mut()
-            .zip(&*tangents).zip(&*clamped).enumerate() {
-            for (j, ((value, delta), clamp)) in v.iter_mut().zip(tangent).zip(clamped).enumerate() {
-                let base = if j < parameters.channels[i].weights.len() { *value } else { scale * *value };
-                let target = if *clamp { 0. } else { *value + delta };
-                *value = (1. - accepted) * base + accepted * target;
-            }
-        }
-        // Only blocks with measured information age constrain the step.
         let mut age = 0.0_f64;
 
-        for (target, r) in self.information_factors.iter().enumerate() {
-            let n = forgetting.parameter_sensitivity[target].len();
-            let retained = (0..n)
-                .map(|i| (0..=i).map(|k| r[k * n + i] * r[k * n + i]).sum::<f64>() - 1.0)
-                .sum::<f64>();
-
-            if retained > 0.0 {
-                age = age.max(forgetting.information_age[target] / retained);
-            }
-        }
         for channel in 0..channels {
             let mass = self.mark_category_mass[channel].iter().sum::<f64>();
             let moment = -forgetting.mark_category_sensitivity[channel].iter().sum::<f64>();
@@ -1140,9 +903,6 @@ impl ProjectedNaturalGradient {
         self.deferred_decay = 0.0;
         if !self.accepted_exposure.is_finite()
             || !forgetting.rate.is_finite()
-            || forgetting.parameter_sensitivity.iter().flatten()
-                .chain(forgetting.information_sensitivity.iter().flatten())
-                .any(|value| !value.is_finite())
         {
             return Err("online estimator: nonfinite forgetting update".into());
         }
@@ -1165,6 +925,7 @@ impl ProjectedNaturalGradient {
                     .clamp(0., 1_f64.next_down());
             }
         }
+        self.commit_scores(scores,rho);
         // The accepted candidate becomes the law; its storage is reused.
         std::mem::swap(parameters, candidate);
         Ok(true)
@@ -1188,9 +949,9 @@ fn copy_marks(target: &mut MarkLaw, source: &MarkLaw) {
 
 /// Copy the law `source` into the storage of `target`.
 fn copy_law(target: &mut Parameters, source: &Parameters) {
-    let Parameters { beta, excitation, channels, packet_sizes, shared_direction, book_exposure_seconds, book_refresh_hz, mean_baseline } = source;
+    let Parameters { beta, excitation, channels, packet_sizes, shared_direction, book_exposure_seconds, imbalance_memory, mean_baseline } = source;
+    target.imbalance_memory = *imbalance_memory;
     target.book_exposure_seconds = *book_exposure_seconds;
-    target.book_refresh_hz = *book_refresh_hz;
     target.mean_baseline.clone_from(mean_baseline);
     target.shared_direction = *shared_direction;
     target.packet_sizes.clone_from(packet_sizes);
@@ -1242,11 +1003,11 @@ fn copy_memory(target: &mut Memory, source: &Memory) {
 ///
 /// ```text
 ///   g  = (e_y − p) ⊗ z,                  J = (diag p − p pᵀ) ⊗ z zᵀ,
-///   I' = ρ I + (1 − ρ) I₀ + J,           θ' = θ + I'⁻¹ g,
+///   I' = ρ I + J,           θ' = θ + I'⁺ g,
 /// ```
 ///
 /// ρ = exp(−κ Δt) with κ the forgetting rate of the public Hawkes estimator
-/// over the receipt time since the last step, I₀ the identity. J is stacked
+/// over the receipt time since the last step. J is stacked
 /// on the triangular factor as the rows √p_j (e_j − p) ⊗ z, one per
 /// supported class. θ is unconstrained (no projection is active); a class
 /// without support has zero score and zero information, so its tilt moves
@@ -1270,10 +1031,7 @@ impl ConditionalClassLaw {
     pub fn new(categories: usize, features: usize) -> Result<Self> {
         let n = categories.checked_mul(features).filter(|n| *n > 0)
             .ok_or("conditional class law: invalid dimensions")?;
-        let mut information_factor = vec![0.0; n.checked_mul(n).ok_or("conditional class law: dimension overflow")?];
-        for i in 0..n {
-            information_factor[i * n + i] = 1.0;
-        }
+        let information_factor = vec![0.0; n.checked_mul(n).ok_or("conditional class law: dimension overflow")?];
         Ok(Self { features, categories, coefficients: vec![0.0; n], information_factor, pending_discount: 1.0 })
     }
 
@@ -1282,7 +1040,7 @@ impl ConditionalClassLaw {
         n > 0 && self.coefficients.len() == n
             && n.checked_mul(n) == Some(self.information_factor.len())
             && self.coefficients.iter().chain(&self.information_factor).all(|value| value.is_finite())
-            && (0..n).all(|i| self.information_factor[i * n + i] > 0.0
+            && (0..n).all(|i| self.information_factor[i * n + i] >= 0.0
                 && self.information_factor[i * n..i * n + i].iter().all(|value| *value == 0.0))
             && self.pending_discount.is_finite() && (0.0..=1.0).contains(&self.pending_discount)
     }
@@ -1327,7 +1085,7 @@ impl ConditionalClassLaw {
             return Err("conditional class law: nonfinite log probability".into());
         }
         row.clear();
-        ProjectedNaturalGradient::discount_information(&mut self.information_factor, n, self.pending_discount, &mut row);
+        ProjectedNaturalGradient::discount_information(&mut self.information_factor, self.pending_discount);
         self.pending_discount = 1.0;
         // Form each Kronecker row in category order. Compute the
         // categorical coefficient once, retaining the original product order.
@@ -1345,7 +1103,7 @@ impl ConditionalClassLaw {
             ProjectedNaturalGradient::rank_one(&mut self.information_factor, &mut row);
         }
         fill_row(&mut row, observed, 1.);
-        ProjectedNaturalGradient::solve(&self.information_factor, &mut row)?;
+        ProjectedNaturalGradient::solve_identified(&self.information_factor, &mut row)?;
         for (coefficient, delta) in self.coefficients.iter_mut().zip(&row) {
             *coefficient += delta;
         }
@@ -1397,10 +1155,8 @@ fn normalize_tilted(weights: &[f64], linear: &[f64], out: &mut Vec<f64>) -> Opti
 #[derive(Debug, Clone, Copy)]
 struct FrozenEndpoint {
     rate: f64,
-    tangent: f64,
     baseline: f64,
     slope: f64,
-    bend_v: f64,
 }
 
 #[derive(Debug, Default)]
@@ -1412,20 +1168,9 @@ struct StepWorkspace {
     decay: Vec<f64>,
     endpoint: Vec<FrozenEndpoint>,
     endpoint_h: Vec<f64>,
-    gradient: Vec<f64>,
     fisher_row: Vec<f64>,
     integrated_h: Vec<f64>,
-    fisher_tangent: Vec<f64>,
-    excess: Vec<f64>,
-    row: Vec<f64>,
-    tangents: Vec<Vec<f64>>,
-    clamped: Vec<Vec<bool>>,
-    proposal: Vec<f64>,
-    projected: Vec<f64>,
-    information: Vec<f64>,
-    factor: Vec<f64>,
-    free: Vec<usize>,
-    offset: Vec<f64>,
+    scores: Vec<Vec<f64>>,
 }
 
 /// Storage the learning intervals of one filter reuse. It holds no
@@ -1592,6 +1337,11 @@ struct LearningInterval {
     quantities: Vec<Vec<i64>>,
 }
 impl OnlineFilter {
+    /// Accumulate paired score information at the fixed batch parameters.
+    pub fn freeze_parameters(&mut self) {
+        self.stats.estimator.frozen=true;
+    }
+
     /// Start a new prospective interval from sufficient state computed at
     /// the end of the observed warmup window.
     pub fn from_observed_state(
@@ -1674,15 +1424,14 @@ impl OnlineFilter {
             let dt = group.end - group.start_memory.time;
             // One observation per completed interval. The final feature
             // at this timestamp includes every same-time book update.
-            let retained_seconds = parameters.book_exposure_seconds
-                * (-estimator.forgetting.rate * dt).exp();
+            let decay = (-estimator.forgetting.rate * dt).exp();
+            let retained_seconds = parameters.book_exposure_seconds * decay;
             let seconds = retained_seconds + dt;
-            let changed = u8::from(group.features != self.stats.features) as f64;
-            let refresh = parameters.book_refresh_hz * (retained_seconds / seconds) + changed / seconds;
-            if !(seconds.is_finite() && seconds > 0. && refresh.is_finite()) {
+            if !(seconds.is_finite() && seconds > 0.) {
                 return Err("invalid covered book exposure".into());
             }
             parameters.check_baseline_features(&group.features)?;
+            staged.online_cross = std::mem::take(&mut self.stats.estimator.online_cross);
             let stepped = staged.step(
                 parameters,
                 &group.start_memory,
@@ -1697,6 +1446,11 @@ impl OnlineFilter {
                 Ok(true) => self.workspace.staged = Some(std::mem::replace(&mut self.stats.estimator, staged)),
                 Ok(false) => {
                     let retained = &mut self.stats.estimator;
+                    // Observations remain valid even if the likelihood
+                    // rejects the proposed coefficients or mark law.
+                    std::mem::swap(&mut retained.information_factors,&mut staged.information_factors);
+                    std::mem::swap(&mut retained.online_cross,&mut staged.online_cross);
+                    retained.feature_scale.clone_from(&staged.feature_scale);
                     retained.observed_sizes.clone_from(&staged.observed_sizes);
                     retained.deferred_decay = staged.deferred_decay;
                     retained.forgetting.forward_log_likelihood = staged.forgetting.forward_log_likelihood;
@@ -1706,12 +1460,19 @@ impl OnlineFilter {
                     self.stats.declined_updates = self.stats.declined_updates.saturating_add(1);
                 }
                 Err(reason) => {
+                    self.stats.estimator.online_cross = std::mem::take(&mut staged.online_cross);
                     self.workspace.staged = Some(staged);
                     return Err(reason);
                 }
             }
+            if self.stats.estimator.frozen {
+                self.workspace.interval = self.pending_learning.take();
+                return Ok(());
+            }
+            if let (Some(&x), Some(&y)) = (group.features.last(),self.stats.features.last()) {
+                parameters.imbalance_memory.observe(x,y,dt,retained_seconds,decay);
+            }
             parameters.book_exposure_seconds = seconds;
-            parameters.book_refresh_hz = refresh;
             // The step freezes every left-limit baseline before either
             // acceptance or rejection. Do not evaluate the sigmoid twice.
             for (mean, point) in parameters.mean_baseline.iter_mut().zip(&self.workspace.step.endpoint) {
@@ -1992,25 +1753,10 @@ fn covered_silence_supplies_information_and_raw_forward_score() {
     assert!(fit.step(&mut p, &memory, &[1.,0.], dt, &[0,0],
         &[vec![0,0],vec![0,0]], &[vec![],vec![]], &mut StepWorkspace::default()).unwrap());
     assert_eq!(fit.forgetting.forward_log_likelihood, -4. * dt);
+    assert_eq!(fit.online_cross[0][0],dt*dt);
     for ch in &p.channels {
-        // Sherman–Morrison with unit initial precision and score −dt.
-        assert!((ch.weights[0] + dt / (1. + dt * dt)).abs() < 1e-12);
-    }
-}
-
-#[test]
-fn excess_information_matches_dense_reference_across_workspace_reuse() {
-    let mut actual = Vec::new();
-    for n in [4usize, 9, 1, 3] {
-        let r: Vec<_> = (0..n*n).map(|k| (k as f64 - 3.) / 7.).collect();
-        ProjectedNaturalGradient::excess_information(&r, n, &mut actual);
-        assert_eq!(actual.len(), n * n);
-        for i in 0..n {
-            for j in 0..n {
-                let dot = (0..=i.min(j)).map(|k| r[k*n+i] * r[k*n+j]).sum::<f64>();
-                assert_eq!(actual[i*n+j], if i == j { dot - 1. } else { dot });
-            }
-        }
+        // A single measured score −dt has information dt².
+        assert!((ch.weights[0] + 1. / dt).abs() < 1e-12);
     }
 }
 
@@ -2052,4 +1798,155 @@ fn packet_growth_keeps_a_feasible_search_origin() {
         &[vec![1,1],vec![1,1]], &[vec![1,4],vec![1,4]], &mut StepWorkspace::default()).unwrap());
     assert_eq!(p.packet_sizes, vec![(2,1),(4,1)]);
     p.validate(0., 10000).unwrap();
+}
+
+// Rank revealing QR of Rᵀ by pivoted reorthogonalization. With Q spanning
+// row(R), factor RQ directly, never form normal equations for the solve.
+pub(crate) struct Identified {
+    q: Vec<Vec<f64>>,
+    triangle: Vec<f64>,
+}
+impl Identified {
+    pub(crate) fn new(r:&[f64], n:usize)->Self {
+        let mut rows: Vec<_> = r.chunks_exact(n).map(<[f64]>::to_vec).collect();
+        let norm = |v:&[f64]| v.iter().fold(0f64,|a,&b|a.hypot(b));
+        let tolerance = f64::EPSILON * n as f64 * rows.iter().map(|v|norm(v)).fold(0.,f64::max);
+        let mut q = vec![];
+        while let Some((i,len)) = rows.iter().enumerate().map(|(i,v)|(i,norm(v)))
+            .max_by(|a,b|a.1.total_cmp(&b.1)) {
+            if len <= tolerance { break; }
+            let mut basis = rows.swap_remove(i);
+            for x in &mut basis { *x /= len; }
+            for v in &mut rows {
+                for _ in 0..2 {
+                    let alpha = Self::dot(v,&basis);
+                    for (x,b) in v.iter_mut().zip(&basis) { *x -= alpha*b; }
+                }
+            }
+            q.push(basis);
+        }
+        let mut triangle = vec![0.;q.len()*q.len()];
+        let mut row = vec![0.;q.len()];
+        for v in r.chunks_exact(n) {
+            for (out,b) in row.iter_mut().zip(&q) { *out = Self::dot(b,v); }
+            ProjectedNaturalGradient::rank_one(&mut triangle,&mut row);
+        }
+        Self {q,triangle}
+    }
+    fn dot(x:&[f64],y:&[f64])->f64 { x.iter().zip(y).map(|(a,b)|a*b).sum() }
+    pub(crate) fn reject(&self,b:&[f64])->Vec<f64>{
+        let mut residual = b.to_vec();
+        for q in &self.q {
+            let alpha = Self::dot(q,b);
+            for (v,x) in residual.iter_mut().zip(q) { *v -= alpha*x; }
+        }
+        residual
+    }
+    pub(crate) fn apply(&self,b:&mut[f64])->Result<f64>{
+        let mut coords:Vec<_> = self.q.iter().map(|q|Self::dot(q,b)).collect();
+        let metric = ProjectedNaturalGradient::solve_validated(&self.triangle,&mut coords)?;
+        b.fill(0.);
+        for (q,alpha) in self.q.iter().zip(coords) {
+            for (v,x) in b.iter_mut().zip(q) { *v += alpha*x; }
+        }
+        Ok(metric)
+    }
+    fn solve(&self,b:&mut[f64])->Result<(f64,f64)> {
+        let residual = self.reject(b);
+        Ok((self.apply(b)?,Self::dot(&residual,&residual)))
+    }
+}
+
+#[test]
+fn singular_score_preserves_unobserved_coordinates() {
+    let mut x = [4.,0.];
+    let (metric,null) = ProjectedNaturalGradient::solve_identified(&[1.,1.,0.,0.],&mut x).unwrap();
+    assert!((metric-4.).abs()<1e-12 && (null-8.).abs()<1e-12);
+    assert!(x.iter().all(|a|(a-1.).abs()<1e-12));
+    assert_eq!(ProjectedNaturalGradient::solve_identified(&[0.;4],&mut x).unwrap().0,0.);
+    assert_eq!(x,[0.,0.]);
+}
+
+#[test]
+fn sandwich_discounts_diagonal_and_cross_scores_twice() {
+    let mut p = crate::joint::response::conditional_flow_tests::parameters();
+    let mut fit = ProjectedNaturalGradient::new(&p, p.certified_weights(0.,10000).unwrap());
+    let memory = Memory::empty(&p,0.).unwrap();
+    let mut work = StepWorkspace::default();
+    let dt = 1000.;
+    assert!(fit.step(&mut p,&memory,&[1.,1.],dt,&[0,0],&[vec![0,0],vec![0,0]],
+        &[vec![],vec![]],&mut work).unwrap());
+    assert_eq!(fit.online_cross.len(),3);
+    fit.forgetting.rate = 2_f64.ln()/dt;
+    assert!(fit.step(&mut p,&memory,&[1.,0.],dt,&[0,0],&[vec![0,0],vec![0,0]],
+        &[vec![],vec![]],&mut work).unwrap());
+    // Second covariate is absent at t2, so the t1 score product survives
+    // with weight 1/4 in every block, while the metric retains weight 1/2.
+    for b in &fit.online_cross {
+        assert!((b[1]-dt*dt/4.).abs() < 1e-8);
+    }
+    for r in &fit.information_factors {
+        assert!((r[0]*r[1]-dt*dt/2.).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn constrained_singular_projection_reuses_the_actual_free_face() {
+    let mut x = Vec::new();
+    let mut held = Vec::new();
+    // One observation constrains w + A. A >= 0 forces w down by 2.
+    let basis = ProjectedNaturalGradient::project(
+        &[1.,1.,0.,0.], 1, &[1.,-2.], &mut x, &mut held,
+        &mut vec![], &mut vec![], &mut vec![], &mut vec![],
+    ).unwrap().unwrap();
+    assert_eq!(x, [-1.,0.]);
+    assert_eq!(held, [false,true]);
+    assert_eq!(basis.reject(&[1.,1.]), [0.,1.]);
+}
+
+#[test]
+fn zero_score_rows_still_discount_paired_covariance() {
+    let p = crate::joint::response::conditional_flow_tests::parameters();
+    let mut fit = ProjectedNaturalGradient::new(&p, p.certified_weights(0.,10000).unwrap());
+    let n = ProjectedNaturalGradient::dimensions(&p).next().unwrap();
+    let mut scores = vec![vec![0.;n];2];
+    scores[0][1] = 2.;
+    scores[1][0] = -1.;
+    fit.commit_scores(&scores, 1.);
+    let zero = vec![vec![0.;n];2];
+    fit.commit_scores(&zero,1.);
+    assert_eq!(fit.online_cross[1][1], -2.);
+    fit.commit_scores(&zero,0.5);
+    assert_eq!(fit.online_cross[1][1], -0.5);
+}
+
+#[test]
+fn weak_packet_step_is_equivariant_and_bounded() {
+    // A tiny silent exposure has rank one and inverse-score magnitude ~1/dt.
+    let predict = |unit:f64| {
+        let mut p = crate::joint::response::conditional_flow_tests::parameters();
+        let mut fit = ProjectedNaturalGradient::new(&p, p.certified_weights(0.,10000).unwrap());
+        let memory = Memory::empty(&p,0.).unwrap();
+        fit.step(&mut p,&memory,&[1.,unit],1e-12,&[0,0],&[vec![0,0],vec![0,0]],
+            &[vec![],vec![]],&mut StepWorkspace::default()).unwrap();
+        let w=&p.channels[0].weights;
+        w[0]+unit*w[1]
+    };
+    let eta=predict(1.);
+    assert!(eta<0. && eta>=-1.);
+    for unit in [1e-6,1e6] {
+        assert!((eta-predict(unit)).abs()<1e-12);
+    }
+}
+
+#[test]
+fn tiny_positive_rate_scores_before_inverting_it() {
+    let mut p = crate::joint::response::conditional_flow_tests::parameters();
+    p.channels[0].weights[0]=-720.;
+    let mut fit = ProjectedNaturalGradient::new(&p, p.certified_weights(0.,10000).unwrap());
+    let memory = Memory::empty(&p,0.).unwrap();
+    fit.step(&mut p,&memory,&[1.,0.],0.1,&[1,0],&[vec![1,0],vec![0,0]],
+        &[vec![1],vec![]],&mut StepWorkspace::default()).unwrap();
+    assert!(fit.forgetting.forward_log_likelihood.is_finite());
+    assert!(fit.online_cross[0][0].is_finite());
 }

@@ -149,6 +149,8 @@ pub(super) fn peer_limit(
 
 #[derive(Clone, Copy)]
 struct MarketRisk {
+    resting_supported: bool,
+    entry_supported: bool,
     tail_rate: f64,
     uncertainty: f64,
     latency_ticks: f64,
@@ -200,6 +202,22 @@ fn short_cover_keeps_estimator_risk_without_recharging_the_future_return() {
     assert_eq!(center_charge(true, validation, 3., 0.), 3.);
 }
 
+// Only the cancellation clock matters for an existing order. An entry
+// also needs its own clock, even for a pure closing block.
+fn identified_actions(reducing: bool, common: bool, entry_null: Option<f64>) -> (bool, bool) {
+    let resting = reducing || common;
+    (resting, resting && entry_null.is_some_and(|x| reducing || x == 0.))
+}
+
+#[test]
+fn unresolved_parameter_risk_is_local_to_exposed_actions() {
+    assert_eq!(identified_actions(false, true, Some(1.)), (true, false));
+    assert_eq!(identified_actions(false, false, Some(0.)), (false, false));
+    assert_eq!(identified_actions(false, true, Some(0.)), (true, true));
+    assert_eq!(identified_actions(true, false, Some(1.)), (true, true));
+    assert_eq!(identified_actions(true, false, None), (true, false));
+}
+
 fn market_risk(
     f: &Fair,
     reducing: [bool; 2],
@@ -220,6 +238,9 @@ fn market_risk(
     let center_error = (bias2 + (f.price_mse-bias2).max(0.) / f.effective_windows).sqrt();
     let mut uncertainty_by_side = cancel.uncertainty_ticks;
     let mut timing_risk = [0.; 2];
+    let common_identified = f.risk.unresolved_sensitivity_ticks == 0.
+        && cancel.unresolved_sensitivity_ticks == 0.;
+    let mut entry_null = [None; 2];
     for s in 0..2 {
         if !f.entry_clock_supported[s] {
             continue;
@@ -234,6 +255,7 @@ fn market_risk(
             .iter()
             .find(|t| t.operation == operation)
             .ok_or("missing side timing")?;
+        entry_null[s] = Some(clock.unresolved_sensitivity_ticks);
         timing_risk[s] = timing_variance(clock);
         uncertainty_by_side[s] = uncertainty_by_side[s].max(clock.uncertainty_ticks[s]);
     }
@@ -253,7 +275,11 @@ fn market_risk(
         let latency_ticks = entry_var.max(cancel_var).sqrt();
         let market_width = uncertainty.max(latency_ticks);
         let forecast_variance = f.horizon_qv.max(f.price_mse).max(2. * f.downside_mse[s]);
+        let (resting_supported, entry_supported) =
+            identified_actions(reducing[s], common_identified, entry_null[s]);
         MarketRisk {
+            resting_supported,
+            entry_supported,
             tail_rate,
             uncertainty,
             latency_ticks,
@@ -387,16 +413,54 @@ pub(super) fn priced_lots(
     let cap = unwind_capacity(x, risk[s].risk_limit_lots);
     let b = gross_edge(risk, s, price, f);
     if cap < minimum { return 0; }
-    // An opening block with nonpositive gross edge cannot pay its
-    // nonnegative cost. On a pure unwind with nonnegative gross edge,
-    // both the spread contribution and released cost increase up to cap.
-    if x >= 0 && b <= 0. { return 0; }
+    if x >= 0 {
+        let touch = gross_edge(risk, s, risk[s].touch_ticks, f);
+        return opening_lots(minimum, cap, b, touch,
+            |n| block_cost(risk, s, x, n, f),
+            |n| block_cost(risk, s, x.saturating_add(n), 1, f));
+    }
+    // A pure unwind with nonnegative gross edge releases cost up to cap.
     let net = |n| b * n as f64 - block_cost(risk, s, x, n, f);
-    if cap == minimum || (x < 0 && b >= 0.) {
+    if cap == minimum || b >= 0. {
         let value = net(cap);
         return if value.is_finite() && value > 0. { cap } else { 0 };
     }
     integer_block(minimum, cap, net)
+}
+
+// Optimize on the legal integer domain using a single marginal price
+// for every lot. Compare the whole chosen order to zero at its true price.
+// Computing C(x+n+1)-C(x+n) directly avoids subtracting large utilities.
+fn opening_lots(
+    mut lo: i64, mut hi: i64, actual: f64, touch: f64,
+    total_cost: impl Fn(i64) -> f64, next_cost: impl Fn(i64) -> f64,
+) -> i64 {
+    if actual <= 0. || !actual.is_finite() || !touch.is_finite() { return 0; }
+    let credit = actual.min(touch);
+    while lo < hi {
+        let n = lo + (hi-lo)/2;
+        let cost = next_cost(n);
+        if !cost.is_finite() { return 0; }
+        if credit > cost { lo = n + 1; } else { hi = n; }
+    }
+    let net = actual * lo as f64 - total_cost(lo);
+    if net.is_finite() && net > 0. { lo } else { 0 }
+}
+
+#[test]
+fn passive_rounding_cannot_multiply_opening_size() {
+    let size = |min, actual, touch| opening_lots(min, 100, actual, touch,
+        |n| 0.005 * (n as f64).powi(2), |n| 0.005 * (2*n+1) as f64);
+    for (width, distance) in [(0.454, 0.5), (0.456, 1.5)] {
+        assert_eq!(size(9, distance - width, 0.5 - width), 9);
+    }
+    assert_eq!(size(9, 0.04, 0.5), 0);
+    assert_eq!(size(9, 1.2, 0.2), 20);
+    assert_eq!(size(9, 0.2, 1.2), 20);
+    // 5980/5982 and F=5981: external touch is 5980, not the empty 5981.
+    for min in [1, 9, 20] {
+        assert_eq!(size(min, 1.-0.5, 1.-0.5), 50);
+    }
 }
 
 fn unwind_capacity(x: i64, cap: i64) -> i64 {
@@ -497,6 +561,8 @@ pub(crate) fn assess(
             _ => None,
         };
         let MarketRisk {
+            resting_supported,
+            entry_supported,
             tail_rate,
             uncertainty,
             latency_ticks,
@@ -528,7 +594,7 @@ pub(crate) fn assess(
             [1., -1.][s] * (f.price - f.mid), f.distinct_time_mass[s], reducing,
         );
         let half_width = market_width.max(opening_stress_ticks);
-        let risk_limit_lots = if reducing || (capital_lots > 0. && f.distinct_time_mass.iter().any(|&d| d > 0.)) {
+        let risk_limit_lots = if resting_supported && (reducing || (capital_lots > 0. && f.distinct_time_mass.iter().any(|&d| d > 0.))) {
             reachable_room(limits[s], before, reducing)
         } else { 0 };
         SideRisk {
@@ -555,7 +621,7 @@ pub(crate) fn assess(
             inventory_width: 0.,
             half_width,
             forecast_variance,
-            entry_supported: f.entry_clock_supported[s],
+            entry_supported,
         }
     });
     if sides.iter().any(|s| {

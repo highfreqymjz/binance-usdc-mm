@@ -10,9 +10,9 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 
 
 /// Format of [`Model`].
-/// Version 103 stores normalized price-cluster products. Raw products in
-/// older publications cannot be interpreted as normalized covariance inputs.
-pub const MODEL_SCHEMA_VERSION: u32 = 103;
+/// Version 104 stores empirical score roots and paired target blocks.
+/// Damped roots have different semantics and cannot be used as observations.
+pub const MODEL_SCHEMA_VERSION: u32 = 104;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,9 +204,13 @@ pub struct MarketLaw {
     /// Accepted updates from the trainer that actually produced this revision.
     pub adaptive_updates: u64,
     pub excitation_changes: Vec<f64>,
-    /// Per-target upper triangular online information roots, in (w, A) order.
     pub shape_covariance: Vec<Vec<f64>>,
+    /// Shape coordinates of the joint batch score null vectors.
+    pub shape_null: Vec<Vec<f64>>,
+    /// Empirical score roots RᵀR in (w,A) order. Zero pivots are admissible.
     pub information: Vec<Vec<f64>>,
+    /// Squared-discount score products for i ≥ j, row-major at i(i+1)/2+j.
+    pub online_cross: std::sync::Arc<Vec<Vec<f64>>>,
     pub memory_initialization: Option<MarketMemoryInitialization>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub prehistory_cut: Option<PrehistoryCut>,
@@ -334,10 +338,10 @@ impl MarketLaw {
     pub fn adaptive_joint(&self) -> bool {
         self.parameters.connected_ladder()
             && self.excitation_changes.len()==self.parameters.channels.len()
-            && self.excitation_changes.iter().all(|v|v.is_finite() && *v>0.)
-            && self.parameters.book_refresh_hz > 0. && self.adaptive_updates > 0
+            && self.excitation_changes.iter().all(|v|v.is_finite() && *v>=0.)
+            && self.parameters.imbalance_memory.rate().is_ok()
             && matches!(self.features.last(), Some(MarketFeature::DepthImbalance { levels })
-                if *levels>0 && self.parameters.channels.len()/6-1 <= *levels)
+                if *levels>0)
             && self.qualification.as_ref().is_some_and(|q| q.events > 0
                 && self.parameters.scored_ladder(q.channel_events.iter().copied())
                 && q.channel_events.iter().try_fold(0u64, |n, v| n.checked_add(*v)) == Some(q.events)
@@ -353,9 +357,9 @@ impl MarketLaw {
     /// Identity of a trained law across memory initialization and execution updates.
     fn trained_law_sha256(&self) -> Result<String> {
         crate::joint::controller::fingerprint(&(
-            "trained-market-law-v3",
+            "trained-market-law-v4",
             (self.adaptive_updates,&self.excitation_changes),
-            (&self.information,&self.shape_covariance),
+            (&self.information,&self.online_cross,&self.shape_covariance,&self.shape_null),
             self.basis_sha256()?,
             &self.parameters_sha256,
             &self.trained_through,
@@ -414,9 +418,6 @@ impl MarketLaw {
         if !self.parameters.has_excitation() {
             return Err("market law has no Hawkes excitation".into());
         }
-        if self.parameters.book_refresh_hz <= 0. {
-            return Err("market law lacks covered book transitions".into());
-        }
         if self.parameters.beta.len() < 2 || self.parameters.beta.windows(2).any(|w| w[0] >= w[1]) {
             return Err("market law requires distinct ordered Hawkes decay scales".into());
         }
@@ -438,14 +439,28 @@ impl MarketLaw {
         }
         let dim = self.features.len() + self.parameters.channels.len() * self.parameters.beta.len();
         let d=2*self.parameters.channels.len()+self.parameters.beta.len();
-        if self.shape_covariance.len()!=d || self.shape_covariance.iter().any(|r|r.len()!=d)
+        if self.shape_null.iter().any(|v|v.len()!=d || v.iter().any(|x|!x.is_finite()))
+            || self.shape_covariance.len()!=d || self.shape_covariance.iter().any(|r|r.len()!=d)
             || self.shape_covariance.iter().enumerate().any(|(i,row)|row[i]<0. || row.iter().enumerate().any(|(j,x)|!x.is_finite() || *x!=self.shape_covariance[j][i])) {
             return Err("invalid batch shape covariance".into());
         }
         if self.information.len() != self.parameters.channels.len() || self.information.iter().any(|r|
             Some(r.len()) != dim.checked_mul(dim) || r.iter().any(|x| !x.is_finite())
-                || (0..dim).any(|j| r[j * dim + j] <= 0.)) {
+                || (0..dim).any(|j| r[j * dim + j] < 0. || r[j*dim..j*dim+j].iter().any(|&x| x != 0.))) {
             return Err("missing or invalid online Hawkes information roots".into());
+        }
+        let n = self.information.len();
+        if self.online_cross.len() != n * (n + 1) / 2
+            || self.online_cross.iter().any(|r| Some(r.len()) != dim.checked_mul(dim)
+                || r.iter().any(|x| !x.is_finite())) {
+            return Err("invalid paired online score blocks".into());
+        }
+        for i in 0..n {
+            let diagonal = &self.online_cross[i*(i+1)/2+i];
+            if (0..dim).any(|j| diagonal[j*dim+j] < 0.
+                || (0..j).any(|k| diagonal[j*dim+k] != diagonal[k*dim+j])) {
+                return Err("invalid online target score covariance".into());
+            }
         }
         if !self.adaptive_joint() {
             return Err("joint market law requires a scored adaptive ladder".into());
@@ -1503,6 +1518,8 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
         adaptive_updates: 1,
         excitation_changes: vec![1.; 12],
         shape_covariance: vec![vec![0.;26];26],
+        shape_null: Vec::new(),
+        online_cross: std::sync::Arc::new(vec![vec![0.;26*26];78]),
         information: vec![(0..26*26).map(|i| if i%27==0 {1.} else {0.}).collect();12],
         qualification: Some(MarketQualification {
             channel_events: vec![1; 12], events: 12, exposure_seconds: 0.5,
@@ -1512,6 +1529,23 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
         prehistory_cut: None,
     };
     law.validate().unwrap();
+    // A covered quiet channel need not move its excitation or receive a
+    // prospective event. Losing either aggressor direction is different.
+    let mut singular = law.clone();
+    singular.information[0][0] = 0.;
+    singular.validate().unwrap();
+    std::sync::Arc::make_mut(&mut singular.online_cross).pop();
+    assert!(singular.validate().is_err());
+    let mut quiet = law.clone();
+    quiet.excitation_changes[0] = 0.;
+    let q = quiet.qualification.as_mut().unwrap();
+    q.channel_events[2..].fill(0);
+    q.events = 2;
+    quiet.validate().unwrap();
+    let q = quiet.qualification.as_mut().unwrap();
+    q.channel_events[1] = 0;
+    q.events = 1;
+    assert!(quiet.validate().is_err());
     let target = ReplacementMarket::new(&law).unwrap();
     let seed = law.clone();
     law.qualification = Some(MarketQualification {

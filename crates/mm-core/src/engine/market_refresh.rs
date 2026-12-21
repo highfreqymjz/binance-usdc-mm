@@ -146,6 +146,7 @@ impl State {
                 .as_deref().map_err(Clone::clone);
             let observed = self.cut_features(model, m, Some(ticker), scope);
             let features = observed.as_ref().ok().and_then(|v| v.as_deref());
+            calibration.observe_clock(model, now, mid, until);
             calibration.advance_labels(now, mid, until, features.and_then(|z| z.get(1)).copied());
             let update = observed.as_ref().map_err(Clone::clone).and_then(|v| v.as_deref().ok_or_else(|| "missing market features".to_owned()))
                 .and_then(|z| calibration.observe(model, now, mid, until, self.external_microprice(ticker, mid), z, &memory));

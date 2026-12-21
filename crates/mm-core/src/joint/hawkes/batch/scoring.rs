@@ -19,20 +19,36 @@ pub(in crate::joint) struct BatchScore {
 
 impl BatchScore {
     // Project the accepted joint Fisher onto log scales, log caps and log decays.
-    pub(in crate::joint) fn shape_covariance(&self, weights:usize)->crate::Result<Vec<Vec<f64>>> {
-        let d=self.gradient.len();
-        let n=self.jacobian.len();
-        let mut rows=Vec::new();
-        for i in 0..2*n+self.bases {
-            let mut z=vec![0.;d];
-            z[weights+i]=if i<n {self.jacobian[i]} else {-1.};
-            for j in weights+i..d {
-                z[j]=(z[j]-(weights+i..j).map(|k|self.factor[k*d+j]*z[k]).sum::<f64>())/self.factor[j*d+j];
-                if !z[j].is_finite(){return Err("singular shape information".into());}
+    // In factor coordinates the shape pullback B is diagonal on the
+    // shape columns. Store B' G^+ B and the nonzero rows of P_null B.
+    pub(in crate::joint) fn shape_covariance(
+        &self, weights: usize,
+    ) -> crate::Result<(Vec<Vec<f64>>, Vec<Vec<f64>>)> {
+        let d = self.gradient.len();
+        let mut jac = self.jacobian.clone();
+        jac.resize(2 * jac.len() + self.bases, -1.);
+        let mut covariance = vec![vec![0.; jac.len()]; jac.len()];
+        let basis = (!Qr::full_rank(&self.factor, d))
+            .then(|| crate::joint::online::Identified::new(&self.factor, d));
+        let mut null = vec![vec![0.; jac.len()]; if basis.is_some() { d } else { 0 }];
+        for (i, &scale) in jac.iter().enumerate() {
+            if scale == 0. { continue; }
+            let mut b = vec![0.; d];
+            b[weights+i] = scale;
+            if let Some(basis) = &basis {
+                for (row, v) in null.iter_mut().zip(basis.reject(&b)) { row[i] = v; }
+                basis.apply(&mut b)?;
+            } else {
+                Qr::solve_identified(&self.factor, &mut b)?;
             }
-            rows.push(z);
+            for j in 0..=i {
+                let v = b[weights+j] * jac[j];
+                covariance[i][j] = v;
+                covariance[j][i] = v;
+            }
         }
-        Ok(rows.iter().map(|a|rows.iter().map(|b|a.iter().zip(b).map(|(x,y)|x*y).sum()).collect()).collect())
+        null.retain(|row| row.iter().any(|&v| v != 0.));
+        Ok((covariance, null))
     }
 
     pub(in crate::joint) fn new(d: usize, n: usize, bases: usize) -> Option<Self> {
@@ -54,26 +70,16 @@ impl BatchScore {
         })
     }
 
-    /// Reset once per law, not per window. Unit solver metric except for
-    /// unpenalized scales, where unit damping in log scale is pulled back to y.
+    /// Only observed packet score rows contribute to the Fisher factor.
     pub(in crate::joint) fn reset(&mut self, x: &[f64], support: &[(f64, f64)]) {
         self.gradient.fill(0.);
         self.factor.fill(0.);
         let d = x.len();
-        for i in 0..d {
-            self.factor[i * d + i] = 1.;
-        }
         for (j, &(lo, hi)) in support.iter().enumerate() {
             let i = d - 2 * support.len() + j;
             let (p, q) = sigmoid_pair(x[i]);
             let jac = (hi / lo).ln() * p * q;
             self.jacobian[j] = jac;
-            // Singleton or completely saturated scales have zero score.
-            // The factor puts the constrained coordinates last.
-            let col = i - self.bases * (1 + support.len() * support.len());
-            if jac > 0. {
-                self.factor[col * d + col] = jac;
-            }
         }
     }
 
@@ -210,7 +216,7 @@ impl BatchScore {
         for v in &mut delta[b..b + self.bases] { *v = -*v; }
         for v in &mut delta[caps..] { *v = -*v; }
         delta[b..].rotate_left(constrained);
-        Qr::solve(&self.factor, &mut delta).ok()?;
+        Qr::solve_identified(&self.factor, &mut delta).ok()?;
         let free = b + n;
         let constrained = constrained + n;
         let distance = |j: usize| if j < n {
@@ -338,12 +344,35 @@ fn all_packet_derivatives_match_central_differences_across_windows() {
     }
 }
 
+#[cfg(test)]
+fn empirical_axes(score: &mut BatchScore) {
+    for i in 0..score.gradient.len() {
+        let mut row = vec![0.; score.gradient.len()];
+        row[i] = 1.;
+        Qr::rank_one(&mut score.factor, &mut row);
+    }
+}
+
+#[test]
+fn shape_pullback_separates_unobserved_caps_from_observed_decay() {
+    let mut score = BatchScore::new(5, 1, 1).unwrap();
+    score.reset(&[0.; 5], &[(1., 1.)]);
+    assert!(score.factor.iter().all(|&v| v == 0.));
+    Qr::rank_one(&mut score.factor, &mut [0., 0., 0., 2., 0.]);
+    let (cov, null) = score.shape_covariance(1).unwrap();
+    assert_eq!(cov[2][2], 0.25);
+    assert_eq!(cov[1][1], 0.);
+    assert_eq!(null.iter().map(|v| v[1]*v[1]).sum::<f64>(), 1.);
+    assert_eq!(null.iter().map(|v| v[2]*v[2]).sum::<f64>(), 0.);
+}
+
 #[test]
 fn fisher_projection_respects_cap_and_excitation_boundary() {
     // One channel, one weight: [w, ln beta, sqrt A, y, log cap].
     let x = [0., 0., 0.5, 0., 0.];
     let mut score = BatchScore::new(5, 1, 1).unwrap();
     score.reset(&x, &[(2., 2.)]);
+    empirical_axes(&mut score);
     score.gradient.copy_from_slice(&[1., 2., -1., 0., -0.5]);
     let delta = score.direction(&x, 0., 0.).unwrap();
     assert_eq!(delta, [1., 0., -0.25, 0., -0.5]);
@@ -355,6 +384,7 @@ fn cap_boundary_projects_correlated_weight_in_fisher_metric() {
     let x = [0.; 5];
     let mut score = BatchScore::new(5, 1, 1).unwrap();
     score.reset(&x, &[(1., 1.)]);
+    empirical_axes(&mut score);
     // R couples the free intercept with log(pool/cap).
     score.factor[2] = 1.;
     score.gradient[0] = 1.;
@@ -368,6 +398,7 @@ fn feasible_small_decay_step_survives_distant_upper_bound() {
     let x = [0., 0., 0., 0., 0.];
     let mut score = BatchScore::new(5, 1, 1).unwrap();
     score.reset(&x, &[(1., 1.)]);
+    empirical_axes(&mut score);
     score.gradient[1] = f64::EPSILON;
     let delta = score.direction(&x, 0., 32.).unwrap();
     assert_eq!(delta[1], f64::EPSILON);
@@ -382,6 +413,7 @@ fn coupled_projection_solves_free_curvature_and_bound_kkt() {
     let x = [0.; 5];
     let mut score = BatchScore::new(5, 1, 1).unwrap();
     score.reset(&x, &[(1., 1.)]);
+    empirical_axes(&mut score);
     score.factor[4] = 1.;
     score.gradient[0] = 1.;
     score.gradient[2] = -1.;
@@ -529,24 +561,18 @@ fn direct_history_sum_checks_packet_law_gradient_and_information() {
             // Compare all 169 entries of R^T R to the independent outer products.
             let order = [0, 1, 2, 3, 9, 10, 11, 12, 4, 5, 6, 7, 8];
             for (i, &a) in order.iter().enumerate() {
-                // KKT residual in physical coordinates, using only the reference rows.
-                let mut residual = -rows.iter().map(|r| r[a]).sum::<f64>();
+                // Check KKT on the analytic score. Independent finite-difference
+                // checks of score and Gram below must precede multiplying by
+                // the potentially large undamped parameter displacement.
+                let mut residual = -score.gradient[a];
                 for (j, &b) in order.iter().enumerate() {
-                    let prior = if i != j {
-                        0.
-                    } else if a == 9 || a == 10 {
-                        let p = 1. / (1. + (-x[a]).exp());
-                        ((12. - a as f64).ln() * p * (1. - p)).powi(2)
-                    } else {
-                        1.
-                    };
                     let sign = if (a == 4 || a >= 11) != (b == 4 || b >= 11) { -1. } else { 1. };
-                    let expected = prior + sign * rows.iter().map(|r| r[a] * r[b]).sum::<f64>();
+                    let expected = sign * rows.iter().map(|r| r[a] * r[b]).sum::<f64>();
                     let actual = (0..13)
                         .map(|k| score.factor[k * 13 + i] * score.factor[k * 13 + j])
                         .sum::<f64>();
                     assert!(actual.is_finite() && expected.is_finite());
-                    residual += sign * expected * delta[b];
+                    residual += sign * actual * delta[b];
                     worst_metric = worst_metric.max((actual - expected).abs());
                 }
                 let end = x[a] + delta[a];

@@ -276,16 +276,7 @@ impl Assembler {
             self.end(reason);
             return Ok(None);
         }
-        let mark = mark.expect("checked");
-        let units = state.config.contract.units();
-        let own = state.own_displayed_bounds()?;
-        let touch = mm_core::control::market::Touch::of_book(
-            &state.book,
-            own,
-            mark,
-            units.tick,
-            units.lot,
-        )?;
+        let touch = state.observed_touch(batch.apply_ns)?;
         let support = &self.spec.support;
         let spread = touch.spread_ticks();
         if spread <= 0
@@ -313,9 +304,7 @@ impl Assembler {
             return Err("backward public observation time".into());
         }
         self.last_time = Some(time);
-        let certain = state.own_displayed_certain()?;
-        let imbalance = mm_core::control::market::touch_imbalance(&state.book, own, certain)
-            .ok_or("external touch imbalance unavailable")?;
+        let imbalance = touch.imbalance();
         let continues = self.public_start.is_some();
         let start = *self.public_start.get_or_insert(time);
 

@@ -272,7 +272,7 @@ impl ConditionExposureStatistics {
         {
             self.parameters_sha256 = Some(law.parameters_sha256.clone());
         }
-        let Some(features) = next_market.features.as_ref() else {
+        let Ok(features) = after.observed_features(after.clock_ns) else {
             self.left = None;
             return;
         };
@@ -295,7 +295,7 @@ impl ConditionExposureStatistics {
             self.left = None;
             return;
         }
-        self.receipt(law, after, sequence, at, memory.h, features.clone(), channel);
+        self.receipt(law, after, sequence, at, memory.h, features, channel);
         if depth { self.count_depth(law, after, at); }
     }
 
@@ -625,10 +625,8 @@ impl CandidateExposure {
     }
 
     fn features(law: &MarketLaw, state: &State) -> Option<Vec<f64>> {
-        let levels = ConditionExposureStatistics::observed_levels(law, state)?;
-        let own = state.own_displayed_bounds().ok()?;
-        let imbalance = mm_core::control::market::depth_imbalance(&state.book, levels, own).ok()??;
-        imbalance.is_finite().then(|| vec![1.0, imbalance])
+        ConditionExposureStatistics::observed_levels(law, state)?;
+        state.observed_features(state.clock_ns).ok()
     }
 }
 
@@ -3009,6 +3007,14 @@ fn market_law(
             super::public_learner::CandidateEvidence::Online(e)=>e.shape_covariance.clone(),
             super::public_learner::CandidateEvidence::Warmup(e)=>e.shape_covariance.clone(),
         },
+        shape_null: match &candidate.evidence {
+            super::public_learner::CandidateEvidence::Online(e)=>e.shape_null.clone(),
+            super::public_learner::CandidateEvidence::Warmup(e)=>e.shape_null.clone(),
+        },
+        online_cross: match &candidate.evidence {
+            super::public_learner::CandidateEvidence::Online(e)=>e.online_cross.clone(),
+            super::public_learner::CandidateEvidence::Warmup(_)=>Default::default(),
+        },
         information: match &candidate.evidence {
             super::public_learner::CandidateEvidence::Online(e) => e.information.clone(),
             super::public_learner::CandidateEvidence::Warmup(_) => Vec::new(),
@@ -3018,7 +3024,7 @@ fn market_law(
             super::public_learner::CandidateEvidence::Warmup(_)=>Vec::new(),
         },
         adaptive_updates: match &candidate.evidence {
-            super::public_learner::CandidateEvidence::Online(e) => e.updates,
+            super::public_learner::CandidateEvidence::Online(e) => if e.frozen {0} else {e.updates},
             super::public_learner::CandidateEvidence::Warmup(_) => 0,
         },
         memory_initialization: None,
@@ -3519,8 +3525,9 @@ impl QuotePublisher {
         // the latest candidate. Suppress timer-only churn while warming up,
         // but never require an old law to price its first control before
         // considering a new law with its own eligible stays.
-        let first_release_pending = observed_state.is_some_and(|state| state.control.is_none())
-            && last_publication.as_ref().is_none_or(|release| release.snapshot.is_none());
+        let review_enabled = super::review_enabled(public_only,
+            observed_state.is_some_and(|state| state.control.is_some()),
+            last_publication.as_ref().is_some_and(|release| release.snapshot.is_some()));
         if let Some(candidate) = candidate {
             let needs_model = model.as_ref().is_none_or(|(m, _)| {
                 m.market.parameters_sha256 != candidate.parameters_sha256
@@ -3529,7 +3536,7 @@ impl QuotePublisher {
                     // A review reads the public evidence. Restamping the
                     // same observations at a later WAL cut would invalidate
                     // useful generator rows without changing that evidence.
-                    || (!first_release_pending && review_at_ns.is_some_and(|next| next > m.review_at_ns)
+                    || (review_enabled && review_at_ns.is_some_and(|next| next > m.review_at_ns)
                         && observed_state.is_some_and(|state|
                             m.review_at_ns.saturating_sub(state.clock_ns) <= renewal_lead_ns
                                 || state.control.as_ref().is_some_and(|control| control.renewal_due(state.clock_ns, renewal_lead_ns))))

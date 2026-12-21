@@ -506,8 +506,12 @@ pub(crate) fn target(
             eligibility[s] = Eligibility::RetainPriority;
             continue;
         }
-        if !fair.entry_clock_supported[s] {
-            eligibility[s] = Eligibility::TimingUnavailable;
+        // Entry requires a separate operation clock. Unsafe resting orders
+        // are withdrawn in the common retention pass below.
+        if !risk[s].entry_supported {
+            eligibility[s] = if can_keep[s] { Eligibility::RetainPriority }
+                else if fair.entry_clock_supported[s] { Eligibility::RiskLimited }
+                else { Eligibility::TimingUnavailable };
             continue;
         }
         if !i.entry[s] {
@@ -609,7 +613,13 @@ pub(crate) fn target(
     let preferred = if q != 0 { usize::from(q > 0) }
     else if !priced[0] || !priced[1] { usize::from(priced[1]) }
     else {
-        let value = [0, 1].map(|s| super::risk::edge(&risk, s, before[s], prices[s], minimum[s] + held[s], &fair));
+        // A deeper rounded limit must not win scarce opening capital
+        // solely by adding nominal distance. Funding still uses true prices.
+        let value = [0, 1].map(|s| {
+            let touch = risk[s].touch_ticks;
+            let p = if s == 0 { prices[s].max(touch) } else { prices[s].min(touch) };
+            super::risk::edge(&risk, s, before[s], p, minimum[s] + held[s], &fair)
+        });
         usize::from(value[1] > value[0])
     };
     let need = allocate(gross_room, add, minimum, release, preferred);

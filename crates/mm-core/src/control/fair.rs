@@ -54,6 +54,7 @@ pub struct Timing {
     pub shift_variance: f64,
     pub expected_qv: f64,
     pub sensitivity_ns: u64,
+    pub unresolved_sensitivity_ticks: f64,
     pub uncertainty_ticks: [f64; 2],
 }
 
@@ -494,7 +495,7 @@ impl<'a> Projection<'a> {
         let upper = limit.min(inventory_horizon_ns);
         // Economic clocks use the empirical law. Bounds on actual writes stay separate.
         // Cancel exposure has its own measured distribution and hard lifetime.
-        let (horizon_ns, scores) = calibration.select(model, upper,amend)?;
+        let (horizon_ns, scores) = calibration.select(model, upper)?;
         let mut integrals = Counts::new();
         let mut integrate = |ns| -> Result<std::sync::Arc<[f64]>> {
             let counts = match integrals.entry(ns) {
@@ -532,6 +533,9 @@ impl<'a> Projection<'a> {
                 if operation != 1
                     && !atoms.first().is_some_and(|a| ((a.0 * 1e9).ceil() as u64) < horizon_ns)
                 {
+                    if operation == 0 && !amend.contains(&true) {
+                        return Err("entry latency exceeds midpoint horizon".into());
+                    }
                     continue;
                 }
                 let mut duration = 0.;
@@ -611,19 +615,18 @@ impl<'a> Projection<'a> {
                 // Re-evaluate the nonlinear propagation at that clock. Timing
                 // risk still charges the entire measured lag beyond support.
                 let sensitivity_ns = (second_ns.sqrt().ceil() as u64).min(upper);
-                let parameters = *match sensitivities.entry(sensitivity_ns) {
+                let (parameters, unresolved_sensitivity_ticks) = *match sensitivities.entry(sensitivity_ns) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
-                        let (mut parts, unresolved) = op.parameter_variance(
+                        let (parts, unresolved) = op.parameter_variance(
                             law, memory, features, &base, sensitivity_ns, conditional)?;
                         // Reuse the unmerged components only within this exact
                         // cut when the forecast and action clocks coincide.
                         if sensitivity_ns == horizon_ns {
                             horizon_variance = Some((parts, unresolved));
                         }
-                        // The observed and damping terms partition one metric.
-                        parts[0] += unresolved;
-                        e.insert(parts.into_iter().map(f64::sqrt).sum::<f64>())
+                        // A null-space derivative has no empirical variance.
+                        e.insert((parts.into_iter().map(f64::sqrt).sum::<f64>(), unresolved.sqrt()))
                     }
                 };
                 let uncertainty_ticks = impact_variance.map(|v| parameters + v.sqrt());
@@ -632,6 +635,7 @@ impl<'a> Projection<'a> {
                 }
                 timing.push(Timing {
                     sensitivity_ns,
+                    unresolved_sensitivity_ticks,
                     uncertainty_ticks,
                     source: latency.basis[operation].source,
                     operation,

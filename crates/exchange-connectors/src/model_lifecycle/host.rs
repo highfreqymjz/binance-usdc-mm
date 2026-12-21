@@ -363,7 +363,7 @@ impl Dependencies {
             due_review: pending.map(|p| p.model.review_at_ns)
                 .or_else(|| state.model.as_ref().map(|m| m.review_at_ns))
                 .filter(|&held| state.clock_ns >= held
-                    && (public_only || state.control.is_some() || pending.is_some_and(|p| p.snapshot.is_some()))
+                    && super::review_enabled(public_only, state.control.is_some(), pending.is_some_and(|p| p.snapshot.is_some()))
                     && learning.public.review_at_ns(state.clock_ns).is_some_and(|next| next > held)),
             touch: state.last_ticker.as_ref().map(|b| [b.bid, b.bid_quantity, b.ask, b.ask_quantity]),
             external_touch: state.external_touch().ok(),

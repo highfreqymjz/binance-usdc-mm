@@ -1123,3 +1123,17 @@ impl Lifecycle {
 
 }
 pub(crate) const STUDY_REPORT_INTERVAL: std::time::Duration = public_learner::STATUS_INTERVAL;
+
+// A public study never issues account control snapshots. The same review
+// eligibility must govern scheduling and rebuilding an unchanged law.
+fn review_enabled(public_only: bool, installed_control: bool, pending_control: bool) -> bool {
+    public_only || installed_control || pending_control
+}
+
+#[test]
+fn public_review_does_not_wait_for_account_control() {
+    assert!(review_enabled(true, false, false));
+    assert!(!review_enabled(false, false, false));
+    assert!(review_enabled(false, true, false));
+    assert!(review_enabled(false, false, true));
+}

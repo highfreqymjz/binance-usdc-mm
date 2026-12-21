@@ -90,6 +90,29 @@ impl State {
         Ok(Some(pair))
     }
 
+    /// Public training requires no installed model. The latest identified
+    /// update owns the touch; a leading ticker never supplies ladder ranks.
+    pub fn observed_touch(&self, now: u64) -> Result<Touch> {
+        self.current_depth_until_ns(now).ok_or("external depth expired")?;
+        let top = self.public_sources.get(crate::input::PublicStream::BookTicker.source());
+        let (touch, other) = if top.and_then(|t| t.native_sequence).is_some_and(|id| id >= self.book.sequence) {
+            let scope = self.depth_evidence(now);
+            if !scope.usable() { return Err(scope.reason().into()); }
+            self.pricing_touch(scope)?
+        } else {
+            self.external_touch_bounds()?
+        };
+        if other.is_some_and(|t| (t.bid_ticks,t.ask_ticks,t.depth_lots) !=
+            (touch.bid_ticks,touch.ask_ticks,touch.depth_lots)) {
+            return Err("ambiguous external touch".into());
+        }
+        Ok(touch)
+    }
+
+    pub fn observed_features(&self, now: u64) -> Result<Vec<f64>> {
+        Ok(self.observed_touch(now)?.public_features())
+    }
+
     pub(super) fn cut_features<'a>(
         &self, model: &Model, market: &'a MarketState,
         economic_bbo: Option<&crate::facts::Ticker>, scope: DepthEvidence,
@@ -101,21 +124,17 @@ impl State {
         let Some(t) = economic_bbo else { return Ok(None) };
         let Some([pair,other]) = self.ticker_lot_bounds(t)? else { return Ok(None) };
         if pair != other { return Ok(None); }
-        Ok(Self::ticker_features(model, market, pair).map(std::borrow::Cow::Owned))
+        Ok(Self::ticker_features(model, pair).map(std::borrow::Cow::Owned))
     }
 
     pub(super) fn ticker_features(
-        model: &Model, market: &MarketState, pair: [i64; 2],
+        model: &Model, pair: [i64; 2],
     ) -> Option<Vec<f64>> {
         use crate::control::model::MarketFeature;
-        let [bid, ask] = pair.map(|q| q as f64);
-        model.market.features.iter().enumerate().map(|(i, feature)| match feature {
-            MarketFeature::Intercept => Some(1.),
-            MarketFeature::DepthImbalance { levels: 1 } => Some((bid - ask) / (bid + ask)),
-            // Measured L2 covariate only. Never reuse this as executable depth.
-            MarketFeature::DepthImbalance { levels } if *levels > 1 =>
-                market.features.as_ref()?.get(i).copied(),
+        match model.market.features.as_slice() {
+            [MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: 1 }] =>
+                Some(vec![1.,Touch::imbalance_of(pair)]),
             _ => None,
-        }).collect()
+        }
     }
 }

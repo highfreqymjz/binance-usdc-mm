@@ -270,6 +270,30 @@ impl Channel {
 }
 
 
+/// Time-weighted empirical Dirichlet energy of the external imbalance.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ImbalanceMemory {
+    mean: f64,
+    centered: f64,
+    variation: f64,
+}
+
+impl ImbalanceMemory {
+    pub(crate) fn observe(&mut self, held: f64, next: f64, dt: f64, retained: f64, decay: f64) {
+        let delta = held - self.mean;
+        self.mean += delta * (dt / (retained + dt));
+        self.centered = self.centered * decay + delta.powi(2) * (retained / (retained + dt)) * dt;
+        self.variation = self.variation * decay + (next-held).powi(2);
+    }
+
+    pub fn rate(&self) -> Result<f64> {
+        let rate = self.variation / (2. * self.centered);
+        if rate.is_finite() && rate > 0. { Ok(rate) }
+        else { Err("no measured imbalance relaxation".into()) }
+    }
+}
+
+
 /// Unit convention (normalised kernel, final design §5.1):
 ///   phi_ejk(t) = A_ejk * beta_k * g * exp(-beta_k t),
 ///   h_jk(t+dt) = exp(-beta_k dt) h_jk(t) + beta_k * g(mark),
@@ -284,9 +308,9 @@ impl Channel {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parameters {
-    /// Covered book changes per second and time-weighted baseline rates.
+    /// Covered book exposure, imbalance relaxation and time-weighted baseline rates.
     pub book_exposure_seconds: f64,
-    pub book_refresh_hz: f64,
+    pub imbalance_memory: ImbalanceMemory,
     pub mean_baseline: Vec<f64>,
     /// (K, number of nonempty covered packets), strictly increasing K.
     /// One exogenous multiplicity draw per arrival, followed by K exchangeable
@@ -298,16 +322,24 @@ pub struct Parameters {
     pub channels: Vec<Channel>,
 }
 impl Parameters {
-    pub fn scored_ladder(&self, mut events: impl ExactSizeIterator<Item=u64>) -> bool {
-        events.len()==self.channels.len() && events.all(|n| n>0)
+    pub fn scored_ladder(&self, events: impl ExactSizeIterator<Item=u64>) -> bool {
+        if events.len() != self.channels.len() { return false; }
+        let mut observed = [false; 2];
+        for (c, n) in self.channels.iter().zip(events) {
+            if let Some(i) = c.kind.trade_direction() { observed[i] |= n > 0; }
+        }
+        observed == [true, true]
     }
 
     /// Per-target L2 displacement from the accepted batch seed in physical A.
     pub fn excitation_changes(&self,seed:&Self)->Vec<f64> {
         if seed.beta!=self.beta || seed.channels.len()!=self.channels.len()
-            || seed.excitation.len()!=self.excitation.len() {return Vec::new();}
+            || seed.excitation.len()!=self.excitation.len()
+            || self.channels.iter().zip(&seed.channels).any(|(a,b)| a.kind != b.kind)
+            || self.excitation.iter().zip(&seed.excitation).any(|(row,base)|
+                row.len()!=base.len() || row.iter().zip(base).any(|(a,b)|a.len()!=b.len()))
+        {return Vec::new();}
         self.excitation.iter().zip(&seed.excitation).map(|(row,base)| {
-            if row.len()!=base.len() || row.iter().zip(base).any(|(a,b)|a.len()!=b.len()) {return 0.;}
             row.iter().flatten().zip(base.iter().flatten()).fold(0_f64,|norm,(x,y)|norm.hypot(x-y))
         }).collect()
     }
@@ -419,7 +451,6 @@ impl Parameters {
         let n = self.channels.len();
         if n == 0 || !(0.0..1.0).contains(&self.shared_direction)
             || !(self.book_exposure_seconds.is_finite() && self.book_exposure_seconds > 0.)
-            || !self.book_refresh_hz.is_finite() || self.book_refresh_hz < 0.
             || self.mean_baseline.len() != n
             || self.mean_baseline.iter().any(|v| !v.is_finite() || *v < 0.)
             || self.beta.is_empty()
@@ -429,6 +460,7 @@ impl Parameters {
         {
             return Err("invalid Hawkes dimensions".into());
         }
+        let book_features = self.joint_support();
         for c in &self.channels {
             if !c.cap.is_finite()
                 || c.cap <= 0.0
@@ -438,6 +470,16 @@ impl Parameters {
                 || c.weights.iter().any(|w| !w.is_finite())
             {
                 return Err("invalid bounded queue-reactive baseline".into());
+            }
+            // Both fit searches call this on trial parameters. The production
+            // book covariate is signed imbalance in [-1,1]. Check the exact
+            // minimum before admission, even if the opposite book has not
+            // occurred in the fit. No synthetic rate is inserted at scoring.
+            if book_features && let [intercept, imbalance] = c.weights.as_slice() {
+                let lower = intercept - imbalance.abs();
+                if c.cap * sigmoid_pair(lower).0 == 0. {
+                    return Err(format!("unrepresentable book baseline at eta={lower}"));
+                }
             }
             if marks { c.marks.validate()?; }
         }
@@ -496,12 +538,25 @@ impl Parameters {
     }
 
     fn stationary_components(&self, mu: Vec<f64>) -> Result<(Vec<f64>, Vec<f64>, f64)> {
+        let (rates, strength, k) = self.stationary_solve(mu, false)?;
+        if rates.iter().any(|v| *v < 0.) {
+            return Err("the Hawkes law is not subcritical at its mean strength".into());
+        }
+        Ok((rates, strength, k))
+    }
+
+    pub(crate) fn stationary_adjoint(&self, jumps: Vec<f64>) -> Result<Vec<f64>> {
+        Ok(self.stationary_solve(jumps, true)?.0)
+    }
+
+    fn stationary_solve(&self, mu: Vec<f64>, transpose: bool) -> Result<(Vec<f64>, Vec<f64>, f64)> {
         let n = self.channels.len();
         if mu.len() != n { return Err("invalid stationary baseline dimension".into()); }
         let k = self.packet_mean()?;
         let strength = self.channels.iter().map(|channel| channel.marks.mean_strength(channel.mark_scale).map(|g| g * k)).collect::<Result<Vec<f64>>>()?;
         // (I − B) Λ = μ.
         let mut matrix: Vec<Vec<f64>> = (0..n).map(|e| (0..n).map(|j| {
+            let (e,j) = if transpose { (j,e) } else { (e,j) };
             let a: f64 = self.excitation[e][j].iter().sum();
             f64::from(u8::from(e == j)) - a * strength[j]
         }).collect()).collect();
@@ -527,7 +582,7 @@ impl Parameters {
             let tail: f64 = (row + 1..n).map(|k| matrix[row][k] * rates[k]).sum();
             rates[row] = (rhs[row] - tail) / matrix[row][row];
         }
-        if rates.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0)) {
+        if rates.iter().any(|rate| !rate.is_finite()) {
             return Err("the Hawkes law is not subcritical at its mean strength".into());
         }
         Ok((rates, strength, k))
@@ -861,5 +916,22 @@ impl MarkContext {
 fn support_counters_follow_the_canonical_ladder() {
     for (index, kind) in EventKind::ladder(8).enumerate() {
         assert_eq!(kind.ladder_index(), Some(index));
+    }
+}
+
+#[test]
+fn candidate_must_price_both_imbalance_endpoints() {
+    let mut p = crate::joint::response::conditional_flow_tests::parameters();
+    let prototype = p.channels[0].clone();
+    p.channels = EventKind::ladder(0).map(|kind| Channel {kind, ..prototype.clone()}).collect();
+    p.beta = vec![1.,2.];
+    p.excitation = vec![vec![vec![0.;2];6];6];
+    p.mean_baseline = vec![2.;6];
+    assert!(p.joint_support());
+    for sign in [-1., 1.] {
+        p.channels[0].weights = vec![0., sign * 7000.458962693511];
+        assert!(p.validate(0.,10000).unwrap_err().contains("unrepresentable book baseline"));
+        p.channels[0].weights = vec![0., sign * 40.];
+        p.validate(0.,10000).unwrap();
     }
 }

@@ -216,7 +216,7 @@ impl Evaluation {
         };
         if !p.joint_support()
             || model.market.qualification.is_none()
-            || model.market.adaptive_updates == 0
+
         {
             return;
         }
