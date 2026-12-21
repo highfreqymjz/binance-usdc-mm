@@ -12,7 +12,7 @@ pub use service::{PublicServiceCell, PublicServiceLaw};
 /// Format of [`Model`].
 /// Version 103 stores normalized price-cluster products. Raw products in
 /// older publications cannot be interpreted as normalized covariance inputs.
-pub const MODEL_SCHEMA_VERSION: u32 = 103;
+pub const MODEL_SCHEMA_VERSION: u32 = 104;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,9 +335,9 @@ impl MarketLaw {
         self.parameters.connected_ladder()
             && self.excitation_changes.len()==self.parameters.channels.len()
             && self.excitation_changes.iter().all(|v|v.is_finite() && *v>0.)
-            && self.parameters.book_refresh_hz > 0. && self.adaptive_updates > 0
-            && matches!(self.features.last(), Some(MarketFeature::DepthImbalance { levels })
-                if *levels>0 && self.parameters.channels.len()/6-1 <= *levels)
+            && self.parameters.book_refresh_hz > 0. && self.parameters.persistence.rate().is_some()
+            && self.adaptive_updates > 0
+            && self.features.as_slice() == MarketFeature::law(1)
             && self.qualification.as_ref().is_some_and(|q| q.events > 0
                 && self.parameters.scored_ladder(q.channel_events.iter().copied())
                 && q.channel_events.iter().try_fold(0u64, |n, v| n.checked_add(*v)) == Some(q.events)
@@ -404,15 +404,16 @@ impl MarketLaw {
     pub fn validate(&self) -> Result<()> {
         if self.instrument.trim().is_empty()
             || !is_sha256(&self.parameters_sha256)
-            || self.features.first() != Some(&MarketFeature::Intercept)
-            || self.features[1..].iter().any(|f| matches!(f, MarketFeature::Intercept))
-            || self.features.iter().any(|f| matches!(f, MarketFeature::DepthImbalance { levels: 0 }))
+            || self.features.as_slice() != MarketFeature::law(1)
         {
             return Err("invalid market law identity or covariates".into());
         }
         self.parameters.validate(0.0, 10_000)?;
         if !self.parameters.has_excitation() {
             return Err("market law has no Hawkes excitation".into());
+        }
+        if self.parameters.persistence.rate().is_none() {
+            return Err("market law lacks identifiable imbalance decay".into());
         }
         if self.parameters.book_refresh_hz <= 0. {
             return Err("market law lacks covered book transitions".into());
@@ -1484,6 +1485,7 @@ impl Model {
 #[test]
 fn qualification_advances_evidence_without_retraining_or_rebasing() {
     let mut parameters = crate::joint::response::conditional_flow_tests::parameters();
+    parameters.persistence = crate::joint::response::conditional_flow_tests::measured_persistence();
     parameters.beta.push(3.);
     parameters.channels = EventKind::ladder(1).map(|kind| crate::joint::hawkes::Channel {
         kind, ..parameters.channels[0].clone()
@@ -1512,6 +1514,16 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
         prehistory_cut: None,
     };
     law.validate().unwrap();
+    let mut stale = law.clone();
+    stale.features = MarketFeature::law(2).to_vec();
+    assert!(!stale.adaptive_joint());
+    assert!(stale.validate().is_err());
+    let mut missing = law.clone();
+    missing.parameters.persistence = Default::default();
+    missing.parameters_sha256 = crate::joint::controller::fingerprint(&missing.parameters).unwrap();
+    missing.conditional_exposure = ConditionalExposureEvidence::empty(missing.parameters_sha256.clone(), cut(5, "a"));
+    assert!(!missing.adaptive_joint());
+    assert!(missing.validate().unwrap_err().contains("imbalance decay"));
     let target = ReplacementMarket::new(&law).unwrap();
     let seed = law.clone();
     law.qualification = Some(MarketQualification {

@@ -125,6 +125,10 @@ static PIN_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 mod host {
     use std::collections::BTreeMap;
 
+    #[cfg(all(test, not(target_os = "linux")))]
+    pub(super) fn allowed() -> Option<Vec<u32>> { None }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn allowed() -> Option<Vec<u32>> {
         // SAFETY: a zeroed cpu_set_t is the empty set; the call fills it for
         // the calling thread.
@@ -190,6 +194,10 @@ mod host {
         totals
     }
 
+    #[cfg(all(test, not(target_os = "linux")))]
+    pub(super) fn set_affinity(_: &[u32]) -> bool { false }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn set_affinity(cpus: &[u32]) -> bool {
         // SAFETY: the set is built from CPU numbers below CPU_SETSIZE and
         // applied to the calling thread only.

@@ -20,7 +20,7 @@ use super::numeric::StabilityWorkspace;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const ONLINE_STATS_VERSION: u32 = 16;
+pub const ONLINE_STATS_VERSION: u32 = 17;
 
 /// Time-discounted information and the forgetting rate κ (1/s) learned from
 /// the frozen forward likelihood.
@@ -1188,9 +1188,10 @@ fn copy_marks(target: &mut MarkLaw, source: &MarkLaw) {
 
 /// Copy the law `source` into the storage of `target`.
 fn copy_law(target: &mut Parameters, source: &Parameters) {
-    let Parameters { beta, excitation, channels, packet_sizes, shared_direction, book_exposure_seconds, book_refresh_hz, mean_baseline } = source;
+    let Parameters { beta, excitation, channels, packet_sizes, shared_direction, book_exposure_seconds, book_refresh_hz, persistence, mean_baseline } = source;
     target.book_exposure_seconds = *book_exposure_seconds;
     target.book_refresh_hz = *book_refresh_hz;
+    target.persistence = *persistence;
     target.mean_baseline.clone_from(mean_baseline);
     target.shared_direction = *shared_direction;
     target.packet_sizes.clone_from(packet_sizes);
@@ -1674,8 +1675,8 @@ impl OnlineFilter {
             let dt = group.end - group.start_memory.time;
             // One observation per completed interval. The final feature
             // at this timestamp includes every same-time book update.
-            let retained_seconds = parameters.book_exposure_seconds
-                * (-estimator.forgetting.rate * dt).exp();
+            let discount = (-estimator.forgetting.rate * dt).exp();
+            let retained_seconds = parameters.book_exposure_seconds * discount;
             let seconds = retained_seconds + dt;
             let changed = u8::from(group.features != self.stats.features) as f64;
             let refresh = parameters.book_refresh_hz * (retained_seconds / seconds) + changed / seconds;
@@ -1709,6 +1710,9 @@ impl OnlineFilter {
                     self.workspace.staged = Some(staged);
                     return Err(reason);
                 }
+            }
+            if let (Some(&z), Some(&next)) = (self.stats.features.get(1), group.features.get(1)) {
+                parameters.persistence.observe(retained_seconds, discount, dt, z, next);
             }
             parameters.book_exposure_seconds = seconds;
             parameters.book_refresh_hz = refresh;

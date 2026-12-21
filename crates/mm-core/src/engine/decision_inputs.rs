@@ -91,7 +91,7 @@ impl State {
         let (displayed_touch, features) = if newer {
             let top = economic_bbo.ok_or("missing native touch")?;
             let displayed = [top.bid_quantity, top.ask_quantity].map(|q| Some(q / units.lot));
-            (displayed, Self::ticker_features(model, market, touch.depth_lots))
+            (displayed, Self::ticker_features(model, touch.depth_lots))
         } else {
             let displayed = [0,1].map(|s| crate::control::execution::covered_depth_lots(
                 &self.book,if s==0 {1}else{-1},[touch.bid_ticks,touch.ask_ticks][s].checked_mul(units.tick)?,units.lot));

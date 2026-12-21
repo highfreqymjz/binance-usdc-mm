@@ -476,7 +476,7 @@ pub fn fit_hawkes_batches(
         }
         let p = Parameters {
             book_exposure_seconds: exposure,
-            book_refresh_hz: 0.,
+            book_refresh_hz: 0., persistence: Default::default(),
             mean_baseline: rates.clone(),
             shared_direction,
             packet_sizes: packet_sizes.clone(),
@@ -610,6 +610,7 @@ pub fn fit_hawkes_batches(
     // Integrate only covered left limits. A new run never contributes
     // either a fictitious book change or exposure across the gap.
     let mut changes = 0usize;
+    let mut covered = 0.;
     let mut mass = vec![0.; n];
     for w in &request.windows {
         let mut left = w.start;
@@ -621,6 +622,10 @@ pub fn fit_hawkes_batches(
                 for (sum, rate) in mass.iter_mut().zip(parameters.baseline(&held)?) {
                     *sum += rate * (at - left);
                 }
+            }
+            if let (Some(&z), Some(&new)) = (held.get(1), next.get(1)) {
+                parameters.persistence.observe(covered, 1., at-left, z, new);
+                covered += at-left;
             }
             if next != held { changes += 1; }
             held = next;

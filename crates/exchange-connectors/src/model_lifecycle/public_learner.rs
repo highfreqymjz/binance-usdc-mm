@@ -33,7 +33,7 @@ const WINDOW_FORMAT: &str = "joint-ladder-touch-v7";
 const BATCH_OBSERVATION: &str = "joint-ladder-packets-v9";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 44;
+const CANDIDATE_VERSION: u32 = 45;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -460,6 +460,7 @@ fn adaptive_evidence(seed:&Parameters, learned: &Parameters, stats: &mm_core::jo
     let changes=learned.excitation_changes(seed);
     learned.connected_ladder() && changes.len()==learned.channels.len()
         && changes.iter().all(|x|x.is_finite() && *x>0.) && learned.book_refresh_hz > 0.
+        && learned.persistence.rate().is_some()
         && stats.estimator.updates > 0 && stats.unsupported_events == 0
         && learned.scored_ladder(stats.channels.iter().map(|c|c.events))
         && stats.exposure_seconds > 0. && stats.log_likelihood().is_finite()

@@ -126,7 +126,7 @@ fn rejoin(
 // changed exit. The original cap still applies until the peer is confirmed.
 pub(super) fn peer_limit(
     i: &ControlInputs<'_>, f: &Fair, clock: &super::fair::ServiceClock<'_>,
-    risk: &[SideRisk; 2], s: usize, held: i64, price: i64, minimum: Option<i64>, peer: super::quote::Side,
+    risk: &[SideRisk; 2], s: usize, held: i64, price: i64, passive: i64, minimum: Option<i64>, peer: super::quote::Side,
 ) -> i64 {
     let r = 1 - s;
     let reverse = match peer {
@@ -142,7 +142,7 @@ pub(super) fn peer_limit(
     let [low, high] = i.reachable_inventory_lots;
     let x = if s == 0 { high } else { low.saturating_neg() }.saturating_sub(held);
     match minimum {
-        Some(m) => priced_lots(&projected, s, x, price, m, f),
+        Some(m) => entry_size(&projected, s, x, price, passive, m, f),
         None => renewal_capacity(&projected, s, x, price, held, f),
     }
 }
@@ -366,7 +366,7 @@ pub(super) fn renewal_capacity(
         let net = edge(risk,s,x,price,held,f);
         if net.is_finite() && net > 0. { return held; }
     }
-    priced_lots(risk,s,x,price,1,f)
+    entry_size(risk, s, x, price, price, 1, f)
 }
 
 fn gross_edge(risk: &[SideRisk; 2], s: usize, price: i64, f: &Fair) -> f64 {
@@ -377,26 +377,6 @@ fn gross_edge(risk: &[SideRisk; 2], s: usize, price: i64, f: &Fair) -> f64 {
 pub(super) fn edge(risk: &[SideRisk; 2], s: usize, x: i64, price: i64, n: i64, f: &Fair) -> f64 {
     let b = gross_edge(risk, s, price, f);
     b * n as f64 - block_cost(risk, s, x, n, f)
-}
-
-// Concavity leaves only the two integers adjacent to the projected optimum.
-// If the venue minimum binds, compare its whole block with zero.
-pub(super) fn priced_lots(
-    risk: &[SideRisk; 2], s: usize, x: i64, price: i64, minimum: i64, f: &Fair,
-) -> i64 {
-    let cap = unwind_capacity(x, risk[s].risk_limit_lots);
-    let b = gross_edge(risk, s, price, f);
-    if cap < minimum { return 0; }
-    // An opening block with nonpositive gross edge cannot pay its
-    // nonnegative cost. On a pure unwind with nonnegative gross edge,
-    // both the spread contribution and released cost increase up to cap.
-    if x >= 0 && b <= 0. { return 0; }
-    let net = |n| b * n as f64 - block_cost(risk, s, x, n, f);
-    if cap == minimum || (x < 0 && b >= 0.) {
-        let value = net(cap);
-        return if value.is_finite() && value > 0. { cap } else { 0 };
-    }
-    integer_block(minimum, cap, net)
 }
 
 fn unwind_capacity(x: i64, cap: i64) -> i64 {
@@ -672,4 +652,52 @@ fn capacity_prices_one_rms_displacement_without_a_utilization_multiplier() {
     assert_eq!(inventory_cost_rate(4., 1., 100., 9.), 4.);
     assert_eq!(inventory_cost_rate(0., 1., 100., 9.), 0.);
     assert_eq!(inventory_cost_rate(4., 1., 0., 9.), 0.);
+}
+
+
+// An outward tick can make the venue minimum viable. Until conditional
+// service is identified it provides no evidence for increasing exposure
+// beyond that block. Preserve the full economics of a reducing order.
+pub(super) fn entry_size(
+    risk: &[SideRisk; 2], s: usize, x: i64, price: i64, passive: i64, minimum: i64, f: &Fair,
+) -> i64 {
+    let cap = unwind_capacity(x, risk[s].risk_limit_lots);
+    if minimum <= 0 || cap < minimum { return 0; }
+    let actual = gross_edge(risk, s, price, f);
+    let cost = |n| block_cost(risk, s, x, n, f);
+    if x >= 0 {
+        return opening_size(minimum, cap, actual, gross_edge(risk, s, passive, f), cost);
+    }
+    // Closing prefixes cannot increase exposure or cross flat.
+    let net = |n| actual * n as f64 - cost(n);
+    if actual >= 0. {
+        let value = net(cap);
+        return if value.is_finite() && value > 0. { cap } else { 0 };
+    }
+    integer_block(minimum, cap, net)
+}
+
+fn opening_size(minimum: i64, cap: i64, actual: f64, passive: f64, cost: impl Fn(i64) -> f64) -> i64 {
+    if cap < minimum || !actual.is_finite() || !passive.is_finite() { return 0; }
+    if actual <= 0. { return 0; }
+    if passive >= actual {
+        return integer_block(minimum, cap, |n| actual * n as f64 - cost(n));
+    }
+    let first = actual * minimum as f64;
+    integer_block(minimum, cap, |n| {
+        first + (n - minimum) as f64 * passive - cost(n)
+    })
+}
+
+#[test]
+fn outward_rounding_cannot_finance_extra_opening_lots() {
+    let cost = |n: i64| 0.005 * (n as f64).powi(2);
+    for (width, price, old) in [(0.454, 5980., 9), (0.456, 5979., 100)] {
+        let b = 5980.5 - price - width;
+        assert_eq!(integer_block(9, 100, |n| b * n as f64 - cost(n)), old);
+        assert_eq!(opening_size(9, 100, b, 0.5 - width, cost), 9);
+    }
+    assert_eq!(opening_size(9, 8, 1., 0., cost), 0);
+    assert_eq!(opening_size(9, 100, 0.04, 0.04, cost), 0);
+    assert_eq!(opening_size(9, 100, 1.3, 0.3, cost), 30);
 }

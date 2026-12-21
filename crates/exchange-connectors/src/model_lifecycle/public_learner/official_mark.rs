@@ -806,6 +806,8 @@ pub(in crate::model_lifecycle) struct AttributionCounts {
     price_only_receipts: u64,
     unidentified_external_quotes: u64,
     regressed_quotes: u64,
+    nodes_visible_before_print: [u64; 2],
+    nodes_partial_sweep_censored: [u64; 2],
     nodes_same_ms_zero: [u64; 2],
     nodes_same_ms_move: [u64; 2],
     nodes_no_update: [u64; 2],
@@ -1003,7 +1005,7 @@ struct ResponseAnchor {
     memory: Vec<Vec<f64>>,
     baseline: Vec<f64>,
     jumps: Vec<f64>,
-    doubled_mid_ticks: i64,
+    mid_ticks: f64,
 }
 
 /// The open interval of one level and the receipts it has spanned.
@@ -1059,6 +1061,10 @@ impl ResponseLevel {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenTrade {
+    // Last already committed top in this exchange millisecond. A later
+    // exchange timestamp means this entire node was already observable.
+    #[serde(deserialize_with = "Option::deserialize")]
+    visible: Option<[i64; 2]>,
     row: usize,
     side: usize,
     /// Class category of the ordinary quantity; None for a trade without
@@ -1097,7 +1103,7 @@ fn trade_response_basis(law: &MarketLaw) -> Result<String> {
             .map(|b| (b.lower, b.upper, b.offset)).collect();
         Some((row, c.kind, c.mark_scale, bins, c.marks.tail_start, c.marks.tail_offset))
     }).collect();
-    fingerprint(&("trade-response-coordinates-v1", &law.instrument, &law.features, rows))
+    fingerprint(&("trade-response-coordinates-v2", &law.instrument, &law.features, rows))
 }
 
 impl TradeImpacts {
@@ -1409,7 +1415,7 @@ impl TradeImpacts {
                     &state.book, sign, trade.price, lot)?;
                 depth.checked_mul(lot)
             })();
-            Ok((trade_response_basis(law)?, (OpenTrade { prior_level_atoms, row, side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
+            Ok((trade_response_basis(law)?, (OpenTrade { visible: None, prior_level_atoms, row, side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
                 excess as f64, strength, categories)))
         })();
         let (basis, (mut current, lots, strength, categories)) = match observed {
@@ -1489,6 +1495,8 @@ impl TradeImpacts {
         }
         self.trade_ms = Some(current.ms);
         if self.censored_trade_ms.is_none_or(|censored| current.ms > censored) {
+            current.visible = self.quotes.iter().rev().find(|q| q.0 <= current.ms)
+                .filter(|q| q.0 == current.ms).map(|q| [q.1, q.2]);
             self.open.push_back(current);
         } else {
             self.attribution.censored_prints += 1;
@@ -1660,6 +1668,31 @@ impl TradeImpacts {
             if node.iter().any(|trade| trade.category.is_none()) {
                 self.attribution.nodes_unclassed[side] += 1;
                 continue;
+            }
+            // The service and matching statistics above use the whole
+            // venue move. Directional learning only owns the remainder
+            // visible after receipt. Never allocate an ambiguous partial
+            // sweep across price levels using hindsight.
+            // If the ticker arrived between sibling prints, the last
+            // print's visible price cannot be assigned to the whole sweep.
+            if node.iter().any(|trade| trade.visible != node[0].visible) {
+                self.attribution.nodes_partial_sweep_censored[side] += 1;
+                continue;
+            }
+            if let Some([bid, ask]) = node[0].visible {
+                self.attribution.nodes_visible_before_print[side] += 1;
+                if (bid, ask) == (at.1, at.2) {
+                    for change in changes.iter_mut().flatten() {
+                        *change = (0., false);
+                    }
+                } else if node.len() == 1 {
+                    if let Some(change) = &mut changes[0] {
+                        *change = (((at.1 - bid) as f64 + (at.2 - ask) as f64) * 0.5, true);
+                    }
+                } else {
+                    self.attribution.nodes_partial_sweep_censored[side] += 1;
+                    continue;
+                }
             }
             let mut cluster=std::collections::BTreeMap::new();
             let shared = node.len() > 1;
@@ -2175,11 +2208,8 @@ impl Learning {
         if price_only { return; }
         // The covariates this batch left are the state the next batch's
         // trades arrive in.
-        self.trade_impacts.features_before = batch.applied_state.market.as_ref()
-            .filter(|market| market.degraded.is_none())
-            .and_then(|market| market.features.as_ref())
-            .filter(|features| features.iter().all(|value| value.is_finite()))
-            .cloned();
+        self.trade_impacts.features_before = batch.applied_state.visible_market_cut().ok()
+            .map(|(_, features)| features.into_owned());
     }
 
     /// The public trade run ended: the open trade's successor is unobserved.
@@ -2267,18 +2297,17 @@ impl Learning {
             let mut memory = market.memory.clone();
             memory.advance(&model.market.parameters,
                 mm_core::control::model::model_time(model.market.time_origin_ns, current.receive_ns)?)?;
-            let touch = state.external_touch()?;
+            let (mid, features) = state.visible_market_cut()?;
             Ok(ResponseAnchor {
                 maximum_seconds: response.maximum_seconds,
                 receive_ns: current.receive_ns, epoch: current.epoch, connection: current.connection,
                 market_parameters_sha256: model.market.parameters_sha256.clone(),
                 operator: response.operator(&model.market.parameters)?,
                 memory: memory.h,
-                jumps: response.conditioned(market.features.as_deref().ok_or("missing book features")?)?
+                jumps: response.conditioned(&features)?
                     .into_iter().map(|x| x.jump_ticks).collect(),
-                baseline: model.market.parameters.baseline(
-                    market.features.as_deref().ok_or("missing book features at forecast origin")?)?,
-                doubled_mid_ticks: touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?,
+                baseline: model.market.parameters.baseline(&features)?,
+                mid_ticks: mid,
             })
         })().ok();
         let Some(end) = anchor else {
@@ -2317,7 +2346,8 @@ impl Learning {
                 if self.response_levels.len() <= level {
                     self.response_levels.resize_with(level + 1, Default::default);
                 }
-                let realized = (end.doubled_mid_ticks - start.doubled_mid_ticks) as f64 / 2.0;
+                let realized = end.mid_ticks - start.mid_ticks;
+                let forecast = (start.mid_ticks + forecast) - start.mid_ticks;
                 let error_squared = (realized - forecast) * (realized - forecast);
                 let excess = error_squared - realized * realized;
                 let sums = &self.response_levels[level];
@@ -2708,11 +2738,11 @@ fn coordinates_for_market(
     let mut memory = market.memory.clone();
     memory.advance(&law.parameters,
         mm_core::control::model::model_time(law.time_origin_ns, receive_ns)?)?;
-    let features = market.features.as_deref().ok_or("Official Mark depth attribution unavailable")?;
-    let rates = memory.rates(&law.parameters, features)?;
+    let (_, features) = state.visible_market_cut()?;
+    let rates = memory.rates(&law.parameters, &features)?;
     let channel = |kind| law.parameters.channels.iter().position(|c| c.kind == kind)
         .and_then(|i| rates.get(i)).copied().ok_or("missing Official Mark rate");
-    feature_coordinates(features, channel(EventKind::ConsumeBid)?, channel(EventKind::ConsumeAsk)?)
+    feature_coordinates(&features, channel(EventKind::ConsumeBid)?, channel(EventKind::ConsumeAsk)?)
 }
 
 /// The Official-Mark coordinates of the market law's `features` and the
@@ -2755,7 +2785,7 @@ mod receipt_tests {
         x.quote_ms = Some(99);
         x.trade_ms = Some(100);
         x.open.push_back(OpenTrade {
-            row: 0, side: 0, category: Some(0), total_category: None,
+            visible: None, row: 0, side: 0, category: Some(0), total_category: None,
             aligned_quantities: Some((1, Some(1), 10)), prior_level_atoms: None,
             joint_weight: 1., price: 10, ms: 100, receive_ns: 1, trade_id: 1, trade_ids: None,
         });
@@ -2780,6 +2810,36 @@ mod receipt_tests {
             assert_eq!(sum[JUMP], displacement);
             assert_eq!(sum[JUMP_SQUARED], displacement * displacement);
             assert_eq!(sum[SCORED], 0.);
+        }
+    }
+
+    #[test]
+    fn ticker_between_siblings_does_not_impute_a_zero_jump() {
+        let mut x = pending_node();
+        let mut next = x.open[0];
+        next.trade_id += 1;
+        next.visible = Some([9, 11]);
+        x.open.push_back(next);
+        x.quotes.push_back(TouchQuote(100, 9, 11, None, false));
+        x.quote_ms = Some(101);
+        x.trade_ms = Some(101);
+        x.settle();
+        assert_eq!(x.attribution.nodes_partial_sweep_censored, [1, 0]);
+        assert_eq!(x.attribution.nodes_attributed, [0, 0]);
+    }
+
+    #[test]
+    fn late_print_cannot_reprice_a_visible_move() {
+        for (visible, expected) in [(None, -1.), (Some([9,11]), -0.5), (Some([9,10]), 0.)] {
+            let mut x = pending_node();
+            x.open[0].visible = visible;
+            x.quotes.push_back(TouchQuote(100, 9, 10, None, false));
+            x.quote_ms = Some(101);
+            x.trade_ms = Some(101);
+            x.settle();
+            assert_eq!(x.sums[0][0][JUMP], expected);
+            assert_eq!(x.sums[0][0][JUMP_SQUARED], expected * expected);
+            assert_eq!(x.attribution.nodes_same_ms_move, [1, 0]);
         }
     }
 

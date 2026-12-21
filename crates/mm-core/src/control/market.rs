@@ -122,7 +122,8 @@ impl MarketState {
             // A sweep consumes its side even beyond the modeled event ladder.
             let channel = law.parameters.channel_index(kind);
             let row = channel.map(|_| kind.impact_index().ok_or("invalid trade impact row")).transpose()?;
-            self.calibration.trade(trade.side, row, trade.receive_ns)?;
+            let normal = trade.normal_quantity.filter(|q| *q >= 0 && *q <= trade.quantity && q % lot == 0);
+            self.calibration.trade(trade.side, row, trade.receive_ns, normal.map(|q| q / lot))?;
             if let Some(channel) = channel {
                 self.evaluation.trade(trade.side);
                 self.memory.excite(&law.parameters, channel, &Mark { quantity: trade.quantity / lot, offset: 0 })?;
@@ -177,23 +178,6 @@ impl MarketState {
         self.evaluation = Default::default();
         self.degraded = Some(reason.into());
     }
-}
-
-/// Signed depth imbalance over `levels` price levels per side of the
-/// canonical book, excluding own displayed quantity: (bid − ask)/(bid + ask).
-/// None when a side is empty within coverage or the book is invalid.
-pub fn depth_imbalance(
-    book: &Book,
-    levels: usize,
-    own_displayed: &BTreeMap<(i64, i64), i128>,
-) -> Result<Option<f64>> {
-    if levels == 0 {
-        return Err("depth imbalance needs at least one level".into());
-    }
-    let Some(depth) = DepthView::new(book, own_displayed, own_displayed) else {
-        return Ok(None);
-    };
-    Ok(depth.imbalance(levels).flatten())
 }
 
 /// Same external touch as the fitted covariate, with independent own bounds.

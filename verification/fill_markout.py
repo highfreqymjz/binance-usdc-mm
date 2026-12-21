@@ -87,6 +87,12 @@ def session(records):
                     raise ValueError("Repeated first booking")
                 fills[key] = d.copy()
             elif key in fills:
+                previous = fills[key]
+                if "fee_delta_18" in previous and "fee_delta_18" in d:
+                    previous["fee_delta_18"] = int(previous["fee_delta_18"]) + int(d["fee_delta_18"])
+                else:
+                    previous.pop("fee_delta_18", None)
+                previous["fee_known"] = d.get("fee_known", False)
                 for field in ("maker", "quantity_atoms", "price_atoms", "side", "native_trade_id", "execution_ms"):
                     if d.get(field) is not None:
                         if fills[key].get(field) not in (None, d[field]):
@@ -101,6 +107,7 @@ def analyze(sessions, tick_atoms):
     seen = {}
     groups = defaultdict(list)
     skipped = defaultdict(Counter)
+    fees = defaultdict(list)
     for fills, clocks, end in sessions:
         for d in fills:
             native_id = d.get("native_trade_id")
@@ -124,13 +131,20 @@ def analyze(sessions, tick_atoms):
                         skipped[group][reason] += 1
                     else:
                         groups[group].append((side * (mid2 - 2 * price), qty))
+                        gross = int(d.get("gross_cash_18", 0))
+                        if d.get("fee_known") and "fee_delta_18" in d and gross * side < 0:
+                            # Convert exact signed cash fees via this fill's notional.
+                            fees[group].append(int(d["fee_delta_18"]) * qty * price / abs(gross))
     for clock, role, h in sorted(set(groups) | set(skipped)):
         group = clock, role, h
         values = sorted(groups[group])
         n = len(values)
         volume = sum(q for _, q in values)
         scale = 2 * tick_atoms
-        yield dict(clock=clock, role=role, horizon_ms=h, observations=n, censored=dict(skipped[group]),
+        net = None
+        if volume and len(fees[group]) == n:
+            net = (sum(g*q for g, q in values) / 2 - sum(fees[group])) / (tick_atoms*volume)
+        yield dict(net_weighted_ticks=net, known_fee_observations=len(fees[group]), clock=clock, role=role, horizon_ms=h, observations=n, censored=dict(skipped[group]),
                    quantity_atoms=volume, negative=sum(g < 0 for g, _ in values),
                    zero=sum(g == 0 for g, _ in values),
                    weighted_ticks=sum(g*q for g, q in values)/(scale*volume) if volume else None,

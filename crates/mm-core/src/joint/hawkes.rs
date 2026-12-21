@@ -287,6 +287,7 @@ pub struct Parameters {
     /// Covered book changes per second and time-weighted baseline rates.
     pub book_exposure_seconds: f64,
     pub book_refresh_hz: f64,
+    pub persistence: Persistence,
     pub mean_baseline: Vec<f64>,
     /// (K, number of nonempty covered packets), strictly increasing K.
     /// One exogenous multiplicity draw per arrival, followed by K exchangeable
@@ -419,6 +420,7 @@ impl Parameters {
         let n = self.channels.len();
         if n == 0 || !(0.0..1.0).contains(&self.shared_direction)
             || !(self.book_exposure_seconds.is_finite() && self.book_exposure_seconds > 0.)
+            || !self.persistence.valid()
             || !self.book_refresh_hz.is_finite() || self.book_refresh_hz < 0.
             || self.mean_baseline.len() != n
             || self.mean_baseline.iter().any(|v| !v.is_finite() || *v < 0.)
@@ -501,38 +503,99 @@ impl Parameters {
         let k = self.packet_mean()?;
         let strength = self.channels.iter().map(|channel| channel.marks.mean_strength(channel.mark_scale).map(|g| g * k)).collect::<Result<Vec<f64>>>()?;
         // (I − B) Λ = μ.
-        let mut matrix: Vec<Vec<f64>> = (0..n).map(|e| (0..n).map(|j| {
+        let matrix: Vec<Vec<f64>> = (0..n).map(|e| (0..n).map(|j| {
             let a: f64 = self.excitation[e][j].iter().sum();
             f64::from(u8::from(e == j)) - a * strength[j]
         }).collect()).collect();
-        let mut rhs = mu;
-        for column in 0..n {
-            let pivot = (column..n).max_by(|&a, &b| matrix[a][column].abs().total_cmp(&matrix[b][column].abs()))
-                .ok_or("empty Hawkes law")?;
-            if !(matrix[pivot][column].abs() > 0.0) {
-                return Err("the Hawkes law's mean rates are not determined (I − B singular)".into());
-            }
-            matrix.swap(column, pivot);
-            rhs.swap(column, pivot);
-            for row in column + 1..n {
-                let factor = matrix[row][column] / matrix[column][column];
-                for k in column..n {
-                    matrix[row][k] -= factor * matrix[column][k];
-                }
-                rhs[row] -= factor * rhs[column];
-            }
-        }
-        let mut rates = vec![0.0; n];
-        for row in (0..n).rev() {
-            let tail: f64 = (row + 1..n).map(|k| matrix[row][k] * rates[k]).sum();
-            rates[row] = (rhs[row] - tail) / matrix[row][row];
-        }
-        if rates.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0)) {
-            return Err("the Hawkes law is not subcritical at its mean strength".into());
+        let rates = solve_stationary(matrix, mu)?;
+        if rates.iter().any(|rate| *rate < 0.) {
+            return Err("negative stationary intensity".into());
         }
         Ok((rates, strength, k))
     }
 
+    // With r = K μ + K A diag(g) r, the signed adjoint w satisfies
+    // (I - K A diag(g))ᵀ w = J. The empirical μ is frozen on this cut.
+    pub(crate) fn stationary_adjoint(&self, jumps: Vec<f64>) -> Result<Vec<f64>> {
+        let k = self.packet_mean()?;
+        let mut matrix = Vec::with_capacity(self.channels.len());
+        for (j, channel) in self.channels.iter().enumerate() {
+            let scale = k * channel.marks.mean_strength(channel.mark_scale)?;
+            matrix.push(self.excitation.iter().enumerate().map(|(i, row)|
+                f64::from(i == j) - scale * row[j].iter().sum::<f64>()
+            ).collect());
+        }
+        solve_stationary(matrix, jumps)
+    }
+}
+
+fn solve_stationary(mut matrix: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Result<Vec<f64>> {
+    let n = rhs.len();
+    if matrix.len() != n || matrix.iter().any(|r| r.len() != n) {
+        return Err("invalid stationary solve dimension".into());
+    }
+    for column in 0..n {
+        let pivot = (column..n).max_by(|&a, &b| matrix[a][column].abs().total_cmp(&matrix[b][column].abs()))
+            .ok_or("empty Hawkes law")?;
+        if !(matrix[pivot][column].abs() > 0.0) {
+            return Err("the Hawkes law's mean rates are not determined (I − B singular)".into());
+        }
+        matrix.swap(column, pivot);
+        rhs.swap(column, pivot);
+        for row in column + 1..n {
+            let factor = matrix[row][column] / matrix[column][column];
+            for k in column..n {
+                matrix[row][k] -= factor * matrix[column][k];
+            }
+            rhs[row] -= factor * rhs[column];
+        }
+    }
+    let mut rates = vec![0.0; n];
+    for row in (0..n).rev() {
+        let tail: f64 = (row + 1..n).map(|k| matrix[row][k] * rates[k]).sum();
+        rates[row] = (rhs[row] - tail) / matrix[row][row];
+    }
+    if rates.iter().any(|rate| !rate.is_finite()) {
+        return Err("the Hawkes law is not subcritical at its mean strength".into());
+    }
+    Ok(rates)
+}
+
+/// Time-weighted variance integral and jump variation of visible imbalance.
+/// For a stationary mean-reverting process E[d[z]] = 2 κ Var(z) dt.
+/// Retain exposure across covered intervals only. A gap is never a jump.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Persistence {
+    mean: f64,
+    centered_seconds: f64,
+    variation: f64,
+}
+
+impl Persistence {
+    fn valid(&self) -> bool {
+        self.mean.is_finite() && self.mean.abs() <= 1.
+            && self.centered_seconds.is_finite() && self.centered_seconds >= 0.
+            && self.variation.is_finite() && self.variation >= 0.
+    }
+
+    pub(super) fn observe(&mut self, retained: f64, discount: f64, dt: f64, z: f64, next: f64) {
+        let delta = z - self.mean;
+        self.centered_seconds *= discount;
+        self.variation = self.variation * discount + (next - z).powi(2);
+        if dt > 0. {
+            let share = dt / (retained + dt);
+            self.mean += share * delta;
+            self.centered_seconds += retained * share * delta.powi(2);
+        }
+    }
+
+    pub fn rate(&self) -> Option<f64> {
+        let rate = self.variation / (2. * self.centered_seconds);
+        (self.valid() && self.centered_seconds > 0. && rate.is_finite() && rate > 0.).then_some(rate)
+    }
+}
+
+impl Parameters {
     pub fn baseline(&self, features: &[f64]) -> Result<Vec<f64>> {
         self.check_baseline_features(features)?;
         self.channels
@@ -862,4 +925,24 @@ fn support_counters_follow_the_canonical_ladder() {
     for (index, kind) in EventKind::ladder(8).enumerate() {
         assert_eq!(kind.ladder_index(), Some(index));
     }
+}
+
+
+#[test]
+fn equal_refresh_rates_need_not_have_equal_information_decay() {
+    let rate = |path: &[f64]| {
+        let mut p = Persistence::default();
+        assert!(p.rate().is_none());
+        for (i, z) in path.windows(2).enumerate() {
+            p.observe(i as f64 * 0.01, 1., 0.01, z[0], z[1]);
+        }
+        p.rate().unwrap()
+    };
+    let invalid = Persistence { mean: 2., variation: 1., centered_seconds: 1. };
+    assert!(invalid.rate().is_none());
+    let slow = rate(&[-1., -0.9, 0.9, 1., -1.]);
+    let fast = rate(&[-1., 0.9, -0.9, 1., -1.]);
+    assert!(slow < fast);
+    assert_ne!(slow, 100.);
+    assert_ne!(fast, 100.);
 }

@@ -610,7 +610,7 @@ impl CandidateExposure {
                 }
             }
         }
-        let Some(features) = Self::features(law, after) else {
+        let Some(features) = Self::features(law, after, at) else {
             self.exposure.left = None;
             return Ok(());
         };
@@ -624,10 +624,11 @@ impl CandidateExposure {
         Ok(())
     }
 
-    fn features(law: &MarketLaw, state: &State) -> Option<Vec<f64>> {
-        let levels = ConditionExposureStatistics::observed_levels(law, state)?;
-        let own = state.own_displayed_bounds().ok()?;
-        let imbalance = mm_core::control::market::depth_imbalance(&state.book, levels, own).ok()??;
+    fn features(law: &MarketLaw, state: &State, at: u64) -> Option<Vec<f64>> {
+        if ConditionExposureStatistics::observed_levels(law, state)? != crate::learning_window::TOUCH_LEVELS {
+            return None;
+        }
+        let imbalance = state.visible_imbalance(at).ok()??;
         imbalance.is_finite().then(|| vec![1.0, imbalance])
     }
 }

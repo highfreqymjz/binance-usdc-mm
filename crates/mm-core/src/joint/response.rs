@@ -1,9 +1,8 @@
 //! Joint marked-flow and price forecast. The state is [h, μ, 1].
 //! With M = E[K], λ = μ + Ah, the drift of h_jk is
-//! β_k (M E[g_j] λ_j - h_jk). Covered book refreshes at rate ν
-//! replace μ with a draw of mean μ̄, so dE[μ]/dt = ν(μ̄ - E[μ]).
-//! This is an empirical renewal model for the book, with exogenous
-//! refresh times. It does not infer causal order from feed arrival times.
+//! β_k (M E[g_j] λ_j - h_jk). Baseline deviations revert at the
+//! measured imbalance decay rate κ, dE[μ]/dt = κ(μ̄ - E[μ]).
+//! Quote refresh frequency remains a separate observation clock.
 //! Both live decisions and prospective scores integrate M λ on this state.
 //!
 //! Numerical method. D is never inverted. With the smallest node v₀ chosen
@@ -107,13 +106,10 @@ impl EventImpact {
 ///
 /// One event node (final design §5): the trades of one aggressor in one
 /// exchange millisecond (a sweep) and the BBO change of that millisecond.
-/// The node's mid change is attributed once, to its trade at the price
-/// nearest the touch it met: the lowest price a buyer lifted, the highest
-/// a seller hit. A sweep takes the touch first, and an order resting at
-/// the touch is served by that trade and so bears the node's change; the
-/// node's deeper trades carry a change of zero (a structural assumption:
-/// the quotes do not order the trades of a node, the prices do). Every
-/// trade of a node shares its touch outcome.
+/// Directional marks exclude displacement already visible on receipt.
+/// Sweep contributions partition the remaining observed displacement.
+/// An ambiguous partial sweep is censored. Matched service observations
+/// retain their original venue quantities.
 ///
 /// The probability of a class given the visible state is the conditional
 /// class law: its weight tilted by exp(`tilt`ᵀ z), normalized over the
@@ -819,7 +815,7 @@ impl PriceResponse {
         // quantity distributions on every observation.
         if op.channel_rows.len() != self.impacts.len()
             || op.maximum_seconds != self.maximum_seconds || op.beta != law.beta
-            || op.refresh != law.book_refresh_hz || op.mean_baseline != law.mean_baseline
+            || Some(op.refresh) != law.persistence.rate() || op.mean_baseline != law.mean_baseline
             || op.excitation != law.excitation || op.multiplicity != law.packet_mean()?
             || law.channels.len() != op.rates.len()
             || law.channels.iter().zip(&op.directions).any(|(c,d)| c.kind.impact_index() != *d)
@@ -954,7 +950,7 @@ struct Adjoint {
     derivative:Vec<f64>,
 }
 
-fn multiply_into(a:&[f64],b:&[f64],n:usize,out:&mut [f64]){
+pub(crate) fn multiply_into(a:&[f64],b:&[f64],n:usize,out:&mut [f64]){
     for (source,dest) in a.chunks_exact(n).zip(out.chunks_exact_mut(n)){
         dest.fill(0.);
         for (&scale,row) in source.iter().zip(b.chunks_exact(n)){
@@ -1145,6 +1141,8 @@ impl ResponseOperator {
         };
         let g=&adjoint.derivative;
         let channels=self.rates.len();
+        let seconds = ns as f64 * 1e-9;
+        let w = law.parameters.stationary_adjoint((0..channels).map(jump).collect())?;
         let mut shape=vec![0.;2*channels+self.beta.len()];
         let mut variance=0.;
         let mut unresolved=0.;
@@ -1172,11 +1170,18 @@ impl ResponseOperator {
                 shape[2*channels+k]+=dot(row,&self.drift[row*n..(row+1)*n]);
                 strength_grad+=b*dot(row,&self.rates[i]);
             }
+            let exposure = seconds * self.stationary[i];
+            packet_grad += (jump(i)*dot(n,&self.rates[i]) + strength_grad*self.strengths[i]
+                - exposure*w[i]) / self.multiplicity;
+            let feedback: f64 = self.rates.iter().zip(&w).map(|(row, weight)|
+                weight * row[i*self.beta.len()..(i+1)*self.beta.len()].iter().sum::<f64>()
+            ).sum();
+            strength_grad -= exposure * feedback;
             let (var,derivative)=c.marks.strength_risk(c.mark_scale)?;
             marks+=strength_grad.powi(2)*var;
             shape[i]=strength_grad*derivative;
             shape[channels+i]=adjoint.baseline_gradient[i]*base[i];
-            packet_grad+=(jump(i)*dot(n,&self.rates[i])+strength_grad*self.strengths[i])/self.multiplicity;
+
             z.extend(features.iter().map(|f| slope*f));
             z.extend(g[n*m..n*m+h].iter().map(|value| jump(i)*value));
             let excitation = &mut z[features.len()..];
@@ -1187,7 +1192,10 @@ impl ResponseOperator {
                     *d += gain*value;
                 }
             }
-            for d in excitation { *d *= self.multiplicity; }
+            for (j, block) in excitation.chunks_exact_mut(self.beta.len()).enumerate() {
+                let correction = seconds * w[i] * self.stationary[j] * self.strengths[j];
+                for d in block { *d = (*d - correction) * self.multiplicity; }
+            }
             let (observed, damping) = score_risk(r, &mut z)?;
             variance += observed;
             unresolved += damping;
@@ -1227,6 +1235,7 @@ impl ResponseOperator {
     fn build(law: &Parameters, rows: usize, maximum_seconds: f64) -> Result<Self> {
         let channels = law.channels.len();
         let decays = law.beta.len();
+        let decay = law.persistence.rate().ok_or("unidentified imbalance persistence")?;
         if !law.joint_support() || decays < 2 || law.mean_baseline.len() != channels
             || !(law.book_refresh_hz.is_finite() && law.book_refresh_hz > 0.)
         {
@@ -1256,8 +1265,8 @@ impl ResponseOperator {
             let strength = source.marks.mean_strength(source.mark_scale)?;
             strengths.push(strength);
             let baseline = memory + j;
-            drift[baseline * n + baseline] = -law.book_refresh_hz;
-            drift[baseline * n + n - 1] = law.book_refresh_hz * law.mean_baseline[j];
+            drift[baseline * n + baseline] = -decay;
+            drift[baseline * n + n - 1] = decay * law.mean_baseline[j];
             for k in 0..decays {
                 let row = j * decays + k;
                 drift[row * n + row] -= law.beta[k];
@@ -1330,7 +1339,7 @@ impl ResponseOperator {
             directions,
             beta: law.beta.clone(), excitation: law.excitation.clone(), multiplicity,
             strengths,
-            refresh: law.book_refresh_hz, mean_baseline: law.mean_baseline.clone(), rates,
+            refresh: decay, mean_baseline: law.mean_baseline.clone(), rates,
             step_seconds, nodes, drift, maximum_seconds, defect,
             horizon_error, horizon_rounding, channel_rows,
         };
@@ -1339,22 +1348,24 @@ impl ResponseOperator {
 
     pub(crate) fn forecast_moments(&self,memory:&[Vec<f64>],base:&[f64],ns:u64,marks:&[ConditionalImpact])
         ->Result<([f64;2],f64,f64)> {
-        self.moments_from_counts(&self.conditional_marks(memory, base, ns)?, marks)
+        self.moments_from_counts(&self.conditional_marks(memory, base, ns)?, marks, ns)
     }
 
-    pub(crate) fn moments_from_counts(&self, counts: &[f64], marks: &[ConditionalImpact])
+    pub(crate) fn moments_from_counts(&self, counts: &[f64], marks: &[ConditionalImpact], ns: u64)
         -> Result<([f64; 2], f64, f64)> {
         if marks.len()!=self.channel_rows.len() || counts.len()!=self.directions.len() {
             return Err("impact ladder changed".into());
         }
         let mut count=[0.;2];
-        let (mut shift,mut qv)=(0.,0.);
-        for (&n,i) in counts.iter().zip(&self.directions){
+        let (mut shift,mut qv)=([0.; 2],0.);
+        for ((&n,i),&rate) in counts.iter().zip(&self.directions).zip(&self.stationary){
             let Some(i)=*i else{continue};
             let m=marks.get(i).ok_or("missing forecast impact")?;
-            count[i%2]+=n;shift+=n*m.jump_ticks;qv+=n*m.second;
+            count[i%2] += n;
+            shift[i%2] += (-rate).mul_add(ns as f64 * 1e-9, n) * m.jump_ticks;
+            qv += n * m.second;
         }
-        Ok((count,shift,qv))
+        Ok((count,shift.iter().sum(),qv))
     }
 
     fn integrated_row(&self, side: usize, seconds: f64) -> Result<Vec<f64>> {
@@ -1495,8 +1506,13 @@ impl ResponseOperator {
     pub fn price_change(&self, jumps: &[f64], memory: &[Vec<f64>], base: &[f64], ns: u64) -> Result<f64> {
         if jumps.len() != self.channel_rows.len() { return Err("missing price response rows".into()); }
         let counts = self.conditional_marks(memory, base, ns)?;
-        let ticks: f64 = counts.iter().zip(&self.directions)
-            .filter_map(|(n, direction)| direction.map(|j| n * jumps[j])).sum();
+        let mut sides = [0.; 2];
+        for ((&n, direction), &rate) in counts.iter().zip(&self.directions).zip(&self.stationary) {
+            if let Some(j) = *direction {
+                sides[j % 2] += (-rate).mul_add(ns as f64 * 1e-9, n) * jumps[j];
+            }
+        }
+        let ticks: f64 = sides.iter().sum();
         if !ticks.is_finite() { return Err("conditional price overflow".into()); }
         Ok(ticks)
     }
@@ -1516,6 +1532,13 @@ fn many_exact_prints_preserve_a_point_share() {
 pub(crate) mod conditional_flow_tests {
     use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw, Parameters};
 
+    pub(crate) fn measured_persistence() -> crate::joint::hawkes::Persistence {
+        let mut p = crate::joint::hawkes::Persistence::default();
+        p.observe(0., 1., 0.5, -0.5, 0.5);
+        p.observe(0.5, 1., 0.5, 0.5, 0.5);
+        p
+    }
+
     pub(crate) fn parameters() -> Parameters {
         let marks = MarkLaw {
             bins: vec![MarkBin { lower: 1, upper: 3, offset: 0, probability: 0.5 }],
@@ -1523,7 +1546,7 @@ pub(crate) mod conditional_flow_tests {
             fit_events: 2.,
         };
         Parameters {
-            book_exposure_seconds: 1., book_refresh_hz: 1., mean_baseline: vec![2.; 2],
+            book_exposure_seconds: 1., book_refresh_hz: 1., persistence: Default::default(), mean_baseline: vec![2.; 2],
             packet_sizes: vec![(2, 1)], shared_direction: 0., beta: vec![1.],
             excitation: vec![vec![vec![0.]; 2]; 2],
             channels: [EventKind::ConsumeAsk, EventKind::ConsumeBid].map(|kind| Channel {
@@ -1656,4 +1679,52 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     assert!((diag+cross-1.).abs()<1e-12 && (side[0]-1.).abs()<1e-12);
     r.normalized_cluster_products.retain(|(key,_)| key[0] != (2,0));
     assert!(r.impact_cut(&[1.]).is_err());
+}
+
+
+#[test]
+fn stationary_turnover_has_variation_but_no_direction() {
+    use crate::joint::hawkes::EventKind;
+    let mut law = conditional_flow_tests::parameters();
+    let template = law.channels[0].clone();
+    law.channels = EventKind::ladder(0).map(|kind| {
+        let mut c = template.clone();
+        c.kind = kind;
+        c
+    }).collect();
+    law.beta = vec![1., 2.];
+    law.excitation = vec![vec![vec![0.; 2]; 6]; 6];
+    law.mean_baseline = vec![2.; 6];
+    law.persistence.observe(0., 1., 1., -1., 1.);
+    law.persistence.observe(1., 1., 1., 1., -1.);
+    let op = ResponseOperator::build(&law, 2, 1.).unwrap();
+    let marks = [ConditionalImpact { jump_ticks: 2., second: 4., ..Default::default() },
+                 ConditionalImpact { jump_ticks: -1., second: 1., ..Default::default() }];
+    let memory = vec![vec![0.; 2]; 6];
+    let (counts, shift, qv) = op.forecast_moments(&memory, &[2.; 6], 500_000_000, &marks).unwrap();
+    assert!(counts.iter().all(|v| (*v - 2.).abs() < 1e-12));
+    assert!(shift.abs() < 1e-12 && (qv - 10.).abs() < 1e-12);
+    assert!(op.price_change(&[2., -1.], &memory, &[2.; 6], 500_000_000).unwrap().abs() < 1e-12);
+}
+
+#[test]
+fn signed_stationary_adjoint_matches_asymmetric_finite_difference() {
+    let mut p = conditional_flow_tests::parameters();
+    p.excitation = vec![vec![vec![0.1], vec![0.2]], vec![vec![0.03], vec![0.07]]];
+    let w = p.stationary_adjoint(vec![2., -1.]).unwrap();
+    let r = p.stationary_mark_rates().unwrap();
+    for i in 0..2 {
+        for j in 0..2 {
+            let c = &p.channels[j];
+            let exact = w[i] * p.packet_mean().unwrap() * c.marks.mean_strength(c.mark_scale).unwrap() * r[j];
+            let value = |epsilon| {
+                let mut perturbed = p.clone();
+                perturbed.excitation[i][j][0] += epsilon;
+                let v = perturbed.stationary_mark_rates().unwrap();
+                2. * v[0] - v[1]
+            };
+            let numerical = (value(1e-5) - value(-1e-5)) / 2e-5;
+            assert!((exact - numerical).abs() < 1e-8);
+        }
+    }
 }

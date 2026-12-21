@@ -90,6 +90,25 @@ impl State {
         Ok(Some(pair))
     }
 
+    /// Exact visible L1 for learning. L2 continues to supply queue and depth events.
+    pub fn visible_imbalance(&self, now: u64) -> Result<Option<f64>> {
+        let scope = self.depth_evidence(now);
+        if !scope.usable() { return Ok(None); }
+        if scope.book_matches() {
+            return Ok(crate::control::market::touch_imbalance(
+                &self.book, self.own_displayed_bounds()?, self.own_displayed_certain()?,
+            ));
+        }
+        let Some(top) = self.last_ticker.as_ref() else { return Ok(None) };
+        let Some([lo, hi]) = self.ticker_lot_bounds(top)? else { return Ok(None) };
+        Ok((lo == hi).then(|| Self::l1_imbalance(lo)))
+    }
+
+    fn l1_imbalance(pair: [i64; 2]) -> f64 {
+        let [bid, ask] = pair.map(|q| q as f64);
+        (bid - ask) / (bid + ask)
+    }
+
     pub(super) fn cut_features<'a>(
         &self, model: &Model, market: &'a MarketState,
         economic_bbo: Option<&crate::facts::Ticker>, scope: DepthEvidence,
@@ -101,21 +120,12 @@ impl State {
         let Some(t) = economic_bbo else { return Ok(None) };
         let Some([pair,other]) = self.ticker_lot_bounds(t)? else { return Ok(None) };
         if pair != other { return Ok(None); }
-        Ok(Self::ticker_features(model, market, pair).map(std::borrow::Cow::Owned))
+        Ok(Self::ticker_features(model, pair).map(std::borrow::Cow::Owned))
     }
 
-    pub(super) fn ticker_features(
-        model: &Model, market: &MarketState, pair: [i64; 2],
-    ) -> Option<Vec<f64>> {
+    pub(super) fn ticker_features(model: &Model, pair: [i64; 2]) -> Option<Vec<f64>> {
         use crate::control::model::MarketFeature;
-        let [bid, ask] = pair.map(|q| q as f64);
-        model.market.features.iter().enumerate().map(|(i, feature)| match feature {
-            MarketFeature::Intercept => Some(1.),
-            MarketFeature::DepthImbalance { levels: 1 } => Some((bid - ask) / (bid + ask)),
-            // Measured L2 covariate only. Never reuse this as executable depth.
-            MarketFeature::DepthImbalance { levels } if *levels > 1 =>
-                market.features.as_ref()?.get(i).copied(),
-            _ => None,
-        }).collect()
+        (model.market.features.as_slice() == MarketFeature::law(1))
+            .then(|| vec![1., Self::l1_imbalance(pair)])
     }
 }

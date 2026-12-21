@@ -537,7 +537,9 @@ pub(crate) fn target(
             continue;
         }
         minimum_lots[s] = Some(minimum);
-        let economic_cap = super::risk::priced_lots(&risk, s, before[s], prices[s], minimum, &fair);
+        let economic_cap = super::risk::entry_size(
+            &risk, s, before[s], prices[s], passive[s], minimum, &fair,
+        );
         // Entry already includes cancellation risk and the same inventory cost.
         entry_lots[s] = Some(economic_cap);
         if resize[s] {
@@ -723,7 +725,7 @@ pub(crate) fn target(
             Side::Quote { .. } => Some(minimum_lots[s].expect("quoted minimum")),
             _ => None,
         };
-        super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, minimum, peer).min(base)
+        super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, passive[s], minimum, peer).min(base)
     };
     let mut limits = [0, 1].map(|s| limit_for(s, original[1-s]));
     let blocked = [0, 1].map(|s| match original[s] {

@@ -313,8 +313,7 @@ impl Assembler {
             return Err("backward public observation time".into());
         }
         self.last_time = Some(time);
-        let certain = state.own_displayed_certain()?;
-        let imbalance = mm_core::control::market::touch_imbalance(&state.book, own, certain)
+        let imbalance = state.visible_imbalance(batch.apply_ns)?
             .ok_or("external touch imbalance unavailable")?;
         let continues = self.public_start.is_some();
         let start = *self.public_start.get_or_insert(time);
