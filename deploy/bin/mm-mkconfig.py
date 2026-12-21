@@ -214,6 +214,29 @@ def size_core_wal(config, directory, minimum):
     config["maximum_core_wal_bytes"] = wal
 
 
+def inherit_stream_budget(report, symbol, budget):
+    """Import one certified predecessor on the same exclusive deployment."""
+    if (report["certified_stop"] is not True or report["instrument"] != symbol
+            or not re.fullmatch("[a-f0-9]{64}", report["head_sha256"])
+            or report["head_sequence"] <= 0):
+        raise Refused("invalid predecessor ledger identity")
+    cut = report["stream_cut"]
+    pool = cut["pool"]
+    if pool != "ws-connect-local" or cut["limit"] != budget["limits"][pool]:
+        raise Refused("stream scope or accounting window changed")
+    width = cut["limit"]["window_ms"]
+    windows = {}
+    for start, used in cut["windows"].items():
+        if (str(int(start)) != start or int(start) < 0 or int(start) % width
+                or type(used) is not int or used < 0):
+            raise Refused("invalid stream window or usage")
+        windows[start] = {"observed": used, "attempted": 0, "reserved": 0}
+    budget["usage"][pool] = windows
+    budget["latest_server_lower_ms"] = cut["lower_ms"]
+    budget["blocked_until_ms"] = cut["blocked_until_ms"]
+    budget["throttle_streak"] = cut["throttle_streak"]
+
+
 def prepare_live(args, directory):
     if os.listdir(directory):
         raise Refused("Live initialization requires a fresh Trader directory")
@@ -228,8 +251,13 @@ def prepare_live(args, directory):
             raise Refused("invalid live policy field " + field)
     bounds = ("--maximum-bytes", str(policy["maximum_record_bytes"]),
               "--timeout-ms", str(policy["maximum_cycle_ms"]))
+    predecessor = json.loads(args.predecessor) if args.predecessor is not None else None
+    if predecessor is not None and predecessor["stream_cut"]["blocked_until_ms"] > time.time_ns() // 1_000_000:
+        raise Refused("previous account still under venue cooldown")
     evidence = read_evidence(BINARY, args.venue, args.symbol, directory, bounds, "instruments", "/fapi/v1/exchangeInfo")
     config = live_initial_config(policy, args, evidence["normalized"], directory, bounds)
+    if predecessor is not None:
+        inherit_stream_budget(predecessor, args.symbol, config["core"]["requests"]["budget"])
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
         config[field] = os.path.join(directory, filename)
@@ -244,6 +272,7 @@ def main(argv=None):
     ap.add_argument("--venue", required=True, choices=["binance"])
     ap.add_argument("--symbol", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--predecessor")
     a = ap.parse_args(argv)
     try:
         out = os.path.abspath(a.out)

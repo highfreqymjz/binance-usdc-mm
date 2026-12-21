@@ -35,6 +35,7 @@ set -euo pipefail
 instance=mm
 env=/etc/mm/$instance.env
 dir=/var/lib/mm/$instance
+predecessor=$dir.stream-cut.json
 real=mm-real@$instance.service
 watchdog=mm-watchdog@$instance.service
 bin=/opt/mm/current/bin
@@ -138,10 +139,14 @@ record_bound() {
   python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["maximum_record_bytes"])' "$dir/config.json"
 }
 
-handback_verify() {
+ledger_report() {
   as_mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
       --environment live --symbol "$(as_mm printenv SYMBOL)" \
-      --maximum-bytes "$(record_bound)" wal-verify --wal "$1" "${@:2}" | python3 -I -c '
+      --maximum-bytes "$(record_bound)" wal-verify --wal "$1" "${@:2}"
+}
+
+handback_verify() {
+  ledger_report "$@" | python3 -I -c '
 import json, sys
 report = json.load(sys.stdin)
 head = report["head_sequence"]
@@ -431,8 +436,18 @@ do_start() {
       { [[ ! -e $dir ]] || { unit_never_started "$real" && unit_never_started "$watchdog"; }; } ||
       { echo "missing config on an existing instance" >&2; exit 78; }
     install -d -o mm -g mm -m 0750 "$dir"
-    as_mm python3 -I "$bin/mm-mkconfig.py" \
+    local -a carry=()
+    if [[ -e $predecessor || -L $predecessor ]]; then
+      [[ -f $predecessor && ! -L $predecessor && $(stat -c %U:%a "$predecessor") == root:600 ]] || exit 78
+      carry=(--predecessor "$(<"$predecessor")")
+    fi
+    as_mm python3 -I "$bin/mm-mkconfig.py" "${carry[@]}" \
       --venue "$(as_mm printenv VENUE)" --symbol "$(as_mm printenv SYMBOL)" --out "$dir"
+  fi
+  # Config publication is durable. Never reapply the cut on WAL restart.
+  if [[ -f $predecessor ]]; then
+    mv -T -- "$predecessor" "$dir/stream-predecessor.json"
+    sync -f -- "$dir"
   fi
   protect_on_exit=1
   start_primary start
@@ -525,10 +540,23 @@ do_retire() {
     { echo "finish stop before retiring" >&2; exit 3; }
   # The account itself must end in a certified stop: flat, no order, no
   # unresolved command. A report file or an operator's belief is not that.
-  handback_verify "$dir/core.wal" --require-clean-stop >/dev/null ||
+  local report staging
+  report=$(ledger_report "$dir/core.wal" --require-clean-stop) ||
     { echo "the account does not end in a certified flat stop; instance retained" >&2; exit 3; }
+  python3 -I -c '
+import json, sys
+r = json.load(sys.stdin)
+if r["certified_stop"] is not True or not r.get("stream_cut", {}).get("limit"):
+    sys.exit("verified connection counters required before retirement")' <<<"$report"
   retired=/var/lib/mm/retired-$instance-$(date -u +%Y%m%dT%H%M%SZ)
   [[ ! -e $retired && ! -L $retired ]] || exit 78
+  # Publish before moving the old account. If interrupted while it still
+  # exists, the WAL remains authoritative and the next retire recuts it.
+  staging=$(mktemp "$predecessor.XXXXXXXX")
+  printf '%s\n' "$report" >"$staging"
+  sync -- "$staging"
+  mv -T -- "$staging" "$predecessor"
+  sync -f -- /var/lib/mm
   mv -T -- "$dir" "$retired"
   sync -f -- /var/lib/mm
   echo "retired to $retired; the next start initializes a new account"

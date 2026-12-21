@@ -99,6 +99,9 @@ pub struct Fair {
     pub entry_ns: [u64; 2],
     pub side_lag_ns: [u64; 2],
     pub ladder: Vec<LevelForecast>,
+    /// Measured public pricing horizon, independent of available actions.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub public_horizon_ns: Option<u64>,
     pub horizon_ns: u64,
     pub mid: f64,
     pub raw: f64,
@@ -428,6 +431,9 @@ impl<'a> Projection<'a> {
         )?;
         if let Some([lo,hi]) = i.mid_bounds {
             f.partial_depth = true;
+            // Masked logits may still estimate service and timing. A
+            // missing imbalance must not confer a directional price edge.
+            i.calibration.use_masked_mid(&mut f)?;
             let radius = (hi-lo)*0.5;
             f.uncertainty_ticks += radius;
             for clock in &mut f.timing {
@@ -849,6 +855,7 @@ impl<'a> Projection<'a> {
             side_lag_ns,
             excitation_dominant,
             ladder,
+            public_horizon_ns: Some(horizon_ns),
             horizon_ns,
             mid,
             raw,

@@ -340,8 +340,7 @@ impl MarketLaw {
             && self.excitation_changes.len()==self.parameters.channels.len()
             && self.excitation_changes.iter().all(|v|v.is_finite() && *v>=0.)
             && self.parameters.imbalance_memory.rate().is_ok()
-            && matches!(self.features.last(), Some(MarketFeature::DepthImbalance { levels })
-                if *levels>0)
+            && self.features.as_slice() == MarketFeature::law(1)
             && self.qualification.as_ref().is_some_and(|q| q.events > 0
                 && self.parameters.scored_ladder(q.channel_events.iter().copied())
                 && q.channel_events.iter().try_fold(0u64, |n, v| n.checked_add(*v)) == Some(q.events)
@@ -408,9 +407,7 @@ impl MarketLaw {
     pub fn validate(&self) -> Result<()> {
         if self.instrument.trim().is_empty()
             || !is_sha256(&self.parameters_sha256)
-            || self.features.first() != Some(&MarketFeature::Intercept)
-            || self.features[1..].iter().any(|f| matches!(f, MarketFeature::Intercept))
-            || self.features.iter().any(|f| matches!(f, MarketFeature::DepthImbalance { levels: 0 }))
+            || self.features.as_slice() != MarketFeature::law(1)
         {
             return Err("invalid market law identity or covariates".into());
         }
@@ -418,6 +415,7 @@ impl MarketLaw {
         if !self.parameters.has_excitation() {
             return Err("market law has no Hawkes excitation".into());
         }
+        self.parameters.imbalance_memory.rate().map_err(|_| "market law lacks identifiable imbalance decay")?;
         if self.parameters.beta.len() < 2 || self.parameters.beta.windows(2).any(|w| w[0] >= w[1]) {
             return Err("market law requires distinct ordered Hawkes decay scales".into());
         }
@@ -1546,6 +1544,16 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
     q.channel_events[1] = 0;
     q.events = 1;
     assert!(quiet.validate().is_err());
+    let mut stale = law.clone();
+    stale.features = MarketFeature::law(2).to_vec();
+    assert!(!stale.adaptive_joint());
+    assert!(stale.validate().is_err());
+    let mut missing = law.clone();
+    missing.parameters.imbalance_memory = Default::default();
+    missing.parameters_sha256 = crate::joint::controller::fingerprint(&missing.parameters).unwrap();
+    missing.conditional_exposure = ConditionalExposureEvidence::empty(missing.parameters_sha256.clone(), cut(5, "a"));
+    assert!(!missing.adaptive_joint());
+    assert!(missing.validate().unwrap_err().contains("imbalance decay"));
     let target = ReplacementMarket::new(&law).unwrap();
     let seed = law.clone();
     law.qualification = Some(MarketQualification {

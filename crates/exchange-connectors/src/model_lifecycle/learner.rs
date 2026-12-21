@@ -610,7 +610,7 @@ impl CandidateExposure {
                 }
             }
         }
-        let Some(features) = Self::features(law, after) else {
+        let Some(features) = Self::features(law, after, at) else {
             self.exposure.left = None;
             return Ok(());
         };
@@ -624,9 +624,11 @@ impl CandidateExposure {
         Ok(())
     }
 
-    fn features(law: &MarketLaw, state: &State) -> Option<Vec<f64>> {
-        ConditionExposureStatistics::observed_levels(law, state)?;
-        state.observed_features(state.clock_ns).ok()
+    fn features(law: &MarketLaw, state: &State, at: u64) -> Option<Vec<f64>> {
+        if ConditionExposureStatistics::observed_levels(law, state)? != crate::learning_window::TOUCH_LEVELS {
+            return None;
+        }
+        state.observed_features(at).ok()
     }
 }
 

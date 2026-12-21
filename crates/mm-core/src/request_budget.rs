@@ -32,7 +32,7 @@ pub struct TimeRange {
     pub upper_ms: u64,
 }
 impl TimeRange {
-    fn admitted(self, proven_ms: u64) -> Result<Self> {
+    pub fn admitted(self, proven_ms: u64) -> Result<Self> {
         self.validate()?;
         Ok(Self {
             lower_ms: self.lower_ms.max(proven_ms),

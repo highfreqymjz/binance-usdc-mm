@@ -3,7 +3,7 @@
 pub const SOURCE_COMMIT: &str = env!("MM_SOURCE_COMMIT");
 /// The tree had no changes or untracked files when it was built.
 pub const SOURCE_CLEAN: bool = matches!(env!("MM_SOURCE_CLEAN").as_bytes(), b"true");
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", test)))]
 compile_error!("The trading runtime requires a Linux target.");
 
 pub mod auth;

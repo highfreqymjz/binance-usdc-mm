@@ -27,6 +27,17 @@ def rows(*events):
 
 
 class Markout(TestCase):
+    def test_net_requires_confirmed_fee_and_accumulates_corrections(self):
+        f, correction = fill(), fill()
+        f["diagnostic"].update(gross_cash_18="-1000", fee_delta_18="0", fee_known=False)
+        correction["diagnostic"].update(newly_booked=False, fee_delta_18="10", fee_known=True)
+        events = [touch(90, 100), f, touch(110, 102), touch(130, 98)]
+        self.assertIsNone(rows(*events)["exchange", "maker"]["net_weighted_ticks"])
+        r = rows(*events, correction)["exchange", "maker"]
+        self.assertEqual(r["net_weighted_ticks"], 1.)
+        correction["diagnostic"]["fee_delta_18"] = "-10"
+        self.assertEqual(rows(*events, correction)["exchange", "maker"]["net_weighted_ticks"], 2.)
+
     def test_clocks_roles_volume_and_rebooking(self):
         reb = fill()
         reb["diagnostic"]["newly_booked"] = False

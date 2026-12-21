@@ -115,6 +115,18 @@ impl State {
         Some(mid + (ask - bid) * 0.5 * ((b - a) / (b + a)))
     }
 
+    /// Installed public coordinates at the committed cut. Do not project
+    /// a leading ticker onto stale L2 or use a pending own size as depth.
+    pub fn visible_market_cut(&self) -> Result<(f64, std::borrow::Cow<'_, [f64]>)> {
+        let (mid, _, ticker, scope) = self.public_cut(self.clock_ns)?;
+        let market = self.market.as_deref().filter(|m| m.degraded.is_none())
+            .ok_or("market coordinates unavailable")?;
+        let model = self.model.as_deref().ok_or("missing installed law")?;
+        let z = self.cut_features(model, market, Some(ticker), scope)?
+            .ok_or("unidentified visible imbalance")?;
+        Ok((mid, z))
+    }
+
     pub(super) fn public_mid(&self, now: u64) -> Result<(f64, u64)> {
         self.public_cut(now).map(|(mid, until, _, _)| (mid, until))
     }
@@ -185,7 +197,7 @@ impl State {
         })
     }
 
-    pub(super) fn generation_effective_ms(&self, id: u64, generation: u64) -> Option<u64> {
+    pub fn generation_effective_ms(&self, id: u64, generation: u64) -> Option<u64> {
         self.generation_receipt(id, generation).and_then(|r| r.effective_ms.or(r.placed_ms))
     }
 

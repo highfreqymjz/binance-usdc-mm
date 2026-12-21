@@ -2,6 +2,10 @@
 //! Every window is priced with the Hawkes response known at its origin.
 use super::*;
 use std::collections::BTreeMap;
+mod study;
+
+type SelectedWindow = (u64, f64, f64, f64, f64);
+type ResearchPanels = BTreeMap<String, BTreeMap<(u64, bool), (u64, Comparison, Vec<serde_json::Value>)>>;
 
 /// Calendar-time residual life of completed constant-mid intervals.
 /// A gap censors both adjacent intervals. No fictitious initial price change.
@@ -58,12 +62,15 @@ pub(crate) struct Calibration {
     last_failure: Option<String>,
     window_failure: Option<(u64, String)>,
     scores: BTreeMap<u64, Scores>,
+    masked: MaskedMid,
     // Fixed space coverage even when adaptive horizon keys retire. Never
     // pooled into the estimator or used as independent observations.
     basis_panel: Comparison,
     // Isolated research only. No retention past the next report boundary.
     #[serde(skip)]
-    research: Option<BTreeMap<String, BTreeMap<(u64, bool), (u64, Comparison, Vec<serde_json::Value>)>>>,
+    study: Option<Box<study::Study>>,
+    #[serde(skip)]
+    research: Option<ResearchPanels>,
     basis_matured: u64,
     interrupted: u64,
     expired: u64,
@@ -85,7 +92,11 @@ struct Origin {
     discount: f64,
     micro_change: Option<f64>,
     identified: bool,
-    selected_at_origin: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    published: Option<f64>,
+    #[serde(skip)]
+    alternatives: Option<[f64; 2]>,
+    normal_lots: [Option<i64>; 2],
     before_consumption: [Option<f64>;2],
     start_ns: u64,
     jumps: Vec<f64>,
@@ -110,6 +121,8 @@ pub(super) struct Scores {
     mid_loss: f64,
     fair_loss: f64,
     fair_bias: f64,
+    mid_bias: f64,
+    mid_downside: [f64; 2],
     downside: [f64; 2],
     gain_mean: f64,
     comparison: Comparison,
@@ -223,6 +236,10 @@ impl Signal {
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 struct Comparison {
+    attribution: Attribution,
+    normal_flow: [FlowMoments; 2],
+    paired_models: u64,
+    model_ss: [f64; 4],
     signal: Signal,
     common: LossPanel,
     moving: LossPanel,
@@ -237,6 +254,14 @@ impl Comparison {
         self.identified += u64::from(o.identified);
         self.directional += u64::from(o.x != 0.);
         if !o.identified { return; }
+        if let Some([state, joint]) = o.alternatives {
+            let losses = [0., state, o.x, joint].map(|p| (y - p).powi(2));
+            if losses.iter().all(|x| x.is_finite()) {
+                self.paired_models += 1;
+                for (sum, loss) in self.model_ss.iter_mut().zip(losses) { *sum += loss; }
+            }
+        }
+        self.attribution.record(y - o.x, o.errors.iter().sum());
         if let Some(micro) = o.micro_change {
             self.common.record(y, micro, o.x);
             self.signal.record(o, y);
@@ -245,6 +270,9 @@ impl Comparison {
         // Each consuming side contributes at most one label per window.
         // Mixed windows belong to both condition sets, never two fills.
         for (s, sign) in [-1.,1.].into_iter().enumerate() {
+            if let Some(lots) = o.normal_lots[s] {
+                self.normal_flow[s].record(lots, y);
+            }
             if let Some(before) = o.before_consumption[s] {
                 self.consumption[s].record(sign * o.x, sign * y, sign * (o.last - before));
             }
@@ -253,9 +281,11 @@ impl Comparison {
 
     fn report(&self, matured: u64) -> serde_json::Value {
         serde_json::json!({
-            "matured": matured, "micro_available":self.micro_present,
+            "matured": matured, "error_ticks2":self.attribution, "micro_available":self.micro_present,
             "hawkes_identified":self.identified, "directional":self.directional,
             "signal":self.signal.report(&self.common), "common": self.common.report(), "moving": self.moving.report(),
+            "paired_models":self.paired_models, "m0_m1_m2_m3_ss":self.model_ss,
+            "normal_flow_bid_ask": self.normal_flow,
             "consumption_bid_ask": self.consumption,
             "public_consumption_windows_bid_ask": self.consumption.map(|c| c.n),
             "public_adverse_ticks_bid_ask": self.consumption.map(|c|
@@ -297,6 +327,7 @@ impl Scores {
             (&mut self.mid_loss, y*y),
             (&mut self.fair_loss, e*e),
             (&mut self.fair_bias, e),
+            (&mut self.mid_bias, y),
         ] {
             // Avoid cancellation when nearly all old mass has expired.
             *mean = if retained < 1. {
@@ -306,6 +337,9 @@ impl Scores {
             };
         }
         for (s, sign) in [-1., 1.].into_iter().enumerate() {
+            let mid_loss = (sign * y).max(0.);
+            self.mid_downside[s] = self.mid_downside[s] * (retained / self.validation_mass)
+                + mid_loss.powi(2) / self.validation_mass;
             let loss = (sign * e).max(0.);
             self.downside[s] = self.downside[s] * (retained / self.validation_mass) + loss * loss / self.validation_mass;
         }
@@ -393,7 +427,7 @@ impl Scores {
         f.risk.variance_bounds = [(2. * largest - upper).max(0.).powi(2), upper.powi(2)];
         f.uncertainty_ticks = upper;
         f.risk.dependence_upper = (upper.powi(2) - parameter - impact).max(0.);
-        f.error_rate = self.fair_loss * 1e9 / f.horizon_ns as f64;
+        f.error_rate = f.price_mse * 1e9 / f.horizon_ns as f64;
         if !(f.price.is_finite()
             && f.price > 0.
             && f.uncertainty_ticks.is_finite()
@@ -418,11 +452,15 @@ impl Calibration {
 
     // Frozen jump contributions are indexed by market row. A new aligned
     // quantity class within the same basis cannot change an open label.
-    pub(crate) fn trade(&mut self, side: i8, row: Option<usize>, now: u64) -> Result<()> {
+    pub(crate) fn trade(&mut self, side: i8, row: Option<usize>, now: u64, normal: Option<i64>) -> Result<()> {
+        if let Some(study) = &mut self.study { study.trade(side); }
         for o in self.pending.values_mut().chain(self.probes.values_mut()).filter(|o| now <= o.end) {
             // EventKind::impact_index uses Ask then Bid at every level.
             if now <= o.start_ns { continue; }
-            o.before_consumption[usize::from(side > 0)].get_or_insert(o.last);
+            let side_index = usize::from(side > 0);
+            let volume = &mut o.normal_lots[side_index];
+            *volume = volume.zip(normal).and_then(|(v, q)| v.checked_add(q));
+            o.before_consumption[side_index].get_or_insert(o.last);
             let Some(row) = row else { continue };
             let jump = o.jumps.get(row).ok_or("missing frozen trade impact")?;
             *o.errors
@@ -437,6 +475,16 @@ impl Calibration {
     pub(super) fn inventory_mid_qv(&self, ns: u64) -> Option<f64> {
         let score = self.scores.get(&ns)?;
         (score.validated > 0).then_some(score.mid_loss)
+    }
+
+    pub(super) fn use_masked_mid(&self, f: &mut Fair) -> Result<()> {
+        let score = self.scores.get(&f.horizon_ns).ok_or("missing chosen mid horizon")?;
+        f.price = f.mid;
+        f.risk.validation_bias = score.mid_bias;
+        f.price_mse = score.mid_loss;
+        f.downside_mse = score.mid_downside;
+        f.error_rate = score.mid_loss * 1e9 / f.horizon_ns as f64;
+        Ok(())
     }
 
     pub(super) fn select(
@@ -516,6 +564,11 @@ impl Calibration {
         self.last_failure = None;
         let imbalance = *features.get(1).ok_or("missing measured imbalance")?;
         let mut due = Vec::new();
+        let p = &model.market.parameters;
+        if self.research.is_some() && p.beta.len() >= 2 {
+            self.study.get_or_insert_with(Default::default)
+                .observe(now, mid, until, imbalance, &p.beta);
+        }
         let support = support_ns(response.maximum_seconds)?;
         if let Some(ns) = self.price_clock.horizon() {
             self.update_horizons(ns.min(support), support);
@@ -608,8 +661,9 @@ impl Calibration {
                     start_ns: now,
                     micro_change: micro.filter(|p| p.is_finite()).map(|p| p-mid),
                     identified,
-                    selected_at_origin: live.as_ref().is_some_and(|v| v.horizon == h),
-                    before_consumption: [None;2],
+                    published: live.as_ref().filter(|v| v.horizon == h).map(|v| v.change),
+                    alternatives: self.study.as_ref().and_then(|s| s.predict(h)),
+                    normal_lots: [Some(0); 2], before_consumption: [None;2],
                     last: mid,
                     x,
                     discount: response.forgetting_per_second,
@@ -631,6 +685,7 @@ impl Calibration {
     }
 
     pub(crate) fn refuse(&mut self, reason: String) {
+        self.study = None;
         self.opened = None;
         self.last_failure = Some(reason);
     }
@@ -647,7 +702,13 @@ impl Calibration {
         let mut rows = Vec::new();
         for (basis, panels) in self.research.replace(BTreeMap::new()).unwrap_or_default() {
             for ((horizon_ns, selected), (matured, panel, labels)) in panels {
+                let windows: Vec<SelectedWindow> = labels.iter().filter_map(|label| {
+                    label["identified"].as_bool()?.then_some(())?;
+                    Some((label["start_ns"].as_u64()?, label["mid"].as_f64()?, label["x"].as_f64()?,
+                        label["published"].as_f64()?, label["y"].as_f64()?))
+                }).collect();
                 rows.push(serde_json::json!({
+                    "selected_windows":windows,
                     "basis": basis, "horizon_ns": horizon_ns, "selected_at_origin": selected,
                     "selected_labels":labels, "comparison": panel.report(matured)
                 }));
@@ -670,7 +731,7 @@ impl Calibration {
             .collect();
         serde_json::json!({"measured_price_residual_ns":self.price_clock.horizon(),"public_ns":self.public_ns,"support_ns":self.support_ns,"price_horizon_ns":self.price_horizon_ns,"next_price_horizon_ns":self.next_price_horizon_ns,
         "basis":self.basis, "basis_all_horizons":self.basis_panel.report(self.basis_matured),
-        "interrupted_windows":self.interrupted,"expired_windows":self.expired,
+        "masked_mid":self.masked.report(), "interrupted_windows":self.interrupted,"expired_windows":self.expired,
         "last_window_failure":self.window_failure,"open_windows":self.pending.len(),"failure":self.last_failure,"scores":rows,
         "latest_public_prediction":self.opened.map(|(origin,horizon,mid,change)|serde_json::json!({
             "origin_ns":origin,"horizon_ns":horizon,"price_ticks":mid+change,"predicted_change_ticks":change
@@ -692,11 +753,12 @@ impl Calibration {
     // A ticker-only endpoint supports loss evaluation, not joint attribution.
     pub(crate) fn advance_labels(&mut self, now: u64, mid: f64, until: u64, imbalance: Option<f64>) {
         self.opened = None;
+        self.masked.advance(now, mid, until, imbalance.is_none(), &self.public_ns);
         let label = |o: &Origin, y:f64| {
                                 let count_error = o.errors.iter().sum::<f64>();
                                 serde_json::json!({
                                     "start_ns":o.start_ns,"end_ns":o.end,"available_ns":now,"mid":o.start,
-                                    "x":o.x,"micro":o.micro_change,"identified":o.identified,
+                                    "x":o.x,"published":o.published,"micro":o.micro_change,"identified":o.identified,
                                     "y":y,"imbalance":o.imbalance,
                                     "e_n":count_error,"e_j":y-o.x-count_error,
                                     "before_consumption":o.before_consumption
@@ -733,10 +795,10 @@ impl Calibration {
                                 Some(panels) => panels,
                                 None => rows.entry(self.basis.clone()).or_default(),
                             };
-                            let (n, panel, labels) = panels.entry((h, o.selected_at_origin)).or_default();
+                            let (n, panel, labels) = panels.entry((h, o.published.is_some())).or_default();
                             *n += 1;
                             panel.record(o, y);
-                            if o.selected_at_origin {
+                            if o.published.is_some() {
                                 labels.push(label(o,y));
                             }
                         }
@@ -754,6 +816,8 @@ impl Calibration {
         self.interrupted += self.pending.len() as u64;
         self.price_clock.last = None;
         self.price_clock.changed_at = None;
+        self.study = None;
+        self.masked.pending.clear();
         self.pending.clear();
         self.probes.clear();
         self.opened = None;
@@ -772,7 +836,7 @@ fn zero_displacement_beats_harmful_displacement() {
     let mut scores = Scores::default();
     let mut origin = Origin {
         end: 10, valid_until: 11, start: 100., last: 101., x: 0., discount: 0.,
-        micro_change: None, start_ns: 0, identified:true, selected_at_origin: true, before_consumption: [None;2],
+        micro_change: None, start_ns: 0, identified:true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
         jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
     };
     scores.record(&origin).unwrap();
@@ -795,16 +859,16 @@ fn common_origins_do_not_impute_missing_prices_or_double_count_consumption() {
     let mut c = Calibration::default();
     c.pending.insert(10, Origin {
         end: 10, valid_until: 20, start: 100., last: 100., x: 0.5, discount: 0.,
-        micro_change: Some(0.25), start_ns: 1, identified: true, selected_at_origin: true, before_consumption: [None;2],
+        micro_change: Some(0.25), start_ns: 1, identified: true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
         jumps: vec![0., 0.], errors: vec![0., 0.], imbalance: 0., last_imbalance: None, sensitivity: None,
     });
-    c.trade(1,Some(0),1).unwrap();
-    c.trade(-1,None,2).unwrap();
+    c.trade(1,Some(0),1, Some(1)).unwrap();
+    c.trade(-1,None,2, Some(1)).unwrap();
     assert_eq!(c.pending[&10].before_consumption,[Some(100.),None]);
     c.pending.get_mut(&10).unwrap().last = 99.5;
-    c.trade(-1,Some(1),3).unwrap();
+    c.trade(-1,Some(1),3, Some(1)).unwrap();
     assert_eq!(c.pending[&10].before_consumption[0], Some(100.));
-    c.trade(1,Some(0),11).unwrap();
+    c.trade(1,Some(0),11, Some(1)).unwrap();
     let mut missing = c.pending[&10].clone();
     assert_eq!(c.drain_research(), serde_json::json!([]));
     c.advance_labels(10,99.,20,None);
@@ -832,6 +896,7 @@ fn common_origins_do_not_impute_missing_prices_or_double_count_consumption() {
     let rows = c.drain_research();
     assert_eq!(rows[0]["horizon_ns"], 10);
     assert_eq!(rows[0]["selected_at_origin"], true);
+    assert_eq!(rows[0]["selected_windows"][0][3], 0.);
     assert_eq!(rows[0]["comparison"], c.basis_panel.report(2));
     let labels = rows[0]["selected_labels"].as_array().unwrap();
     assert_eq!(labels.len(), 2);
@@ -846,7 +911,7 @@ fn horizon_energy_tracks_published_displacement_after_forgetting() {
     let mid = 6003.5;
     let mut o = Origin {
         end: 1_000_000_000, valid_until: u64::MAX, start: mid, last: mid, x: 1., discount: 0.,
-        micro_change: None, start_ns: 0, identified:true, selected_at_origin: true, before_consumption: [None;2],
+        micro_change: None, start_ns: 0, identified:true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
         jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
     };
     let mut s = Scores::default();
@@ -869,7 +934,7 @@ fn consumption_uses_frozen_direction_even_when_realized_sign_reverses() {
     let mut s = Scores::default();
     let mut o = Origin {
         end: 10, valid_until: 11, start: 100., last: 102., x: 0.5, discount: 0.,
-        micro_change: Some(-0.25), start_ns: 0, identified: true, selected_at_origin: true, before_consumption: [None,Some(100.)],
+        micro_change: Some(-0.25), start_ns: 0, identified: true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None,Some(100.)],
         jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
     };
     s.record(&o).unwrap();
@@ -951,4 +1016,118 @@ fn model_change_carries_only_completed_public_durations() {
         state.price_clock.observe(51,7.,100,0.);
         assert_eq!(state.price_clock.duration,6.);
     }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+struct Attribution {
+    windows: u64,
+    count_ss: f64,
+    mapping_ss: f64,
+    twice_cross: f64,
+    total_ss: f64,
+}
+
+impl Attribution {
+    fn record(&mut self, error: f64, count: f64) {
+        let mapping = error - count;
+        let next = [
+            self.count_ss + count * count,
+            self.mapping_ss + mapping * mapping,
+            self.twice_cross + 2. * count * mapping,
+            self.total_ss + error * error,
+        ];
+        if next.iter().all(|v| v.is_finite()) {
+            self.windows += 1;
+            [self.count_ss, self.mapping_ss, self.twice_cross, self.total_ss] = next;
+        }
+    }
+}
+
+#[test]
+fn signed_mapping_error_can_cancel_count_error() {
+    let mut a = Attribution::default();
+    a.record(1., 3.);
+    a.record(-1., -2.);
+    assert_eq!((a.count_ss, a.mapping_ss, a.twice_cross), (13., 5., -16.));
+    assert_eq!(a.total_ss, a.count_ss + a.mapping_ss + a.twice_cross);
+}
+
+
+// Observable opposing prints, including zero-volume windows. Unknown
+// normal quantity censors only the affected side. No FIFO fill assumption.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+struct FlowMoments {
+    windows: u64,
+    lots: f64,
+    change_ticks: f64,
+    lots_change_ticks: f64,
+}
+
+impl FlowMoments {
+    fn record(&mut self, lots: i64, y: f64) {
+        self.windows += 1;
+        self.lots += lots as f64;
+        self.change_ticks += y;
+        self.lots_change_ticks += lots as f64 * y;
+    }
+}
+
+#[test]
+fn unbiased_mid_can_lose_on_every_consumed_bid() {
+    let mut m = FlowMoments::default();
+    m.record(0, 1.);
+    m.record(1, -1.);
+    let fair = 100. + m.change_ticks / m.windows as f64;
+    let conditional = 100. + m.lots_change_ticks / m.lots;
+    assert_eq!((fair - 99.5, conditional - 99.5), (0.5, -0.5));
+}
+
+
+// Only exact external mids qualify. A quantity interval cannot supply a
+// training feature. Track the mid benchmark separately on these origins.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+struct MaskedMid {
+    pending: BTreeMap<u64, (u64, u64, f64, f64)>,
+    windows: u64,
+    squared: f64,
+}
+
+impl MaskedMid {
+    fn advance(&mut self, now: u64, mid: f64, until: u64, masked: bool, horizons: &[u64]) {
+        self.pending.retain(|&h, (end, expiry, start, last)| {
+            if now < end.saturating_sub(h) || *expiry < now.min(*end) { return false; }
+            if now <= *end {
+                *last = mid;
+                *expiry = until;
+            }
+            if now < *end { return true; }
+            if *expiry > *end {
+                self.squared += (*last - *start).powi(2);
+                self.windows += 1;
+            }
+            false
+        });
+        if masked {
+            for &h in horizons {
+                if let Some(end) = now.checked_add(h) {
+                    self.pending.entry(h).or_insert((end, until, mid, mid));
+                }
+            }
+        }
+    }
+
+    fn report(&self) -> serde_json::Value {
+        serde_json::json!({"windows":self.windows,
+            "mse":(self.windows>0).then(||self.squared/self.windows as f64)})
+    }
+}
+
+#[test]
+fn masked_quantity_is_separate_and_later_quotes_cannot_backfill() {
+    let mut c = Calibration { public_ns: vec![10], ..Default::default() };
+    c.advance_labels(0, 100., 20, None);
+    c.advance_labels(5, 101., 20, Some(0.));
+    c.advance_labels(11, 110., 30, Some(0.));
+    assert_eq!((c.masked.windows, c.masked.squared), (1, 1.));
+    assert!(c.scores.is_empty());
 }

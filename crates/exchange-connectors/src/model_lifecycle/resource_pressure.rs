@@ -872,7 +872,10 @@ pub(super) fn samples() -> u64 {
 /// process's.
 pub(super) fn register_learning_thread() {
     // SAFETY: `gettid` takes no arguments and cannot fail.
+    #[cfg(target_os = "linux")]
     let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    #[cfg(all(test, not(target_os = "linux")))]
+    let tid = 0;
     LEARNING_TID.store(u64::try_from(tid).unwrap_or(0), SeqCst);
 }
 

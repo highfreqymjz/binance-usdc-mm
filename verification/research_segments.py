@@ -8,6 +8,14 @@ from math import sqrt
 
 def totals(panel):
     result = Counter(matured=panel["matured"])
+    for k in ("windows", "count_ss", "mapping_ss", "twice_cross", "total_ss"):
+        result["err_"+k] = panel["error_ticks2"][k]
+    result["paired"] = panel["paired_models"]
+    for i, loss in zip(range(4), panel["m0_m1_m2_m3_ss"], strict=True):
+        result[f"m{i}"] = loss
+    for side, flow in zip(("bid", "ask"), panel["normal_flow_bid_ask"], strict=True):
+        for k in ("windows", "lots", "change_ticks", "lots_change_ticks"):
+            result[side+"_flow_"+k] = flow[k]
     signal = panel["signal"]
     for k in ("sum_x","sum_y","sum_xx","sum_yy","sum_xy","signed_n","hits"):
         result[k] = signal[k]
@@ -55,6 +63,25 @@ def summarize(r):
                             warned_move=warned/count if count else None,
                             other_move=(y-warned)/(n-count) if n>count else None,
                             skill=(2*xy-xx)/yy if yy else None)
+    result["selected"] = dict(windows=r["selected_n"],
+                              mid_wins=r["selected_mid_wins"],
+                              published_vs_mid=skill("selected_loss", "selected_mid"),
+                              raw_vs_mid=skill("selected_raw", "selected_mid"))
+    n = r["err_windows"]
+    result["error_ticks2"] = dict(windows=n, **{
+        k: r["err_"+k]/n if n else None
+        for k in ("count_ss", "mapping_ss", "twice_cross", "total_ss")})
+    n = r["paired"]
+    result["paired_models"] = dict(windows=n, mse=[
+        r[f"m{i}"]/n if n else None for i in range(4)])
+    for side, sign in (("bid", 1), ("ask", -1)):
+        count, v, y, vy = (r[side+"_flow_"+k] for k in
+                          ("windows", "lots", "change_ticks", "lots_change_ticks"))
+        result[side]["public_flow"] = dict(
+            windows=count, mean_lots=v/count if count else None,
+            mean_lots_change=vy/count if count else None,
+            weighted_change_ticks=vy/v if v else None,
+            signed_covariance=sign*(vy/count-(v/count)*(y/count)) if count else None)
     return result
 
 
@@ -71,14 +98,34 @@ def segments(records, seconds, selected_only=False):
         last = now
         block = blocks[(now - start) // (seconds * 10**9)]
         for item in record["intervals"]:
+            if item["selected_windows"] and not item["selected_at_origin"]:
+                raise ValueError("non-selected panel contains published forecasts")
             if selected_only and not item["selected_at_origin"]:
                 continue
             delta = totals(item["comparison"])
+            for _, _, raw, published, change in item["selected_windows"]:
+                delta["selected_n"] += 1
+                delta["selected_mid_wins"] += int(published == 0 and raw != 0)
+                delta["selected_loss"] += (change-published)**2
+                delta["selected_raw"] += (change-raw)**2
+                delta["selected_mid"] += change**2
             block.update(delta)
             all_rows.update(delta)
     for index, block in sorted(blocks.items()):
         yield dict(from_report_seconds=index * seconds, **summarize(block))
-    yield dict(total=True, **summarize(all_rows))
+    # Ratio-of-sums cluster standard error, with reports grouped by time.
+    # Empty blocks carry no observations. Never infer precision from window count.
+    active = [b for b in blocks.values() if b["paired"]]
+    count, n = len(active), all_rows["paired"]
+    se = []
+    for model in ("m1", "m2", "m3"):
+        if count < 2:
+            se.append(None)
+            continue
+        gain = (all_rows["m0"]-all_rows[model])/n
+        residual = sum((b["m0"]-b[model]-gain*b["paired"])**2 for b in active)
+        se.append(sqrt(count/(count-1)*residual)/n)
+    yield dict(total=True, paired_blocks=count, gain_vs_mid_block_se=se, **summarize(all_rows))
 
 
 if __name__ == "__main__":

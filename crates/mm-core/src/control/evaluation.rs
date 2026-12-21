@@ -241,7 +241,7 @@ impl Evaluation {
             } else if epoch == reference.epoch {
                 // The reference is this exact installed law. Calibration
                 // already evaluated these raw moments on this memory cut.
-                Some((delta, qv))
+                Some(((mid + delta) - mid, qv))
             } else {
                 let frozen = (|| -> Result<_> {
                     let (memory, z) = inputs()?;
@@ -252,14 +252,14 @@ impl Evaluation {
                     fixed.forecast_moments(memory, &old, t, &marks)
                 })();
                 match frozen {
-                    Ok((_, x, v)) if x.is_finite() && v.is_finite() => Some((x, v)),
+                    Ok((_, x, v)) if x.is_finite() && v.is_finite() => Some(((mid + x) - mid, v)),
                     Ok(_) => { issue = Some("invalid frozen forecast".into()); None }
                     Err(error) => { issue = Some(error); None }
                 }
             };
             let window = Window {
                 start: now, end, epoch, mid, last: mid, until, counts: self.counts,
-                raw: delta, predicted_change: change, frozen: shadow,
+                raw: (mid + delta) - mid, predicted_change: change, frozen: shadow,
                 expected: [current[1], current[0]], qv,
             };
             // One non-overlapping stream across horizon switches, distinct

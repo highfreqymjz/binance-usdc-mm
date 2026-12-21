@@ -105,6 +105,17 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
     let mut tape = std::io::BufWriter::new(std::fs::File::create_new(output.join("visibility.tsv"))
         .map_err(|e| e.to_string())?);
     let mut depth_seq = None;
+    // Optional typed trace in the fresh public study directory. Never
+    // enabled by the trader. Times refer to this process's stdin receipt.
+    let mut trace = if std::env::var_os("MM_STUDY_SERVICE_TRACE").as_deref()
+        == Some(std::ffi::OsStr::new("1")) {
+        let file = std::fs::File::create_new(output.join("service.jsonl")).map_err(|e| e.to_string())?;
+        let mut writer = std::io::BufWriter::new(file);
+        let units = binding.contract.units();
+        writeln!(writer, "{}", serde_json::json!({"tick":units.tick,"lot":units.lot}))
+            .map_err(|e|e.to_string())?;
+        Some(writer)
+    } else { None };
     let mut snapshot_due = true;
     let mut last_report = Instant::now();
     // Stdin receipt time is not the upstream socket or exchange time.
@@ -130,6 +141,7 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
         }
         let raw = line.trim_end();
         if raw == "disconnect" {
+            if let Some(w) = &mut trace { writeln!(w, "null").map_err(|e|e.to_string())?; }
             session.disconnect_public(&mut engine, "study public transport disconnected")?;
             engine.commit_pending()?;
             snapshot_due = true;
@@ -166,6 +178,26 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
         };
         if frame.event.is_err() {
             return Err("invalid public study packet".into());
+        }
+        if let Some(w) = &mut trace {
+            use crate::protocol::market::Content;
+            let event = frame.event.as_ref().map_err(|_| "invalid trace event")?;
+            let value = match &event.content {
+                Content::Trade(t) => Some(serde_json::json!({"trade":t})),
+                Content::Facts(facts) => facts.iter().find_map(|f| match f {
+                    mm_core::input::Fact::Ticker(t) => Some(serde_json::json!({"book":t})),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            if let Some(mut v) = value {
+                v["receive_ns"] = now.into();
+                v["transaction_ms"] = event.source.transaction_ms.into();
+                v["event_ms"] = event.source.event_ms.into();
+                v["wall_ns"] = wall.into();
+                v["sequence"] = event.source.native_sequence.into();
+                writeln!(w, "{v}").map_err(|e|e.to_string())?;
+            }
         }
         session.public_decoded_at(
             &mut engine,
@@ -208,6 +240,7 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
         }
     }
     tape.flush().map_err(|e|e.to_string())?;
+    if let Some(w) = &mut trace { w.flush().map_err(|e|e.to_string())?; }
     lifecycle.publish_status();
     report(&mut engine, &lifecycle, &mut out)
 }

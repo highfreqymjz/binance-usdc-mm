@@ -1703,8 +1703,9 @@ pub(crate) fn run_claimed(
                 return Err(format!("scheduler driver failed: {reason}; service stopped").into());
             }
             if let Some(driver) = &driver {
-                public_gate.store(driver.stream_ready(engine.state(), false), Ordering::Relaxed);
-                private_gate.store(driver.stream_ready(engine.state(), true), Ordering::Relaxed);
+                let (public, private) = driver.stream_gates(engine.state());
+                public_gate.store(public, Ordering::Relaxed);
+                private_gate.store(private, Ordering::Relaxed);
             }
             latency.record_fsyncs(engine.journal_fsyncs());
             for ns in engine.take_journal_fsync_ns() {

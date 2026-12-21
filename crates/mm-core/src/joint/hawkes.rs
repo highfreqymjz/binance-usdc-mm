@@ -288,7 +288,7 @@ impl ImbalanceMemory {
 
     pub fn rate(&self) -> Result<f64> {
         let rate = self.variation / (2. * self.centered);
-        if rate.is_finite() && rate > 0. { Ok(rate) }
+        if self.mean.abs() <= 1. && rate.is_finite() && rate > 0. { Ok(rate) }
         else { Err("no measured imbalance relaxation".into()) }
     }
 }
@@ -934,4 +934,23 @@ fn candidate_must_price_both_imbalance_endpoints() {
         p.channels[0].weights = vec![0., sign * 40.];
         p.validate(0.,10000).unwrap();
     }
+}
+
+#[test]
+fn equal_refresh_rates_need_not_have_equal_information_decay() {
+    let rate = |path: &[f64]| {
+        let mut p = ImbalanceMemory::default();
+        assert!(p.rate().is_err());
+        for (i, z) in path.windows(2).enumerate() {
+            p.observe(z[0], z[1], 0.01, i as f64 * 0.01, 1.);
+        }
+        p.rate().unwrap()
+    };
+    let invalid = ImbalanceMemory { mean: 2., variation: 1., centered: 1. };
+    assert!(invalid.rate().is_err());
+    let slow = rate(&[-1., -0.9, 0.9, 1., -1.]);
+    let fast = rate(&[-1., 0.9, -0.9, 1., -1.]);
+    assert!(slow < fast);
+    assert_ne!(slow, 100.);
+    assert_ne!(fast, 100.);
 }

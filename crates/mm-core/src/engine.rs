@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 279;
+pub const STATE_VERSION: u32 = 280;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -2695,15 +2695,16 @@ impl Engine {
         Ok(Self::assemble(state,journal,None))
     }
 
-    pub fn verify_offline(path:&Path)->Result<ChainReport> {
-        Self::verify_during_publication(path,std::time::Duration::ZERO)
-    }
     pub fn verify_during_publication(path:&Path,budget:std::time::Duration)->Result<ChainReport>{
+        Self::inspect_verified(path, budget).map(|(report, _)| report)
+    }
+    /// Export counters and the chain identity from the same authenticated cut.
+    pub fn inspect_verified(path:&Path,budget:std::time::Duration)->Result<(ChainReport, State)>{
         let start=std::time::Instant::now();
         let (head_sequence,hash,body)=Journal::inspect(path,||start.elapsed()<budget)?;
         let (state,_)=account::open(&body,head_sequence,hash)?;
-        Ok(ChainReport {certified_stop: state.certified_stop(),head_sequence,head_sha256:crate::journal::hex(&hash),
-            instrument:state.config.contract.identity.instrument.clone()})
+        Ok((ChainReport {certified_stop: state.certified_stop(),head_sequence,head_sha256:crate::journal::hex(&hash),
+            instrument:state.config.contract.identity.instrument.clone()}, state))
     }
     /// See `Journal::fit_to_disk`.
     pub fn fit_journal_to_disk(&mut self, configured: u64) -> Result<()> {

@@ -122,7 +122,8 @@ impl MarketState {
             // A sweep consumes its side even beyond the modeled event ladder.
             let channel = law.parameters.channel_index(kind);
             let row = channel.map(|_| kind.impact_index().ok_or("invalid trade impact row")).transpose()?;
-            self.calibration.trade(trade.side, row, trade.receive_ns)?;
+            let normal = trade.normal_quantity.filter(|q| *q >= 0 && *q <= trade.quantity && q % lot == 0);
+            self.calibration.trade(trade.side, row, trade.receive_ns, normal.map(|q| q / lot))?;
             if let Some(channel) = channel {
                 self.evaluation.trade(trade.side);
                 self.memory.excite(&law.parameters, channel, &Mark { quantity: trade.quantity / lot, offset: 0 })?;

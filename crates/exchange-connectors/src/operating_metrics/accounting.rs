@@ -156,7 +156,11 @@ impl OperatingMetrics {
                             "reverse_resting_before_booking": resting,
                             "gross_cash_18": trade.gross_cash_18.to_string(),
                             "fee_delta_18": trade.fee_delta_18.to_string(),
+                            "fee_known": fill.as_ref().is_some_and(|f| f.fee.is_some()),
                             "native_trade_id": fill.as_ref().and_then(|f| f.native_trade_id),
+                            "order_effective_ms": fill.as_ref().and_then(|f| {
+                                state.generation_effective_ms(f.managed_order_id?, f.managed_order_generation?)
+                            }),
                             "generation": fill.as_ref().and_then(|f| f.managed_order_generation),
                             "side": fill.as_ref().map(|f| f.side),
                             "price_atoms": fill.as_ref().map(|f| f.price),

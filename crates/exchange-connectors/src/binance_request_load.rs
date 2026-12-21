@@ -283,7 +283,7 @@ fn capability_costs(dimension: &str) -> &'static [(&'static str, u64)] {
             ("ws_order_status", WS_ORDER_STATUS.ip_weight),
             ("ws_account_read", WS_ACCOUNT_READ),
         ]
-    } else if dimension == "ws-connect-local" {
+    } else if dimension == STREAM_CONNECT_POOL {
         &[("ws_connect", 1)]
     } else if dimension == "ws-message-local" {
         &[("ws_message", 1)]
@@ -709,7 +709,9 @@ pub struct WsCost {
     pub ip_weight: u64,
 }
 
-/// USD-M connection attempts per IP and messages per market stream socket.
+/// Local IP budget for market and user-data streams. The ws-fapi command
+/// handshake uses its distinct REQUEST_WEIGHT pool.
+pub const STREAM_CONNECT_POOL: &str = "ws-connect-local";
 pub const WS_CONNECT_LIMIT: Limit = Limit { window_ms: 300_000, capacity: 300 };
 pub const WS_MESSAGE_LIMIT: Limit = Limit { window_ms: 1_000, capacity: 10 };
 

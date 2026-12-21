@@ -967,7 +967,7 @@ struct Adjoint {
     derivative:Vec<f64>,
 }
 
-fn multiply_into(a:&[f64],b:&[f64],n:usize,out:&mut [f64]){
+pub(crate) fn multiply_into(a:&[f64],b:&[f64],n:usize,out:&mut [f64]){
     for (source,dest) in a.chunks_exact(n).zip(out.chunks_exact_mut(n)){
         dest.fill(0.);
         for (&scale,row) in source.iter().zip(b.chunks_exact(n)){
@@ -1606,8 +1606,13 @@ impl ResponseOperator {
     pub fn price_change(&self, jumps: &[f64], memory: &[Vec<f64>], base: &[f64], ns: u64) -> Result<f64> {
         if jumps.len() != self.channel_rows.len() { return Err("missing price response rows".into()); }
         let counts = self.conditional_marks(memory, base, ns)?;
-        let ticks: f64 = counts.iter().zip(&self.directions)
-            .filter_map(|(n, direction)| direction.map(|j| n * jumps[j])).sum();
+        let mut sides = [0.; 2];
+        for ((&n, direction), &rate) in counts.iter().zip(&self.directions).zip(&self.stationary) {
+            if let Some(j) = *direction {
+                sides[j % 2] += (-rate).mul_add(ns as f64 * 1e-9, n) * jumps[j];
+            }
+        }
+        let ticks: f64 = sides.iter().sum();
         if !ticks.is_finite() { return Err("conditional price overflow".into()); }
         Ok(ticks)
     }
@@ -1812,4 +1817,49 @@ fn aligned_mass_cannot_borrow_from_another_size_or_unchanged_touch() {
     class.touch_changed_weight = 1.;
     class.weight = 2_f64.next_up();
     assert!(class.failure().is_some());
+}
+
+#[test]
+fn stationary_turnover_has_variation_but_no_direction() {
+    use crate::joint::hawkes::EventKind;
+    let mut law = conditional_flow_tests::parameters();
+    let template = law.channels[0].clone();
+    law.channels = EventKind::ladder(0).map(|kind| {
+        let mut c = template.clone();
+        c.kind = kind;
+        c
+    }).collect();
+    law.beta = vec![1., 2.];
+    law.excitation = vec![vec![vec![0.; 2]; 6]; 6];
+    law.mean_baseline = vec![2.; 6];
+    let op = ResponseOperator::build(&law, 2, 1.).unwrap();
+    let marks = [ConditionalImpact { jump_ticks: 2., second: 4., ..Default::default() },
+                 ConditionalImpact { jump_ticks: -1., second: 1., ..Default::default() }];
+    let memory = vec![vec![0.; 2]; 6];
+    let (counts, shift, qv) = op.forecast_moments(&memory, &[2.; 6], 500_000_000, &marks).unwrap();
+    assert!(counts.iter().all(|v| (*v - 2.).abs() < 1e-12));
+    assert!(shift.abs() < 1e-12 && (qv - 10.).abs() < 1e-12);
+    assert!(op.price_change(&[2., -1.], &memory, &[2.; 6], 500_000_000).unwrap().abs() < 1e-12);
+}
+
+#[test]
+fn signed_stationary_adjoint_matches_asymmetric_finite_difference() {
+    let mut p = conditional_flow_tests::parameters();
+    p.excitation = vec![vec![vec![0.1], vec![0.2]], vec![vec![0.03], vec![0.07]]];
+    let w = p.stationary_adjoint(vec![2., -1.]).unwrap();
+    let r = p.stationary_mark_rates().unwrap();
+    for i in 0..2 {
+        for j in 0..2 {
+            let c = &p.channels[j];
+            let exact = w[i] * p.packet_mean().unwrap() * c.marks.mean_strength(c.mark_scale).unwrap() * r[j];
+            let value = |epsilon| {
+                let mut perturbed = p.clone();
+                perturbed.excitation[i][j][0] += epsilon;
+                let v = perturbed.stationary_mark_rates().unwrap();
+                2. * v[0] - v[1]
+            };
+            let numerical = (value(1e-5) - value(-1e-5)) / 2e-5;
+            assert!((exact - numerical).abs() < 1e-8);
+        }
+    }
 }
