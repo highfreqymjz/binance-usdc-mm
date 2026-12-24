@@ -35,7 +35,6 @@ pub struct SideRisk {
     pub forecast_variance: f64,
     pub entry_supported: bool,
     pub cancel_ticks: f64,
-    pub resting_uncertainty_ticks: f64,
 }
 
 // None inside the external spread, where no recorded service is identified.
@@ -110,7 +109,6 @@ struct MarketRisk {
     latency_ticks: f64,
     market_width: f64,
     cancel_var: f64,
-    resting_uncertainty_ticks: f64,
     forecast_variance: f64,
 
 }
@@ -190,7 +188,6 @@ fn market_risk(
     // instantaneous execution. Use the paired mean-error second moment.
     let bias2 = f.risk.validation_bias.powi(2);
     let center_error = (bias2 + (f.price_mse-bias2).max(0.) / f.effective_windows).sqrt();
-    let mut uncertainty_by_side = cancel.uncertainty_ticks;
     let mut timing_risk = [0.; 2];
     let common_identified = f.risk.unresolved_sensitivity_ticks == 0.
         && cancel.unresolved_sensitivity_ticks == 0.;
@@ -211,7 +208,6 @@ fn market_risk(
             .ok_or("missing side timing")?;
         entry_null[s] = Some(clock.unresolved_sensitivity_ticks);
         timing_risk[s] = timing_variance(clock);
-        uncertainty_by_side[s] = uncertainty_by_side[s].max(clock.uncertainty_ticks[s]);
     }
     let horizon = f.horizon_ns as f64 * 1e-9;
     Ok([0usize, 1].map(|s| {
@@ -220,10 +216,8 @@ fn market_risk(
         // Compare variances in tick² before the single conversion to ticks.
         let directional_var = (2. * f.side_lag_qv[s])
             .max(variance * f.side_lag_ns[s] as f64 * 1e-9);
-        let center_error = center_charge(reducing[s], center_error, f.uncertainty_ticks,
+        let uncertainty = center_charge(reducing[s], center_error, f.uncertainty_ticks,
             [1., -1.][s] * (f.price - f.mid));
-        let resting_uncertainty_ticks = cancel.uncertainty_ticks[s].max(center_error);
-        let uncertainty = uncertainty_by_side[s].max(center_error);
         let entry_var = directional_var.max(timing_risk[s]);
         let cancel_var = cancel_variance.max(variance * cancel.mean_ns as f64 * 1e-9);
         let latency_ticks = entry_var.max(cancel_var).sqrt();
@@ -239,7 +233,6 @@ fn market_risk(
             latency_ticks,
             market_width,
             cancel_var,
-            resting_uncertainty_ticks,
             forecast_variance,
         }
     }))
@@ -271,10 +264,9 @@ pub(crate) fn keep_risk(risk: &[SideRisk; 2]) -> [SideRisk; 2] {
     [0, 1].map(|s| {
         let base = risk[s].clone();
         let latency_ticks = base.cancel_ticks;
-        let market_width = base.resting_uncertainty_ticks.max(latency_ticks);
+        let market_width = base.uncertainty_ticks.max(latency_ticks);
         SideRisk {
             market_width, latency_ticks,
-            uncertainty_ticks: base.resting_uncertainty_ticks,
             half_width: market_width.max(base.opening_stress_ticks) + base.inventory_width,
             ..base
         }
@@ -524,7 +516,6 @@ pub(crate) fn assess(
             latency_ticks,
             market_width,
             cancel_var,
-            resting_uncertainty_ticks,
             forecast_variance,
         } = market[s];
         let exposed = if s == 0 {
@@ -571,7 +562,6 @@ pub(crate) fn assess(
             uncertainty_ticks: uncertainty,
             latency_ticks,
             cancel_ticks: cancel_var.sqrt(),
-            resting_uncertainty_ticks,
             margin_pressure,
             reachable_lots: exposed,
             utilization,
