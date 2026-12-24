@@ -47,7 +47,6 @@ use mm_core::control::{interval::Interval, model::SweepCostSupport};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExitDepthLaw {
-    revision: u64,
     /// (tick atoms, lot atoms) of the sums.
     basis: Option<(i64, i64)>,
     /// K, the lots tracked: the cells are d = 0..=K, the last one D ≥ K.
@@ -270,7 +269,16 @@ impl ExitDepthLaw {
         self.rate
     }
 
-    pub(super) fn revision(&self) -> u64 { self.revision }
+    /// Whether the depth observed since refutes what a solve reads of the
+    /// `published` law: its units, the sides it covers and the sweeps it
+    /// plans for the funded lots. The time shares behind them move with
+    /// every credited profile and ask for nothing by themselves.
+    pub(super) fn refutes(&self, published: Option<&mm_core::control::model::DisposalDepthLaw>) -> bool {
+        let lots = self.needed.map_or(1, |lots| lots.max(1) as u64);
+        let read = |law: &mm_core::control::model::DisposalDepthLaw|
+            (law.tick_atoms, law.lot_atoms, law.sides.each_ref().map(Option::is_some), law.rounds(lots));
+        self.published().as_ref().map(read) != published.map(read)
+    }
 
     /// Track the largest funded |q|, subject to the committed allowance.
     /// Side distributions change resolution on actual exposure.
@@ -317,7 +325,6 @@ impl ExitDepthLaw {
                 side.cost_support = None;
             }
         }
-        self.revision = self.revision.saturating_add(1);
     }
 
     // Integrate exp(κ(u-t₀)) and (t₀-u) exp(κ(u-t₀)) exactly in time.
@@ -351,8 +358,7 @@ impl ExitDepthLaw {
         let Some(needed) = self.needed else { return };
         let basis = (units.tick, units.lot);
         if self.basis != Some(basis) || now < self.scale_ns {
-            let revision = self.revision.saturating_add(1);
-            *self = Self { basis: Some(basis), needed: Some(needed), scale_ns: now, revision, ..Self::default() };
+            *self = Self { basis: Some(basis), needed: Some(needed), scale_ns: now, ..Self::default() };
         }
         let budget = after.calibration_index_budget_bytes() as usize;
         let capacity = Self::capacity(budget);
@@ -376,12 +382,6 @@ impl ExitDepthLaw {
             if now > standing.since_ns {
                 let dt = (now - standing.since_ns) as f64 / 1e9;
                 let (weight, age) = self.sojourn(now, dt);
-                // Every WAL cut still contributes its elapsed time. Only
-                // the first credit of a physical observation schedules a
-                // solve. Installing that solve is not new depth evidence.
-                if !standing.credited && standing.profiles.iter().any(Option::is_some) {
-                    self.revision = self.revision.saturating_add(1);
-                }
                 for (index, (side, profile)) in self.sides.iter_mut().zip(&mut standing.profiles).enumerate() {
                     if profile.is_none() { continue; }
                     let widening = !side.seconds.is_empty() && side.seconds.len() != standing.tracked + 1;
@@ -514,7 +514,6 @@ impl ExitDepthLaw {
         if rate != self.rate && rate.is_finite() {
             self.fold(now);
             self.rate = rate;
-            self.revision = self.revision.saturating_add(1);
         }
     }
 
@@ -647,4 +646,27 @@ impl ExitDepthLaw {
         let ambiguous = [profiles[0].is_none(), profiles[1].is_none()];
         Ok((profiles, ambiguous))
     }
+}
+
+#[test]
+fn time_on_the_same_depth_does_not_refute_the_disposal_law() {
+    // Cells d = 0..=2 lots, on the sell side only.
+    let observed = |seconds: [f64; 3]| ExitDepthLaw {
+        basis: Some((1, 1)), tracked: 2, needed: Some(2),
+        sides: [DepthSide {
+            seconds: seconds.to_vec(), age: vec![0.; 3],
+            cost_support: Some(SweepCostSupport {
+                covered: vec![None; 3], partial: vec![None; 3], maximum_request_lots: 2,
+            }),
+            ..DepthSide::default()
+        }, DepthSide::default()],
+        ..ExitDepthLaw::default()
+    };
+    // Mean 1.75 of 2 lots: two sweeps.
+    let law = observed([0., 1., 3.]).published();
+    assert!(law.is_some());
+    assert!(!observed([0., 1., 4.]).refutes(law.as_ref()));
+    // Mean 0.8 of 2 lots: three sweeps.
+    assert!(observed([4., 4., 2.]).refutes(law.as_ref()));
+    assert!(observed([0., 1., 3.]).refutes(None));
 }
