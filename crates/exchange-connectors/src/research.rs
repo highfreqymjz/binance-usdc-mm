@@ -6,8 +6,8 @@ use crate::{
     Result,
     daemon::ConfigFile,
     model_lifecycle::{Lifecycle, host::Host},
-    protocol::market::Scope,
-    session::Session,
+    protocol::market::{Content, Scope},
+    session::{PublicArrival, Session},
 };
 use mm_core::engine::Engine;
 use std::{
@@ -58,7 +58,41 @@ fn report(engine: &mut Engine, lifecycle: &Lifecycle, out: &mut impl Write) -> R
         .map_err(|e| e.to_string())
 }
 
-pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
+fn received(record: crate::stream::Record) -> Result<PublicArrival> {
+    let crate::stream::Record { connection, receive_ns, sampled_receive_ns, wall_time_ns, body } = record;
+    let crate::stream::Body::Public(frame) = body else {
+        return Err("unexpected public record".into());
+    };
+    Ok(PublicArrival { frame: *frame, receive_ns, connection: Some(connection), wall_time_ns, sampled_receive_ns })
+}
+
+/// The prices and exchange time of a quote.
+fn quote_of(arrival: &PublicArrival) -> Option<([i64; 2], u64)> {
+    let event = arrival.frame.event.as_ref().ok()?;
+    match &event.content {
+        Content::Ticker(x) => Some(([x.bid, x.ask], event.source.transaction_ms?)),
+        _ => None,
+    }
+}
+
+fn trace_arrival(out: &mut impl Write, arrival: &PublicArrival) -> Result<()> {
+    let event = arrival.frame.event.as_ref().map_err(|_| "invalid trace event")?;
+    let mut v = match &event.content {
+        Content::Trade(t) => serde_json::json!({"trade":t}),
+        Content::Ticker(t) => serde_json::json!({"book":t}),
+        _ => return Ok(()),
+    };
+    v["receive_ns"] = arrival.receive_ns.into();
+    v["transaction_ms"] = event.source.transaction_ms.into();
+    v["event_ms"] = event.source.event_ms.into();
+    v["wall_ns"] = arrival.wall_time_ns.into();
+    v["sequence"] = event.source.native_sequence.into();
+    writeln!(out, "{v}").map_err(|e| e.to_string())
+}
+
+/// Take from a service configuration what a study may not have: recovery,
+/// operating authority and every service path.
+pub(crate) fn confine(config: &mut ConfigFile, output: &Path) -> Result<crate::model_lifecycle::Policy> {
     // The config supplies the same contract, units, support and resource
     // budgets as the production parser. Never load an approved service file
     // via its launch path or follow any configured service-state path.
@@ -76,12 +110,17 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
         .as_ref()
         .ok_or("missing public policy")?
         .spec(&config.core.contract.limits)?;
+    config.core_wal = output.join("public-study.wal");
+    config.stop_file = output.join("stop");
+    Ok(policy)
+}
+
+pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
+    let policy = confine(&mut config, output)?;
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(output)
         .map_err(|e| format!("fresh study directory: {e}"))?;
-    config.core_wal = output.join("public-study.wal");
-    config.stop_file = output.join("stop");
     let mut engine = Engine::create(
         &config.core_wal,
         config.core.clone(),
@@ -156,16 +195,16 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
     };
     let mut source = native::open(&config, &engine, output, start, origin, limit)?;
     let mut first = None;
+    // Taken off the queue but not part of the run before it.
+    let mut held = None;
     let mut refresh_at = origin;
     loop {
         let mut packet = None;
         let raw = if let Some(src) = &mut source {
-            let Ok((record, _, charge)) = src.rx.recv() else {
+            let Some(record) = held.take().or_else(|| src.recv()) else {
                 src.finish()?;
                 return Err("native public source ended early".into());
             };
-            src.queued
-                .fetch_sub(charge, std::sync::atomic::Ordering::AcqRel);
             let begin = *first.get_or_insert(record.receive_ns);
             if std::time::Duration::from_nanos(record.receive_ns - begin) >= src.duration {
                 src.finish()?;
@@ -239,57 +278,42 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
             now = elapsed()?;
         }
         let wall = crate::rest::system_wall_ns()?;
-        let mut timing = (now, None, Some(wall), Some(now));
-        let frame = if let Some(record) = packet {
-            timing = (
-                record.receive_ns,
-                Some(record.connection),
-                record.wall_time_ns,
-                record.sampled_receive_ns,
-            );
-            let crate::stream::Body::Public(frame) = record.body else {
-                return Err("unexpected public record".into());
-            };
-            *frame
-        } else if snapshot_due {
-            scope.snapshot(raw.as_bytes())?
+        let arrival = if let Some(record) = packet {
+            received(record)?
         } else {
-            scope.frame(raw, now)?
+            PublicArrival {
+                frame: if snapshot_due { scope.snapshot(raw.as_bytes())? } else { scope.frame(raw, now)? },
+                receive_ns: now, connection: None, wall_time_ns: Some(wall), sampled_receive_ns: Some(now),
+            }
         };
-        if frame.event.is_err() {
+        if arrival.frame.event.is_err() {
             return Err("invalid public study packet".into());
         }
-        if let Some(w) = &mut trace {
-            use crate::protocol::market::Content;
-            let event = frame.event.as_ref().map_err(|_| "invalid trace event")?;
-            let value = match &event.content {
-                Content::Trade(t) => Some(serde_json::json!({"trade":t})),
-                Content::Ticker(t) => Some(serde_json::json!({"book":t})),
-                _ => None,
-            };
-            if let Some(mut v) = value {
-                v["receive_ns"] = timing.0.into();
-                v["transaction_ms"] = event.source.transaction_ms.into();
-                v["event_ms"] = event.source.event_ms.into();
-                v["wall_ns"] = timing.2.into();
-                v["sequence"] = event.source.native_sequence.into();
-                writeln!(w, "{v}").map_err(|e| e.to_string())?;
-            }
-        }
-        let tick_origin=frame.event.as_ref().ok().and_then(|e|match &e.content {
-            crate::protocol::market::Content::Ticker(x)=>Some(([x.bid,x.ask],e.source.transaction_ms?)),
-            _=>None,
-        });
+        if let Some(w) = &mut trace { trace_arrival(w, &arrival)?; }
+        let mut tick_origin = quote_of(&arrival);
         let decoded = elapsed()?;
-        session.public_decoded_at(
-            &mut engine,
-            frame,
-            timing.0,
-            now,
-            timing.1,
-            timing.2,
-            timing.3,
-        )?;
+        // Every quote of the run gets its own row below.
+        let mut frames = 1;
+        let mut failed = None;
+        let duration = source.as_ref().map(|src| src.duration);
+        session.public_arrivals_at(&mut engine, arrival, now, &mut |state| {
+            let src = source.as_mut()?;
+            let record = src.next_quote(&mut held, now, first.zip(duration))?;
+            let take = || -> Result<PublicArrival> {
+                let next = received(record)?;
+                if let Some(w) = &mut trace { trace_arrival(w, &next)?; }
+                if let (Some(p), Some((px, tx))) = (&mut probe, tick_origin) {
+                    p.record(state, px, tx, &elapsed)?;
+                }
+                tick_origin = quote_of(&next);
+                Ok(next)
+            };
+            match take() {
+                Ok(next) => { frames += 1; Some(next) }
+                Err(reason) => { failed = Some(reason); None }
+            }
+        })?;
+        if let Some(reason) = failed { return Err(reason); }
         if let Some(reason) = engine.state().book.invalid.as_ref() {
             return Err(format!(
                 "invalid study book, fresh bridge required: {reason}"
@@ -307,12 +331,14 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
                 }
             }
         }
-        writeln!(
-            tape,
-            "{read_ns}\t{now}\t{wall}\t{}\t{}\t{}\t{}",
-            events[0], events[1], events[2], events[3]
-        )
-        .map_err(|e| e.to_string())?;
+        for _ in 0..frames {
+            writeln!(
+                tape,
+                "{read_ns}\t{now}\t{wall}\t{}\t{}\t{}\t{}",
+                events[0], events[1], events[2], events[3]
+            )
+            .map_err(|e| e.to_string())?;
+        }
         snapshot_due = false;
         engine.commit_pending()?;
         let committed = elapsed()?;
@@ -320,19 +346,18 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
         lifecycle.tick(&mut engine, &mut session, now)?;
         engine.commit_pending()?;
         if let (Some(p),Some((px,tx)))=(&mut probe,tick_origin) {
-            p.record(&engine,px,tx,&elapsed)?;
+            p.record(engine.state(),px,tx,&elapsed)?;
         }
         let done = elapsed()?;
         let state = engine.state();
-        writeln!(
-            stage,
-            "{now} {decoded} {applied} {committed} {done} {} {} {} {}",
-            state.book.sequence,
-            state.book.bids.last_key_value().ok_or("empty bid")?.0,
-            state.book.asks.first_key_value().ok_or("empty ask")?.0,
-            u8::from(state.has_current_depth_coverage())
-        )
-        .map_err(|e| e.to_string())?;
+        // Quotes leave the L2 book alone: it is the same after each of them.
+        let bid = state.book.bids.last_key_value().ok_or("empty bid")?.0;
+        let ask = state.book.asks.first_key_value().ok_or("empty ask")?.0;
+        let covered = u8::from(state.has_current_depth_coverage());
+        for _ in 0..frames {
+            writeln!(stage, "{now} {decoded} {applied} {committed} {done} {} {bid} {ask} {covered}", state.book.sequence)
+                .map_err(|e| e.to_string())?;
+        }
         if previous != lifecycle.study_status().hawkes_parameter_installs
             || last_report.elapsed() >= crate::model_lifecycle::STUDY_REPORT_INTERVAL
         {

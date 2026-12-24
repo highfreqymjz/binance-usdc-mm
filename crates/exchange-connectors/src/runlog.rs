@@ -174,6 +174,7 @@ pub enum Reason {
     RecoveryMismatch,
     LatencyIngressLag,
     LatencySessionApply,
+    LatencyPublicCommit,
     LatencyDriverTick,
     RunlogDropped,
     // Added after the first release of the table: integration of the
@@ -876,10 +877,15 @@ impl Histogram {
         u64::try_from(((9 + step) << (exponent - 3)) - 1).unwrap_or(u64::MAX)
     }
     fn record(&mut self, ns: u64) {
+        self.record_shared(ns, 1);
+    }
+    /// `records` samples of equal parts of `total`, the sum kept exact.
+    fn record_shared(&mut self, total: u64, records: u64) {
+        let ns = total.div_ceil(records.max(1));
         let bucket = Self::bucket(ns);
-        self.buckets[bucket] = self.buckets[bucket].saturating_add(1);
-        self.count = self.count.saturating_add(1);
-        self.sum = self.sum.saturating_add(u128::from(ns));
+        self.buckets[bucket] = self.buckets[bucket].saturating_add(records);
+        self.count = self.count.saturating_add(records);
+        self.sum = self.sum.saturating_add(u128::from(total));
         self.max = self.max.max(ns);
     }
     // Sorted ranks share one cumulative scan, including ties in sparse windows.
@@ -960,6 +966,9 @@ latency_stages! {
     IngressLag => LatencyIngressLag, segment!("receive_to_apply"),
     /// The session's application of a decoded record (no decoding).
     SessionApply => LatencySessionApply, segment!("apply"),
+    /// One public commit, whether of one record or of a run of quotes: the
+    /// time it held the event thread.
+    PublicCommit => LatencyPublicCommit, segment!("public_commit"),
     DriverTick => LatencyDriverTick, segment!("driver_tick"),
     /// One synchronous publication of the account ledger on the event thread.
     WalCommit => LatencyWalCommit, segment!("wal_commit"),
@@ -1127,6 +1136,8 @@ pub struct Latency {
     transport_cpu: Histogram,
     stages: [Histogram; STAGES.len()],
     batches: Batches,
+    /// The most public records applied in one commit.
+    largest_run: u64,
     /// The Core batch fsync total and the total at the last window's end.
     fsyncs: u64,
     flushed_fsyncs: u64,
@@ -1166,6 +1177,7 @@ impl Latency {
             transport_cpu: Histogram::default(),
             stages: std::array::from_fn(|_| Histogram::default()),
             batches: Batches::default(),
+            largest_run: 0,
             fsyncs: 0,
             flushed_fsyncs: 0,
             rates: Rates::default(),
@@ -1199,7 +1211,16 @@ impl Latency {
         b.max = b.max.max(records);
     }
     pub(crate) fn record_transport_cpu(&mut self, ns: u64) { self.transport_cpu.record(ns); }
-    pub(crate) fn record_other_cpu(&mut self, ns: u64) { self.other_cpu.record(ns); }
+    pub(crate) fn record_other_cpu(&mut self, ns: u64, records: u64) { self.other_cpu.record_shared(ns, records); }
+    /// `records` records applied together in `ns`.
+    pub fn record_shared(&mut self, stage: Stage, ns: u64, records: u64) {
+        self.stages[stage as usize].record_shared(ns, records);
+    }
+    /// One public commit of `records` records.
+    pub fn record_public_commit(&mut self, ns: u64, records: u64) {
+        self.record(Stage::PublicCommit, ns);
+        self.largest_run = self.largest_run.max(records);
+    }
     pub fn record(&mut self, stage: Stage, ns: u64) {
         let i = stage as usize;
         self.stages[i].record(ns);
@@ -1292,6 +1313,7 @@ impl Latency {
             );
         }
         let b = std::mem::take(&mut self.batches);
+        let largest_run = std::mem::take(&mut self.largest_run);
         // Each window reports the fsyncs since the previous window once.
         let fsyncs = self.fsyncs.saturating_sub(self.flushed_fsyncs);
         self.flushed_fsyncs = self.fsyncs;
@@ -1301,6 +1323,7 @@ impl Latency {
                     .value("batches", b.batches)
                     .value("records", b.records)
                     .value("max", b.max)
+                    .value("max_commit_records", largest_run)
                     .value("core_fsyncs", fsyncs),
             );
         }

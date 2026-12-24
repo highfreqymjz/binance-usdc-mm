@@ -33,7 +33,10 @@ pub struct LearningCost {
     /// Lost live observations and the upper bound in empty records.
     pub queue_overflows: u64,
     pub queue_capacity: u64,
+    /// Events observed: each quote of a run is one.
     pub observed_records: u64,
+    /// Forming again the states between the quotes of a run.
+    pub run_states_ns: u64,
     pub observe_total_ns: u64,
     pub fit_prepare_ns: u64,
     pub candidate_track_ns: u64,
@@ -83,20 +86,24 @@ impl Learning {
         })
     }
 
-    fn observe_record(
-        &mut self, sequence: u64, hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>,
-    ) -> Result<()> {
+    /// Whether the record is new here. It must then follow the last one.
+    fn follows(&self, sequence: u64, hash: [u8; 32]) -> Result<bool> {
         if self.control.observed().as_ref() != self.public.position() {
             return Err("private and public learning WAL cuts differ".into());
         }
-        if let Some((observed, observed_hash)) = self.control.observed() {
-            if sequence == observed && hash == observed_hash {
-                return Ok(());
-            }
-            if observed.checked_add(1) != Some(sequence) {
-                return Err("learning record does not follow its observed WAL cut".into());
-            }
+        let Some((observed, observed_hash)) = self.control.observed() else { return Ok(true) };
+        if sequence == observed && hash == observed_hash {
+            return Ok(false);
         }
+        if observed.checked_add(1) != Some(sequence) {
+            return Err("learning record does not follow its observed WAL cut".into());
+        }
+        Ok(true)
+    }
+
+    fn observe_step(
+        &mut self, sequence: u64, hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>,
+    ) -> Result<()> {
         if matches!(event, Event::BeginWarmup | Event::BeginPublicStudy) {
             if self.control.observed().is_some() {
                 let mut next=Self::new(Arc::clone(&self.config))?;
@@ -117,10 +124,38 @@ impl Learning {
         Ok(())
     }
 
+    /// One committed record. The quotes of a run are observed one by one,
+    /// each between the states it was applied to and left.
     fn observe(&mut self, sequence: u64, hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>, contract: &str) {
         if self.failure.is_some() {
             return;
         }
+        let observed = self.follows(sequence, hash).and_then(|new| {
+            if !new { return Ok(()); }
+            let Event::EvidenceRun { frames, applied_ns } = event else {
+                return self.observe_event(sequence, hash, before, event, after, contract);
+            };
+            let mut from = Arc::clone(before);
+            for (i, frame) in frames.iter().enumerate() {
+                let forming = Instant::now();
+                let to = if i + 1 == frames.len() { Arc::clone(after) }
+                    else { Arc::new(from.after_run_quote(frame, *applied_ns)?) };
+                self.cost.run_states_ns = self.cost.run_states_ns.saturating_add(forming.elapsed().as_nanos() as u64);
+                self.observe_event(sequence, hash, &from, &Event::EvidenceApplied {
+                    frame: Arc::clone(frame), applied_ns: *applied_ns, public_transport: true,
+                }, &to, contract)?;
+                from = to;
+            }
+            Ok(())
+        });
+        if let Err(reason) = observed {
+            self.failure = Some(format!("learning stopped at WAL record {sequence}: {reason}"));
+        }
+    }
+
+    fn observe_event(
+        &mut self, sequence: u64, hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>, contract: &str,
+    ) -> Result<()> {
         let started = Instant::now();
         // Freeze only a closed training packet. The first strictly later
         // receipt never enters its own fit.
@@ -137,14 +172,13 @@ impl Learning {
             ).map(Box::new);
         }
         self.cost.fit_prepare_ns = self.cost.fit_prepare_ns.saturating_add(started.elapsed().as_nanos() as u64);
-        if let Err(reason) = self.observe_record(sequence, hash, before, event, after) {
-            self.failure = Some(format!("learning stopped at WAL record {sequence}: {reason}"));
-        }
+        let observed = self.observe_step(sequence, hash, before, event, after);
         let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let cost = &mut self.cost;
         cost.observed_records = cost.observed_records.saturating_add(1);
         cost.observe_total_ns = cost.observe_total_ns.saturating_add(elapsed);
         cost.observe_maximum_ns = cost.observe_maximum_ns.max(elapsed);
+        observed
     }
 
     fn note_snapshot(&mut self, started: Instant) {
@@ -285,6 +319,10 @@ fn commit_observer(records: mpsc::Sender<Record>, flow: Arc<Flow>)
                     };
                     levels * size_of::<mm_core::facts::Level>()
                 }).sum::<usize>(),
+            // The run owns its frames and an array of handles to them.
+            Event::EvidenceRun { frames, .. } => frames.iter().map(|frame| size_of_val(frame)
+                + size_of::<mm_core::input::Frame>()
+                + frame.facts.capacity() * size_of::<mm_core::input::Fact>()).sum(),
             _ => 0,
         };
         let charge_bytes = size_of::<Record>() as u64 + facts as u64;
@@ -1583,7 +1621,7 @@ impl Host {
         let contract = public_learner::identity(policy, &config.binding)?;
         let forming = Instant::now();
         let mut learning = Learning::new(Arc::clone(&config))?;
-        learning.observe_record(sequence, hash, &before, &origin, &engine.shared_state())?;
+        learning.observe_step(sequence, hash, &before, &origin, &engine.shared_state())?;
         let measured=learning.control.measurement_counts();
         learning.started_at = sequence;
         let state = engine.shared_state();
@@ -1752,3 +1790,6 @@ impl Host {
         Ok(self.report.latest.clone())
     }
 }
+
+#[cfg(test)]
+mod quote_runs;

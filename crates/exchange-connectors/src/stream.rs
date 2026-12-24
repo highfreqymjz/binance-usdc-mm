@@ -123,6 +123,24 @@ pub enum Body {
     Ended { private: bool, reason: String },
 }
 impl Record {
+    /// A decoded best quote.
+    pub(crate) fn is_quote(&self) -> bool {
+        matches!(&self.body, Body::Public(frame) if frame.event.as_ref()
+            .is_ok_and(|event| matches!(event.content, protocol::market::Content::Ticker(_))))
+    }
+    /// A quote, or the mark event of the same shape, for queue tests.
+    #[cfg(test)]
+    pub(crate) fn sample(quote: bool, connection: u32, receive_ns: u64) -> Self {
+        use protocol::market::{Content, Event, Source};
+        let content = if quote {
+            Content::Ticker(mm_core::facts::Ticker { bid: 1, bid_quantity: 1, ask: 2, ask_quantity: 1, receive_ns })
+        } else { Content::Facts(Vec::new()) };
+        let stream = if quote { mm_core::input::PublicStream::BookTicker } else { mm_core::input::PublicStream::Mark };
+        Self { connection, receive_ns, sampled_receive_ns: None, wall_time_ns: None, body: Body::Public(Box::new(PublicFrame {
+            evidence_sha256: String::new(),
+            event: Ok(Event { source: Source { stream, native_sequence: receive_ns, event_ms: None, transaction_ms: None }, content }),
+        })) }
+    }
     /// The memory this record holds while queued: its own size, the boxed
     /// frame and every heap allocation of the decoded frame (vector and
     /// string capacities). The public decoder's inline facts require

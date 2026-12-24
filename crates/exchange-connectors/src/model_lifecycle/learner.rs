@@ -3012,7 +3012,8 @@ impl LearnerState {
         let recent = &mut execution.decision_cuts;
         if matches!(event, Event::ClockDiscontinuity { .. }) {
             recent.clear();
-        } else if before.control.is_some() && let Some(at) = previous {
+        // A state inside a run of quotes was never a committed cut.
+        } else if before.control.is_some() && let Some(at) = previous.filter(|at| *at != (sequence, hash)) {
             // The next observer already receives 'after' as 'before'.
             // Retain only departing cuts that could have supplied a decision.
             recent.push_back((at, Arc::clone(before)));
