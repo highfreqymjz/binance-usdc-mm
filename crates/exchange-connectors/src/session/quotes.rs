@@ -17,26 +17,27 @@ pub(crate) struct PublicArrival {
 
 impl Session {
     /// Applies `first`. If it is a quote, `next` may hand over the following
-    /// arrival when that is already queued: it is asked with the state the
-    /// last quote left, never waits, and ends the run with None. An arrival
+    /// arrival when that is already queued, with the time it is applied at:
+    /// it is asked with the state the last quote left, never waits, and ends
+    /// the run with None. Each quote keeps its own apply time. An arrival
     /// that is no plain quote is applied on its own after the run.
     pub(crate) fn public_arrivals_at(
         &mut self,
         engine: &mut Engine,
         first: PublicArrival,
         apply_ns: u64,
-        next: &mut dyn FnMut(&State) -> Option<PublicArrival>,
+        next: &mut dyn FnMut(&State) -> Option<(PublicArrival, u64)>,
     ) -> Result<()> {
         self.check_engine(engine)?;
         if !self.continues_quotes(engine.state(), &first) {
             return self.public_decoded_at(engine, first, apply_ns);
         }
         crate::stage_marks::stamp(crate::stage_marks::Mark::Decode);
-        let mut run = match engine.begin_quotes(apply_ns) {
+        let mut run = match engine.begin_quotes() {
             Ok(run) => run,
             Err(reason) => return Err(Self::refuse_public(engine, reason)?),
         };
-        let mut arrival = first;
+        let (mut arrival, mut at) = (first, apply_ns);
         let mut after = None;
         let mut refused = None;
         let mut whole = true;
@@ -45,25 +46,25 @@ impl Session {
                 Ok(frame) => frame,
                 Err(reason) => { refused = Some(reason); break; }
             };
-            if run.push(Arc::new(frame)).is_err() {
+            if run.push(Arc::new(frame), at).is_err() {
                 whole = false;
                 break;
             }
-            if !run.has_room() || self.quote_needs_review(&run, apply_ns) { break; }
-            let Some(queued) = next(run.state()) else { break };
+            if !run.has_room() || self.quote_needs_review(&run, at) { break; }
+            let Some((queued, queued_at)) = next(run.state()) else { break };
             if !self.continues_quotes(run.state(), &queued) {
-                after = Some(queued);
+                after = Some((queued, queued_at));
                 break;
             }
-            arrival = queued;
+            (arrival, at) = (queued, queued_at);
         }
-        let mut result = if run.is_empty() { Ok(()) } else { self.commit_run(engine, run, whole, apply_ns) };
+        let mut result = if run.is_empty() { Ok(()) } else { self.commit_run(engine, run, whole) };
         if let Some(reason) = refused {
             let reason = Self::refuse_public(engine, reason)?;
             result = result.and(Err(reason));
         }
-        if let Some(arrival) = after {
-            result = result.and(self.public_decoded_at(engine, arrival, apply_ns));
+        if let Some((arrival, at)) = after {
+            result = result.and(self.public_decoded_at(engine, arrival, at));
         }
         result
     }
@@ -111,8 +112,10 @@ impl Session {
                     || self.resting_risk(state, now).is_err()))
     }
 
-    fn commit_run(&mut self, engine: &mut Engine, run: QuoteRun, whole: bool, apply_ns: u64) -> Result<()> {
+    fn commit_run(&mut self, engine: &mut Engine, run: QuoteRun, whole: bool) -> Result<()> {
         let frames = if whole {
+            // The clock of the last quote's apply time.
+            let apply_ns = run.state().clock_ns;
             let receive_ns = run.state().last_ticker.as_ref().map_or(0, |ticker| ticker.receive_ns);
             match engine.commit_quotes(run) {
                 Ok(_) => {
@@ -134,7 +137,7 @@ impl Session {
         // Nothing of the run was committed. Alone, each valid quote commits
         // and the refused one raises its own fault.
         let mut result = Ok(());
-        for frame in frames {
+        for (frame, apply_ns) in frames {
             let previous = std::mem::replace(&mut self.last_public_transport_ns, frame.receive_ns);
             if let Err(reason) = self.apply_frame(engine, Arc::clone(&frame), apply_ns, true, true) {
                 if engine.state().source_sequences.get(&frame.source)

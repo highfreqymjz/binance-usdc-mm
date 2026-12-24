@@ -108,7 +108,7 @@ fn replay_public_cuts() {
 }
 
 /// The recorded quotes under the recorded models, one by one and in runs of
-/// every adjacent quote, at the apply time of the last of them.
+/// every adjacent quote, each at its recorded apply time.
 #[test]
 #[ignore = "requires public study cuts"]
 fn recorded_quotes_in_runs_leave_the_state_of_single_quotes() {
@@ -118,14 +118,14 @@ fn recorded_quotes_in_runs_leave_the_state_of_single_quotes() {
     let mut quotes: Vec<(Arc<Frame>, u64)> = Vec::new();
     let (mut runs, mut frames, mut longest, mut compared, mut priced) = (0u64, 0u64, 0, 0u64, 0u64);
     let mut close = |quotes: &mut Vec<(Arc<Frame>, u64)>, single: &mut State, joined: &mut State, at: u64| {
-        let Some(&(_, applied_ns)) = quotes.last() else { return };
-        let run: Vec<_> = quotes.drain(..).map(|(frame, _)| frame).collect();
-        for frame in &run {
+        if quotes.is_empty() { return; }
+        let (run, times): (Vec<_>, Vec<_>) = quotes.drain(..).unzip();
+        for (frame, &applied_ns) in run.iter().zip(&times) {
             single.apply_quotes_singly(frame, applied_ns);
         }
         let event = match run.as_slice() {
-            [frame] => Event::EvidenceApplied { frame: Arc::clone(frame), applied_ns, public_transport: true },
-            _ => Event::EvidenceRun { frames: run.clone(), applied_ns },
+            [frame] => Event::EvidenceApplied { frame: Arc::clone(frame), applied_ns: times[0], public_transport: true },
+            _ => Event::EvidenceRun { frames: run.clone(), applied_ns: times },
         };
         let mut next = joined.clone();
         next.apply_committed(&event, &mut None).unwrap();
@@ -171,6 +171,8 @@ impl State {
 }
 
 const MS: u64 = 1_000_000;
+/// The time one commit takes.
+const TURN: u64 = 160_000;
 const ORIGIN: u64 = 1_798_119_569_000 * MS;
 
 /// A venue stream of one connection, as frames in receive order.
@@ -282,13 +284,18 @@ fn script() -> Vec<Vec<Arc<Frame>>> {
 }
 
 fn commit(engine: &mut Engine, group: &[Arc<Frame>], together: bool) {
-    let applied_ns = group.last().unwrap().receive_ns + 5_000;
+    // The whole group is queued. Each frame is applied when its turn comes.
+    let begin = group.last().unwrap().receive_ns.max(engine.state().clock_ns);
+    let turns = group.iter().zip(1..).map(|(frame, turn)| (frame, begin + turn * TURN));
     if together && is_quotes(group) {
-        let mut run = engine.begin_quotes(applied_ns).unwrap();
-        for frame in group { run.push(Arc::clone(frame)).unwrap(); }
+        let mut run = engine.begin_quotes().unwrap();
+        for (frame, applied_ns) in turns {
+            run.push(Arc::clone(frame), applied_ns).unwrap();
+            assert_eq!(run.state().clock_ns, applied_ns, "a quote inside a run has its own apply time");
+        }
         engine.commit_quotes(run).map_err(|(reason, _)| reason).unwrap();
     } else {
-        for frame in group {
+        for (frame, applied_ns) in turns {
             engine.apply(Event::EvidenceApplied { frame: Arc::clone(frame), applied_ns, public_transport: true }).unwrap();
         }
     }
@@ -339,24 +346,30 @@ fn a_refused_quote_commits_nothing_of_its_run() {
     for group in &groups[..3] { commit(&mut engine, group, true); }
     let (before, sequence) = (engine.shared_state(), engine.wal_sequence());
     let quotes = &groups[3];
-    let applied_ns = quotes.last().unwrap().receive_ns;
-    let mut run = engine.begin_quotes(applied_ns).unwrap();
-    run.push(Arc::clone(&quotes[0])).unwrap();
+    let applied_ns = quotes.last().unwrap().receive_ns.max(engine.state().clock_ns);
+    let mut run = engine.begin_quotes().unwrap();
+    run.push(Arc::clone(&quotes[0]), applied_ns).unwrap();
     // Its source sequence repeats the first with other evidence.
     let mut conflict = (*quotes[1]).clone();
     conflict.sequence = quotes[0].sequence;
-    assert!(run.push(Arc::new(conflict)).is_err());
-    assert_eq!(run.into_frames().len(), 2);
+    assert!(run.push(Arc::new(conflict), applied_ns + 1).is_err());
+    let times: Vec<_> = run.into_frames().into_iter().map(|(_, at)| at).collect();
+    assert_eq!(times, [applied_ns, applied_ns + 1]);
+    // An apply time cannot run backwards.
+    let mut run = engine.begin_quotes().unwrap();
+    run.push(Arc::clone(&quotes[0]), applied_ns + 1).unwrap();
+    assert!(run.push(Arc::clone(&quotes[1]), applied_ns).is_err());
     // A run on a state that is no longer current is refused whole.
-    let mut stale = engine.begin_quotes(applied_ns).unwrap();
-    stale.push(Arc::clone(&quotes[0])).unwrap();
+    let mut stale = engine.begin_quotes().unwrap();
+    stale.push(Arc::clone(&quotes[0]), applied_ns).unwrap();
     assert!(Arc::ptr_eq(&before, &engine.shared_state()));
     assert_eq!(engine.wal_sequence(), sequence);
     commit(&mut engine, quotes, true);
     assert!(engine.commit_quotes(stale).is_err());
     // Only quotes may be joined.
-    let mut run = engine.begin_quotes(groups[4][0].receive_ns).unwrap();
-    assert!(run.push(Arc::clone(&groups[4][0])).is_err());
+    let now = engine.state().clock_ns.max(groups[4][0].receive_ns);
+    let mut run = engine.begin_quotes().unwrap();
+    assert!(run.push(Arc::clone(&groups[4][0]), now).is_err());
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -373,11 +386,11 @@ fn a_transient_cross_is_seen_inside_the_run() {
     state.order_indexes = OnceLock::new();
     state.own_displayed = OnceLock::new();
     let quotes = &groups[3];
-    let now = quotes.last().unwrap().receive_ns;
-    let mut run = engine.begin_quotes(now).unwrap();
+    let now = quotes.last().unwrap().receive_ns.max(engine.state().clock_ns);
+    let mut run = engine.begin_quotes().unwrap();
     let mut crossed = Vec::new();
     for frame in quotes {
-        run.push(Arc::clone(frame)).unwrap();
+        run.push(Arc::clone(frame), now).unwrap();
         crossed.push(run.state().crossed_orders(now).unwrap().len());
     }
     // Asks of 156802, 156801, 156803, 156801 against a bid at 156801.

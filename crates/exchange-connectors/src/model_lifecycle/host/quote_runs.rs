@@ -148,14 +148,16 @@ impl Study {
         records.len()
     }
 
-    /// Applies rows queued together at `now`; returns the session's answers.
+    /// Applies rows queued together, each when its turn comes after `now`;
+    /// returns the session's answers.
     fn take(&mut self, rows: &[Row], now: u64, together: bool) -> Vec<Result<()>> {
         let scope = Scope::new(&self.config.binding.contract.identity, *self.config.binding.contract.units());
-        let mut queue: VecDeque<_> = rows.iter().collect();
+        let begin = now.max(self.engine.state().clock_ns);
+        let mut queue: VecDeque<_> = rows.iter().zip((0..).map(|turn| begin + turn * TURN)).collect();
         let mut answers = Vec::new();
-        while let Some(row) = queue.pop_front() {
-            answers.push(self.session.public_arrivals_at(&mut self.engine, row.arrival(&scope), now, &mut |_| {
-                queue.pop_front_if(|next| together && next.is_quote()).map(|next| next.arrival(&scope))
+        while let Some((row, at)) = queue.pop_front() {
+            answers.push(self.session.public_arrivals_at(&mut self.engine, row.arrival(&scope), at, &mut |_| {
+                queue.pop_front_if(|(next, _)| together && next.is_quote()).map(|(next, at)| (next.arrival(&scope), at))
             }));
         }
         answers
@@ -168,6 +170,9 @@ impl Study {
             .collect::<Vec<_>>().join("\n")
     }
 }
+
+/// The time one commit takes.
+const TURN: u64 = 160_000;
 
 /// A venue stream as raw lines, 40 us apart.
 struct Venue {
@@ -280,6 +285,45 @@ fn joined_quotes(groups: &[Vec<Row>]) -> u64 {
 }
 
 #[test]
+fn inside_a_run_the_cut_is_the_last_whole_record() {
+    let directory = scratch("run-cut");
+    let mut study = Study::new(&directory.join("joined"));
+    let script = venue().script();
+    let proof = clock_proof(&study.engine, script[0].last().unwrap().receive_ns);
+    study.engine.apply(proof).unwrap();
+    for group in &script[..5] {
+        for answer in study.take(group, group.last().unwrap().receive_ns + 5_000, true) { answer.unwrap(); }
+    }
+    let records = std::mem::take(&mut *study.seen.lock().unwrap());
+    let mut runs = 0;
+    for (sequence, hash, event, after) in &records {
+        let learning = &mut study.learning;
+        if let Event::EvidenceRun { frames, applied_ns } = event {
+            runs += 1;
+            // What a fit or a publication at any quote of the run would name.
+            let before = learning.public.position().copied();
+            assert_eq!(before.unwrap().0, sequence - 1);
+            let mut probe = Learning { control: learning.control.clone(), public: learning.public.clone(),
+                ..Learning::new(Arc::clone(&study.config)).unwrap() };
+            let mut from = Arc::clone(&study.state);
+            for (frame, &at) in frames.iter().zip(applied_ns) {
+                let to = Arc::new(from.after_run_quote(frame, at).unwrap());
+                let quote = Event::EvidenceApplied { frame: Arc::clone(frame), applied_ns: at, public_transport: true };
+                probe.observe_event(*sequence, *hash, &from, &quote, &to, "test").unwrap();
+                assert_eq!(probe.public.position().copied(), before);
+                from = to;
+            }
+        }
+        learning.observe(*sequence, *hash, &study.state, event, after, "test");
+        assert!(learning.failure.is_none(), "{:?}", learning.failure);
+        assert_eq!(learning.public.position(), Some(&(*sequence, *hash)));
+        study.state = Arc::clone(after);
+    }
+    assert!(runs > 1);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn a_redelivered_or_refused_quote_ends_its_run_and_keeps_the_quotes_before_it() {
     let directory = scratch("odd-quotes");
     let (mut single, mut joined) = (Study::new(&directory.join("single")), Study::new(&directory.join("joined")));
@@ -325,6 +369,8 @@ struct Twin {
     runs: u64,
     quotes: u64,
     fits: u64,
+    /// Laws published inside a run.
+    published: u64,
     compared: u64,
 }
 
@@ -338,8 +384,7 @@ impl Twin {
     }
 
     fn see(&mut self, sequence: u64, hash: [u8; 32], event: &Event, after: &Arc<State>) {
-        let joins = Self::quote(event).zip(self.held.last().and_then(|(_, _, last, _)| Self::quote(last)))
-            .is_some_and(|((_, at), (_, last))| at == last);
+        let joins = Self::quote(event).is_some() && self.held.last().is_some_and(|(_, _, last, _)| Self::quote(last).is_some());
         if !joins { self.close(); }
         self.held.push((sequence, hash, event.clone(), Arc::clone(after)));
     }
@@ -358,16 +403,25 @@ impl Twin {
             self.quotes += held.len() as u64;
             let (frames, times): (Vec<_>, Vec<_>) = held.iter()
                 .map(|(_, _, event, _)| Self::quote(event).map(|(frame, at)| (Arc::clone(frame), at)).unwrap()).unzip();
-            Event::EvidenceRun { frames, applied_ns: times[0] }
+            Event::EvidenceRun { frames, applied_ns: times }
         };
+        let published = self.joined.public.incumbent().map(|law| law.trained_through.sequence);
         self.joined.observe(self.next, *hash, &self.before, &run, after, &self.contract);
+        // A law published at any quote names the last record before its run.
+        let cut = self.joined.public.incumbent().map(|law| law.trained_through.sequence);
+        if cut != published {
+            assert_eq!(cut, Some(self.next - 1), "published in record {}", self.next);
+            self.published += u64::from(held.len() > 1);
+        }
         self.next += 1;
         self.before = Arc::clone(after);
+        if self.single.ready_fit.is_some() || self.joined.ready_fit.is_some() { self.compare(); }
         let fits = [&mut self.single, &mut self.joined].map(|learning| learning.ready_fit.take().map(|fit| {
             learning.public.adopt(fit.run(&mut || {}));
         }).is_some());
         assert_eq!(fits[0], fits[1], "a fit is due at the same evidence");
         self.fits += u64::from(fits[0]);
+        if fits[0] { self.compare(); }
         assert_eq!((&self.single.failure, &self.joined.failure), (&None, &None));
         if self.runs % 1000 == 1 && held.len() > 1 { self.compare(); }
     }
@@ -382,8 +436,6 @@ impl Twin {
 enum Commits {
     Single,
     Runs,
-    /// One commit each, at the apply time their run would have.
-    SingleAtRunTime,
 }
 
 struct Outcome {
@@ -411,6 +463,8 @@ fn drive(rows: &[Row], commits: Commits, slower: f64, twin: Option<Arc<Mutex<Opt
     let before = engine.shared_state();
     let host = Host::public_research(Arc::clone(&config), &mut engine).unwrap();
     let flow = Arc::clone(&host.flow);
+    // What the twin takes inside commits is not the consumer's time.
+    let watched = Arc::new(AtomicU64::new(0));
     if let Some(slot) = &twin {
         let contract = public_learner::identity(config.public_learning.as_ref().unwrap(), &binding).unwrap();
         let (sequence, hash) = engine.committed_watermark();
@@ -422,11 +476,14 @@ fn drive(rows: &[Row], commits: Commits, slower: f64, twin: Option<Arc<Mutex<Opt
         };
         *slot.lock().unwrap() = Some(Twin {
             contract: contract.clone(), before: engine.shared_state(), held: Vec::new(), single: learning(), joined: learning(),
-            next: sequence + 1, runs: 0, quotes: 0, fits: 0, compared: 0,
+            next: sequence + 1, runs: 0, quotes: 0, fits: 0, published: 0, compared: 0,
         });
         let slot = Arc::clone(slot);
+        let watched = Arc::clone(&watched);
         engine.tap_observer(move |sequence, hash, event, after| {
+            let started = Instant::now();
             slot.lock().unwrap().as_mut().unwrap().see(sequence, hash, event, after);
+            watched.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }).unwrap();
     }
     let mut session = Session::new(binding.clone(), &engine).unwrap();
@@ -444,29 +501,28 @@ fn drive(rows: &[Row], commits: Commits, slower: f64, twin: Option<Arc<Mutex<Opt
             engine.apply(proof).unwrap();
             proof_due = now + 15_000_000_000;
         }
-        let queued = |i: usize| rows.get(i).is_some_and(|row| row.is_quote() && row.ready_ns <= now);
         let begin = i;
-        let mut spent = std::time::Duration::ZERO;
-        let mut take = |i: &mut usize, engine: &mut Engine, session: &mut Session, runs: bool| {
-            // Decoding belongs to the stream worker, not to this thread.
-            let end = if runs && rows[*i].is_quote() { (*i + 1..).find(|&next| !queued(next)).unwrap() } else { *i + 1 };
-            let mut arrivals: VecDeque<_> = rows[*i..end].iter().map(|row| row.arrival(&scope)).collect();
-            let started = Instant::now();
-            while let Some(first) = arrivals.pop_front() {
-                session.public_arrivals_at(engine, first, now, &mut |_| arrivals.pop_front()).unwrap();
-            }
-            engine.commit_pending().unwrap();
-            spent += started.elapsed();
-            *i = end;
-        };
-        take(&mut i, &mut engine, &mut session, commits == Commits::Runs);
-        while commits == Commits::SingleAtRunTime && rows[i - 1].is_quote() && queued(i) {
-            take(&mut i, &mut engine, &mut session, false);
-        }
+        // Decoding belongs to the stream worker, not to this thread.
+        let mut decoding = std::time::Duration::ZERO;
+        let first = rows[i].arrival(&scope);
+        i += 1;
+        let mut last = now;
+        watched.store(0, Ordering::Relaxed);
         let started = Instant::now();
-        lifecycle.tick(&mut engine, &mut session, now).unwrap();
+        session.public_arrivals_at(&mut engine, first, now, &mut |_| {
+            let at = now + ((started.elapsed() - decoding).as_nanos() as f64 * slower) as u64;
+            let row = rows.get(i).filter(|row| commits == Commits::Runs && row.is_quote() && row.ready_ns <= at)?;
+            let decode = Instant::now();
+            let arrival = row.arrival(&scope);
+            decoding += decode.elapsed();
+            i += 1;
+            last = at;
+            Some((arrival, at))
+        }).unwrap();
         engine.commit_pending().unwrap();
-        spent += started.elapsed();
+        lifecycle.tick(&mut engine, &mut session, last).unwrap();
+        engine.commit_pending().unwrap();
+        let spent = started.elapsed() - decoding - std::time::Duration::from_nanos(watched.load(Ordering::Relaxed));
         assert!(engine.state().book.invalid.is_none(), "{:?}", engine.state().book.invalid);
         let spent = spent.as_nanos() as u64;
         free = now + (spent as f64 * slower) as u64;
@@ -520,13 +576,13 @@ fn recorded() -> Vec<Row> {
 fn recorded_quotes_in_runs_teach_what_single_quotes_teach() {
     let rows = recorded();
     let slot = Arc::new(Mutex::new(None));
-    let outcome = drive(&rows, Commits::SingleAtRunTime, 1., Some(Arc::clone(&slot)));
+    let outcome = drive(&rows, Commits::Single, 1., Some(Arc::clone(&slot)));
     let mut twin = slot.lock().unwrap().take().unwrap();
     twin.close();
     twin.compare();
-    eprintln!("rows {} installs {} runs {} quotes in runs {} fits {} comparisons {}", rows.len(), outcome.installs,
-        twin.runs, twin.quotes, twin.fits, twin.compared);
-    assert!(twin.runs > 0 && twin.fits > 0);
+    eprintln!("rows {} installs {} runs {} quotes in runs {} fits {} published in runs {} comparisons {}", rows.len(), outcome.installs,
+        twin.runs, twin.quotes, twin.fits, twin.published, twin.compared);
+    assert!(twin.runs > 0 && twin.fits > 0 && twin.published > 0);
 }
 
 #[test]

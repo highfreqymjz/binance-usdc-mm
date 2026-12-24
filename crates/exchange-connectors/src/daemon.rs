@@ -1247,6 +1247,7 @@ pub(crate) fn run_claimed(
                         // The other quotes applied with this one.
                         let mut leases = Vec::new();
                         let mut last_receive_ns = record.receive_ns;
+                        let mut last_applied_ns = now;
                         let applying = Instant::now();
                         // A venue frame arrives decoded by its stream worker
                         // and is handed to the Core as it is.
@@ -1284,6 +1285,7 @@ pub(crate) fn run_claimed(
                                     {
                                         return None;
                                     }
+                                    let now = base_ns.checked_add(u64::try_from(origin.elapsed().as_nanos()).ok()?)?;
                                     let (queued, lease) = ingress.take_quote(record.connection, now)?;
                                     connections.record(&runlog, &queued);
                                     operating.note_frame(&queued.body);
@@ -1301,13 +1303,14 @@ pub(crate) fn run_claimed(
                                     drained += 1;
                                     records += 1;
                                     last_receive_ns = queued.receive_ns;
-                                    Some(crate::session::PublicArrival {
+                                    last_applied_ns = now;
+                                    Some((crate::session::PublicArrival {
                                         frame: public_return.take(frame),
                                         receive_ns: queued.receive_ns,
                                         connection: Some(queued.connection),
                                         wall_time_ns: queued.wall_time_ns,
                                         sampled_receive_ns: queued.sampled_receive_ns,
-                                    })
+                                    }, now))
                                 })
                             }
                             stream::Body::Private(evidence) => {
@@ -1402,7 +1405,7 @@ pub(crate) fn run_claimed(
                         if let Some(start) = cpu_start.filter(|_| is_market) { operating.note_market_cpu(start, applied_records); }
                         if is_market { latency.record_public_commit(apply_ns, applied_records); }
                         latency.record_shared(Stage::SessionApply, apply_ns, applied_records);
-                        if public_alive { operating.note_depth(engine.state(), now); }
+                        if public_alive { operating.note_depth(engine.state(), last_applied_ns); }
                         // Charge stalls to wall throughput. Only measured thread work
                         // competes for filter CPU. Missing clocks pay full wall time.
                         let (units, cpu) = engine.state().execution.filter_totals();

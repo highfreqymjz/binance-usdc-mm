@@ -119,13 +119,14 @@ impl Learning {
         self.control.observe(&self.config, sequence, hash, before, event, after)?;
         self.cost.control_observe_ns = self.cost.control_observe_ns.saturating_add(started.elapsed().as_nanos() as u64);
         let started = Instant::now();
-        self.public.observe(&self.spec, sequence, hash, before, event, after)?;
+        self.public.observe(&self.spec, sequence, before, event, after)?;
         self.cost.public_observe_ns = self.cost.public_observe_ns.saturating_add(started.elapsed().as_nanos() as u64);
         Ok(())
     }
 
     /// One committed record. The quotes of a run are observed one by one,
-    /// each between the states it was applied to and left.
+    /// each between the states it was applied to and left. What is formed at
+    /// any of them names the record before: only that is wholly observed.
     fn observe(&mut self, sequence: u64, hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>, contract: &str) {
         if self.failure.is_some() {
             return;
@@ -133,19 +134,22 @@ impl Learning {
         let observed = self.follows(sequence, hash).and_then(|new| {
             if !new { return Ok(()); }
             let Event::EvidenceRun { frames, applied_ns } = event else {
-                return self.observe_event(sequence, hash, before, event, after, contract);
+                self.observe_event(sequence, hash, before, event, after, contract)?;
+                self.public.reached((sequence, hash));
+                return Ok(());
             };
             let mut from = Arc::clone(before);
-            for (i, frame) in frames.iter().enumerate() {
+            for (i, (frame, &applied_ns)) in frames.iter().zip(applied_ns).enumerate() {
                 let forming = Instant::now();
                 let to = if i + 1 == frames.len() { Arc::clone(after) }
-                    else { Arc::new(from.after_run_quote(frame, *applied_ns)?) };
+                    else { Arc::new(from.after_run_quote(frame, applied_ns)?) };
                 self.cost.run_states_ns = self.cost.run_states_ns.saturating_add(forming.elapsed().as_nanos() as u64);
                 self.observe_event(sequence, hash, &from, &Event::EvidenceApplied {
-                    frame: Arc::clone(frame), applied_ns: *applied_ns, public_transport: true,
+                    frame: Arc::clone(frame), applied_ns, public_transport: true,
                 }, &to, contract)?;
                 from = to;
             }
+            self.public.reached((sequence, hash));
             Ok(())
         });
         if let Err(reason) = observed {
@@ -319,9 +323,10 @@ fn commit_observer(records: mpsc::Sender<Record>, flow: Arc<Flow>)
                     };
                     levels * size_of::<mm_core::facts::Level>()
                 }).sum::<usize>(),
-            // The run owns its frames and an array of handles to them.
+            // The run owns its frames, their apply times and an array of handles.
             Event::EvidenceRun { frames, .. } => frames.iter().map(|frame| size_of_val(frame)
                 + size_of::<mm_core::input::Frame>()
+                + size_of::<u64>()
                 + frame.facts.capacity() * size_of::<mm_core::input::Fact>()).sum(),
             _ => 0,
         };
@@ -1229,7 +1234,7 @@ impl Driver {
         fresh.control.carry_measurements(&self.learning.control);
         fresh.cost = self.learning.cost;
         fresh.control.begin_live(cut);
-        fresh.public.begin_live(cut);
+        fresh.public.reached(cut);
         fresh.started_at = cut.0;
         self.learning = fresh;
         self.generation += 1;
@@ -1622,6 +1627,7 @@ impl Host {
         let forming = Instant::now();
         let mut learning = Learning::new(Arc::clone(&config))?;
         learning.observe_step(sequence, hash, &before, &origin, &engine.shared_state())?;
+        learning.public.reached((sequence, hash));
         let measured=learning.control.measurement_counts();
         learning.started_at = sequence;
         let state = engine.shared_state();

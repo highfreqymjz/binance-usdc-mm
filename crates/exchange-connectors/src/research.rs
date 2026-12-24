@@ -292,13 +292,17 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
         if let Some(w) = &mut trace { trace_arrival(w, &arrival)?; }
         let mut tick_origin = quote_of(&arrival);
         let decoded = elapsed()?;
-        // Every quote of the run gets its own row below.
-        let mut frames = 1;
+        // Taken, applied at, decoded: a row below for every quote of the run.
+        let mut frames = vec![[read_ns, now, decoded]];
         let mut failed = None;
         let duration = source.as_ref().map(|src| src.duration);
         session.public_arrivals_at(&mut engine, arrival, now, &mut |state| {
             let src = source.as_mut()?;
-            let record = src.next_quote(&mut held, now, first.zip(duration))?;
+            let at = match elapsed() {
+                Ok(at) => at,
+                Err(reason) => { failed = Some(reason); return None; }
+            };
+            let record = src.next_quote(&mut held, at, first.zip(duration))?;
             let take = || -> Result<PublicArrival> {
                 let next = received(record)?;
                 if let Some(w) = &mut trace { trace_arrival(w, &next)?; }
@@ -306,14 +310,17 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
                     p.record(state, px, tx, &elapsed)?;
                 }
                 tick_origin = quote_of(&next);
+                frames.push([at, at, elapsed()?]);
                 Ok(next)
             };
             match take() {
-                Ok(next) => { frames += 1; Some(next) }
+                Ok(next) => Some((next, at)),
                 Err(reason) => { failed = Some(reason); None }
             }
         })?;
         if let Some(reason) = failed { return Err(reason); }
+        // The run's last apply time.
+        let now = frames.last().map_or(now, |row| row[1]);
         if let Some(reason) = engine.state().book.invalid.as_ref() {
             return Err(format!(
                 "invalid study book, fresh bridge required: {reason}"
@@ -331,7 +338,7 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
                 }
             }
         }
-        for _ in 0..frames {
+        for [read_ns, now, _] in &frames {
             writeln!(
                 tape,
                 "{read_ns}\t{now}\t{wall}\t{}\t{}\t{}\t{}",
@@ -354,7 +361,7 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
         let bid = state.book.bids.last_key_value().ok_or("empty bid")?.0;
         let ask = state.book.asks.first_key_value().ok_or("empty ask")?.0;
         let covered = u8::from(state.has_current_depth_coverage());
-        for _ in 0..frames {
+        for [_, now, decoded] in &frames {
             writeln!(stage, "{now} {decoded} {applied} {committed} {done} {} {bid} {ask} {covered}", state.book.sequence)
                 .map_err(|e| e.to_string())?;
         }

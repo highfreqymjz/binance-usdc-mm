@@ -1089,10 +1089,10 @@ pub enum EventOf<C, M, D, R, F> {
     },
     /// Queued quotes of one public connection with nothing between them, in
     /// receive order: each is applied as an `EvidenceApplied` of its own at
-    /// `applied_ns`, in one record (`QuoteRun`).
+    /// its own apply time, in one record (`QuoteRun`).
     EvidenceRun {
         frames: Vec<F>,
-        applied_ns: u64,
+        applied_ns: Vec<u64>,
     },
     ModelFault {
         reason: String,
@@ -2382,7 +2382,7 @@ fn shell(event: &Event) -> Option<(ShellEvent, usize)> {
         ),
         // One slot for all elements: its text is every frame's, joined.
         Event::EvidenceRun { frames: _, applied_ns } => (
-            EventOf::EvidenceRun { frames: vec![Slot(0)], applied_ns: *applied_ns }, 1,
+            EventOf::EvidenceRun { frames: vec![Slot(0)], applied_ns: applied_ns.clone() }, 1,
         ),
         Event::ServiceResponse { id, raw: _ } => (EventOf::ServiceResponse { id: *id, raw: Slot(0) }, 1),
         Event::InstallModel { model: _, now_ns, memory_cut, cuts_verified } => (
