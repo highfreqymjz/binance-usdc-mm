@@ -942,7 +942,7 @@ impl DisposalDepthSide {
 
     /// E[min(D, lots)] with the censored last cell counted at K. This
     /// is a lower bound beyond K, only used to plan calendar coverage.
-    pub(crate) fn capped_mean(&self, lots: u64) -> f64 {
+    fn capped_mean(&self, lots: u64) -> f64 {
         let points = &self.0.positive;
         let split = points.partition_point(|p| (p.lots as u64) < lots);
         if let Some(p) = points.get(split) {
@@ -976,6 +976,14 @@ impl DisposalDepthLaw {
         Ok(())
     }
 
+    /// The sweeps a disposal of `lots` is planned with, on the shallower side.
+    pub fn rounds(&self, lots: u64) -> f64 {
+        self.sides.iter().flatten()
+            .map(|side| side.capped_mean(lots))
+            .filter(|amount| amount.is_finite() && *amount > 0.0)
+            .map(|amount| (lots as f64 / amount).ceil())
+            .fold(1.0_f64, f64::max)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

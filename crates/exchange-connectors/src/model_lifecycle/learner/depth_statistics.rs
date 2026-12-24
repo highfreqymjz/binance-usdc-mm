@@ -371,7 +371,6 @@ impl Side {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DepthLevelStatistics {
-    pub(super) revision: u64,
     pub(super) budget_interruptions: u64,
     sides: [Side; 2],
 }
@@ -389,7 +388,6 @@ impl DepthLevelStatistics {
     }
 
     fn budget_change(&mut self) {
-        self.revision = self.revision.saturating_add(1);
         self.budget_interruptions = self.budget_interruptions.saturating_add(1);
     }
 
@@ -486,11 +484,8 @@ impl DepthLevelStatistics {
             self.budget_interruptions = self.budget_interruptions.saturating_add(1);
         }
         if open_ms.is_none_or(|open| ms.is_none_or(|t| t <= open)) {
-            let n = s.counted.as_ref().map(|w| w.excluded.len());
             if !s.retract(side, price, ms, limit) {
                 self.budget_change();
-            } else if n != s.counted.as_ref().map(|w| w.excluded.len()) {
-                self.revision = self.revision.saturating_add(1);
             }
         }
     }
@@ -674,60 +669,10 @@ impl DepthLevelStatistics {
                 }
                 old.lots.clear();
                 s.read_buffer = old.lots;
-                self.revision = self.revision.saturating_add(1);
             }
             s.read = Some(read);
             s.excluded.clear();
             exclude_uncertain(s, &mut self.budget_interruptions);
         }
     }
-}
-
-/// Rebuild when observed support, exposure continuity or an empirical
-/// addition or removal rate differs from the published evidence.
-pub(super) fn rates_refuted(installed: &ExecutionLaw, current: &ExecutionLaw) -> bool {
-    let (a, b) = match (&installed.queue_removal, &current.queue_removal) {
-        (None, None) => return false,
-        (Some(a), Some(b)) if a.ahead_odds == b.ahead_odds => (&a.evidence, &b.evidence),
-        _ => return true,
-    };
-    for side in 0..2 {
-        if a.depth[side].len() != b.depth[side].len() {
-            return true;
-        }
-        // One standard error of the current count, as for the touch laws.
-        let changed = super::rate_refuted;
-        if changed(
-            a.removed_lots[side],
-            a.lot_seconds[side],
-            b.removed_lots[side],
-            b.lot_seconds[side],
-        ) || changed(
-            a.added_lots[side],
-            a.level_seconds[side],
-            b.added_lots[side],
-            b.level_seconds[side],
-        ) {
-            return true;
-        }
-        for (old, new) in a.depth[side].iter().zip(&b.depth[side]) {
-            if old.distance != new.distance
-                || changed(
-                    old.removed_lots,
-                    old.lot_seconds,
-                    new.removed_lots,
-                    new.lot_seconds,
-                )
-                || changed(
-                    old.added_lots,
-                    old.level_seconds,
-                    new.added_lots,
-                    new.level_seconds,
-                )
-            {
-                return true;
-            }
-        }
-    }
-    false
 }

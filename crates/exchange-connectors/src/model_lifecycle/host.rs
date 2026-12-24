@@ -319,7 +319,7 @@ enum Job {
 /// While these are unchanged and the reference in force serves, another pass
 /// would rebuild what is already published; the Core cut advancing is not by
 /// itself a reason to solve (final design §6.2: publication driven by evidence).
-#[derive(PartialEq)]
+#[derive(Default, PartialEq)]
 struct Dependencies {
     incumbent: Option<(String, u64, bool)>,
     installed_parameters: Option<String>,
@@ -343,9 +343,9 @@ struct Dependencies {
     memory_formation: Option<u64>,
     /// The own-order statistics behind the command and queue laws.
     execution: Option<ExecutionInputs>,
-    /// The touch counts since those behind the solver's model refute its
-    /// touch laws; this holds the evidence they were refuted against.
-    touch_due: Option<super::learner::TouchEvidence>,
+    /// The evidence at this cut refutes a law of the solver's model: which
+    /// one, and the laws it was tested against.
+    laws_refuted: Option<(&'static str, super::learner::EvaluatedLaws)>,
     /// The installed model has no queue filter budget (#819: every queue
     /// law Unknown, no quote), no publication waiting to install carries
     /// one, and this host can measure one now (memory headroom observed, a
@@ -354,19 +354,20 @@ struct Dependencies {
     /// probe's input), so a pass that formed none is retried once a new
     /// trade arrives; once a probe has, it holds None.
     queue_filter_budget_due: Option<Option<u64>>,
-    /// Equity of the current reconciled BBO cut.
-    wealth: Option<mm_core::control::interval::Interval>,
+    /// Reconciled equity is known and positive: all a release needs of it
+    /// (`bind_market`). Its amount moves with every midpoint while inventory
+    /// is held, and each decision reads it at its own cut.
+    wealth_positive: bool,
 }
 
 impl Dependencies {
     fn at(
-        state: &State, learning: &Learning, touch_evaluated: Option<super::learner::TouchEvidence>,
+        state: &State, learning: &Learning, laws_evaluated: Option<&super::learner::EvaluatedLaws>,
         pending: Option<&Publication>, public_only: bool,
     ) -> Result<Self> {
-        let current = learning.control.touch_evidence();
-        let touch_due = match touch_evaluated {
-            Some(evaluated) if evaluated.refuted_by(&current)? => Some(evaluated),
-            _ => None,
+        let laws_refuted = match laws_evaluated {
+            Some(laws) => learning.control.refuted(laws, state)?.map(|name| (name, laws.clone())),
+            None => None,
         };
         Ok(Self {
             installed_parameters: state.model.as_ref().map(|model| model.market.parameters_sha256.clone()),
@@ -393,22 +394,32 @@ impl Dependencies {
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
                 && state.model.is_some(),
             execution: (!public_only).then(|| learning.control.execution_inputs()),
-            touch_due,
+            laws_refuted,
             queue_filter_budget_due: (!public_only && state.model.as_ref().is_some_and(|model| model.queue_filter_budget.is_none())
                 && pending.is_none_or(|publication| publication.model.queue_filter_budget.is_none())
                 && super::resource_pressure::unreserved_memory_headroom().is_some()
                 && super::resource_pressure::queue_filter_share_ns(crate::runlog::application_window()).is_some())
                 .then(|| (super::resource_pressure::queue_filter_probes() == 0)
                     .then(|| state.last_public_trade.as_ref().map(|trade| trade.trade_id)).flatten()),
-            wealth: if public_only { None } else { state.reconciled_economic_wealth().ok() },
+            wealth_positive: !public_only && state.reconciled_economic_wealth().is_ok_and(|wealth| wealth.lower > 0.),
         })
     }
 
-    /// The first input that differs from `later`, by name.
     fn spread(&self) -> Option<i64> {
         self.external_touch.as_ref().and_then(|t| t.ask_ticks.checked_sub(t.bid_ticks))
     }
+
+    /// The law refuted at `later`, unless a pass already answered the
+    /// refutation of these same laws.
+    fn newly_refuted(&self, later: &Self) -> Option<&'static str> {
+        later.laws_refuted.as_ref()
+            .filter(|(_, laws)| self.laws_refuted.as_ref().is_none_or(|(_, judged)| judged != laws))
+            .map(|&(name, _)| name)
+    }
+
+    /// The first input that differs from `later`, by name.
     fn changed(&self, later: &Self) -> Option<&'static str> {
+        let refuted = self.newly_refuted(later);
         [
             (self.memory_formation != later.memory_formation, "memory_formation"),
             (self.incumbent != later.incumbent, "market_law"),
@@ -427,15 +438,41 @@ impl Dependencies {
             (self.order_root != later.order_root, "order_obligations"),
             (self.covered_mark_start != later.covered_mark_start, "mark_coverage"),
             (self.execution != later.execution, "execution_statistics"),
-            (self.touch_due != later.touch_due, "touch_law_refuted"),
+            (refuted.is_some(), refuted.unwrap_or_default()),
             // Becoming due, or a new trade for a cold probe that formed no
             // entry, asks for a pass; no longer due (the budget published
             // or installed) changes nothing the pass would rebuild.
             (later.queue_filter_budget_due.is_some() && self.queue_filter_budget_due != later.queue_filter_budget_due,
              "queue_filter_budget"),
-            (self.wealth != later.wealth, "operating_wealth"),
+            (self.wealth_positive != later.wealth_positive, "operating_wealth"),
         ].into_iter().find_map(|(differs, name)| differs.then_some(name))
     }
+}
+
+#[test]
+fn a_refutation_asks_for_one_pass_and_growing_evidence_for_none() {
+    let refuted = |laws: &super::learner::EvaluatedLaws| Dependencies {
+        laws_refuted: Some(("removal_odds_changed", laws.clone())), ..Dependencies::default()
+    };
+    let first = super::learner::EvaluatedLaws::default();
+    let mut second = first.clone();
+    second.touch = super::learner::TouchEvidence::covering(1.);
+    let quiet = Dependencies::default();
+    assert_eq!(quiet.changed(&Dependencies::default()), None);
+    assert_eq!(quiet.changed(&refuted(&first)), Some("removal_odds_changed"));
+    // A pass that could not rebuild the model is not repeated for the same
+    // laws, nor when the evidence returns to them; the next laws are tested.
+    assert_eq!(refuted(&first).changed(&refuted(&first)), None);
+    assert_eq!(refuted(&first).changed(&quiet), None);
+    assert_eq!(refuted(&first).changed(&refuted(&second)), Some("removal_odds_changed"));
+}
+
+#[test]
+fn only_the_sign_of_wealth_is_a_solve_input() {
+    let at = |wealth_positive| Dependencies { wealth_positive, ..Dependencies::default() };
+    assert_eq!(at(true).changed(&at(true)), None);
+    assert_eq!(at(true).changed(&at(false)), Some("operating_wealth"));
+    assert_eq!(at(false).changed(&at(true)), Some("operating_wealth"));
 }
 
 /// What the reference in force can do for the fast path at the current cut.
@@ -562,8 +599,8 @@ enum Outcome {
         /// Wall and CPU time of the pass on the learning thread, and whether
         /// it was stopped for a resource.
         measured: background::Measured,
-        /// `QuotePublisher::touch_evidence_evaluated` after the pass.
-        touch_evaluated: Option<super::learner::TouchEvidence>,
+        /// `QuotePublisher::laws_evaluated` after the pass.
+        laws_evaluated: Option<super::learner::EvaluatedLaws>,
         /// `QuotePublisher::unreleased_model` after the pass.
         unreleased_model: Option<String>,
         renewal_deferred_candidate: bool,
@@ -713,7 +750,7 @@ impl LearningThread {
                     publication,
                     refusal: statistics.last_refusal().map(str::to_owned),
                     measured,
-                    touch_evaluated: solver.touch_evidence_evaluated(),
+                    laws_evaluated: solver.laws_evaluated(),
                     unreleased_model: solver.unreleased_model().map(str::to_owned),
                     renewal_deferred_candidate: solver.renewal_deferred_candidate(),
                     reconciliation: solver.take_reconciliation(),
@@ -901,8 +938,8 @@ struct Driver {
     /// What the last pass waits for: while it holds, a later cut is no
     /// reason for another pass; a changed input or reference is.
     awaiting: Option<Awaits>,
-    /// `QuotePublisher::touch_evidence_evaluated` after the last pass.
-    touch_evaluated: Option<super::learner::TouchEvidence>,
+    /// `QuotePublisher::laws_evaluated` after the last pass.
+    laws_evaluated: Option<super::learner::EvaluatedLaws>,
     /// `QuotePublisher::unreleased_model` after the last pass, and the one a
     /// pass has already been started for.
     unreleased_model: Option<String>,
@@ -1058,7 +1095,7 @@ impl Driver {
             }
             Outcome::Solved {
                 generation, publication, refusal, awaits, measured,
-                touch_evaluated, unreleased_model, renewal_deferred_candidate, reconciliation, exit_depth_required, release_metrics,
+                laws_evaluated, unreleased_model, renewal_deferred_candidate, reconciliation, exit_depth_required, release_metrics,
             } => {
                 self.solving = false;
                 if generation != self.generation || self.learning.failure.is_some() {
@@ -1068,13 +1105,13 @@ impl Driver {
                 self.status.solves += 1;
                 self.status.solve_awaits = awaits.map(|awaits| format!("{awaits:?}"));
                 self.awaiting = awaits.filter(|_| self.solved.is_some());
-                // The pass consumed the touch laws' refutation it was started
-                // on if its model now stands on later counts; a model it
-                // could not rebuild leaves the refutation as it was judged.
-                if self.touch_evaluated != touch_evaluated && let Some(last) = &mut self.solved {
-                    last.dependencies.touch_due = None;
+                // The pass consumed the refutation it was started on if its
+                // model now stands on later counts; a model it could not
+                // rebuild leaves the refutation as it was judged.
+                if self.laws_evaluated != laws_evaluated && let Some(last) = &mut self.solved {
+                    last.dependencies.laws_refuted = None;
                 }
-                self.touch_evaluated = touch_evaluated;
+                self.laws_evaluated = laws_evaluated;
                 self.unreleased_model = unreleased_model;
                 if renewal_deferred_candidate && self.unreleased_model.is_some() {
                     // This pass read the predecessor, so its refusal is not
@@ -1164,7 +1201,7 @@ impl Driver {
         self.status.release_metrics_snapshot_sha256 = None;
         self.solved = None;
         self.awaiting = None;
-        self.touch_evaluated = None;
+        self.laws_evaluated = None;
         self.unreleased_model = None;
         self.unreleased_model_tried = None;
         self.status.resynchronizations += 1;
@@ -1218,7 +1255,7 @@ impl Driver {
             // review bounds no use, and the release's own H is checked at
             // installation.
             let dependencies = Dependencies::at(
-                &state, &self.learning, self.touch_evaluated, self.latest.as_deref(), self.public_only,
+                &state, &self.learning, self.laws_evaluated.as_ref(), self.latest.as_deref(), self.public_only,
             )?;
             let (reference, installed) = if self.public_only {
                 (Reference::Unserved, None)
@@ -1262,7 +1299,7 @@ impl Driver {
                         || last.dependencies.order_root != dependencies.order_root
                         || last.dependencies.booked_trades != dependencies.booked_trades
                         || last.dependencies.execution != dependencies.execution
-                        || last.dependencies.touch_due != dependencies.touch_due
+                        || last.dependencies.newly_refuted(&dependencies).is_some()
                         || (!last.dependencies.candidate_stays && dependencies.candidate_stays))
                         .then_some("awaited_input")
                 }
@@ -1588,7 +1625,7 @@ impl Host {
             solving: false,
             solved: None,
             awaiting: None,
-            touch_evaluated: None,
+            laws_evaluated: None,
             unreleased_model: None,
             unreleased_model_tried: None,
             renewing: false,
