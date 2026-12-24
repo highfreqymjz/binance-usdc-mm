@@ -123,18 +123,11 @@ impl State {
                     let exact = lower.as_ref().is_none_or(|other| other.depth_lots[side] == touch.depth_lots[side]);
                     return (d == 0 && exact && scope.sweep_touch(side)).then_some(touch.depth_lots[side]);
                 }
-                if !scope.ladder(side) || lower.as_ref().is_some_and(|t| [t.bid_ticks,t.ask_ticks][side]
+                if lower.as_ref().is_some_and(|t| [t.bid_ticks,t.ask_ticks][side]
                     != [touch.bid_ticks,touch.ask_ticks][side]) { return None; }
-                let sign: i8 = if side == 0 { 1 } else { -1 };
                 let price = if side == 0 { touch.bid_ticks.checked_sub(d as i64)? }
-                    else { touch.ask_ticks.checked_add(d as i64)? }.checked_mul(units.tick)?;
-                let key = (i64::from(sign), price);
-                let owned = own.get(&key).copied().unwrap_or(0);
-                if owned != certain.get(&key).copied().unwrap_or(0) || owned % i128::from(units.lot) != 0 {
-                    return None;
-                }
-                let lots = crate::control::execution::covered_depth_lots(&self.book, sign, price, units.lot)?;
-                lots.checked_sub(i64::try_from(owned / i128::from(units.lot)).ok()?).filter(|v| *v >= 0)
+                    else { touch.ask_ticks.checked_add(d as i64)? };
+                self.external_level(scope, side, price)
             })
         }).collect();
         let open = self.exit_tier() != ExitTier::Reduce;
@@ -239,6 +232,21 @@ impl State {
             funding_review_limit_ns,
             next_command_id,
         }, market_until))
+    }
+    /// Others' displayed lots at one price of the aligned book, not limited
+    /// to the fitted levels. None outside coverage, or where our own
+    /// display there is uncertain.
+    fn external_level(&self, scope: DepthEvidence, side: usize, price_ticks: i64) -> Option<i64> {
+        if !scope.ladder(side) { return None; }
+        let units = self.config.contract.units();
+        let sign: i8 = if side == 0 { 1 } else { -1 };
+        let price = price_ticks.checked_mul(units.tick)?;
+        let key = (i64::from(sign), price);
+        let owned = self.own_displayed_bounds().ok()?.get(&key).copied().unwrap_or(0);
+        let certain = self.own_displayed_certain().ok()?.get(&key).copied().unwrap_or(0);
+        if owned != certain || owned % i128::from(units.lot) != 0 { return None; }
+        let lots = crate::control::execution::covered_depth_lots(&self.book, sign, price, units.lot)?;
+        lots.checked_sub(i64::try_from(owned / i128::from(units.lot)).ok()?).filter(|v| *v >= 0)
     }
     /// Incremental opening-margin ceiling for one signed side. Reducing
     /// orders consume no new capital until their fills cross through flat;
@@ -397,6 +405,13 @@ impl State {
             working_transition_cut,
             service_identity_sequence: self.service_identity.as_ref().map(|identity| identity.sequence),
         })
+    }
+}
+
+impl QuoteFunding<'_> {
+    /// The external queue at an order's own price on this cut's book.
+    pub(crate) fn external_lots(&self, scope: DepthEvidence, side: usize, price_ticks: i64) -> Option<i64> {
+        self.state.external_level(scope, side, price_ticks)
     }
 }
 

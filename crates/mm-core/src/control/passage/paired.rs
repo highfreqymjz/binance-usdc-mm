@@ -1,9 +1,12 @@
 //! Joint order actions on completed public price spells.
 //! Bounds over entry timing and queue support require no independence
 //! between the two links. No service is carried from a retiring queue to its successor.
-use super::{Passage, exit::Exit};
+use super::{Branch, OrderBelief, exit::Exit};
+#[cfg(test)]
+use super::Passage;
 #[cfg(test)]
 use crate::control::model::ServicePath;
+use std::cmp::Ordering;
 
 #[derive(Clone)]
 pub(in crate::control) struct Leg {
@@ -13,17 +16,51 @@ pub(in crate::control) struct Leg {
     delay: [u64; 2],
     ahead: [i64; 2],
     unsettled: bool,
+    // No recorded service at this price. Any fill is possible at any time.
+    unserved: bool,
     ranks: Option<std::sync::Arc<[(i64, f64, f64)]>>,
 }
 
-impl Passage {
-    pub(in crate::control) fn leg(&self, distance: usize, lots: i64, edge: f64) -> Option<Leg> {
-        if lots <= 0 || !edge.is_finite() || self.remaining.is_some_and(|n| lots > n) {
+impl Leg {
+    pub(in crate::control) fn resting(
+        order: &OrderBelief, end_ns: u64, distance: usize, lots: i64, edge: f64,
+    ) -> Option<Self> {
+        let ranks = super::normalized(super::resting_ranks(order)?)?;
+        Self::queued(&ranks, Some(order.remaining_lots), end_ns, distance, lots, edge)
+    }
+
+    // The queue at each arrival is external. Only the delay law and the
+    // recorded paths are needed, never a fitted release curve.
+    pub(in crate::control) fn planned(
+        delays: &[(f64, f64)], end_ns: u64, ahead: impl Fn(u64) -> Option<f64>,
+        distance: usize, lots: i64, edge: f64,
+    ) -> Option<Self> {
+        let entries = delays.iter().map(|&(seconds, probability)| {
+            let delay_ns = super::arrival(seconds, end_ns)?;
+            Some(Branch { probability, delay_ns, ahead: ahead(delay_ns)?, consumed: 0. })
+        }).collect::<Option<Vec<_>>>()?;
+        Self::queued(&super::normalized(entries)?, None, end_ns, distance, lots, edge)
+    }
+
+    // An own order alone inside the external spread. Touch volume does not
+    // identify its service, so the peer is valued against every fill of it.
+    pub(in crate::control) fn unserved(lots: i64, edge: f64) -> Option<Self> {
+        (lots > 0 && edge.is_finite()).then_some(Self {
+            distance: 0, lots, edge, delay: [0; 2], ahead: [0; 2],
+            unsettled: true, unserved: true, ranks: None,
+        })
+    }
+
+    fn queued(
+        branches: &[Branch], remaining: Option<i64>, end_ns: u64,
+        distance: usize, lots: i64, edge: f64,
+    ) -> Option<Self> {
+        if lots <= 0 || !edge.is_finite() || remaining.is_some_and(|n| lots > n) {
             return None;
         }
         let mut delay = [u64::MAX, 0];
         let mut ahead = [i64::MAX, 0];
-        for b in self.branches.iter() {
+        for b in branches {
             let a = b.ahead.ceil() as i64;
             delay[0] = delay[0].min(b.delay_ns);
             delay[1] = delay[1].max(b.delay_ns);
@@ -31,25 +68,26 @@ impl Passage {
             ahead[1] = ahead[1].max(a);
         }
         // The terminal delay atom may be right-censored.
-        if delay[0] >= self.knots.last()?.0 {
+        if delay[0] >= end_ns {
             return None;
         }
-        if delay[1] >= self.knots.last()?.0 {
+        if delay[1] >= end_ns {
             delay[1] = u64::MAX;
         }
-        Some(Leg {
+        Some(Self {
             distance: distance.try_into().ok()?,
             lots,
             edge,
             delay,
             ahead,
             unsettled: false,
-            ranks: self.remaining.map(|_| {
+            unserved: false,
+            ranks: remaining.map(|_| {
                 let mut mass = 0.;
                 let mut moment = 0.;
                 // The posterior may arrive in joint (U,A) order. Prefix
                 // queries require monotone rank, independent of atom order.
-                let mut atoms = self.branches.iter().collect::<Vec<_>>();
+                let mut atoms = branches.iter().collect::<Vec<_>>();
                 atoms.sort_unstable_by_key(|b| b.ahead.ceil() as i64);
                 atoms
                     .into_iter()
@@ -66,16 +104,60 @@ impl Passage {
     }
 }
 
+#[cfg(test)]
+impl Passage {
+    pub(in crate::control) fn leg(&self, distance: usize, lots: i64, edge: f64) -> Option<Leg> {
+        Leg::queued(&self.branches, self.remaining, self.knots.last()?.0, distance, lots, edge)
+    }
+}
+
+// Volume that reached one order's price or passed behind it. A print
+// behind proves the queue ahead exhausted, so the queue took no more than
+// the volume at our own price before the first such print.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Service {
+    volume: i64,
+    queue: i64,
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self { volume: 0, queue: i64::MAX }
+    }
+}
+
+impl Service {
+    fn fill(self, ahead: i64, lots: i64) -> i64 {
+        (self.volume - ahead.min(self.queue)).clamp(0, lots)
+    }
+}
+
+// Side prints of one spell as (millisecond, distance, lots).
+type Print = (u64, i64, i64);
+
 #[derive(Default, Clone, Copy)]
 struct Flow {
-    volume: [i64; 2],
+    service: [Service; 2],
     fill: [i64; 2],
 }
 
 impl Flow {
-    fn observe(&mut self, leg: &Leg, ms: u64, duration: u64, v: i64) -> Option<()> {
-        super::accumulate(&mut self.volume, leg.delay, ms, duration, v)?;
-        self.fill = [0, 1].map(|k| (self.volume[k] - leg.ahead[1 - k]).clamp(0, leg.lots));
+    // All prints of one millisecond. Their order across prices is unknown.
+    // The least service takes our own price first, the most the deeper one.
+    fn observe(&mut self, leg: &Leg, ms: u64, duration: u64, prints: &[Print]) -> Option<()> {
+        let sum = |order| prints.iter().filter(|x| x.1.cmp(&leg.distance) == order)
+            .try_fold(0i64, |a, x| a.checked_add(x.2));
+        let (own, through) = (sum(Ordering::Equal)?, sum(Ordering::Greater)?);
+        for (k, ok) in super::reached(leg.delay, ms, duration)?.into_iter().enumerate() {
+            if !ok { continue; }
+            let x = &mut self.service[k];
+            let after = x.volume.checked_add(own)?;
+            if through > 0 {
+                x.queue = x.queue.min([after, x.volume][k]);
+            }
+            x.volume = after.checked_add(through)?;
+        }
+        self.fill = [0, 1].map(|k| self.service[k].fill(leg.ahead[1 - k], leg.lots));
         Some(())
     }
 }
@@ -115,37 +197,39 @@ impl Leg {
 
     // Collapse zero and saturated fills. Interior ranks have distinct
     // inventory liabilities even when the expected cash is identical.
-    fn posterior_value(&self, volume: i64, mut value: impl FnMut(i64) -> Option<f64>) -> Option<f64> {
-        self.rank_interval([volume;2], |fills|value(fills[0]))
+    fn posterior_value(&self, service: Service, mut value: impl FnMut(i64) -> Option<f64>) -> Option<f64> {
+        self.rank_interval([service;2], |fills|value(fills[0]))
     }
 
-    fn rank_interval(&self, volume: [i64;2], mut value: impl FnMut([i64;2])->Option<f64>) -> Option<f64> {
-        if volume[0]>volume[1] {return None;}
+    fn rank_interval(&self, service: [Service;2], mut value: impl FnMut([i64;2])->Option<f64>) -> Option<f64> {
+        if service[0].volume>service[1].volume {return None;}
+        let fills = |ahead| service.map(|x|x.fill(ahead,self.lots));
         let ranks = self.ranks.as_ref()?;
-        let full = ranks.partition_point(|r| r.0 <= volume[0] - self.lots);
-        let end = ranks.partition_point(|r| r.0 < volume[1]);
+        // Beyond this rank neither bound depends on the queue any more.
+        let last = service.map(|x|x.volume.min(x.queue)).into_iter().max()?;
+        let full = ranks.partition_point(|r| fills(r.0)[0] == self.lots);
+        let end = ranks.partition_point(|r| r.0 < last).max(full);
         let mut mass = if full == 0 { 0. } else { ranks[full-1].1 };
         let mut sum = if mass > 0. { mass * value([self.lots;2])? } else { 0. };
         for &(ahead, cumulative, _) in &ranks[full..end] {
-            sum += (cumulative - mass) * value(volume.map(|v|(v-ahead).clamp(0,self.lots)))?;
+            sum += (cumulative - mass) * value(fills(ahead))?;
             mass = cumulative;
         }
         let total = ranks.last()?.1;
-        if total > mass { sum += (total-mass) * value([0;2])?; }
+        if total > mass { sum += (total-mass) * value(fills(last))?; }
         Some(sum / total)
     }
 
-    fn mean_fill(&self, v: i64) -> Option<f64> {
+    fn mean_fill(&self, service: Service) -> Option<f64> {
         let ranks = self.ranks.as_ref()?;
+        let total = ranks.last()?.1;
+        // E[(x-min(A,queue))+]. Ranks past a cleared queue share one value.
         let positive = |x: i64| {
-            let k = ranks.partition_point(|a| a.0 < x);
-            if k == 0 {
-                0.
-            } else {
-                let (_, p, m) = ranks[k - 1];
-                x as f64 * p - m
-            }
+            let k = ranks.partition_point(|a| a.0 < x.min(service.queue));
+            let (p, m) = if k == 0 { (0., 0.) } else { (ranks[k - 1].1, ranks[k - 1].2) };
+            x as f64 * p - m + (total - p) * x.saturating_sub(service.queue).max(0) as f64
         };
+        let v = service.volume;
         Some((positive(v) - positive(v - self.lots)).clamp(0., self.lots as f64))
     }
 }
@@ -153,7 +237,7 @@ impl Leg {
 #[derive(Default, Clone, Copy)]
 struct Outcome {
     // Observable service interval before rank truncation for a resting leg.
-    service: Option<[i64;2]>,
+    service: Option<[Service;2]>,
     fill: [i64; 2],
     // Exact affine lower envelope for new/cancel fills. Settled resting
     // orders integrate the existing rank posterior once in the intercept.
@@ -189,6 +273,8 @@ struct Track {
     old: Flow,
     new: Flow,
     retiring: [i64; 2],
+    // Volume that can serve either generation, each print counted once.
+    shared: i64,
 }
 
 pub(in crate::control) struct Choices {
@@ -197,23 +283,58 @@ pub(in crate::control) struct Choices {
     pub cancel_ns: Option<u64>,
 }
 
+impl Choices {
+    // Nearest price whose service is read from the paths.
+    fn nearest(&self) -> Option<i64> {
+        [&self.old, &self.new].into_iter().flatten()
+            .filter(|l| !l.unserved).map(|l| l.distance).min()
+    }
+}
+
 impl Track {
-    fn update(&mut self, c: &Choices, k: usize, ms: u64, duration: u64, v: i64) -> Option<()> {
-        if k == 1 {
-            let l = c.old.as_ref()?;
-            self.old.observe(l, ms, duration, v)?;
+    fn new(c: &Choices) -> Self {
+        let mut t = Self::default();
+        if let Some(l) = c.old.as_ref().filter(|l| l.unserved) {
+            t.old.fill = [0, l.lots];
+            t.retiring = [l.lots; 2];
+        }
+        t
+    }
+
+    // Every print of this side in one millisecond.
+    fn update(&mut self, c: &Choices, ms: u64, duration: u64, prints: &[Print]) -> Option<()> {
+        let before = |d: u64| ms.saturating_mul(1_000_000) <= d;
+        let old = c.old.as_ref().filter(|l| !l.unserved);
+        if let Some(l) = old {
+            self.old.observe(l, ms, duration, prints)?;
             for (j, until) in [c.cancel_ns, c.new.as_ref().map(|x| x.delay[1])]
                 .into_iter()
                 .enumerate()
             {
-                if until.is_some_and(|d| ms.saturating_mul(1_000_000) <= d) {
+                if until.is_some_and(before) {
                     self.retiring[j] = self.old.fill[1];
                 }
             }
-        } else {
-            self.new.observe(c.new.as_ref()?, ms, duration, v)?;
+        }
+        if let Some(l) = &c.new {
+            self.new.observe(l, ms, duration, prints)?;
+        }
+        if let (Some(old), Some(new)) = (old, &c.new) {
+            let entered = super::reached(new.delay, ms, duration)?[1];
+            for &(_, d, v) in prints {
+                if (before(new.delay[1]) && d >= old.distance) || (entered && d >= new.distance) {
+                    self.shared = self.shared.checked_add(v)?;
+                }
+            }
         }
         Some(())
+    }
+
+    // Both generations saturate for certain. No later print moves a bound.
+    fn full(&self, c: &Choices) -> bool {
+        [(&c.old, &self.old), (&c.new, &self.new)].into_iter().all(|(l, f)| {
+            l.as_ref().is_none_or(|l| l.unserved || f.fill[0] == l.lots)
+        })
     }
 
     fn outcomes(&self, c: &Choices, move_signed: f64) -> [Outcome; 3] {
@@ -229,10 +350,10 @@ impl Track {
             let expected = if l.unsettled {
                 self.old.fill[k] as f64
             } else {
-                l.mean_fill(self.old.volume[k]).expect("resting posterior")
+                l.mean_fill(self.old.service[k]).expect("resting posterior")
             };
             out[1] = Outcome {
-                service: (!l.unsettled).then_some(self.old.volume),
+                service: (!l.unsettled).then_some(self.old.service),
                 fill: self.old.fill,
                 intercept: if l.unsettled {0.} else {expected * old_edge},
                 slope: if l.unsettled {old_edge} else {0.},
@@ -245,10 +366,10 @@ impl Track {
             // A partial fill before Modify reduces the new executable
             // remainder. Bound all feasible splits of the signed total.
             let mut total = hi.saturating_add(retired).min(l.lots.max(retired));
-            if c.old.as_ref().is_some_and(|o| o.distance == l.distance) {
-                // Same price, one tape. A tied print belongs to at most
+            if c.old.as_ref().is_some_and(|o| !o.unserved) {
+                // One tape. A print reaching both prices belongs to at most
                 // one generation even when neither order is saturated.
-                total = total.min(self.old.volume[1]);
+                total = total.min(self.shared);
             }
             let min_fill = if retired > 0 { 0 } else { lo };
             out[2] = Outcome {
@@ -265,8 +386,8 @@ impl Track {
 pub(in crate::control) type Scores = [Option<f64>; 9];
 
 // Index = bid + 3*ask. Each digit is cancel/empty, keep, or new/amend.
-// Merge the four distinct streams once per price spell. An amendment
-// can touch the same price, but cannot consume the same print twice.
+// Merge each side's prints at or behind its orders once per price spell.
+// Two generations of an amendment cannot consume the same print twice.
 pub(in crate::control) fn values(
     tape: &super::exit::Tape<'_>,
     choices: [Choices; 2],
@@ -278,7 +399,7 @@ pub(in crate::control) fn values(
     }
     if choices
         .iter()
-        .any(|c| c.old.as_ref().is_some_and(|l| l.ranks.is_none()))
+        .any(|c| c.old.as_ref().is_some_and(|l| l.ranks.is_none() && !l.unserved))
     {
         return None;
     }
@@ -300,31 +421,39 @@ pub(in crate::control) fn values(
     let active = &active[..count];
     let base = exposure(initial, [[0; 2]; 2], rates);
     let mut weight = 0.;
+    let nearest = choices.each_ref().map(Choices::nearest);
+    let unserved = choices.iter().any(|c| c.old.as_ref().is_some_and(|l| l.unserved));
+    let mut prints = [Vec::<Print>::new(), Vec::new()];
     for (i, spell) in tape.spells().enumerate() {
         let p = &spell[0];
         let movement = (p.jump_twice as f64 + p.continuation_twice as f64) * 0.5;
-        let mut prints = [0, 1, 2, 3].map(|j| {
-            let s = j / 2;
-            let c = &choices[s];
-            let leg = if j % 2 == 0 { &c.new } else { &c.old };
-            leg.as_ref()
-                .and_then(|l| {
-                    spell
-                        .binary_search_by_key(&(s, l.distance), |r| (r.side, r.distance))
-                        .ok()
-                })
-                .map_or(&[][..], |k| spell[k].prints.as_slice())
-        });
+        for s in 0..2 {
+            prints[s].clear();
+            let Some(d) = nearest[s] else { continue };
+            let from = spell.partition_point(|r| (r.side, r.distance) < (s, d));
+            let rows = &spell[from..];
+            let rows = &rows[..rows.partition_point(|r| r.side == s)];
+            for r in rows {
+                prints[s].extend(r.prints.iter().map(|&(t, v)| (t, r.distance, v)));
+            }
+            if rows.len() > 1 {
+                prints[s].sort_unstable_by_key(|x| x.0);
+            }
+        }
         weight += p.weight;
         // Identical inventory and mark on every action. Retain the
         // denominator without evaluating a tail that cancels exactly.
-        if prints.iter().all(|x| x.is_empty()) {
+        if !unserved && prints.iter().all(|x| x.is_empty()) {
             continue;
         }
-        let mut track = [Track::default(); 2];
+        let drift = [movement, -movement];
+        let mut track = choices.each_ref().map(Track::new);
         let mut area = [0.; 9];
         let mut at = 0;
         let mut state = [[Outcome::default(); 3]; 2];
+        if unserved {
+            state = [0, 1].map(|s| track[s].outcomes(&choices[s], drift[s]));
+        }
         let mut accrue = |dt: u64, before: &[[Outcome; 3]; 2], after: &[[Outcome; 3]; 2]| {
             if dt == 0 {
                 return Some(());
@@ -341,10 +470,10 @@ pub(in crate::control) fn values(
                 for (s,action) in [b,a].into_iter().enumerate() {
                     let peer=limits[1-s];
                     if limits[s][0]==limits[s][1] || peer[0]!=peer[1] { continue; }
-                    let Some(volume)=after[s][action].service else {continue};
+                    let Some(service)=after[s][action].service else {continue};
                     let leg=choices[s].old.as_ref()?;
-                    let v0=before[s][action].service.map_or(0,|v|v[0]);
-                    risk=leg.rank_interval([v0,volume[1]], |pair| {
+                    let v0=before[s][action].service.map_or(Service::default(),|v|v[0]);
+                    risk=leg.rank_interval([v0,service[1]], |pair| {
                         let mut f=limits;
                         f[s]=pair;
                         Some(exposure(initial,f,rates))
@@ -354,34 +483,20 @@ pub(in crate::control) fn values(
             }
             Some(())
         };
-        while let Some(ms) = prints.iter().filter_map(|r| r.first().map(|x| x.0)).min() {
-            if at != 0 {
+        let mut next = [0; 2];
+        while let Some(ms) = (0..2).filter_map(|s| prints[s].get(next[s]).map(|x| x.0)).min() {
+            if at != 0 || unserved {
                 accrue(ms.checked_sub(at)?, &state, &state)?;
             }
             let prev = state;
-            for (j, row) in prints.iter_mut().enumerate() {
-                while let Some(&(_, v)) = row.first().filter(|x| x.0 == ms) {
-                    track[j / 2].update(&choices[j / 2], j % 2, ms, p.duration_ms, v)?;
-                    *row = &row[1..];
-                    let c = &choices[j / 2];
-                    let t = &track[j / 2];
-                    let full = if j % 2 == 0 {
-                        c.new.as_ref().is_some_and(|l| t.new.fill[0] == l.lots)
-                    } else {
-                        c.old.as_ref().is_some_and(|l| {
-                            t.old.fill[0] == l.lots
-                                && c.new.as_ref().is_none_or(|n| {
-                                    n.distance != l.distance || t.old.volume[1] >= n.lots
-                                })
-                        })
-                    };
-                    if full {
-                        *row = &[];
-                        break;
-                    }
-                }
+            for s in 0..2 {
+                let rest = &prints[s][next[s]..];
+                let tied = rest.partition_point(|x| x.0 == ms);
+                if tied == 0 { continue; }
+                track[s].update(&choices[s], ms, p.duration_ms, &rest[..tied])?;
+                next[s] = if track[s].full(&choices[s]) { prints[s].len() } else { next[s] + tied };
             }
-            state = [0, 1].map(|s| track[s].outcomes(&choices[s], [movement, -movement][s]));
+            state = [0, 1].map(|s| track[s].outcomes(&choices[s], drift[s]));
             let dt = u64::from(ms < p.duration_ms);
             accrue(dt, &prev, &state)?;
             at = ms.checked_add(dt)?;
@@ -429,13 +544,13 @@ pub(in crate::control) fn values(
             let exact = [b,a].into_iter().enumerate().find(|&(s,action)| {
                 let peer = cash.legs[1-s].fill;
                 action == 1 && lo < hi && peer[0] == peer[1]
-                    && track[s].old.volume[0] == track[s].old.volume[1]
+                    && track[s].old.service[0] == track[s].old.service[1]
                     && choices[s].old.as_ref().is_some_and(|l| !l.unsettled)
             });
             if let Some((s,_)) = exact {
                 let leg = choices[s].old.as_ref()?;
                 let peer = cash.legs[1-s].fill[0];
-                let joint = leg.posterior_value(track[s].old.volume[0], |fill| {
+                let joint = leg.posterior_value(track[s].old.service[0], |fill| {
                     let delta = if s == 0 {fill-peer} else {peer-fill};
                     let q = initial.checked_add(delta)?;
                     Some(cash.at(q) + tape.exposure(i,q)?.net(q,rates))
@@ -601,9 +716,10 @@ mod tests {
         let leg = Passage::new(vec![(0,0.),(100_000_000,3.)],atoms.to_vec(),Some(3))
             .unwrap().leg(0,3,1.).unwrap();
         // Service 3 yields [3,2,0,0]. Starting short one lot.
-        assert_eq!(leg.posterior_value(3, |n| Some(((n-1)*(n-1)) as f64)),Some(1.75));
-        assert_eq!(leg.posterior_value(0, |n| Some(n as f64)),Some(0.));
-        assert_eq!(leg.posterior_value(12, |n| Some(n as f64)),Some(3.));
+        let at = |volume| Service { volume, ..Service::default() };
+        assert_eq!(leg.posterior_value(at(3), |n| Some(((n-1)*(n-1)) as f64)),Some(1.75));
+        assert_eq!(leg.posterior_value(at(0), |n| Some(n as f64)),Some(0.));
+        assert_eq!(leg.posterior_value(at(12), |n| Some(n as f64)),Some(3.));
     }
     #[test]
     fn unsealed_depth_does_not_certify_profitable_fifo_service() {
@@ -611,7 +727,7 @@ mod tests {
         old.remaining = Some(3);
         let mut c = new(3);
         let mut leg = old.leg(0, 3, 1.).unwrap();
-        assert_eq!(leg.mean_fill(3), Some(2.));
+        assert_eq!(leg.mean_fill(Service { volume: 3, ..Service::default() }), Some(2.));
         leg.pending_rank(4).unwrap();
         c.old = Some(leg);
         let v = score(&[path(0, 1, 3)], [c, new(1)], 0, 0.);
@@ -642,6 +758,76 @@ mod tests {
         assert_eq!(small[2], Some(-1.));
         let v = score(&[path(0, 1, 50)], [c, new(1)], 0, 0.);
         assert_eq!(v[2], Some(-3.));
+    }
+    // A print of `lots` at `distance`, on the anchor's spell.
+    fn at(distance: i64, t: u64, lots: i64) -> ServicePath {
+        ServicePath { distance, ..path(0, t, lots) }
+    }
+    fn queued(ahead: f64, delay: u64, edge: f64) -> Choices {
+        Choices { new: Passage::linear(ahead, 1., delay, 100_000_000).leg(0, 3, edge), ..new(1) }
+    }
+    fn bid(rows: &[ServicePath], ahead: f64, delay: u64, edge: f64) -> f64 {
+        score(rows, [queued(ahead, delay, edge), new(1)], 0, 0.)[2].unwrap()
+    }
+    #[test]
+    fn a_print_behind_clears_the_queue_and_then_fills_at_our_price() {
+        // Five ahead. Two lots at our price, then two behind it.
+        assert_eq!(bid(&[at(0, 1, 2), at(1, 4, 2)], 5., 0, 1.), 2.);
+        // Without the deeper print the same four lots stay in the queue.
+        assert_eq!(bid(&[at(0, 1, 4)], 5., 0, 1.), 0.);
+        // Unknown order in one millisecond bounds the fill by [2,3].
+        let tied = [at(0, 4, 2), at(1, 4, 2)];
+        assert_eq!((bid(&tied, 5., 0, 1.), bid(&tied, 5., 0, -1.)), (2., -3.));
+        // The boundary millisecond and an uncertain entry are only possible.
+        for (t, delay) in [(10, 0), (2, 2_000_000)] {
+            let rows = [ServicePath { prints: vec![], ..at(0, 1, 1) }, at(1, t, 9)];
+            assert_eq!((bid(&rows, 5., delay, 1.), bid(&rows, 5., delay, -1.)), (0., -3.));
+        }
+        let early = [ServicePath { prints: vec![], ..at(0, 1, 1) }, at(1, 1, 9)];
+        assert_eq!(bid(&early, 5., 2_000_000, -1.), 0.);
+    }
+    #[test]
+    fn a_cleared_queue_keeps_the_rank_posterior_up_to_that_print() {
+        let rank = |ahead| Branch { probability: 0.5, delay_ns: 0, ahead, consumed: 0. };
+        let old = Passage::new(vec![(0, 0.), (100_000_000, 2.)], vec![rank(10.), rank(0.)], Some(3)).unwrap();
+        let mut c = new(3);
+        c.old = old.leg(0, 3, -1.);
+        // Rank zero is served twice, rank ten only by the deeper lot.
+        assert_eq!(score(&[at(0, 1, 1), at(1, 4, 1)], [c, new(1)], 0, 0.)[1], Some(-1.5));
+        let leg = old.leg(0, 3, 1.).unwrap();
+        let service = Service { volume: 2, queue: 1 };
+        assert_eq!(leg.mean_fill(service), Some(1.5));
+        assert_eq!(leg.posterior_value(service, |n| Some((n * n) as f64)), Some(2.5));
+    }
+    #[test]
+    fn one_deep_print_cannot_fill_both_generations_of_an_amendment() {
+        let mut c = new(5);
+        let mut old = Passage::linear(0., 1., 0, 100_000_000);
+        old.remaining = Some(3);
+        c.old = old.leg(0, 3, -1.);
+        c.cancel_ns = Some(1_000_000);
+        c.new = Passage::linear(0., 1., 1_000_000, 100_000_000).leg(1, 5, 1.);
+        let rows = [ServicePath { prints: vec![], ..at(0, 1, 1) }, at(2, 1, 4)];
+        assert_eq!(score(&rows, [c, new(1)], 0, 0.)[2], Some(-4.));
+    }
+    #[test]
+    fn an_unserved_own_order_bounds_every_fill_without_voiding_the_peer() {
+        let choice = || Choices { old: Leg::unserved(3, 2.), new: None, cancel_ns: Some(1_000_000) };
+        let empty = ServicePath { prints: vec![], ..path(0, 1, 1) };
+        let v = score(&[empty.clone(), path(1, 3, 50)], [choice(), new(1)], 0, 0.);
+        assert_eq!((v[0], v[1], v[2]), (Some(0.), Some(0.), None));
+        assert_eq!((v[6], v[7], v[8]), (Some(1.), Some(1.), None));
+        // A quiet spell still charges the possible three lots throughout.
+        let v = score(&[empty], [choice(), new(1)], 0, 2.);
+        assert!((v[1].unwrap() + 3.27).abs() < 1e-12);
+        assert_eq!(v[0], v[1]);
+    }
+    #[test]
+    fn an_entry_needs_its_external_queue_but_no_fitted_level() {
+        let plan = |depth: Option<f64>| Leg::planned(&[(0.001, 1.)], 10_000_000, |_| depth, 40, 2, 1.);
+        let leg = plan(Some(7.)).unwrap();
+        assert_eq!((leg.distance, leg.ahead, leg.delay), (40, [7; 2], [1_000_000; 2]));
+        assert!(plan(None).is_none());
     }
     #[test]
     fn delayed_entry_never_borrows_pre_entry_or_censored_service() {

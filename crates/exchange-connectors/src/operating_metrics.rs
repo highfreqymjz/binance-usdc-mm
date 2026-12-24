@@ -129,6 +129,8 @@ gap_fields! {
     DecisionUnknown => "decision_unknown",
     PendingEntry => "pending_entry",
     BelowMinimum => "below_minimum",
+    /// The side was valued and did not improve on the safe alternative.
+    NonpositiveValue => "nonpositive_value",
     RiskLimited => "risk_limited",
     ConditionMissing => "condition_missing",
 }
@@ -176,6 +178,7 @@ fn gap_class(gap: usize) -> usize {
         classes[Gap::ConditionMissing as usize] = CONDITION_MISSING;
         classes[Gap::ControlMissing as usize] = VALUE_NOT_APPLICABLE;
         classes[Gap::ControlExpired as usize] = VALUE_NOT_APPLICABLE;
+        classes[Gap::NonpositiveValue as usize] = VALUE_NOT_APPLICABLE;
         classes[Gap::DecisionPending as usize] = COMPUTE_BUDGET;
         classes[Gap::ConditionalDeadline as usize] = COMPUTE_BUDGET;
         classes[Gap::QueueBudget as usize] = COMPUTE_BUDGET;
@@ -364,6 +367,8 @@ struct Totals {
     decisions_unknown: u64,
     unknown_decision_counts: BTreeMap<&'static str,u64>,
     refused_decision_counts: BTreeMap<&'static str,u64>,
+    /// Applied targets by eligibility, Ask first.
+    eligibility_counts: [BTreeMap<mm_core::control::quote::Eligibility,u64>;2],
 
     decisions_refused: u64,
     decisions_superseded: u64,
