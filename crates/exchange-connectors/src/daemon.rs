@@ -1244,6 +1244,10 @@ pub(crate) fn run_claimed(
                         let delta_trade = awaiting_fee.as_ref().and_then(|f|
                             crate::private::native_trade_id(&f.external_id).ok());
                         let mut fee_path = None;
+                        // The other quotes applied with this one.
+                        let mut leases = Vec::new();
+                        let mut last_receive_ns = record.receive_ns;
+                        let mut last_applied_ns = now;
                         let applying = Instant::now();
                         // A venue frame arrives decoded by its stream worker
                         // and is handed to the Core as it is.
@@ -1262,17 +1266,53 @@ pub(crate) fn run_claimed(
                             stream::Body::Ended { private, .. } => {
                                 session.disconnect(&mut engine, private)
                             }
-                            stream::Body::Public(frame) => session
-                                .public_decoded_at(
-                                    &mut engine,
-                                    public_return.take(frame),
-                                    record.receive_ns,
-                                    now,
-                                    Some(record.connection),
-                                    record.wall_time_ns,
-                                    record.sampled_receive_ns,
-                                )
-                                .map(|_| ()),
+                            stream::Body::Public(frame) => {
+                                let first = crate::session::PublicArrival {
+                                    frame: public_return.take(frame),
+                                    receive_ns: record.receive_ns,
+                                    connection: Some(record.connection),
+                                    wall_time_ns: record.wall_time_ns,
+                                    sampled_receive_ns: record.sampled_receive_ns,
+                                };
+                                // Quotes already queued behind this one join its
+                                // commit. The checks made before every record end
+                                // the run, and the loop then acts on them.
+                                session.public_arrivals_at(&mut engine, first, now, &mut |_| {
+                                    if crate::batch_due(draining, drained, maximum_drain)
+                                        || overload_private.latest().is_some()
+                                        || overload_public.latest().is_some_and(|connection|
+                                            overloaded_public.is_none_or(|seen| connection > seen))
+                                    {
+                                        return None;
+                                    }
+                                    let now = base_ns.checked_add(u64::try_from(origin.elapsed().as_nanos()).ok()?)?;
+                                    let (queued, lease) = ingress.take_quote(record.connection, now)?;
+                                    connections.record(&runlog, &queued);
+                                    operating.note_frame(&queued.body);
+                                    if let Some((connection, journaled)) = &mut overload_open
+                                        && queued.connection == *connection
+                                    {
+                                        *journaled = journaled.saturating_add(1);
+                                    }
+                                    let lag = now.saturating_sub(queued.receive_ns);
+                                    maximum_ingress_lag_ns = maximum_ingress_lag_ns.max(lag);
+                                    last_ingress_lag_ns = Some(lag);
+                                    latency.record(Stage::IngressLag, lag);
+                                    let stream::Body::Public(frame) = queued.body else { return None };
+                                    leases.push(lease);
+                                    drained += 1;
+                                    records += 1;
+                                    last_receive_ns = queued.receive_ns;
+                                    last_applied_ns = now;
+                                    Some((crate::session::PublicArrival {
+                                        frame: public_return.take(frame),
+                                        receive_ns: queued.receive_ns,
+                                        connection: Some(queued.connection),
+                                        wall_time_ns: queued.wall_time_ns,
+                                        sampled_receive_ns: queued.sampled_receive_ns,
+                                    }, now))
+                                })
+                            }
                             stream::Body::Private(evidence) => {
                                 if let Some([lower, upper]) = (*evidence).as_ref().ok().and_then(|evidence| evidence.event_ms).and_then(|event_ms| {
                                     private_report_delay_ns(engine.state(), event_ms, record.receive_ns)
@@ -1359,9 +1399,13 @@ pub(crate) fn run_claimed(
                                     "fees_pending": engine.state().ledger.missing_fees(),
                                 })));
                         }
-                        if let Some(start) = cpu_start.filter(|_| is_market) { operating.note_market_cpu(start); }
-                        latency.record(Stage::SessionApply, apply_ns);
-                        if public_alive { operating.note_depth(engine.state(), now); }
+                        // Costs are per record. A run shares its cost among its
+                        // quotes, and `PublicCommit` keeps the time it blocked.
+                        let applied_records = 1 + leases.len() as u64;
+                        if let Some(start) = cpu_start.filter(|_| is_market) { operating.note_market_cpu(start, applied_records); }
+                        if is_market { latency.record_public_commit(apply_ns, applied_records); }
+                        latency.record_shared(Stage::SessionApply, apply_ns, applied_records);
+                        if public_alive { operating.note_depth(engine.state(), last_applied_ns); }
                         // Charge stalls to wall throughput. Only measured thread work
                         // competes for filter CPU. Missing clocks pay full wall time.
                         let (units, cpu) = engine.state().execution.filter_totals();
@@ -1373,19 +1417,19 @@ pub(crate) fn run_claimed(
                         // cost does not share a frame with queue expansion.
                         // Include any unexpected expansion regardless of source.
                         if is_market || private_frame || units > units_before || used != 0 {
-                            latency.record_other_cpu(if measured && used <= cpu { cpu - used } else { cpu });
+                            latency.record_other_cpu(if measured && used <= cpu { cpu - used } else { cpu }, applied_records);
                         } else {
                             latency.record_transport_cpu(cpu);
                         }
                         if measured {
                             crate::model_lifecycle::resource_pressure::record_live_filter(units-units_before,used);
-                            latency.record(Stage::ApplyBesidesQueueFilter, apply_ns-used);
+                            latency.record_shared(Stage::ApplyBesidesQueueFilter, apply_ns-used, applied_records);
                         } else {
-                            latency.record(Stage::ApplyBesidesQueueFilter, apply_ns);
+                            latency.record_shared(Stage::ApplyBesidesQueueFilter, apply_ns, applied_records);
                         }
                         emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
                         if public_alive
-                            && public_resubscribe_required(engine.state(), record.receive_ns)
+                            && public_resubscribe_required(engine.state(), last_receive_ns)
                             && restart_public.request(record.connection)
                         {
                             runlog.emit(

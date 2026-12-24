@@ -1,12 +1,24 @@
 //! Process-local cumulative wall times, enabled only by the isolated research CLI.
 use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 pub fn enable() {
     ENABLED.store(true, Relaxed);
+}
+
+thread_local! {
+    static MUTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Work repeated on another thread is not counted twice while this lives.
+pub(crate) struct Mute(bool);
+pub(crate) fn mute() -> Mute {
+    Mute(MUTED.replace(true))
+}
+impl Drop for Mute {
+    fn drop(&mut self) { MUTED.set(self.0); }
 }
 
 pub(crate) struct Cost {
@@ -24,7 +36,16 @@ impl Cost {
         }
     }
     pub(crate) fn start(&'static self) -> Option<Span> {
-        ENABLED.load(Relaxed).then(|| Span(self, Instant::now()))
+        (ENABLED.load(Relaxed) && !MUTED.get()).then(|| Span(self, Instant::now()))
+    }
+    pub(crate) fn add(&self, elapsed: Duration) {
+        if ENABLED.load(Relaxed) && !MUTED.get() { self.note(elapsed); }
+    }
+    fn note(&self, elapsed: Duration) {
+        let dt = elapsed.as_nanos() as u64;
+        self.total.fetch_add(dt, Relaxed);
+        self.peak.fetch_max(dt, Relaxed);
+        self.calls.fetch_add(1, Relaxed);
     }
     fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({"calls":self.calls.load(Relaxed), "total_ns":self.total.load(Relaxed),
@@ -34,10 +55,7 @@ impl Cost {
 pub(crate) struct Span(&'static Cost, Instant);
 impl Drop for Span {
     fn drop(&mut self) {
-        let dt = self.1.elapsed().as_nanos() as u64;
-        self.0.total.fetch_add(dt, Relaxed);
-        self.0.peak.fetch_max(dt, Relaxed);
-        self.0.calls.fetch_add(1, Relaxed);
+        self.0.note(self.1.elapsed());
     }
 }
 pub(crate) static FISHER: Cost = Cost::new();

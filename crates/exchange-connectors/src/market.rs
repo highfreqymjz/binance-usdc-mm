@@ -94,6 +94,9 @@ impl MarketAdapter {
     ) -> &std::collections::BTreeMap<mm_core::input::PublicStream, Redeliveries> {
         &self.redeliveries
     }
+    pub(crate) fn epoch(&self) -> u64 {
+        self.ingress_epoch
+    }
     pub fn disconnect(&mut self) -> Result<()> {
         self.ingress_epoch = self
             .ingress_epoch

@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 285;
+pub const STATE_VERSION: u32 = 286;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -1086,6 +1086,13 @@ pub enum EventOf<C, M, D, R, F> {
         /// The frame arrived on the public connection and proves it alive at
         /// its receive time; the kernel then refreshes derived feed health.
         public_transport: bool,
+    },
+    /// Queued quotes of one public connection with nothing between them, in
+    /// receive order: each is applied as an `EvidenceApplied` of its own at
+    /// its own apply time, in one record (`QuoteRun`).
+    EvidenceRun {
+        frames: Vec<F>,
+        applied_ns: Vec<u64>,
     },
     ModelFault {
         reason: String,
@@ -2249,6 +2256,8 @@ mod operating_wealth;
 mod exit;
 mod order_indexes;
 mod event_commit;
+mod quote_run;
+pub use quote_run::QuoteRun;
 mod receipt;
 mod model_install;
 mod event_reducer;
@@ -2370,6 +2379,10 @@ fn shell(event: &Event) -> Option<(ShellEvent, usize)> {
         Event::EvidenceApplied { frame: _, applied_ns, public_transport } => (
             EventOf::EvidenceApplied { frame: Slot(0), applied_ns: *applied_ns, public_transport: *public_transport },
             1,
+        ),
+        // One slot for all elements: its text is every frame's, joined.
+        Event::EvidenceRun { frames: _, applied_ns } => (
+            EventOf::EvidenceRun { frames: vec![Slot(0)], applied_ns: applied_ns.clone() }, 1,
         ),
         Event::ServiceResponse { id, raw: _ } => (EventOf::ServiceResponse { id: *id, raw: Slot(0) }, 1),
         Event::InstallModel { model: _, now_ns, memory_cut, cuts_verified } => (
@@ -2751,7 +2764,7 @@ impl Engine {
     }
     fn observation_only(&self, event: &Event) -> bool {
         match event {
-                Event::EvidenceFrame(_) | Event::EvidenceApplied { .. } => {
+                Event::EvidenceFrame(_) | Event::EvidenceApplied { .. } | Event::EvidenceRun { .. } => {
                     self.journal_class(event) == Class::Routine
                 }
                 Event::OfficialMark(_)
@@ -2831,6 +2844,7 @@ impl Engine {
             Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } if public(frame) => {
                 Class::Routine
             }
+            Event::EvidenceRun { frames, .. } if frames.iter().all(|frame| public(frame)) => Class::Routine,
             Event::StreamRoundTrip { .. } => Class::Routine,
             // A budget reduction can still stop allocating calibration state
             // when observations have reached the WAL's safety reserve.
@@ -3341,35 +3355,10 @@ impl Engine {
     /// the same passive boundary used for a new quote. Withdraw that
     /// generation only. A crossed observation is never a private fill.
     pub fn prepare_crossed_cancels(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
-        if !self.state.config.contract.capabilities.cancel || self.state.active_orders().len() == 0 {
-            return Ok(());
-        }
-        let Some(top) = self.state.economic_bbo_at(now_ns)? else { return Ok(()) };
-        let top_ms = self.state.public_sources.get(crate::input::PublicStream::BookTicker.source())
-            .and_then(|cursor| cursor.last.as_ref()?.transaction_ms);
-        let mut commands = Vec::new();
-        for (&id, managed) in self.state.active_orders() {
-            let order = &managed.order;
-            if managed.reduce_only || order.pending != Pending::None || order.remaining_bound() <= 0 {
-                continue;
-            }
-            if (order.side > 0 && managed.price >= top.ask) || (order.side < 0 && managed.price <= top.bid) {
-                // A late acknowledgement may refer to a generation that
-                // did not exist at this quote. Equal ms gives no ordering.
-                if self.state.generation_effective_ms(id, managed.generation)
-                    .is_some_and(|effect| top_ms.is_none_or(|ms| ms <= effect))
-                {
-                    continue;
-                }
-                let key = OrderKey { id, generation: managed.generation };
-                if self.state.reported_full(&key, order.total) { continue; }
-                commands.push(Command {
-                    id: self.state.next_command_id()?.checked_add(commands.len() as u64)
-                        .ok_or("crossed cancel identity overflow")?,
-                    action: Action::Cancel { key },
-                });
-            }
-        }
+        let commands = self.state.crossed_orders(now_ns)?.into_iter().enumerate().map(|(n, key)| Ok(Command {
+            id: self.state.next_command_id()?.checked_add(n as u64).ok_or("crossed cancel identity overflow")?,
+            action: Action::Cancel { key },
+        })).collect::<Result<Vec<_>>>()?;
         if !commands.is_empty() {
             self.apply(Event::Prepare {
                 origin:CommandOrigin::CrossedBook,
@@ -4024,14 +4013,20 @@ impl Engine {
             encoder.finish().and_then(|mut file|file.flush()).map_err(|e|e.to_string())?;
             Ok(count)
         }).map_err(|e|e.to_string())?;
+        // A failed receiver propagates its IO error on join.
+        self.tap_observer(move |seq,hash,event,state| {
+            let _=tx.send((seq,hash,event.clone(),state.public_replay_cut()));
+        })?;
+        Ok(handle)
+    }
+    /// Show every accepted record to `see` before the learning observer.
+    pub fn tap_observer(&mut self, mut see: impl FnMut(u64,[u8;32],&Event,&Arc<State>) + Send + 'static) -> Result<()> {
         let mut learner=self.observer.take().ok_or("missing public learner")?;
         self.set_observer(move |seq,hash,event,state| {
-            let item=(seq,hash,event.clone(),state.public_replay_cut());
+            see(seq,hash,&event,state);
             learner(seq,hash,event,state);
-            // A failed receiver propagates its IO error on join.
-            let _=tx.send(item);
         });
-        Ok(handle)
+        Ok(())
     }
 }
 
@@ -4043,76 +4038,5 @@ impl State {
     }
 }
 
-#[test]
-#[ignore="requires public study cuts"]
-fn replay_public_cuts() {
-    use std::io::BufRead;
-    let replay=||{
-        let input=std::fs::File::open(std::env::var_os("ETH_CUTS").unwrap()).unwrap();
-        let mut lines=std::io::BufReader::new(flate2::read::MultiGzDecoder::new(input)).lines();
-        let (mut seq,config,fingerprint):(u64,Config,String)=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        let mut state=State::new(config).unwrap();
-        state.apply_committed(&Event::BindAdapter{fingerprint},&mut None).unwrap();
-        state.apply_committed(&Event::BeginPublicStudy,&mut None).unwrap();
-        let mut counts=[0_u64;4];
-        let mut summary=Vec::new();
-        let mut timings=Vec::new();
-        let mut identities=Vec::new();
-        for line in lines {
-            let (i,hash,mut event,expected):(u64,[u8;32],Event,_)=serde_json::from_str(&line.unwrap()).unwrap();
-            assert_eq!(i,seq+1);
-            seq=i;
-            match &mut event {
-                Event::InstallModel{cuts_verified,..}|Event::InstallControl{cuts_verified,..}|Event::SwitchModel{cuts_verified,..}=>{
-                    *cuts_verified=true;counts[1]+=1;
-                }
-                Event::Decision{..}=>counts[2]+=1,
-                Event::HealthSystem{..}=>counts[3]+=1,
-                _=>{}
-            }
-            let start=std::time::Instant::now();
-            let mut next=state.clone();
-            let cloned=start.elapsed().as_nanos();
-            // Serialized cuts lose the immutable identity cache populated
-            // by Model::encoded. Charge its reconstruction to total too.
-            if let Event::SwitchModel{model,..}|Event::InstallModel{model,..}=&event {
-                let identity=std::time::Instant::now();
-                model.sha256().unwrap();
-                identities.push(identity.elapsed().as_nanos());
-            }
-            next.apply_committed(&event,&mut None).unwrap_or_else(|e|panic!("cut {i}: {e}"));
-            next.bind_model_install(&event,i,hash);
-            assert_eq!(next.public_replay_cut(),expected,"cut {i}");
-            counts[0]+=1;
-            summary.push((expected,next.model_install.as_ref().map(|x|x.sequence),next.model_unavailable.is_some(),
-                next.execution.orders.len(),next.commands.len(),next.ledger.position));
-            state=next;
-            let total=start.elapsed().as_nanos();
-            let group=match event {
-                Event::InstallModel{..}|Event::InstallControl{..}|Event::SwitchModel{..}=>"install",
-                Event::EvidenceApplied{public_transport:true,..}=>"public",
-                _=>"other",
-            };
-            timings.push((cloned,total,group));
-        }
-        for group in ["clone","total","install","public","other"] {
-            let mut ns=timings.iter().filter_map(|&(copy,elapsed,kind)| match group {
-                "clone"=>Some(copy),
-                "total"=>Some(elapsed),
-                _ if kind==group=>Some(elapsed),
-                _=>None,
-            }).collect::<Vec<_>>();
-            if ns.is_empty() { continue; }
-            ns.sort_unstable();
-            eprintln!("{group} ns count={} p50={} p99={} max={} sum={}",ns.len(),ns[ns.len()/2],ns[ns.len()*99/100],ns.last().unwrap(),ns.iter().sum::<u128>());
-        }
-        eprintln!("identity within total ns count={} sum={}",identities.len(),identities.iter().sum::<u128>());
-        assert!(counts[0]>0);
-        eprintln!("records installs decisions health={counts:?} last={seq}");
-        summary
-    };
-    let a=replay();
-    let b=replay();
-    assert_eq!(a.len(),b.len());
-    for (i,(x,y)) in a.iter().zip(&b).enumerate(){assert_eq!(x,y,"event {i}");}
-}
+#[cfg(test)]
+mod replay_tests;

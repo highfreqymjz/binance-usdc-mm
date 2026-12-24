@@ -751,11 +751,12 @@ impl Session {
     fn apply_frame(
         &mut self,
         engine: &mut Engine,
-        frame: Frame,
+        frame: impl Into<std::sync::Arc<Frame>>,
         apply_ns: u64,
         public_transport: bool,
         live_ingress: bool,
     ) -> Result<u64> {
+        let frame = frame.into();
         crate::stage_marks::stamp(crate::stage_marks::Mark::Decode);
         let private_frame = frame.source.starts_with("private/");
         let repeated = engine.state().public_duplicate(&frame)?
@@ -788,7 +789,7 @@ impl Session {
             engine.state().funded_remainder(&frame, apply_ns)
         } else { None };
         let sequence = engine.apply(Event::EvidenceApplied {
-            frame: std::sync::Arc::new(frame),
+            frame,
             applied_ns: apply_ns,
             public_transport,
         })?;
@@ -806,6 +807,11 @@ impl Session {
             }
             return Ok(sequence);
         }
+        self.review_frame(engine, source, apply_ns)?;
+        Ok(sequence)
+    }
+    /// The review a committed frame, or the last quote of a run, asks for.
+    fn review_frame(&mut self, engine: &mut Engine, source: ReviewSource, apply_ns: u64) -> Result<()> {
         let reviewed_cut = engine.state().sequence;
         if self.defer_economic_review {
             // The live ingress driver closes this review immediately or
@@ -821,7 +827,7 @@ impl Session {
         if engine.state().sequence != reviewed_cut {
             self.refresh_health(engine, apply_ns)?;
         }
-        Ok(sequence)
+        Ok(())
     }
     /// The official rules and limits of one exchangeInfo reply become the
     /// canonical authority observation. `rules` and `evidence_hash` (the
@@ -898,16 +904,13 @@ impl Session {
     /// duplicates, the connection epoch and the book's sequence are checked
     /// here and the frame committed once. The frame's bytes are not read
     /// again.
-    pub(crate) fn public_decoded_at(
+    fn public_decoded_at(
         &mut self,
         engine: &mut Engine,
-        frame: PublicFrame,
-        receive_ns: u64,
+        arrival: PublicArrival,
         apply_ns: u64,
-        connection: Option<u32>,
-        wall_time_ns: Option<u64>,
-        sampled_receive_ns: Option<u64>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<()> {
+        let PublicArrival { frame, receive_ns, connection, wall_time_ns, sampled_receive_ns } = arrival;
         if sampled_receive_ns.is_some_and(|sampled| sampled > receive_ns) {
             return Err("sampled public receive time exceeds the ordered receipt time".into());
         }
@@ -962,7 +965,7 @@ impl Session {
                     if let Some(cursor) = cursor {
                         self.market.count_redelivery(observation, cursor);
                     }
-                    return Ok(None);
+                    return Ok(());
                 }
                 Err(reason) => {
                     engine.apply(Event::ModelFault {
@@ -1041,7 +1044,7 @@ impl Session {
                     now_ns: apply_ns,
                 })?;
             }
-            return result.map(Some);
+            return result.map(|_| ());
         }
         // Any frame on the public connection proves it alive at `receive_ns`;
         // health derived while committing this frame must already see that.
@@ -1064,7 +1067,7 @@ impl Session {
             awaiting_bridge = Some(awaiting);
             let Some(mut frame) = frame else {
                 self.refresh_health(engine, apply_ns)?;
-                return Ok(None);
+                return Ok(());
             };
             frame.wall_time_ns = wall_time_ns.unwrap_or(0);
             // Canonical facts, including BookInvalid, must reach the durable
@@ -1081,7 +1084,7 @@ impl Session {
                 .source_sequences
                 .get(&source)
                 .is_some_and(|(seq, h)| *seq == sequence && *h == hash);
-            result.map(Some)
+            result.map(|_| ())
         })();
         if let Some(awaiting) = awaiting_bridge
             && (committed.is_ok() || facts_committed)
@@ -1089,20 +1092,21 @@ impl Session {
             self.market.set_awaiting_bridge(awaiting);
         }
         match committed {
-            Ok(sequence) => Ok(sequence),
+            Ok(()) => Ok(()),
             Err(reason) => {
                 if !facts_committed {
                     self.last_public_transport_ns = previous;
                     self.last_depth_transport_ns = previous_depth;
                 }
-                // A rejected source event cannot leave a previously usable
-                // model quoting through an unidentified gap or conflict.
-                engine.apply(Event::ModelFault {
-                    reason: format!("public evidence rejected: {reason}"),
-                })?;
-                Err(reason)
+                Err(Self::refuse_public(engine, reason)?)
             }
         }
+    }
+    /// A rejected source event cannot leave a previously usable model
+    /// quoting through an unidentified gap or conflict.
+    fn refuse_public(engine: &mut Engine, reason: String) -> Result<String> {
+        engine.apply(Event::ModelFault { reason: format!("public evidence rejected: {reason}") })?;
+        Ok(reason)
     }
     /// One user data frame as the stream worker decoded it (`stream::Body`);
     /// `Err` when the worker found it not to be valid evidence. The frame's
@@ -1725,3 +1729,5 @@ enum Review {
 
 mod decision;
 mod private_evidence;
+mod quotes;
+pub(crate) use quotes::PublicArrival;

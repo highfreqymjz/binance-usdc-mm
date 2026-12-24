@@ -77,7 +77,7 @@ impl Probe {
     }
     pub fn record(
         &mut self,
-        engine: &mm_core::engine::Engine,
+        state: &mm_core::engine::State,
         px: [i64; 2],
         tx: u64,
         clock: &impl Fn() -> Result<u64>,
@@ -86,7 +86,7 @@ impl Probe {
             return Ok(());
         }
         let start = clock()?;
-        let rates = engine.state().public_service_dynamics();
+        let rates = state.public_service_dynamics();
         let result = rates.and_then(|law| {
             let r = law.rates(&law.initial);
             let tilt = [0, 1].map(|s| r[s] / (r[0] + r[1]) / self.share[s]);

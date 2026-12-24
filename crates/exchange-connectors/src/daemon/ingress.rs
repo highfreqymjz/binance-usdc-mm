@@ -203,6 +203,17 @@ impl Ingress {
 }
 
 impl Ingress {
+    /// The next record in receive order if it is a quote of `connection`
+    /// received by `through_ns`. Every other record stays, and nothing is
+    /// waited for.
+    pub(super) fn take_quote(&mut self, connection: u32, through_ns: u64)
+        -> Option<(stream::Record, crate::model_lifecycle::resource_pressure::IngressLease)>
+    {
+        if self.ready() != Some(0) { return None; }
+        self.heads[0].take_if(|(handed, _)| handed.as_ref().is_ok_and(|(record, _)|
+            record.is_quote() && record.connection == connection && record.receive_ns <= through_ns))?.0.ok()
+    }
+
     /// At most one corroborating ORDER delta may precede the fee.
     /// Each handoff must be the next record in global receive order.
     pub(super) fn take_fee_evidence(&mut self, connection: u32, lite: &crate::private::Fill,
@@ -277,4 +288,38 @@ fn ingress_preserves_ties_inflight_order_and_final_drain() {
     drop(public);
     assert!(matches!(q.next(), Ok(Err((false, _)))));
     assert!(matches!(q.next(), Err(mpsc::TryRecvError::Disconnected)));
+}
+
+#[test]
+fn only_the_next_queued_quote_is_taken() {
+    let (mut public, rx0) = lane();
+    let (mut private, rx1) = lane();
+    let stamps = [0, 0].map(|n| Arc::new(std::sync::atomic::AtomicU64::new(n)));
+    let mut q = Ingress::new(rx0, rx1, stamps.clone(), Instant::now(), 100);
+    let handed = |quote, connection, at| -> Handed {
+        Ok((stream::Record::sample(quote, connection, at), admit_ingress(false, 0).unwrap()))
+    };
+    let at = |taken: Option<(stream::Record, IngressLease)>| taken.map(|(record, _)| record.receive_ns);
+    // Nothing queued: nothing is waited for.
+    assert_eq!(at(q.take_quote(1, 100)), None);
+    for item in [handed(true, 1, 10), handed(true, 1, 11), handed(false, 1, 12), handed(true, 1, 13), handed(true, 2, 14)] {
+        public.send(item).unwrap();
+    }
+    // A private frame stamped first and still in flight.
+    stamps[1].store(10, Ordering::SeqCst);
+    assert_eq!(at(q.take_quote(1, 100)), None);
+    stamps[1].store(0, Ordering::SeqCst);
+    assert_eq!(at(q.take_quote(1, 9)), None);
+    assert_eq!(at(q.take_quote(1, 100)), Some(10));
+    // A private record between two quotes.
+    private.send(handed(false, 1, 11)).unwrap();
+    assert_eq!(at(q.take_quote(1, 100)), None);
+    assert!(q.next().is_ok_and(|item| item.is_ok_and(|(record, _)| !record.is_quote())));
+    assert_eq!(at(q.take_quote(1, 100)), Some(11));
+    // Another stream, then another connection.
+    assert_eq!(at(q.take_quote(1, 100)), None);
+    assert!(q.next().is_ok_and(|item| item.is_ok_and(|(record, _)| record.receive_ns == 12)));
+    assert_eq!(at(q.take_quote(1, 100)), Some(13));
+    assert_eq!(at(q.take_quote(1, 100)), None);
+    assert_eq!(at(q.take_quote(2, 100)), Some(14));
 }

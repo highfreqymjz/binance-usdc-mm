@@ -726,6 +726,8 @@ impl State {
                 // committed facts at `applied_ns`, once (`apply_committed`).
                 self.clock_ns = *applied_ns;
             }
+            // `apply_committed` applies each quote of a run as its own frame.
+            Event::EvidenceRun { .. } => return Err("a quote run cannot be nested".into()),
             Event::EvidenceFrame(frame) => {
                 frame.validate()?;
                 if frame.identity != self.config.contract.identity {

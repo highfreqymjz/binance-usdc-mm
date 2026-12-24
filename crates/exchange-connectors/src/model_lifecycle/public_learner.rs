@@ -861,7 +861,6 @@ impl PublicState {
         &mut self,
         spec: &crate::learning_window::Spec,
         sequence: u64,
-        hash: [u8; 32],
         before: &Arc<State>,
         event: &Event,
         after: &Arc<State>,
@@ -875,7 +874,6 @@ impl PublicState {
             _ => None,
         };
         if let Some(reason) = coverage_break {
-            self.position = Some((sequence, hash));
             self.official_mark.interrupt(sequence, reason);
             self.official_mark.interrupt_trades();
             if let Some(gate) = &mut self.gate {
@@ -935,7 +933,6 @@ impl PublicState {
                 !frame.batch_trade_time_qualified(before.last_public_trade.as_ref()),
             )?;
         }
-        self.position = Some((sequence, hash));
         Ok(())
     }
 
@@ -1303,7 +1300,9 @@ impl PublicState {
         Ok(())
     }
 
-    pub(super) fn begin_live(&mut self, cut: (u64, [u8; 32])) {
+    /// The last record wholly observed: the cut that fits and publications
+    /// name. Inside a run of quotes it is still the record before the run.
+    pub(super) fn reached(&mut self, cut: (u64, [u8; 32])) {
         self.position = Some(cut);
     }
 

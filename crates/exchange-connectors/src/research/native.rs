@@ -14,13 +14,30 @@ use std::{
 };
 
 pub(super) struct Source {
-    pub rx: mpsc::Receiver<(Record, u64, u64)>,
-    pub queued: Arc<AtomicU64>,
+    rx: mpsc::Receiver<(Record, u64, u64)>,
+    queued: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<Result<()>>>,
     pub duration: Duration,
 }
 impl Source {
+    fn taken(&self, (record, _, charge): (Record, u64, u64)) -> Record {
+        self.queued.fetch_sub(charge, Ordering::AcqRel);
+        record
+    }
+    /// The next record, waited for. None: the reader ended.
+    pub fn recv(&self) -> Option<Record> {
+        self.rx.recv().ok().map(|item| self.taken(item))
+    }
+    /// The next record if it is already queued, was received by `through`
+    /// and is a quote inside the study period. Anything else is left in `held`.
+    pub fn next_quote(&self, held: &mut Option<Record>, through: u64, period: Option<(u64, Duration)>) -> Option<Record> {
+        if held.is_none() {
+            *held = self.rx.try_recv().ok().map(|item| self.taken(item));
+        }
+        held.take_if(|record| record.is_quote() && record.receive_ns <= through
+            && period.is_none_or(|(begin, duration)| Duration::from_nanos(record.receive_ns - begin) < duration))
+    }
     pub fn finish(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
@@ -163,4 +180,30 @@ fn one_public_snapshot_only_after_routes() {
     assert!(accepts(0, Kind::PublicRead));
     assert!(!accepts(0, Kind::WsConnect));
     assert!(!accepts(1, Kind::WsCommandHandshake));
+}
+
+#[test]
+fn a_run_takes_queued_quotes_and_holds_the_first_other_record() {
+    let (send, rx) = mpsc::channel();
+    let source = Source {
+        rx, queued: Arc::new(AtomicU64::new(50)), stop: Arc::new(AtomicBool::new(false)), worker: None,
+        duration: Duration::from_nanos(30),
+    };
+    let period = Some((10, source.duration));
+    let mut held = None;
+    let at = |record: Option<Record>| record.map(|record| record.receive_ns);
+    assert_eq!(at(source.next_quote(&mut held, 100, period)), None);
+    for (quote, receive_ns) in [(true, 20), (true, 25), (false, 30), (true, 35), (true, 40)] {
+        send.send((Record::sample(quote, 1, receive_ns), receive_ns, 10)).unwrap();
+    }
+    assert_eq!(at(source.next_quote(&mut held, 100, period)), Some(20));
+    assert_eq!(at(source.next_quote(&mut held, 24, period)), None);
+    assert_eq!(at(source.next_quote(&mut held, 25, period)), Some(25));
+    assert_eq!(at(source.next_quote(&mut held, 100, period)), None);
+    assert_eq!(at(held.take()), Some(30));
+    assert_eq!(at(source.next_quote(&mut held, 100, period)), Some(35));
+    // The study ends at its duration, never inside a run.
+    assert_eq!(at(source.next_quote(&mut held, 100, period)), None);
+    assert_eq!(at(held), Some(40));
+    assert_eq!(source.queued.load(Ordering::Acquire), 0);
 }

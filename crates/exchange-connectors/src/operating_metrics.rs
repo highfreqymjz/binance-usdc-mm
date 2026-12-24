@@ -1103,10 +1103,11 @@ impl OperatingMetrics {
     }
 
     /// Count dequeued wire frames before Core acceptance or deduplication.
-    pub fn note_market_cpu(&mut self, start: u64) {
+    /// The CPU since `start` applied `records` public records in one commit.
+    pub fn note_market_cpu(&mut self, start: u64, records: u64) {
         if let Some(ns) = thread_cpu_ns().and_then(|t| t.checked_sub(start)) {
             self.each(|totals| {
-                totals.market_cpu[0] += 1;
+                totals.market_cpu[0] += records;
                 totals.market_cpu[1] = totals.market_cpu[1].saturating_add(ns);
                 totals.market_cpu[2] = totals.market_cpu[2].max(ns);
             });
