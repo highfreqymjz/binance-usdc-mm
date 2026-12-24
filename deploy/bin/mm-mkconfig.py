@@ -214,9 +214,12 @@ def size_core_wal(config, directory, minimum):
     config["maximum_core_wal_bytes"] = wal
 
 
-def inherit_stream_budget(report, symbol, budget):
-    """Import one certified predecessor on the same exclusive deployment."""
-    if (report["certified_stop"] is not True or report["instrument"] != symbol
+def inherit_stream_budget(report, budget):
+    """Import one certified predecessor on the same exclusive deployment and
+    return its identity. The connection budget belongs to the egress address,
+    so the predecessor may have traded another symbol."""
+    if (report["certified_stop"] is not True
+            or not re.fullmatch("[A-Za-z0-9_]{1,64}", report["instrument"])
             or not re.fullmatch("[a-f0-9]{64}", report["head_sha256"])
             or report["head_sequence"] <= 0):
         raise Refused("invalid predecessor ledger identity")
@@ -235,6 +238,8 @@ def inherit_stream_budget(report, symbol, budget):
     budget["latest_server_lower_ms"] = cut["lower_ms"]
     budget["blocked_until_ms"] = cut["blocked_until_ms"]
     budget["throttle_streak"] = cut["throttle_streak"]
+    return {"symbol": report["instrument"], "head_sequence": report["head_sequence"],
+            "head_sha256": report["head_sha256"]}
 
 
 def prepare_live(args, directory):
@@ -256,15 +261,17 @@ def prepare_live(args, directory):
         raise Refused("previous account still under venue cooldown")
     evidence = read_evidence(BINARY, args.venue, args.symbol, directory, bounds, "instruments", "/fapi/v1/exchangeInfo")
     config = live_initial_config(policy, args, evidence["normalized"], directory, bounds)
+    inherited = None
     if predecessor is not None:
-        inherit_stream_budget(predecessor, args.symbol, config["core"]["requests"]["budget"])
+        inherited = inherit_stream_budget(predecessor, config["core"]["requests"]["budget"])
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
         config[field] = os.path.join(directory, filename)
     config["execution"]["authority"] = os.path.join(directory, "authority.json")
     size_core_wal(config, directory, policy["minimum_wal_bytes"])
     publish_config(directory, config, BINARY, args.venue, args.symbol)
-    return {"config": os.path.join(directory, "config.json"), "symbol": args.symbol, "instruments_sha256": evidence["source"]["body_sha256"]}
+    return {"config": os.path.join(directory, "config.json"), "symbol": args.symbol, "instruments_sha256": evidence["source"]["body_sha256"],
+            "predecessor": inherited}
 
 
 def main(argv=None):

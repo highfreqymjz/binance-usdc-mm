@@ -139,9 +139,14 @@ record_bound() {
   python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["maximum_record_bytes"])' "$dir/config.json"
 }
 
+# The contract this instance trades. mm.env may already name the next one.
+instance_symbol() {
+  python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binding"]["contract"]["identity"]["instrument"])' "$dir/config.json"
+}
+
 ledger_report() {
   as_mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
-      --environment live --symbol "$(as_mm printenv SYMBOL)" \
+      --environment live --symbol "$(instance_symbol)" \
       --maximum-bytes "$(record_bound)" wal-verify --wal "$1" "${@:2}"
 }
 
@@ -705,6 +710,8 @@ case $1 in
     [[ $(as_mm printenv ENVIRONMENT) == live && $(as_mm printenv VENUE) == binance ]] || exit 78
     [[ ! -L $dir && ! -L $dir/config.json && ! -e $dir/emergency/core.wal && ! -e $dir/handback.pending ]] ||
       { echo "finish stop before starting a new Trader" >&2; exit 3; }
+    [[ ! -f $dir/config.json || $(instance_symbol) == "$(as_mm printenv SYMBOL)" ]] ||
+      { echo "$env names another symbol than the instance: retire it first" >&2; exit 78; }
     previous=
     if [[ -L /opt/mm/current ]]; then
       previous=$(realpath -e /opt/mm/current)

@@ -14,7 +14,23 @@ v1.0 发布源码、数学及权威不变量、#408 第一阶段资格及维护�
 
 `retire` 用已安装程序从同一份核清的账本导出链头、连接窗口和冷却状态，先持久化到实例目录旁的 `.stream-cut.json`，再归档旧目录。旧程序不能导出时停止归档。新配置按窗口继承 observed + attempted + reserved，全部记为已用，不转移旧请求 ID。配置持久化后，交接凭据存入新目录的 `stream-predecessor.json`。重启只恢复 WAL。没有前序证据的首次安装仍需等未知窗口结束。
 
+连接额度属于出口 IP，不属于合约，所以前序实例可以是另一个交易对。干净停机、链头、连接池、限额和窗口的检查不变。前序交易对记在 `stream-predecessor.json` 的 `instrument`，以及写入部署日志的建账结果 `predecessor` 中。
+
 例：窗口容量 300，已观察 296，已尝试 2，预留 1，可用 1。公开流需两条连接，不能只建立第一条。跨窗口尝试在所有可能窗口保留扣计。公开流还要有快照额度，私有流还要有 listen key 额度。每次实际发送仍逐笔申请许可。
+
+## 更换交易对
+
+一个实例只交易建账时的合约，换合约必须新建账户账本。严格按以下顺序执行，前一步未成功不做下一步。
+
+1. `bash deploy/bin/mm-deploy.sh stop tokyo`，直到确认平仓并核清。
+2. `bash deploy/bin/mm-deploy.sh retire tokyo`，归档旧实例并导出连接额度。
+3. 在目标机把 `/etc/mm/mm.env` 的 `SYMBOL` 改为新合约，其他行不动。同时把 `deploy/live.json` 的 `symbol` 改为同一合约并提交到 main。`live.json` 提前改动会使旧实例的 `upgrade-watchdog` 被拒绝。
+4. 维护者本人在交易所把新合约设为逐仓、5 倍杠杆，关闭自动追加保证金，保持单向持仓，并确认显示结果。程序只读取核对，不会代为设置。
+5. `bash deploy/bin/mm-deploy.sh start tokyo`。
+
+`stop`、`retire` 和 Watchdog 从实例自己的 `config.json` 读取交易对，提前改了 `mm.env` 也不影响旧实例的停机、保护和归档（Watchdog 部分须待包含此行为的发布安装后生效）。旧实例仍在时，`start` 发现 `mm.env` 与它的交易对不同就拒绝，不做任何切换。
+
+第 4 步未完成时 `start` 拒绝建账，不会发单，但会留下空的 `/var/lib/mm/mm`，此后的 `start` 会报告 `missing config on an existing instance`。设置好后先用 `sudo rmdir /var/lib/mm/mm` 移除这个空目录（非空时 `rmdir` 会拒绝，须先核查内容），再重新 `start`。
 
 ## 发布反馈
 
