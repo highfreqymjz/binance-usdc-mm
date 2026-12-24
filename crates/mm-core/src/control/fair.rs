@@ -25,15 +25,14 @@ pub(crate) use calibration::Calibration;
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceRisk {
-    /// Coefficients of the imbalance and Hawkes displacements in the price,
-    /// and those two displacements.
+    /// Ticks per unit of external touch imbalance and per tick of Hawkes
+    /// displacement in the price, and those two regressors.
     pub weights: [f64; 2],
-    pub forecast_ticks: [f64; 2],
-    /// Variance from the imbalance intensities and from the coefficients.
-    pub imbalance: f64,
+    pub regressors: [f64; 2],
+    /// Variance from the coefficients.
     pub combination: f64,
-    /// Four parameter parts, impact, imbalance, combination.
-    pub estimator_sigma_ticks: [f64; 7],
+    /// Four parameter parts, impact, combination.
+    pub estimator_sigma_ticks: [f64; 6],
     pub variance_bounds: [f64; 2],
     /// Upper cross contribution for unidentified dependence across estimators.
     pub dependence_upper: f64,
@@ -466,7 +465,7 @@ impl<'a> Projection<'a> {
         // Cancel exposure has its own measured distribution and hard lifetime.
         let (horizon_ns, scores) = calibration.select(model, upper)?;
         let weights = scores.weights();
-        let drift = calibration.drift(horizon_ns, features);
+        let imbalance = *features.get(1).ok_or("missing measured imbalance")?;
         let mut integrals = Counts::new();
         let mut integrate = |ns| -> Result<std::sync::Arc<[f64]>> {
             let counts = match integrals.entry(ns) {
@@ -779,7 +778,7 @@ impl<'a> Projection<'a> {
             side_lag_qv[1 - k] += early[j] * c.second;
         }
         let raw = projected_price(mid, contribution);
-        let forecasts = [drift.map_or(0., |d| d.change), raw - mid];
+        let regressors = [imbalance, raw - mid];
         let horizon_qv = second.iter().sum::<f64>();
         if let (Some(qv), Some(observed)) = (&mut inventory_qv, calibration.inventory_mid_qv(inventory_horizon_ns)) {
             *qv = qv.max(observed);
@@ -808,7 +807,7 @@ impl<'a> Projection<'a> {
         let mut f = Fair {
             partial_depth: false,
             amend,
-            risk: PriceRisk { weights, forecast_ticks: forecasts, ..PriceRisk::default() },
+            risk: PriceRisk { weights, regressors, ..PriceRisk::default() },
             timing,
             entry_clock_supported,
             service_ns,
@@ -822,7 +821,7 @@ impl<'a> Projection<'a> {
             horizon_ns,
             mid,
             raw,
-            price: combined_price(mid, weights, forecasts),
+            price: combined_price(mid, weights, regressors),
             paired_windows: 0,
             effective_windows: 0.,
             uncertainty_ticks: impact_se_ticks,
@@ -855,8 +854,7 @@ impl<'a> Projection<'a> {
         scores.apply(
             &mut f,
             parameter.map(|v| scale * v),
-            weights[0].powi(2) * drift.map_or(0., |d| d.variance),
-            scores.combination_variance(weights, forecasts)?,
+            scores.combination_variance(weights, regressors)?,
         )?;
         if f.jump_second_moment.contains(&None) {
             // A partial signed projection still has to carry whole-book
@@ -879,8 +877,8 @@ fn projected_price(mid: f64, contribution: [f64; 2]) -> f64 {
     mid + contribution.iter().sum::<f64>()
 }
 
-fn combined_price(mid: f64, weights: [f64; 2], forecasts: [f64; 2]) -> f64 {
-    mid + (weights[0] * forecasts[0] + weights[1] * forecasts[1])
+fn combined_price(mid: f64, weights: [f64; 2], regressors: [f64; 2]) -> f64 {
+    mid + (weights[0] * regressors[0] + weights[1] * regressors[1])
 }
 
 #[test]

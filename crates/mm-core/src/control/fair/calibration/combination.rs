@@ -1,6 +1,6 @@
-//! Published displacement as a nonnegative combination of two forecasts.
-//! Moments come only from closed, non-overlapping windows of one horizon,
-//! each pairing the realized displacement with forecasts frozen at its origin.
+//! Published displacement as a nonnegative regression, through the origin,
+//! on the external touch imbalance and the Hawkes displacement. Each closed
+//! window pairs the realized displacement with both regressors at its origin.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -66,17 +66,21 @@ struct Fit {
 }
 
 impl Fit {
+    fn scaled(&self, weight: f64) -> Self {
+        Self {
+            gram: self.gram.map(|v| v * weight),
+            squared: self.squared.map(|v| v * weight * weight),
+            covariance: self.covariance.map(|v| v * weight),
+            energy: self.energy * weight,
+            mass: self.mass * weight,
+            mass_squared: self.mass_squared * weight * weight,
+        }
+    }
+
     /// A window whose forecast is absent or zero says nothing about the
     /// coefficient. It only ages the evidence.
     fn with(&self, decay: f64, f: [f64; 2], y: f64, tested: bool) -> Result<Self> {
-        let mut next = Self {
-            gram: self.gram.map(|v| v * decay),
-            squared: self.squared.map(|v| v * decay * decay),
-            covariance: self.covariance.map(|v| v * decay),
-            energy: self.energy * decay,
-            mass: self.mass * decay,
-            mass_squared: self.mass_squared * decay * decay,
-        };
+        let mut next = self.scaled(decay);
         if tested {
             accumulate(&mut next.gram, f, 1.);
             accumulate(&mut next.squared, f, 1.);
@@ -130,6 +134,20 @@ impl Combination {
             ],
             joint: self.joint.with(decay, f, y, tested == [true; 2])?,
         })
+    }
+
+    /// The imbalance evidence of this horizon for another one, weighted by
+    /// the time the two share as nested windows. Repeated transfers never
+    /// weigh more than a direct one. A Hawkes displacement is a forecast
+    /// over its own horizon and does not transfer.
+    pub(super) fn transferred(&self, from_ns: u64, to_ns: u64) -> Self {
+        let overlap = from_ns.min(to_ns) as f64 / from_ns.max(to_ns) as f64;
+        Self { alone: [self.alone[0].scaled(overlap), Fit::default()], joint: Fit::default() }
+    }
+
+    /// Ticks per unit of imbalance on the imbalance alone.
+    pub(super) fn imbalance_slope(&self) -> Option<f64> {
+        self.alone[0].weights().map(|a| a[0])
     }
 
     pub(super) fn weights(&self) -> [f64; 2] {
