@@ -525,27 +525,7 @@ pub(crate) fn aligned_row(classes: &[QuantityImpact], features: &[f64]) -> Resul
 
 pub(crate) struct ImpactCut {
     pub moments:Vec<ConditionalImpact>,
-    terms:Vec<(usize,usize,f64,f64)>,
-    pub(crate) imbalance_slopes: Vec<f64>,
     pub(crate) ordinary_probabilities: Vec<Vec<f64>>,
-}
-impl ImpactCut {
-    pub(crate) fn variance(&self,counts:&[f64])->Result<(f64,f64,[f64;2])>{
-        if counts.len()!=self.moments.len(){return Err("impact exposure mismatch".into());}
-        let mut side=[0_f64;2];
-        let (mut diagonal,mut cross,mut scale)=(0.,0.,0.);
-        for &(i,j,v,magnitude) in &self.terms {
-            let term=counts[i]*counts[j]*v;
-            scale+=(counts[i]*counts[j]).abs()*magnitude;
-            if i==j {diagonal+=term;} else {cross+=term;}
-            if i%2==j%2 {side[1-i%2]+=term;}
-        }
-        let tol=scale*f64::EPSILON*(self.terms.len()+8) as f64;
-        if !scale.is_finite() || diagonal+cross < -tol || side.iter().any(|v|*v< -tol){
-            return Err("invalid joint impact covariance".into());
-        }
-        Ok((diagonal,cross,[0,1].map(|s| side[s].max(0.).sqrt())))
-    }
 }
 impl PriceResponse {
     pub(crate) fn impact_cut(&self,features:&[f64])->Result<ImpactCut>{
@@ -555,7 +535,6 @@ impl PriceResponse {
         // The live risk calculation also uses realized whole-market moves.
         let mut moments=Vec::new();
         let mut ordinary_probabilities=Vec::new();
-        let mut imbalance_slopes=Vec::with_capacity(self.classes.len());
         let mut influence=std::collections::BTreeMap::new();
         for (i,row) in self.classes.iter().enumerate(){
             if row.is_empty() {
@@ -565,20 +544,12 @@ impl PriceResponse {
                 }
                 moments.push(moment);
                 ordinary_probabilities.push(Vec::new());
-                imbalance_slopes.push(0.);
                 continue;
             }
             let (moment,probs,ordinary)=aligned_row(row,features)?;
             if self.impacts[i].is_none() && !probs.is_empty() {
                 return Err("aligned classes lack channel impact".into());
             }
-            // Differentiate the normalized class weights as well as the
-            // event intensities. Intercept-only diagnostic laws have no z1.
-            let slope=row.iter().zip(&probs).map(|(c,p)|
-                p*(c.jump_ticks-moment.jump_ticks)*if features.len()>1 {c.tilt[1]} else {0.}
-            ).sum::<f64>();
-            if !slope.is_finite(){return Err("invalid conditional impact sensitivity".into());}
-            imbalance_slopes.push(slope);
             ordinary_probabilities.push(ordinary);
             for (c,&p) in row.iter().zip(&probs) {
                 if p == 0. {continue;}
@@ -591,15 +562,16 @@ impl PriceResponse {
             }
             moments.push(moment);
         }
-        // Contract category pairs into same-timestamp row scores once.
+        // Contract each row's category pairs into same-timestamp scores.
         let n = moments.len();
         let mut concentration = vec![0.;n];
         let mut pairs = Vec::new();
         for ([a,b],[ww,xw,wy,xy]) in &self.normalized_cluster_products {
             let (Some(&p),Some(&q))=(influence.get(a),influence.get(b)) else {continue};
+            if a.0!=b.0 {continue;}
             let factor = p*q*if a==b {1.} else {2.};
-            if a.0==b.0 {concentration[a.0]+=factor*ww;}
-            pairs.push((a.0,b.0,factor,[*ww,*xw,*wy,*xy]));
+            concentration[a.0]+=factor*ww;
+            pairs.push((a.0,factor,[*ww,*xw,*wy,*xy]));
         }
         // Normalize each row by its own effective independent timestamp mass.
         let eps=f64::EPSILON*(self.normalized_cluster_products.len()+8) as f64;
@@ -615,33 +587,28 @@ impl PriceResponse {
                 excluded[i]=true;
                 moments[i].jump_ticks=0.;
                 moments[i].supported_mass=0.;
-                imbalance_slopes[i]=0.;
                 continue;
             }
             if !(*h>0. && 1.-*h>eps) {return Err(format!("invalid concentration for independent price clusters at row {i}: {h}"));}
             moments[i].distinct_time_mass = 1. - *h;
             *h=moments[i].distinct_time_mass.sqrt();
         }
-        let mut terms=Vec::with_capacity(pairs.len());
         let mut scales=vec![0.;n];
-        for (i,j,k,[ww,xw,wy,xy]) in pairs {
-            if excluded[i] || excluded[j] {continue;}
-            let (x,y)=(moments[i].jump_ticks,moments[j].jump_ticks);
-            let weight=k/(concentration[i]*concentration[j]);
-            let value=weight*(xy-x*wy-y*xw+x*y*ww);
-            let magnitude=weight.abs()*(xy.abs()+(x*wy).abs()+(y*xw).abs()+(x*y*ww).abs());
+        for (i,k,[ww,xw,wy,xy]) in pairs {
+            if excluded[i] {continue;}
+            let x=moments[i].jump_ticks;
+            let weight=k/concentration[i].powi(2);
+            let value=weight*(xy-x*wy-x*xw+x*x*ww);
+            let magnitude=weight.abs()*(xy.abs()+(x*wy).abs()+(x*xw).abs()+(x*x*ww).abs());
             if !value.is_finite() || !magnitude.is_finite(){return Err("nonfinite price cluster contribution".into());}
-            if i==j {
-                moments[i].standard_error+=value;
-                scales[i]+=magnitude;
-            }
-            terms.push((i,j,value,magnitude));
+            moments[i].standard_error+=value;
+            scales[i]+=magnitude;
         }
         for (i,m) in moments.iter_mut().enumerate(){
             if m.standard_error < -eps*scales[i] {return Err("negative row impact variance".into());}
             m.standard_error=m.standard_error.max(0.).sqrt();
         }
-        Ok(ImpactCut{moments,terms,ordinary_probabilities,imbalance_slopes})
+        Ok(ImpactCut{moments,ordinary_probabilities})
     }
     pub fn conditioned(&self, features: &[f64]) -> Result<Vec<ConditionalImpact>> {
         // External diagnostics require an actual observed mark.
@@ -1076,28 +1043,6 @@ fn paired_scores_preserve_reinforcement_and_cancellation() {
 }
 
 impl ResponseOperator {
-    /// First-order exposure to the observed imbalance through the complete
-    /// baseline-to-trade propagator. Keep the origin's marks frozen.
-    pub(crate) fn imbalance_sensitivity(&self, law:&Parameters, features:&[f64], ns:u64, jumps:&[f64])->Result<f64> {
-        if self.channel_rows.len()!=jumps.len() || law.channels.len()!=self.rates.len() {
-            return Err("incomplete price sensitivity".into());
-        }
-        let h=law.channels.len()*self.beta.len();
-        let mut slopes=Vec::with_capacity(law.channels.len());
-        for c in &law.channels {
-            let (p,q)=c.baseline_fractions(features)?;
-            slopes.push(c.cap*p*q*c.weights.get(1).ok_or("missing imbalance coefficient")?);
-        }
-        let mut result=0.;
-        for (i,direction) in self.directions.iter().enumerate() {
-            let Some(j)=*direction else { continue };
-            let row=self.integrated_row(i, ns as f64*1e-9)?;
-            result+=jumps[j]*row[h..].iter().zip(&slopes).map(|(r,d)|r*d).sum::<f64>();
-        }
-        if !result.is_finite(){return Err("nonfinite imbalance sensitivity".into())}
-        Ok(result)
-    }
-
     /// Adjoint Frechet derivative of the full marked-flow integral.
     /// The last coordinate accumulates price. Differentiating exp(B t)
     /// includes all descendants, not only the first excitation.
@@ -1468,60 +1413,6 @@ impl ResponseOperator {
         Ok((count,shift,qv))
     }
 
-    fn integrated_row(&self, side: usize, seconds: f64) -> Result<Vec<f64>> {
-        let n = self.rates[side].len();
-        if !(seconds.is_finite() && seconds >= 0.) || seconds > self.maximum_seconds {
-            return Err("outside marked-flow horizon".into());
-        }
-        let largest = 1u128 << (self.nodes.len() - 1);
-        let whole = ((seconds / self.step_seconds).floor() as u128).min(largest);
-        let remainder = (seconds - whole as f64 * self.step_seconds).clamp(0.0, self.step_seconds);
-        // A single dyadic node already contains the exact row used by
-        // the composition below, with no remainder or preceding offset.
-        if remainder == 0. && whole.is_power_of_two() {
-            let row = &self.nodes[whole.trailing_zeros() as usize].counts[side];
-            if row.iter().any(|value| !value.is_finite()) {
-                return Err("conditional price response overflow".into());
-            }
-            return Ok(row.clone());
-        }
-        // cᵀΦ(r) = Σ_{m≥0} r^{m+1} cᵀD^m/(m+1)!, with ‖D‖r ≤ 1/2.
-        let mut term: Vec<f64> = self.rates[side].iter().map(|value| value * remainder).collect();
-        let mut out = term.clone();
-        let mut next = vec![0.0; n];
-        if remainder > 0.0 {
-            let mut converged = false;
-            for order in 1..=64u32 {
-                row_times(&term, &self.drift, n, &mut next);
-                let scale = remainder / f64::from(order + 1);
-                let mut changed = false;
-                for index in 0..n {
-                    term[index] = next[index] * scale;
-                    let before = out[index];
-                    out[index] += term[index];
-                    changed |= before != out[index];
-                }
-                if !changed {
-                    converged = true;
-                    break;
-                }
-            }
-            if !converged { return Err("unresolved response row integral".into()); }
-        }
-        // Φ(a + b) = Φ(b) + Φ(a)e^{Db} over the binary digits of `whole`.
-        for (level, node) in self.nodes.iter().enumerate() {
-            if whole >> level & 1 == 1 {
-                row_times(&out, &node.propagator, n, &mut next);
-                for index in 0..n {
-                    out[index] = node.counts[side][index] + next[index];
-                }
-            }
-        }
-        if out.iter().any(|value| !value.is_finite()) {
-            return Err("conditional price response overflow".into());
-        }
-        Ok(out)
-    }
 
     fn project(&self, row: &[f64], h: &[Vec<f64>], base: &[f64]) -> Result<f64> {
         if h.len() != self.rates.len() || base.len() != h.len() || h.iter().any(|v| v.len() != self.beta.len())
@@ -1768,8 +1659,7 @@ fn unaligned_volume_is_not_a_zero_jump_or_a_veto() {
     let cut=r.impact_cut(&[1.]).unwrap();
     assert_eq!(cut.moments[2].jump_ticks,6.);
     assert_eq!(cut.moments[2].standard_error,0.);
-    let (diag,cross,side)=cut.variance(&[0.,1.,0.]).unwrap();
-    assert!((diag+cross-1.).abs()<1e-12 && (side[0]-1.).abs()<1e-12);
+    assert!((cut.moments[1].standard_error-1.).abs()<1e-12);
     r.normalized_cluster_products.retain(|(key,_)| key[0] != (2,0));
     assert!(r.impact_cut(&[1.]).is_err());
 }
