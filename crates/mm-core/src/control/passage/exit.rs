@@ -158,7 +158,11 @@ impl<'a> Tape<'a> {
                 i + 1
             };
         }
+        let mut row = Vec::<(u64, bool, i64)>::new();
         let mut prints = Vec::<(u64, i128)>::new();
+        // Millisecond of a print behind our price and the volume that can
+        // have served the queue before it. Nothing is ahead afterwards.
+        let mut cleared = Vec::<(u64, i128)>::new();
         let mut sizes = Vec::<(u64, i64)>::new();
         for s in 0..2 {
             let r = 1 - s;
@@ -174,6 +178,7 @@ impl<'a> Tape<'a> {
                 }
                 sizes.clear();
                 prints.clear();
+                cleared.clear();
                 let mut volume = 0i128;
                 let origin = spells[begin][0].start_ms;
                 for j in begin..stop {
@@ -182,19 +187,35 @@ impl<'a> Tape<'a> {
                     sizes.push((ms, p.shown?[r]));
                     sizes.extend(p.sizes.iter().map(|(t, d)| (ms + *t, d[r])));
                     tree[base + j][s].ms = p.duration_ms;
-                    if let Some(row) = spells[j].iter().find(|x| x.side == r && x.distance == 0) {
-                        for &(t, v) in &row.prints {
-                            // A print tied only to the opposite quote's move
-                            // remains at our price. The own boundary is ambiguous.
-                            if t == p.duration_ms && j + 1 == stop {
-                                continue;
-                            }
-                            volume = volume.checked_add(i128::from(v))?;
-                            prints.push((ms + t, volume));
+                    row.clear();
+                    row.extend(spells[j].iter().filter(|x| x.side == r).flat_map(|x| {
+                        x.prints.iter().map(|&(t, v)| (t, x.distance > 0, v))
+                    }));
+                    row.sort_unstable_by_key(|x| x.0);
+                    for same in row.chunk_by(|a, b| a.0 == b.0) {
+                        let t = same[0].0;
+                        // A print tied only to the opposite quote's move
+                        // remains at our price. The own boundary is ambiguous.
+                        if t == p.duration_ms && j + 1 == stop {
+                            continue;
                         }
+                        let sum = |behind| {
+                            same.iter()
+                                .filter(|x| x.1 == behind)
+                                .try_fold(0i128, |a, x| a.checked_add(x.2.into()))
+                        };
+                        let through = sum(true)?;
+                        // Their order inside the millisecond is unknown. The
+                        // queue takes the prints at our price first.
+                        volume = volume.checked_add(sum(false)?)?;
+                        if through > 0 {
+                            cleared.push((ms + t, volume));
+                        }
+                        volume = volume.checked_add(through)?;
+                        prints.push((ms + t, volume));
                     }
                 }
-                let (mut u, mut v) = (0usize, 0usize);
+                let (mut u, mut v, mut w) = (0usize, 0usize, 0usize);
                 for j in begin..stop {
                     let entry = spells[j][0].start_ms - origin;
                     let served = if let Some(delay) = restart[r] {
@@ -205,6 +226,9 @@ impl<'a> Tape<'a> {
                         }
                         while v < prints.len() && prints[v].0 <= t {
                             v += 1;
+                        }
+                        while w < cleared.len() && cleared[w].0 <= t {
+                            w += 1;
                         }
                         let before = if v == 0 { 0 } else { prints[v - 1].1 };
                         let mut ahead = sizes[u].1;
@@ -220,7 +244,10 @@ impl<'a> Tape<'a> {
                                 }
                             }
                         }
-                        (volume - before - i128::from(ahead)).clamp(0, i128::from(cap)) as i64
+                        let ahead = cleared
+                            .get(w)
+                            .map_or(i128::from(ahead), |x| i128::from(ahead).min(x.1 - before));
+                        (volume - before - ahead).clamp(0, i128::from(cap)) as i64
                     } else {
                         0
                     };
@@ -449,4 +476,41 @@ fn cached_index_separates_publications_commands_and_order_limits() {
     let copy: Arc<[ServicePath]> = paths.to_vec().into();
     let fresh = Tape::published(&copy, [Some(2_000_000); 2], 1, 2).unwrap();
     assert!(!Arc::ptr_eq(&fresh.index, &late.index));
+}
+
+#[test]
+fn a_print_behind_the_exit_price_clears_the_queue_for_each_generation() {
+    let row = |start_ms, ask, distance, prints| ServicePath {
+        start_ms,
+        best: [7, ask],
+        shown: Some([50, 50]),
+        sizes: vec![],
+        side: 0,
+        distance,
+        duration_ms: 10,
+        continuation_ms: 10,
+        prints,
+        jump_twice: 1,
+        continuation_twice: 1,
+        weight: 1.,
+    };
+    // One bid stay over two ask moves. Fifty lots are ahead at each entry.
+    let paths = [
+        row(100, 8, 0, vec![(2, 4)]),
+        row(100, 8, 2, vec![(2, 3), (10, 5)]),
+        row(110, 9, 0, vec![(4, 6)]),
+        row(110, 9, 1, vec![(5, 2), (10, 9)]),
+    ];
+    let served = |paths: &[ServicePath], delay| {
+        let t = Tape::new(paths, [Some(delay); 2], 100, 1).unwrap();
+        t.index.first.iter().map(|x| x[1].1).collect::<Vec<_>>()
+    };
+    // Four same-millisecond lots may precede the first deeper print. The
+    // second generation enters behind a new queue, cleared at 115.
+    assert_eq!(served(&paths, 0), [16, 2]);
+    assert_eq!(served(&paths, 3_000_000), [13, 2]);
+    // A deeper print tied to the own boundary certifies nothing.
+    assert_eq!(served(&paths, 5_000_000), [13, 0]);
+    // Four lots at our own price leave fifty ahead.
+    assert_eq!(served(&paths[..1], 0), [0]);
 }
