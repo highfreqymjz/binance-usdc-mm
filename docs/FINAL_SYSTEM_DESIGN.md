@@ -1,17 +1,5 @@
 # ETHUSDC 连续双侧报价数学规范
 
-### 距离条件冲击与逐档退出
-
-[定义、对照和验收范围](ETHUSDC_DURABILITY.md)。verification/durability.py 用上一带分侧成交簇选取报价距离，无支持则等待。terminal_depth.py 对可核对的深度估算退出。逐带最差情景累计毛值仍负，未接管生产，NotVerified。
-
-### ETHUSDC 报价距离实验
-
-[数据、公式及验收](ETHUSDC_IMPACT.md)。verification/reversal.py 按上一带的成交穿透尺度与下一盘口事件冲击形成限价，由 operating.py 统一回放。未指定固定期限。对照通过部分经济检查，但撮合时序和样本集中度会改变盈亏符号，仅保留为研究候选，生产 NotVerified。
-
-### ETHUSDC 跨代 FIFO 经营与撤单验证
-
-[实现、会计恒等式和 14 份录制带验收](ETHUSDC_OPERATING.md)。verification/operating.py 统一处理保留、重排、补单、撤销和库存优先。conditional_score.py 按真实成交时间差枚举撤销延迟断点。696 条公开反事实情景守恒，穿价与余仓假设影响结论，未取得私人确认或稳定增量证据。生产资格 NotVerified。
-
 2026-12-23 · 本地实现合同。实现边界见[实现文档](QUOTE_IMPLEMENTATION.md)。生产资格 NotVerified。保留[资金、授权与恢复不变量](SYSTEM_INVARIANTS.md)和[真实经营口径](HFT_VOLUME.md)。历史版本只通过 Git 追溯，不提供兼容通道。
 
 ## 确定性服务与联合价值研究边界

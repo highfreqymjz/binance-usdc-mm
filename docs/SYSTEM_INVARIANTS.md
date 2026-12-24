@@ -38,7 +38,7 @@ Trader 按本地单调接收序号提交真实市场、账户、订单与命令�
 
 ### 2.2 账户事实、命令合同与资源
 
-查询优先正式支持的等价 WS，REST 仅用于必要启动/变更核验、历史与后台核账、无等价接口的按身份查询及独立保护，不在逐行情同步决策路径执行。市场及账户事实的所需官方资源包括 `/fapi/v1/exchangeInfo`、`/fapi/v1/time`、`/fapi/v1/depth`、`/fapi/v1/premiumIndex`、`/fapi/v3/account`、`/fapi/v3/positionRisk`、`/fapi/v1/accountConfig`、`/fapi/v1/symbolConfig`、`/fapi/v1/leverageBracket`、`/fapi/v1/commissionRate`、`/fapi/v1/openOrders`、`/fapi/v1/openAlgoOrders`、`/fapi/v1/order`、`/fapi/v1/userTrades`、`/fapi/v1/income`、`/fapi/v1/apiTradingStatus`、`/fapi/v1/rateLimit/order`、`/fapi/v1/fundingInfo` 与 `/fapi/v1/fundingRate`。端点是否仍适用、权限、签名、参数、响应字段和权重必须以部署时官方 USDⓈ-M 文档和目标账户响应验收；列入本合同不代表当前代码已接通或账户已有权限。按端点当前查询参数取数并按事实身份去重。当前 `/fapi/v1/income` 使用 `startTime`/`endTime` 查询，不使用已移除的 `page` 参数；`/fapi/v1/userTrades` 仅支持最近 3 个月历史查询。系统长期留存自己的成交、费用及 Funding 核账证据，不以 REST 历史接口充当审计归档。
+查询优先正式支持的等价 WS，REST 仅用于必要启动/变更核验、历史与后台核账、无等价接口的按身份查询及独立保护，不在逐行情同步决策路径执行。市场及账户事实的所需官方资源包括 `/fapi/v1/exchangeInfo`、`/fapi/v1/time`、`/fapi/v1/depth`、`/fapi/v1/premiumIndex`、`/fapi/v3/account`、`/fapi/v3/positionRisk`、`/fapi/v1/accountConfig`、`/fapi/v1/symbolConfig`、`/fapi/v1/leverageBracket`、`/fapi/v1/openOrders`、`/fapi/v1/openAlgoOrders`、`/fapi/v1/order`、`/fapi/v1/userTrades`、`/fapi/v1/income`、`/fapi/v1/apiTradingStatus`、`/fapi/v1/rateLimit/order`、`/fapi/v1/fundingInfo` 与 `/fapi/v1/fundingRate`。端点是否仍适用、权限、签名、参数、响应字段和权重必须以部署时官方 USDⓈ-M 文档和目标账户响应验收；列入本合同不代表当前代码已接通或账户已有权限。按端点当前查询参数取数并按事实身份去重。当前 `/fapi/v1/income` 使用 `startTime`/`endTime` 查询，不使用已移除的 `page` 参数；`/fapi/v1/userTrades` 仅支持最近 3 个月历史查询。系统长期留存自己的成交、费用及 Funding 核账证据，不以 REST 历史接口充当审计归档。
 
 Binance 当前 REST 语义进一步约束这些查询的解释：`GET /fapi/v1/apiTradingStatus` 是签名的 `USER_DATA` 查询，省略 `symbol` 时按 IP 权重 10 返回各合约指标及 `ACCOUNT` 指标，提供 `symbol` 时权重为 1；只有达到记录阈值的指标才会出现在 `indicators` 中。返回的 `value`、`triggerValue`、`isLocked` 与 `plannedRecoverTime` 是交易所状态证据，不能替代本地逐订单归属的 UFR/ICR 等统计。该接口用于完整恢复证明与轻量账户健康刷新，响应必须包含布尔型 `isLocked`，锁定或畸形响应阻止健康授予；已知锁定的留存、解除和恢复按[运行手册的交易限制恢复](OPERATIONS.md#交易限制恢复)验收。`GET /fapi/v1/rateLimit/order` 是签名的 `USER_DATA` 查询，IP 权重为 1，返回 `rateLimitType`、`interval`、`intervalNum` 和 `limit` 等配置，不是当前已用额度计数；该配置须在完整恢复时解析，并逐维核对本地订单计数预算的时间窗和容量。已用请求计数仍从实际响应头和本地已发送请求事实维护。`GET /fapi/v1/fundingInfo` 返回发生 Funding cap/floor 或周期调整的合约记录，IP 权重为 0。该接口与 `fundingRate` 在 `limit ≤ 200` 时共享每 5 分钟 500 次/IP 配额；`fundingRate` 在 `limit > 200` 时使用独立的每 5 分钟 100 次/IP 配额。空 `fundingInfo` 数组只表示没有被该接口报告的调整记录，不能解释为 主合约 不存在标准 Funding 规则，标准规则需结合合约信息及实时 Funding 一并确认。`GET /fapi/v1/fundingRate` 的 `startTime` 与 `endTime` 均为包含端点；两者都省略时，交易所只返回最近 200 条，即使请求的 `limit` 为 1000。带时间范围时结果按升序返回，超过 `limit` 时从 `startTime` 起截断。`limit` 默认 100、最大 1000，响应包含 `symbol`、`fundingRate`、`fundingTime`、`markPrice` 和自 2026-07-23 起提供的 `rateType`；其合法值为 `Regular` 与 `Special`，前者是常规 Funding，后者是由股票股息产生的额外 Funding。v1.0 仅支持原生加密资产标的的 USDⓈ-M 永续合约；股票、ETF、其他分红或公司行为产品不在经营域内。启动/规则变更时用官方合约类别及产品规则验证此范围，不按 symbol 字符串特判，不在逐事件估值中重复判断。未来经济核、参考传播、终端处置及其发布合同仅建模 Regular Funding；删除 Special 前瞻日历、预测、专用分支/状态维度、覆盖资格门和相应重复计算，不因缺少 Special 前瞻来源阻止非平仓分支。`Special` 仅在已有真实历史记录/私有现金身份的解析、去重、恢复与核账边界保留；不得并入 Regular 费率估计、不得删除或抹零真实未结现金责任。支持范围内若出现意外 Special 或产品规则变化，后台核实事实与产品资格，保留已发生责任并按既有保护规则处理不适用产品；不新增分红预测器。公开历史费率不等于实际现金，实际账户现金仍以 `/fapi/v1/income` 的身份化结算记录为准。历史遍历必须按最后一条 `fundingTime` 推进窗口、在边界重叠时按 `(symbol, fundingTime, rateType)` 去重，并显式检测未推进或空页，不能把单次查询当作完整历史。
 
@@ -57,9 +57,9 @@ Binance 当前 REST 语义进一步约束这些查询的解释：`GET /fapi/v1/a
 ## 3. 资本、授权、精度及配置
 
 
-完整自融资净现金相对当前正财富的期望有限效用是唯一生产经济目标。生产传播自融资累计现金矩，读数按同一真实财富转换为有限效用区间；Funding、费用、成交、价格变化与终端责任沿同一路径核算，不把事件 log 当作现金矩输入。不得叠加线性 PnL、旧 μ/γ、库存风险惩罚或资源影子价格。实际权益、保证金及阶梯、负债、清算、在途最大可达义务、请求额度、所有者授权与保护共同决定合法价量域。
+经济目标以[数学与算法规范](FINAL_SYSTEM_DESIGN.md)为准，库存成本是其中的一项。本文件只约束账务、权限与保护。Funding、费用、成交、价格变化与终端责任沿同一账务路径核算，不重复计入。实际权益、保证金及阶梯、负债、清算、在途最大可达义务、请求额度、所有者授权与保护共同决定合法价量域。
 
-请求窗、保证金、在途责任和保护约束进入合法行动域。库存价格变化进入自融资现金，额外风险指标只作诊断。
+请求窗、保证金、在途责任和保护约束进入合法行动域。库存价格变化进入自融资现金。
 
 规范物理状态不引入财富网格，改变保证金、后继责任或合法性的路径差异必须保留；价值发布为物理状态上的累计现金一、二阶矩和条件矩边界，决策在 cut 的共同真实财富上转换为效用区间。账务 Mark 与经济 BBO 的基差只转换一次。Funding 日历序号确保每笔结算只入账一次。x=C/W，非负时取 ln(1+x)，负时取 x−x²/2，非正终值仍计全部责任；强平可部分发生，保险基金不保证权益非负。有限状态投影的未展开行是首次退出边界，必须携带状态依赖证书，否则为 Unknown；缺失行从不给续值。
 
