@@ -1,5 +1,64 @@
 use super::*;
 
+// One 4 KiB allocation unit per active ring, not a trading or admission
+// limit. Each worker owns its producer; the service owns its consumer.
+// Only a full ring needs a handoff. Never block a socket on a slow consumer.
+pub(super) const SLOTS: usize = 4096 / std::mem::size_of::<Handed>();
+
+pub(super) struct Sender {
+    active: rtrb::Producer<Handed>,
+    next: mpsc::Sender<rtrb::Consumer<Handed>>,
+}
+
+pub(super) struct Lane {
+    active: rtrb::Consumer<Handed>,
+    next: mpsc::Receiver<rtrb::Consumer<Handed>>,
+}
+
+pub(super) fn lane() -> (Sender, Lane) {
+    let (producer, consumer) = rtrb::RingBuffer::new(SLOTS);
+    let (tx, rx) = mpsc::channel();
+    (
+        Sender { active: producer, next: tx },
+        Lane { active: consumer, next: rx },
+    )
+}
+
+impl Sender {
+    pub(super) fn send(&mut self, item: Handed) -> Result<()> {
+        if self.active.is_abandoned() {
+            return Err("evidence consumer closed".into());
+        }
+        if let Err(rtrb::PushError::Full(item)) = self.active.push(item) {
+            let (mut producer, consumer) = rtrb::RingBuffer::new(SLOTS);
+            producer.push(item).map_err(|_| "empty ingress ring full")?;
+            // Publish the successor before retiring the old producer.
+            self.next.send(consumer).map_err(|_| "evidence consumer closed")?;
+            self.active = producer;
+        }
+        Ok(())
+    }
+}
+
+impl Lane {
+    fn try_recv(&mut self) -> std::result::Result<Handed, mpsc::TryRecvError> {
+        loop {
+            if let Ok(item) = self.active.pop() {
+                return Ok(item);
+            }
+            if !self.active.is_abandoned() {
+                return Err(mpsc::TryRecvError::Empty);
+            }
+            // A final push can race the first pop. Acquire retirement,
+            // then drain the old ring completely before switching.
+            if let Ok(item) = self.active.pop() {
+                return Ok(item);
+            }
+            self.active = self.next.try_recv()?;
+        }
+    }
+}
+
 /// The two streams' ingress queues, taken in receive order (SYSTEM_INVARIANTS:
 /// the local receive sequence defines the processing order). Each queue is
 /// bounded on its own, so a full public queue never refuses a private
@@ -11,7 +70,7 @@ use super::*;
 /// the moment it was taken off its queue.
 pub(super) struct Ingress {
     /// [public, private].
-    queues: [mpsc::Receiver<Handed>; 2],
+    queues: [Lane; 2],
     /// Each queue's head, taken off the queue but not yet handed out, with
     /// its place in the receive order.
     heads: [Option<(Handed, u64)>; 2],
@@ -27,8 +86,8 @@ pub(super) struct Ingress {
 
 impl Ingress {
     pub(super) fn new(
-        public: mpsc::Receiver<Handed>,
-        private: mpsc::Receiver<Handed>,
+        public: Lane,
+        private: Lane,
         inflight: [Arc<std::sync::atomic::AtomicU64>; 2],
         origin: Instant,
         base_ns: u64,
@@ -78,7 +137,15 @@ impl Ingress {
     /// that read is either queued by then or still stamped, and one stamped
     /// after it was received after the held head.
     fn ready(&mut self) -> Option<usize> {
-        let stamps = [0, 1].map(|side| self.inflight[side].load(Ordering::SeqCst));
+        // A held head already precedes the rest of its own queue. Only
+        // missing heads need the worker stamp, sampled before try_recv.
+        let stamps = [0, 1].map(|side| {
+            if self.heads[side].is_none() && !self.closed[side] {
+                self.inflight[side].load(Ordering::SeqCst)
+            } else {
+                0
+            }
+        });
         self.fill(0);
         self.fill(1);
         let side = self.first()?;
@@ -87,15 +154,15 @@ impl Ingress {
         let waiting = self.heads[other].is_none()
             && !self.closed[other]
             && stamps[other] != 0
-            && stamps[other] < order;
+            && (stamps[other] < order || (other == 1 && stamps[other] == order));
         (!waiting).then_some(side)
     }
 
     /// Whether a record may be taken now: Disconnected once both workers are
     /// gone and nothing of theirs is left.
-    pub(super) fn poll(&mut self) -> std::result::Result<(), mpsc::TryRecvError> {
-        if self.ready().is_some() {
-            Ok(())
+    fn ready_side(&mut self) -> std::result::Result<usize, mpsc::TryRecvError> {
+        if let Some(side) = self.ready() {
+            Ok(side)
         } else if self.closed == [true, true] && self.first().is_none() {
             Err(mpsc::TryRecvError::Disconnected)
         } else {
@@ -103,10 +170,13 @@ impl Ingress {
         }
     }
 
+    pub(super) fn poll(&mut self) -> std::result::Result<(), mpsc::TryRecvError> {
+        self.ready_side().map(|_| ())
+    }
+
     /// The next record in receive order.
     pub(super) fn next(&mut self) -> std::result::Result<Handed, mpsc::TryRecvError> {
-        self.poll()?;
-        let side = self.first().ok_or(mpsc::TryRecvError::Empty)?;
+        let side = self.ready_side()?;
         self.heads[side].take().map(|(handed, _)| handed).ok_or(mpsc::TryRecvError::Empty)
     }
 
@@ -121,7 +191,7 @@ impl Ingress {
     pub(super) fn queued(&mut self) -> bool {
         self.fill(0);
         self.fill(1);
-        self.first().is_some()
+        self.heads.iter().any(Option::is_some)
     }
 
     /// Place in the receive order of the record taken next among the heads
@@ -186,4 +256,25 @@ fn adjacent_fee_requires_same_execution_and_explicit_commission() {
     full.quantity = lite.quantity;
     full.external_id.push('0');
     assert!(!completes_fee(&lite, &full));
+}
+
+#[test]
+fn ingress_preserves_ties_inflight_order_and_final_drain() {
+    let (public, rx0) = lane();
+    let (private, rx1) = lane();
+    let stamps = [0, 0].map(|n| Arc::new(std::sync::atomic::AtomicU64::new(n)));
+    let mut q = Ingress::new(rx0, rx1, stamps.clone(), Instant::now(), 100);
+    // Use transport notices to avoid constructing synthetic account evidence.
+    q.heads[0] = Some((Err((false, String::new())), 20));
+    stamps[1].store(19, Ordering::SeqCst);
+    assert!(matches!(q.next(), Err(mpsc::TryRecvError::Empty)));
+    q.heads[1] = Some((Err((true, String::new())), 20));
+    stamps[1].store(0, Ordering::SeqCst);
+    assert!(q.poll().is_ok());
+    assert!(matches!(q.next(), Ok(Err((true, _)))));
+    assert_eq!(q.held_receive_ns(), Some(20));
+    drop(private);
+    drop(public);
+    assert!(matches!(q.next(), Ok(Err((false, _)))));
+    assert!(matches!(q.next(), Err(mpsc::TryRecvError::Disconnected)));
 }

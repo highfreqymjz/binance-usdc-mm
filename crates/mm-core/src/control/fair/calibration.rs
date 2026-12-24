@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 mod study;
 
 type SelectedWindow = (u64, f64, f64, f64, f64);
-type ResearchPanels = BTreeMap<String, BTreeMap<(u64, bool), (u64, Comparison, Vec<serde_json::Value>)>>;
+type Labels = imbl::Vector<std::sync::Arc<serde_json::Value>>;
+type ResearchPanels = BTreeMap<String, BTreeMap<(u64, bool), (u64, Comparison, Labels)>>;
 
 /// Calendar-time residual life of completed constant-mid intervals.
 /// A gap censors both adjacent intervals. No fictitious initial price change.
@@ -61,7 +62,7 @@ pub(crate) struct Calibration {
     next_price_horizon_ns: Option<u64>,
     last_failure: Option<String>,
     window_failure: Option<(u64, String)>,
-    scores: BTreeMap<u64, Scores>,
+    scores: std::sync::Arc<BTreeMap<u64, Scores>>,
     masked: MaskedMid,
     // Fixed space coverage even when adaptive horizon keys retire. Never
     // pooled into the estimator or used as independent observations.
@@ -70,15 +71,11 @@ pub(crate) struct Calibration {
     #[serde(skip)]
     study: Option<Box<study::Study>>,
     #[serde(skip)]
-    research: Option<ResearchPanels>,
+    research: Option<std::sync::Arc<ResearchPanels>>,
     basis_matured: u64,
     interrupted: u64,
     expired: u64,
     pending: BTreeMap<u64, Origin>,
-    #[serde(skip)]
-    probes: BTreeMap<u64, Origin>,
-    #[serde(skip)]
-    measured_probes: Vec<serde_json::Value>,
     opened: Option<(u64, u64, f64, f64)>,
 }
 
@@ -122,8 +119,8 @@ struct Origin {
     normal_lots: [Option<i64>; 2],
     before_consumption: [Option<f64>;2],
     start_ns: u64,
-    jumps: Vec<f64>,
-    errors: Vec<f64>,
+    jumps: std::sync::Arc<[f64]>,
+    errors: std::sync::Arc<[f64]>,
     imbalance: f64,
     last_imbalance: Option<f64>,
     sensitivity: Option<f64>,
@@ -470,14 +467,14 @@ impl Calibration {
         // A completed midpoint plateau belongs to the instrument, not the
         // Hawkes parameter coordinates. Never bridge an incomplete interval.
         let price_clock = self.price_clock.censored();
-        *self = Self {price_clock, research: self.research.take(), measured_probes: std::mem::take(&mut self.measured_probes), ..Default::default()};
+        *self = Self {price_clock, research: self.research.take(), ..Default::default()};
     }
 
     // Frozen jump contributions are indexed by market row. A new aligned
     // quantity class within the same basis cannot change an open label.
     pub(crate) fn trade(&mut self, side: i8, row: Option<usize>, now: u64, normal: Option<i64>, features: Option<&[f64]>) -> Result<()> {
         if let Some(study) = &mut self.study { study.trade(side); }
-        for o in self.pending.values_mut().chain(self.probes.values_mut()).filter(|o| now <= o.end) {
+        for o in self.pending.values_mut().filter(|o| now <= o.end) {
             // EventKind::impact_index uses Ask then Bid at every level.
             if now <= o.start_ns { continue; }
             let side_index = usize::from(side > 0);
@@ -487,7 +484,7 @@ impl Calibration {
             let Some(row) = row else { continue };
             if let Some(audit) = &mut o.audit { audit.trade(row, features); }
             let jump = o.jumps.get(row).ok_or("missing frozen trade impact")?;
-            *o.errors
+            *std::sync::Arc::make_mut(&mut o.errors)
                 .get_mut(row)
                 .ok_or("missing frozen count exposure")? += jump;
         }
@@ -516,7 +513,7 @@ impl Calibration {
         model: &Model,
         upper: u64,
     ) -> Result<(u64, &Scores)> {
-        if self.basis != model.market_basis_sha256()? {
+        if self.basis != model.market_basis_ref()? {
             return Err("Fair Value basis warming".into());
         }
         // The public clock is independent of order state. Each required
@@ -554,7 +551,14 @@ impl Calibration {
         scales.sort_unstable();
         scales.dedup();
         self.support_ns = support;
-        self.scores.retain(|h, _| self.public_ns.binary_search(h).is_ok());
+        self.retire_scores();
+    }
+
+    fn retire_scores(&mut self) {
+        let active=&self.public_ns;
+        if self.scores.keys().any(|h|active.binary_search(h).is_err()) {
+            std::sync::Arc::make_mut(&mut self.scores).retain(|h,_|active.binary_search(h).is_ok());
+        }
     }
 
     pub(crate) fn observe_clock(&mut self, model: &Model, now: u64, mid: f64, until: u64) {
@@ -572,17 +576,17 @@ impl Calibration {
         now: u64,
         mid: f64,
         until: u64,
-        micro: Option<f64>,
+        micro: impl FnOnce() -> Option<f64>,
         features: &[f64],
         memory: impl FnOnce() -> Result<&'a [Vec<f64>]>,
     ) -> Result<Option<crate::control::evaluation::LiveForecast>> {
-        let basis = model.market_basis_sha256()?;
+        let basis = model.market_basis_ref()?;
         let response = model.public_response.as_deref().map_err(Clone::clone)?;
         if self.basis != basis {
             let clock = std::mem::take(&mut self.price_clock);
             self.reset_basis();
             self.price_clock = clock;
-            self.basis = basis;
+            self.basis = basis.to_owned();
         }
         self.opened = None;
         self.last_failure = None;
@@ -601,21 +605,10 @@ impl Calibration {
             self.support_ns = support;
             self.public_ns.clear();
             self.public_ns.push(support);
-            self.scores.retain(|&h, _| h == support);
+            self.retire_scores();
         }
         for &h in &self.public_ns {
             if !self.pending.contains_key(&h) { due.push(h); }
-        }
-        // Evaluation endpoints only. Never enter the pricing clock or its scores.
-        const STUDY_NS: [u64;3] = [50_000_000,100_000_000,250_000_000];
-        let mut probe_due = Vec::new();
-        if self.research.is_some() {
-            for h in STUDY_NS {
-                if h <= support && !self.probes.contains_key(&h) {
-                    probe_due.push(h);
-                    if !due.contains(&h) { due.push(h); }
-                }
-            }
         }
         if due.is_empty() {
             return Ok(None);
@@ -631,19 +624,19 @@ impl Calibration {
         let marks = &cut.moments;
         op.numerical_check(memory, &base, marks)?;
         let stationary = &op.stationary;
-        let jumps: Vec<_> = marks.iter().map(|c| c.jump_ticks).collect();
+        let jumps: std::sync::Arc<[f64]> = marks.iter().map(|c| c.jump_ticks).collect();
 
         // Selection reads matured scores only. Pass the counts of the
         // selected origin directly to evaluation, never across cuts.
         let selected = self.select(model, support).ok().map(|(h, _)| h);
         let identified = marks.iter().any(|c| c.distinct_time_mass > 0.);
         let audit = self.research.as_ref().map(|_| std::sync::Arc::new(response.classes.clone()));
+        let micro = micro();
         let mut live = None;
         for h in due {
-            let pricing = self.public_ns.contains(&h) && !self.pending.contains_key(&h);
             let counts = match op.conditional_marks(memory, &base, h) {
                 Ok(counts) => counts,
-                Err(error) => { if pricing { self.window_failure = Some((h, error)); } continue; }
+                Err(error) => { self.window_failure = Some((h, error)); continue; }
             };
             let mut errors = vec![0.; jumps.len()];
             let mut count = [0.; 2];
@@ -662,7 +655,7 @@ impl Calibration {
                         stationary_shift += stationary[i] * jumps[j] * (h as f64 * 1e-9);
                     }
                     contribution[j % 2] += shift;
-                    if pricing && selected == Some(h) {
+                    if selected == Some(h) {
                         count[j % 2] += n;
                         raw += shift;
                         qv += n * marks[j].second;
@@ -672,13 +665,13 @@ impl Calibration {
             }
             // Score the displacement representable by the published price.
             let x = projected_price(mid, contribution) - mid;
-            let sensitivity = if !pricing { None } else { match op.imbalance_sensitivity(&law.parameters, features, h, &jumps) {
+            let sensitivity = match op.imbalance_sensitivity(&law.parameters, features, h, &jumps) {
                 Ok(slope) => Some(mix_sensitivity + slope),
                 Err(error) => { self.window_failure = Some((h, error)); None }
-            }};
+            };
             // An empty projection measures mid risk but has no mark law
             // to freeze as the live/reference comparison.
-            if pricing && selected == Some(h) && response.impacts.iter().any(Option::is_some) {
+            if selected == Some(h) && response.impacts.iter().any(Option::is_some) {
                 live = Some(crate::control::evaluation::LiveForecast {
                     horizon: h, change: x, moments: (count, raw, qv),
                 });
@@ -700,17 +693,12 @@ impl Calibration {
                     x,
                     discount: response.forgetting_per_second,
                     jumps: jumps.clone(),
-                    errors,
+                    errors: errors.into(),
                     imbalance,
                     last_imbalance: Some(imbalance),
                     sensitivity,
                 };
-            if pricing {
-                if probe_due.contains(&h) { self.probes.insert(h, origin.clone()); }
-                self.pending.insert(h, origin);
-            } else {
-                self.probes.insert(h, origin);
-            }
+            self.pending.insert(h,origin);
         }
         self.opened = live.as_ref().map(|f| (now, f.horizon, mid, f.change));
         Ok(live)
@@ -726,13 +714,12 @@ impl Calibration {
     pub(crate) fn carry_measurements(&mut self, previous: &Self) {
         self.price_clock = previous.price_clock.censored();
         self.research.clone_from(&previous.research);
-        self.measured_probes.clone_from(&previous.measured_probes);
     }
     /// The first read enables collection. Subsequent reads consume deltas
     /// including horizons and bases retired between successive reports.
     pub(crate) fn drain_research(&mut self) -> serde_json::Value {
         let mut rows = Vec::new();
-        for (basis, panels) in self.research.replace(BTreeMap::new()).unwrap_or_default() {
+        for (basis, panels) in self.research.replace(Default::default()).map(std::sync::Arc::unwrap_or_clone).unwrap_or_default() {
             for ((horizon_ns, selected), (matured, panel, labels)) in panels {
                 let windows: Vec<SelectedWindow> = labels.iter().filter_map(|label| {
                     label["identified"].as_bool()?.then_some(())?;
@@ -745,9 +732,6 @@ impl Calibration {
                     "selected_labels":labels, "comparison": panel.report(matured)
                 }));
             }
-        }
-        if !self.measured_probes.is_empty() {
-            rows.push(serde_json::json!({"selected_labels":[], "probe_labels":std::mem::take(&mut self.measured_probes)}));
         }
         serde_json::Value::Array(rows)
     }
@@ -798,11 +782,11 @@ impl Calibration {
                                     "before_consumption":o.before_consumption
                                 })
         };
-        let mut advance = |h:u64, o:&mut Origin, probe:bool| {
+        let mut advance = |h:u64, o:&mut Origin| {
             // A quote can meet the previous expiry but cannot bridge a gap.
             if now <= o.end {
                 if now < o.start_ns || o.valid_until < now {
-                    if !probe { self.expired += 1; }
+                    self.expired += 1;
                     return false;
                 }
                 o.last = mid;
@@ -811,20 +795,17 @@ impl Calibration {
             }
             if now >= o.end {
                 if o.valid_until <= o.end {
-                    if !probe { self.expired += 1; }
+                    self.expired += 1;
                     return false;
                 }
-                if probe {
-                    self.measured_probes.push(label(o, o.last-o.start));
-                    return false;
-                }
-                let score = self.scores.entry(h).or_default();
+                let score = std::sync::Arc::make_mut(&mut self.scores).entry(h).or_default();
                 match score.record(o) {
                     Ok(()) => {
                         self.basis_matured += 1;
                         let y = o.last - o.start;
                         self.basis_panel.record(o, y);
                         if let Some(rows) = &mut self.research {
+                            let rows=std::sync::Arc::make_mut(rows);
                             let panels = match rows.get_mut(&self.basis) {
                                 Some(panels) => panels,
                                 None => rows.entry(self.basis.clone()).or_default(),
@@ -833,7 +814,7 @@ impl Calibration {
                             *n += 1;
                             panel.record(o, y);
                             if o.published.is_some() {
-                                labels.push(label(o,y));
+                                labels.push_back(std::sync::Arc::new(label(o,y)));
                             }
                         }
                     }
@@ -843,8 +824,7 @@ impl Calibration {
             }
             true
         };
-        self.pending.retain(|&h,o| advance(h,o,false));
-        self.probes.retain(|&h,o| advance(h,o,true));
+        self.pending.retain(|&h,o| advance(h,o));
     }
     pub(crate) fn interrupt(&mut self) {
         self.interrupted += self.pending.len() as u64;
@@ -853,7 +833,6 @@ impl Calibration {
         self.study = None;
         self.masked.pending.clear();
         self.pending.clear();
-        self.probes.clear();
         self.opened = None;
     }
 }
@@ -872,7 +851,7 @@ fn zero_displacement_beats_harmful_displacement() {
         audit: None,
         end: 10, valid_until: 11, start: 100., last: 101., x: 0., discount: 0.,
         micro_change: None, start_ns: 0, identified:true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
-        jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
+        jumps: vec![].into(), errors: vec![].into(), imbalance: 0., last_imbalance: None, sensitivity: None,
     };
     scores.record(&origin).unwrap();
     assert_eq!(scores.mid_loss, 1.);
@@ -896,13 +875,17 @@ fn common_origins_do_not_impute_missing_prices_or_double_count_consumption() {
         audit: None,
         end: 10, valid_until: 20, start: 100., last: 100., x: 0.5, discount: 0.,
         micro_change: Some(0.25), start_ns: 1, identified: true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
-        jumps: vec![0., 0.], errors: vec![0., 0.], imbalance: 0., last_imbalance: None, sensitivity: None,
+        jumps: vec![0., 0.].into(), errors: vec![0., 0.].into(), imbalance: 0., last_imbalance: None, sensitivity: None,
     });
     c.trade(1,Some(0),1, Some(1), None).unwrap();
     c.trade(-1,None,2, Some(1), None).unwrap();
     assert_eq!(c.pending[&10].before_consumption,[Some(100.),None]);
     c.pending.get_mut(&10).unwrap().last = 99.5;
+    let frozen=c.clone();
+    assert!(std::sync::Arc::ptr_eq(&frozen.pending[&10].errors,&c.pending[&10].errors));
     c.trade(-1,Some(1),3, Some(1), None).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&frozen.pending[&10].jumps,&c.pending[&10].jumps));
+    assert!(!std::sync::Arc::ptr_eq(&frozen.pending[&10].errors,&c.pending[&10].errors));
     assert_eq!(c.pending[&10].before_consumption[0], Some(100.));
     c.trade(1,Some(0),11, Some(1), None).unwrap();
     let mut missing = c.pending[&10].clone();
@@ -925,7 +908,7 @@ fn common_origins_do_not_impute_missing_prices_or_double_count_consumption() {
     assert_eq!(r["hawkes_vs_mid"], -1.25);
     assert_eq!(r["micro_mse"], 1.5625);
     assert!(LossPanel::default().report()["hawkes_vs_mid"].is_null());
-    c.scores.clear();
+    std::sync::Arc::make_mut(&mut c.scores).clear();
     c.interrupt();
     assert_eq!(c.basis_matured, 2);
     assert_eq!(c.basis_panel.common.n, 1);
@@ -949,7 +932,7 @@ fn horizon_energy_tracks_published_displacement_after_forgetting() {
         audit: None,
         end: 1_000_000_000, valid_until: u64::MAX, start: mid, last: mid, x: 1., discount: 0.,
         micro_change: None, start_ns: 0, identified:true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
-        jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
+        jumps: vec![].into(), errors: vec![].into(), imbalance: 0., last_imbalance: None, sensitivity: None,
     };
     let mut s = Scores::default();
     s.record(&o).unwrap();
@@ -973,7 +956,7 @@ fn consumption_uses_frozen_direction_even_when_realized_sign_reverses() {
         audit: None,
         end: 10, valid_until: 11, start: 100., last: 102., x: 0.5, discount: 0.,
         micro_change: Some(-0.25), start_ns: 0, identified: true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None,Some(100.)],
-        jumps: vec![], errors: vec![], imbalance: 0., last_imbalance: None, sensitivity: None,
+        jumps: vec![].into(), errors: vec![].into(), imbalance: 0., last_imbalance: None, sensitivity: None,
     };
     s.record(&o).unwrap();
     o.end = 20;
@@ -991,12 +974,12 @@ fn consumption_uses_frozen_direction_even_when_realized_sign_reverses() {
 fn price_horizon_matures_before_switch_and_support_is_not_a_competing_clock() {
     let mut c = Calibration::default();
     c.update_horizons(10, 100);
-    c.scores.entry(100).or_default().validated = 50;
+    std::sync::Arc::make_mut(&mut c.scores).entry(100).or_default().validated = 50;
     c.update_horizons(20, 100);
     c.update_horizons(30, 100);
     assert_eq!(c.price_horizon_ns, Some(10));
     assert_eq!(c.horizons(), &[10,20,100]);
-    let candidate = c.scores.entry(20).or_default();
+    let candidate = std::sync::Arc::make_mut(&mut c.scores).entry(20).or_default();
     candidate.validated = 1;
     candidate.gain_mean = -1.;
     c.update_horizons(30, 100);
@@ -1043,7 +1026,7 @@ fn model_change_carries_only_completed_public_durations() {
     for (t, m) in [(1,3.),(3,4.),(9,5.)] {
         c.price_clock.observe(t,m,100,0.);
     }
-    c.scores.entry(3).or_default().validated = 1;
+    std::sync::Arc::make_mut(&mut c.scores).entry(3).or_default().validated = 1;
     let mut replacement = Calibration::default();
     replacement.carry_measurements(&c);
     c.reset_basis();
@@ -1191,4 +1174,36 @@ fn dynamic_audit_conditions_on_features_but_never_imputes_unknown_rows() {
     audit.trade(1, Some(&[0.]));
     audit.trade(0, Some(&[0.]));
     assert_eq!(audit.dynamic, None);
+}
+
+#[test]
+fn committed_cut_keeps_its_own_selected_labels_after_drain(){
+    let mut state=Calibration::default();
+    state.drain_research();
+    let append=|state:&mut Calibration,id:u64|{
+        let panels=std::sync::Arc::make_mut(state.research.as_mut().unwrap());
+        let entry=panels.entry("test".into()).or_default().entry((1,true)).or_default();
+        entry.0+=1;
+        entry.2.push_back(std::sync::Arc::new(serde_json::json!({"id":id})));
+    };
+    append(&mut state,1);
+    let mut cut=state.clone();
+    append(&mut state,2);
+    assert_eq!(cut.drain_research()[0]["selected_labels"].as_array().unwrap().len(),1);
+    assert_eq!(state.drain_research()[0]["selected_labels"].as_array().unwrap().len(),2);
+    assert_eq!(cut.drain_research(),serde_json::json!([]));
+}
+
+#[test]
+fn retirement_never_changes_a_published_score_cut() {
+    let mut c=Calibration::default();
+    std::sync::Arc::make_mut(&mut c.scores).entry(7).or_default().validated=1;
+    let previous=c.clone();
+    c.public_ns.push(7);
+    c.retire_scores();
+    assert!(std::sync::Arc::ptr_eq(&previous.scores,&c.scores));
+    c.public_ns.clear();
+    c.retire_scores();
+    assert!(c.scores.is_empty());
+    assert_eq!(previous.scores[&7].validated,1);
 }

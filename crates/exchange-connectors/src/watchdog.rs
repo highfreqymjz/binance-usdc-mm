@@ -49,7 +49,7 @@ fn executable_hash() -> Result<String> {
     if total != metadata.len() {
         return Err("watchdog executable changed during identity check".into());
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::digest_hex(&hash.finalize().into()))
 }
 fn readiness_path(authority: &Path, suffix: &str) -> PathBuf {
     let mut path = authority.as_os_str().to_owned();

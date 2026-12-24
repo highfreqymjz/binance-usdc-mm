@@ -231,15 +231,14 @@ impl State {
         }
         keys
     }
-    pub(super) fn observe_quality(&mut self, before: Option<(Ledger, u64, Option<f64>, bool)>) {
+    pub(super) fn observe_quality(&mut self, before: Option<(Ledger, u64, Option<f64>, bool)>, cut: Option<(f64,u64)>) {
         let now = self.clock_ns;
-        let cut = self.public_mid(now).ok();
         let budget = self.calibration_index_budget_bytes() as usize;
         self.realized.mark(now, cut, budget / std::mem::size_of::<(u64, [SideQuality; 2])>());
         let basis = self
             .model
             .as_ref()
-            .and_then(|m| m.market_basis_sha256().ok());
+            .and_then(|m| m.market_basis_ref().ok());
         let tick = self.config.contract.units().tick;
         if let Some((ledger, origin, pre_mid, realtime)) = before {
             let lot = self.config.contract.units().lot;
@@ -339,7 +338,7 @@ impl State {
                 }
             }
         }
-        self.realized.attribution.advance(basis.as_deref(), now, cut);
+        self.realized.attribution.advance(basis, now, cut);
     }
     pub(crate) fn quality(&self) -> Quality {
         let q = &self.realized;

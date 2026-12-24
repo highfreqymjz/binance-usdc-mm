@@ -228,7 +228,7 @@ pub(crate) fn event_turn(queued_age_ns: Option<u64>) {
 }
 
 /// The observation thread reports each pass: its Core-clock lag if the pass
-/// ended short of the records committed when it began, `None` if it reached
+/// ended short of the current committed head, `None` if it reached
 /// them or has nothing to take until the commit path goes on.
 pub(crate) fn observation_turn(lag_ns: Option<u64>) {
     let lag = lag_ns.map_or(0, |lag| lag.max(1));

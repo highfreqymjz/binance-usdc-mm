@@ -573,51 +573,6 @@ impl Totals {
         }
     }
     /// The non-zero totals by field name. A field left out is zero.
-    // Unit ratios are omitted for empty denominators. Flow and wealth
-    // use the same wall-time ledger interval including stop reductions.
-    fn continuous(&self, open: &Wealth, close: &Wealth, out: &mut Vec<(&'static str,i128)>) {
-        let both = self.both_resting_ns;
-        let inventory = self.inventory_authorized_ns();
-        let any = both.saturating_add(self.single_resting_ns);
-        for (key,n,d) in [
-            ("desired_known_authorized_ppm",self.desired_known_ns,self.authorized_ns),
-            ("desired_dual_authorized_ppm",self.desired_dual_ns,self.authorized_ns),
-            ("desired_dual_ppm",self.desired_dual_ns,self.desired_known_ns),
-            ("both_resting_ppm",both,self.authorized_ns),
-            ("single_resting_ppm",self.single_resting_ns,self.authorized_ns),
-            ("no_resting_ppm",self.no_resting_ns,self.authorized_ns),
-            ("any_resting_ppm",any,self.authorized_ns),
-            ("flat_both_resting_ppm",self.flat_both_resting_ns,self.flat_authorized_ns),
-            ("inventory_both_resting_ppm",self.inventory_both_resting_ns,inventory),
-            ("reverse_resting_ppm",self.reverse_resting_ns,inventory),
-            ("fills_with_reverse_ppm",self.fills_with_reverse_resting,self.fills_reverse_observed),
-        ] {
-            if d > 0 { out.push((key,i128::from(n)*1_000_000/i128::from(d))); }
-        }
-        let e = &self.economics;
-        if self.booking_read_errors != 0 || open.factor != close.factor || close.factor <= 0 { return; }
-        let scale = close.factor;
-        let per_second = |v:i128,ns:u64| v.checked_mul(1_000_000_000)?.checked_div(i128::from(ns));
-        if e.unflagged_fills == 0 && e.maker_notional_atoms >= 0
-            && let Some(maker) = e.maker_notional_atoms.checked_mul(scale)
-        {
-            for (key,ns) in [("maker_per_second_18",self.elapsed_ns),("maker_per_resting_second_18",any)] {
-                if let Some(rate) = per_second(maker,ns) { out.push((key,rate)); }
-            }
-        }
-        if let Some(delta) = close.marked_18.zip(open.marked_18).and_then(|(b,a)| b.checked_sub(a)) {
-            if let Some(rate) = per_second(delta,self.elapsed_ns) {
-                out.push(("net_wealth_per_second_18",rate));
-            }
-            if let Some(volume) = e.buy_notional_atoms.checked_add(e.sell_notional_atoms)
-                .and_then(|n| n.checked_mul(scale)).filter(|n| *n > 0)
-                && let Some(ppb) = delta.checked_mul(1_000_000_000).and_then(|n| n.checked_div(volume))
-            {
-                out.push(("net_wealth_per_notional_ppb",ppb));
-            }
-        }
-    }
-
     fn fields(&self, out: &mut Vec<(&'static str, i128)>) {
         let mut put = |name: &'static str, value: i128| {
             if value != 0 {
@@ -1300,30 +1255,6 @@ impl OperatingMetrics {
     }
 
 }
-
-#[test]
-fn continuous_coverage_and_economics_use_matching_units() {
-    let mut t = Totals::default();
-    let mut out = Vec::new();
-    let a = Wealth { factor: 10_000_000_000, marked_18: Some(0), ..Default::default() };
-    let b = Wealth { marked_18: Some(-1_000_000_000_000_000), ..a };
-    t.continuous(&a,&b,&mut out);
-    assert!(out.is_empty());
-    t.elapsed_ns = 2_000_000_000;
-    t.authorized_ns = 1_000_000_000;
-    t.both_resting_ns = 400_000_000;
-    t.single_resting_ns = 100_000_000;
-    t.no_resting_ns = 500_000_000;
-    t.economics.maker_notional_atoms = 100_000_000;
-    t.economics.buy_notional_atoms = 100_000_000;
-    t.continuous(&a,&b,&mut out);
-    assert!(out.contains(&("both_resting_ppm",400_000)));
-    assert!(out.contains(&("maker_per_second_18",500_000_000_000_000_000)));
-    assert!(out.contains(&("maker_per_resting_second_18",2_000_000_000_000_000_000)));
-    assert!(out.contains(&("net_wealth_per_notional_ppb",-1_000_000)));
-    assert!(!out.iter().any(|(k,_)| *k=="inventory_both_resting_ppm"));
-}
-
 
 #[test]
 fn dual_time_partitions_authorized_intervals_once() {

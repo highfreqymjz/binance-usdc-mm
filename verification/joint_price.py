@@ -85,7 +85,9 @@ def _fit(gram, rhs, diagnostics=None):
     # Each row consumes only its measured rate. A closed critical class
     # with zero immigration still fails the strict spectral test below.
     rate = rhs[:,0]/gram[0,0]
-    weights = np.r_[1., np.repeat(rate,(len(scale)-1)//len(rate))]/scale
+    # State is [kernel, channel], flattened in C order. Each kernel
+    # carries the full stationary vector, just like z.reshape(-1, _N).
+    weights = np.r_[1., np.tile(rate,(len(scale)-1)//len(rate))]/scale
     coefficients = np.stack([_balanced(g,b/scale,weights,r)/scale
                              for b,r in zip(rhs,rate)])
     mu, a = coefficients[:, 0], coefficients[:, 1:]
@@ -132,12 +134,14 @@ def _counts(mu, a, z, beta, horizon):
     return history + immigrants
 
 
-def _prediction(model, state, beta, horizon):
+def _prediction(model, state, beta, horizon, flow=False):
     mu, a, amplitudes = model
     history, immigrants = _components(mu, a, state, beta, horizon)
     counts = history + immigrants
     if not np.all((counts >= 0) & np.isfinite(counts)):
         return None
+    if flow:
+        return counts
     def displacement(n):
         return float(n[-2]*amplitudes[0] - n[-1]*amplitudes[1])
     base = mu*horizon
@@ -155,16 +159,45 @@ def _interval(z, rates, pairs, seconds):
     return g
 
 
-def forecasts(events, origins, *, details=False, diagnostics=None):
+def forecasts(events, origins, *, details=False, diagnostics=None, flow=False):
     """Return tick offsets or None per (start_ns, end_ns, fixed_beta_per_sec).
 
     events yields (visible_ns, eight event counts, absolute midpoint jump).
     Each row represents at most one price jump; tied rows share the left
     intensity. The initial packet initializes excitation, not exposure.
     """
+    if flow and not details:
+        raise ValueError("channel counts require detailed output")
     if not len(origins):
         return []
-    beta = np.asarray(origins[0][2], dtype=float)
+    beta = np.asarray(origins[0][2],dtype=float)
+    output = []
+    stream = states(events, (a for a,_,_ in origins), beta, diagnostics)
+    for (start,end,decay),(fit,frozen,state) in zip(origins,stream,strict=True):
+        if end<=start or not np.array_equal(decay,beta):
+            raise ValueError("expected positive horizons and one frozen decay vector")
+        def predict(model):
+            if model is not None:
+                try:
+                    with np.errstate(over="raise", invalid="raise", divide="raise"):
+                        return _prediction(model, state, beta, (end-start)*1e-9, flow)
+                except FloatingPointError:
+                    return None
+
+        current = predict(fit)
+        if diagnostics is not None and fit is not None and current is None:
+            diagnostics["prediction_error"] += 1
+        if details:
+            fixed = current if fit is frozen else predict(frozen)
+            output.append((current, fixed))
+        else:
+            output.append(None if current is None else current["total"])
+    return output
+
+
+def states(events, starts, beta, diagnostics=None):
+    """Freeze coefficients and memory using only packets visible by each decision."""
+    beta = np.asarray(beta, dtype=float)
     if (beta.ndim != 1 or not beta.size or not np.all(np.isfinite(beta) & (beta > 0))
             or np.unique(beta).size != beta.size):
         raise ValueError("expected distinct positive measured decays")
@@ -175,13 +208,12 @@ def forecasts(events, origins, *, details=False, diagnostics=None):
     z = np.zeros(rates.size)
     moves = np.zeros(2)
     last = None
-    output = []
     packets = groupby(events, key=itemgetter(0))
     packet = next(packets, None)
     previous = None
     fit = frozen = None
-    for start, end, decay in origins:
-        if end <= start or (previous is not None and start < previous) or not np.array_equal(decay, beta):
+    for start in starts:
+        if previous is not None and start < previous:
             raise ValueError("expected chronological origins and one frozen decay vector")
         refit = previous != start
         previous = start
@@ -231,20 +263,4 @@ def forecasts(events, origins, *, details=False, diagnostics=None):
             elif diagnostics is not None:
                 diagnostics["missing_channel"] += 1
         state = z * np.exp(-rates*((start-last)*1e-9)) if last is not None else None
-        def predict(model):
-            if model is not None:
-                try:
-                    with np.errstate(over="raise", invalid="raise", divide="raise"):
-                        return _prediction(model, state, beta, (end-start)*1e-9)
-                except FloatingPointError:
-                    return None
-
-        current = predict(fit)
-        if diagnostics is not None and fit is not None and current is None:
-            diagnostics["prediction_error"] += 1
-        if details:
-            fixed = current if fit is frozen else predict(frozen)
-            output.append((current, fixed))
-        else:
-            output.append(None if current is None else current["total"])
-    return output
+        yield fit,frozen,state

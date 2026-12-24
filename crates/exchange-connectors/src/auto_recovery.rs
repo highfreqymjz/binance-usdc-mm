@@ -226,9 +226,9 @@ fn read_wave(
                 // Validate on arrival, even while another response is pending.
                 // A light wave reports a control failure as an escalation.
                 let control = match query {
-                    Query::AccountConfig => binance_account::account_mode(binding, &response.body),
-                    Query::SymbolConfig => binance_account::symbol_mode(binding, &response.body),
-                    Query::ApiTradingStatus => binance_account::api_trading_status(&response.body)
+                    Query::AccountConfig => binance_account::account_mode(binding, &response),
+                    Query::SymbolConfig => binance_account::symbol_mode(binding, &response),
+                    Query::ApiTradingStatus => binance_account::api_trading_status(&response)
                         .and_then(|locked| if locked {
                             Err("Binance account quantitative-trading status is locked".into())
                         } else {
@@ -301,12 +301,12 @@ impl AccountPair {
         }
         let positions = answered(answers, 1)?;
         if self.position.is_none() {
-            self.position = Some(binance_account::validated_position(binding, &positions.body)?);
+            self.position = Some(binance_account::validated_position(binding, positions)?);
         }
         if answers[0].is_some() {
             let account = answered(answers, 0)?;
             self.observed = Some(binance_account::decode(
-                binding, &account.body, self.position.take().ok_or("position response absent")?,
+                binding, account, self.position.take().ok_or("position response absent")?,
                 vec![account.body_sha256(), positions.body_sha256()],
             )?);
         }
@@ -750,8 +750,7 @@ impl Recovery {
                         self.incomplete.insert("fills");
                     }
                 }
-                let cash_rows = serde_json::to_vec(&self.cash_rows).map_err(|e| e.to_string())?;
-                let cash_history_hash = crate::hash(&cash_rows);
+                let cash_history_hash = crate::json_hash(&self.cash_rows)?;
                 let cash_trading_rows = extra.iter().filter(|fact| {
                     matches!(fact, mm_core::input::Fact::Cash { capital: false, .. })
                 }).count();
@@ -803,7 +802,7 @@ impl Recovery {
                             if !timed_amendments.contains(client) {
                                 continue;
                             }
-                            let (trade_id, _) = crate::private::trade_identity(
+                            let trade_id = crate::private::trade_key(
                                 binding, &fill.symbol, &fill.external_id,
                             )?;
                             let id = binding.order_id(client)?;
@@ -902,15 +901,7 @@ impl Recovery {
                         receive_ns: now,
                         wall_time_ns: 0,
                         exchange_time_ns: None,
-                        evidence_hash: crate::hash(
-                            serde_json::to_string(&(
-                                HISTORY_SOURCE,
-                                self.end_ms,
-                                &report.snapshot_hash,
-                            ))
-                            .map_err(|e| e.to_string())?
-                            .as_bytes(),
-                        ),
+                        evidence_hash: crate::json_hash(&(HISTORY_SOURCE, self.end_ms, &report.snapshot_hash))?,
                         facts: vec![mm_core::input::Fact::FundingHistory(
                             mm_core::facts::FundingHistory {
                                 adjusted_interval_ms: self.adjusted_funding_interval_ms,
@@ -1024,7 +1015,8 @@ impl Recovery {
                     return Ok(());
                 }
                 let info = answered(&self.opening, OPENING_FUNDING_INFO)?;
-                let rows: Vec<serde_json::Value> = serde_json::from_slice(&info.body).map_err(|e| e.to_string())?;
+                let info_json = info.json("invalid funding info JSON")?;
+                let rows = info_json.as_array().ok_or("invalid funding info array")?;
                 let mut matching = rows.iter().filter(|row| row["symbol"].as_str() == Some(&binding.contract.identity.instrument));
                 let row = matching.next();
                 self.adjusted_funding_interval_ms = row.map(|row| {
@@ -1136,13 +1128,7 @@ impl Recovery {
                 if !self.algo_orders_read {
                     match io.query(engine, binding, Query::OpenAlgoOrders, None) {
                         Ok(response) => {
-                            let open = crate::reconcile::open_algo_orders(binding, &response.body)?;
-                            self.hashes.push(response.body_sha256());
-                            engine.apply(Event::AlgoOrdersObserved {
-                                open,
-                                now_ns: io.now_ns()?,
-                                evidence_hash: response.body_sha256(),
-                            })?;
+                            observe_algo_orders(engine, binding, &response, &mut self.hashes, || io.now_ns())?;
                             self.algo_orders_read = true;
                         }
                         Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
@@ -1156,7 +1142,7 @@ impl Recovery {
                     match io.query(engine, binding, Query::LeverageBracket, None) {
                         Ok(response) => {
                             let actual =
-                                crate::reconcile::leverage_brackets(binding, &response.body)?;
+                                crate::reconcile::leverage_brackets(binding, &response)?;
                             if !crate::reconcile::same_brackets(
                                 &actual,
                                 &binding.contract.maintenance,
@@ -1327,7 +1313,7 @@ impl Recovery {
                 }
                 let mark = answered(&self.after, 2)?;
                 self.hashes.push(mark.body_sha256());
-                self.mark = Some(decode_mark(binding, &mark.body)?);
+                self.mark = Some(decode_mark(binding, mark)?);
                 self.after.clear();
                 self.stage = Stage::Commit;
             }
@@ -1337,21 +1323,27 @@ impl Recovery {
     }
 }
 
-fn decode_mark(binding: &Binding, body: &[u8]) -> Result<i64> {
-    let v: Value = serde_json::from_slice(body).map_err(|_| "invalid mark response")?;
+fn observe_algo_orders(
+    engine: &mut Engine, binding: &Binding, response: &Response, hashes: &mut Vec<String>,
+    now_ns: impl FnOnce() -> Result<u64>,
+) -> Result<()> {
+    let open = crate::reconcile::open_algo_orders(binding, response)?;
+    let evidence_hash = response.body_sha256();
+    hashes.push(evidence_hash.clone());
+    engine.apply(Event::AlgoOrdersObserved { open, now_ns: now_ns()?, evidence_hash })?;
+    Ok(())
+}
+
+fn decode_mark(binding: &Binding, response: &Response) -> Result<i64> {
+    let v = response.json("invalid mark response")?;
     if v["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
         return Err("foreign mark instrument".into());
     }
     // Binance publishes the mark with more digits than the price grid
     // ("71.16770256" on a 0.01 tick). Like the public mark stream, round
     // half-up to the nearest price atom: a mark is never an order price.
-    let text = match &v["markPrice"] {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        _ => return Err("missing exact decimal".into()),
-    };
     let mark = i64::try_from(mm_core::nearest_atoms(
-        &text,
+        crate::scalar_text(&v["markPrice"]).ok_or("missing exact decimal")?,
         binding.contract.units().price_decimals,
     )?)
     .map_err(|_| "mark price overflow")?;
@@ -1778,15 +1770,9 @@ impl Refresh {
                 self.hashes.push(response.body_sha256());
                 let r = answered(&self.answers, 3)?;
                 self.hashes.push(r.body_sha256());
-                self.mark = Some(decode_mark(binding, &r.body)?);
+                self.mark = Some(decode_mark(binding, r)?);
                 let r = answered(&self.answers, 4)?;
-                let open = crate::reconcile::open_algo_orders(binding, &r.body)?;
-                self.hashes.push(r.body_sha256());
-                engine.apply(Event::AlgoOrdersObserved {
-                    open,
-                    now_ns: now,
-                    evidence_hash: r.body_sha256(),
-                })?;
+                observe_algo_orders(engine, binding, r, &mut self.hashes, || Ok(now))?;
                 self.answers.clear();
                 if let Some(progress) = self.read_conflict(engine, session, now)? {
                     return wait(progress);
@@ -2116,7 +2102,7 @@ fn attribute_known_trades(
     fills: &mut [crate::private::Fill],
 ) -> Result<()> {
     for fill in fills.iter_mut().filter(|fill| fill.client_id.is_none()) {
-        let (trade, _) = crate::private::trade_identity(binding, &fill.symbol, &fill.external_id)?;
+        let trade = crate::private::trade_key(binding, &fill.symbol, &fill.external_id)?;
         let Some(booked) = state.ledger.lookup_trade(trade)? else { continue };
         let native_id = crate::private::native_trade_id(&fill.external_id)?;
         if booked.native_trade_id.is_some_and(|id| id != native_id) {

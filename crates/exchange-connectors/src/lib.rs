@@ -83,14 +83,67 @@ pub fn validate_symbol(s: &str) -> Result<()> {
     Ok(())
 }
 pub fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    digest_hex(&Sha256::digest(bytes).into())
 }
-pub(crate) fn decimal(v: &serde_json::Value, scale: u8) -> Result<i64> {
-    match v {
-        serde_json::Value::String(s) => mm_core::atoms(s, scale),
-        serde_json::Value::Number(n) => mm_core::atoms(&n.to_string(), scale),
-        _ => Err("missing exact decimal".into()),
+
+// Stream the same compact JSON bytes as to_vec/to_string without retaining
+// a second copy of a history page or account proof.
+fn json_digest(value: &(impl Serialize + ?Sized)) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, value).map_err(|e| e.to_string())?;
+    Ok(digest.finalize().into())
+}
+
+fn digest_prefix(digest: &[u8; 32]) -> u64 {
+    u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 prefix"))
+}
+
+fn json_hash(value: &(impl Serialize + ?Sized)) -> Result<String> {
+    Ok(digest_hex(&json_digest(value)?))
+}
+
+// Keep the evidence encoding identical for raw bodies and canonical events.
+fn append_digest_hex(out: &mut String, digest: &[u8; 32]) {
+    const PAIRS: [[u8; 2]; 256] = {
+        let hex = b"0123456789abcdef";
+        let mut pairs = [[0; 2]; 256];
+        let mut i = 0;
+        while i < 256 {
+            pairs[i] = [hex[i >> 4], hex[i & 15]];
+            i += 1;
+        }
+        pairs
+    };
+    let mut bytes = [0; 64];
+    for (pair, &byte) in bytes.chunks_exact_mut(2).zip(digest) {
+        pair.copy_from_slice(&PAIRS[usize::from(byte)]);
     }
+    out.push_str(std::str::from_utf8(&bytes).expect("hex alphabet is ASCII"));
+}
+
+fn digest_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    append_digest_hex(&mut out, digest);
+    out
+}
+
+#[test]
+fn evidence_encoding_matches_lower_hex() {
+    for i in 0..=255u8 {
+        assert_eq!(hash(&[i]), format!("{:x}", Sha256::digest([i])));
+    }
+}
+// serde_json's arbitrary_precision feature retains the exact numeric text.
+fn scalar_text(value: &serde_json::Value) -> Option<&str> {
+    match value {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.as_str()),
+        _ => None,
+    }
+}
+
+pub(crate) fn decimal(v: &serde_json::Value, scale: u8) -> Result<i64> {
+    mm_core::atoms(scalar_text(v).ok_or("missing exact decimal")?, scale)
 }
 pub(crate) fn wire_decimal(n: i64, scale: u8) -> Result<String> {
     if n < 0 || scale > 18 {

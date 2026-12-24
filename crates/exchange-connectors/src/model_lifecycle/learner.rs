@@ -279,7 +279,7 @@ impl ConditionExposureStatistics {
         let StayInput::Receipt { at, trade, depth } = input else { return };
         let channel = trade.and_then(|t| after.public_prints.trade_distance.and_then(|d|
             law.parameters.channel_index(mm_core::joint::hawkes::EventKind::trade(t.side < 0, d))));
-        let mut memory = next_market.memory.clone();
+        let mut memory = next_market.memory.as_ref().clone();
         let Ok(time) = law.model_time(at) else {
             *self = Self::default();
             return;
@@ -480,6 +480,7 @@ impl ConditionExposureStatistics {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ObservedMemory {
+    receipt_ns: u64,
     raw: mm_core::joint::hawkes::Memory,
     origin_ns: u64,
     trades: u64,
@@ -591,7 +592,7 @@ impl CandidateExposure {
             if origin_ns < law.time_origin_ns { return Ok(()); }
             self.memory = Some(ObservedMemory {
                 raw: mm_core::joint::hawkes::Memory::empty(&law.parameters, law.model_time(origin_ns)?)?,
-                origin_ns, trades: 0, last_sequence: 0, last_ns: origin_ns,
+                receipt_ns: origin_ns, origin_ns, trades: 0, last_sequence: 0, last_ns: origin_ns,
             });
         }
         let Some(memory) = &mut self.memory else { return Ok(()) };
@@ -603,6 +604,7 @@ impl CandidateExposure {
         }
         if !memory.matches_head(after) { return Err("market memory missed a trade".into()); }
         memory.raw.advance(&law.parameters, law.model_time(at)?)?;
+        memory.receipt_ns = at;
         if depth && let Some((_, _, marks)) = &after.public_prints.depth_packet {
             for &(kind, quantity) in marks.iter() {
                 if let Some(index) = law.parameters.channel_index(kind) {
@@ -3078,12 +3080,16 @@ fn initialize_observed_memory(
         _ if state.public_prints.trades.is_empty() => return Ok(None),
         _ => return Err("awaiting continuous live memory on the candidate basis".into()),
     };
-    let formed_ns = state.clock_ns.max(law.time_origin_ns);
+    // The writer clock may have overtaken frames waiting in the socket queue.
+    // Publish at the actual receipt frontier. Core advances after replay.
+    let formed_ns = observed.receipt_ns;
+    if observed.raw.time != law.model_time(formed_ns)? || formed_ns > state.clock_ns {
+        return Err("candidate receipt frontier differs from memory".into());
+    }
     let last_recovery_ns = Some(observed.origin_ns);
     let trades = observed.trades;
     let last_trade_receive_ns = Some(observed.last_ns);
-    let mut memory = observed.raw;
-    memory.advance(&law.parameters, law.model_time(formed_ns)?)?;
+    let memory = observed.raw;
     let mut initialization = MarketMemoryInitialization {
         evidence_sha256: String::new(),
         through: through.clone(),

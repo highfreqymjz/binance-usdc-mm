@@ -54,3 +54,15 @@ class QuantityLoss(unittest.TestCase):
         self.assertEqual(r['effective_volume_windows'], 1.6)
         empty=volume([(0.,-2.,3.,-1.,1,0.)])
         self.assertIsNone(empty['public_weighted_downside_ticks'])
+
+    def test_incremental_comparisons_use_same_touch_volume(self):
+        labels = [dict(start_ns=t*MS,end_ns=(t+10)*MS,x=-1.,y=-1.,mid=10.,
+                       M1=0.,M2=-1.,M1_residual=(-.5 if t==10 else None)) for t in (10,20)]
+        origins = {t*MS:(t*MS,(9,11),t) for t in (10,20)}
+        trades = {t:[(t*MS,t*MS,1,9,Decimal(2))] for t in (11,21)}
+        b = study(labels,origins,{10:10,11:9,6000:9},trades)['bid']
+        self.assertEqual(b['origin_price']['consuming'],2)
+        for k,v in b['incremental'].items():
+            self.assertEqual(v['volume']['consuming'],1)
+            self.assertEqual(v['volume']['adverse_residual_ticks'],
+                             {'M1':1.,'M2':0.,'M1_residual':.5}[k])

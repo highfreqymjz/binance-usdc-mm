@@ -11,12 +11,13 @@ pub enum Side {
 }
 
 impl Side {
-    /// A larger allowance at the same price never increases an already
-    /// signed order. Withdraw and Hold have distinct execution semantics.
+    /// Conditional mark selection need not be monotone in quantity.
+    /// Revalidate the actual signed remainder, not a larger optimal block.
     pub(crate) fn covers(self, original: Self) -> bool {
         match (self, original) {
-            (Self::Quote { price, lots }, Self::Quote { price: p, lots: n }) =>
-                price == p && n > 0 && n <= lots,
+            (Self::Quote { price, lots }, Self::Quote { price: p, lots: n }) => {
+                price == p && n > 0 && n == lots
+            }
             (Self::Hold, Self::Hold) | (Self::Withdraw, Self::Withdraw) => true,
             _ => false,
         }
@@ -25,10 +26,32 @@ impl Side {
 
 #[test]
 fn revalidation_never_reprices_or_enlarges_the_signed_order() {
-    let order = Side::Quote { price: 500, lots: 12 };
-    assert!(Side::Quote { price: 500, lots: 13 }.covers(order));
-    assert!(!Side::Quote { price: 500, lots: 11 }.covers(order));
-    assert!(!Side::Quote { price: 501, lots: 12 }.covers(order));
+    let order = Side::Quote {
+        price: 500,
+        lots: 12,
+    };
+    assert!(order.covers(order));
+    assert!(
+        !Side::Quote {
+            price: 500,
+            lots: 13
+        }
+        .covers(order)
+    );
+    assert!(
+        !Side::Quote {
+            price: 500,
+            lots: 11
+        }
+        .covers(order)
+    );
+    assert!(
+        !Side::Quote {
+            price: 501,
+            lots: 12
+        }
+        .covers(order)
+    );
     assert!(!Side::Hold.covers(order));
     assert!(!Side::Withdraw.covers(Side::Hold));
 }
@@ -49,7 +72,9 @@ pub struct Target {
     pub sides: [Side; 2],
     /// Preserve both economic targets for deferred revalidation.
     pub deferred: [Option<String>; 2],
-    pub priority: [Option<Priority>; 2],
+    /// Tick-lots per common price spell. Index = bid + 3*ask.
+    /// Digits: 0 withdraw/empty, 1 keep, 2 submit/amend.
+    pub action_values: [Option<f64>; 9],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -68,72 +93,101 @@ pub enum Eligibility {
     CancelBeforeRepost,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Priority {
-    pub keep_seconds: f64,
-    pub replace_seconds: f64,
-}
-
-enum QueueComparison {
-    OnlyCurrent,
-    Both(Priority),
-}
-
-// Called only for a safe incumbent and a strictly more aggressive
-// replacement. Inside the quoted spread or at touch, price priority is
-// observable directly. Outside the forecast grid we cannot price the
-// benefit of chasing a deeper level at the expense of FIFO.
-fn preserve_deep_rank(loses_rank: bool, closing: i64, distance: Option<usize>, levels: usize) -> bool {
-    loses_rank && closing == 0 && distance.is_some_and(|d| d > 0 && d >= levels)
+// Economic changes must survive either ordering of independent commands.
+// A risk-mandated withdrawal is never made optional by the score.
+fn select_actions(
+    values: [Option<f64>; 9],
+    current: [usize; 2],
+    base: [usize; 2],
+    allow: [[bool; 3]; 2],
+    preferred: usize,
+) -> [usize; 2] {
+    let index = |x: [usize; 2]| x[0] + 3 * x[1];
+    let Some(reference) = values[index(base)] else {
+        return base;
+    };
+    let mut best = base;
+    let mut score = reference;
+    for k in 0..9 {
+        let a = if preferred == 0 {
+            [k % 3, k / 3]
+        } else {
+            [k / 3, k % 3]
+        };
+        if !(0..2).all(|s| allow[s][a[s]]) {
+            continue;
+        }
+        let Some(v) = values[index(a)] else {
+            continue;
+        };
+        if v <= score {
+            continue;
+        }
+        if (0..2).any(|s| {
+            if a[s] != 2 || a[s] == base[s] {
+                return false;
+            }
+            // The peer can still be at its original generation, or its
+            // own command may already have taken effect.
+            [current, base].into_iter().any(|before| {
+                let mut only = before;
+                only[s] = 2;
+                !values[index(only)]
+                    .zip(values[index(before)])
+                    .is_some_and(|(x, y)| x > y && x > 0.)
+            })
+        }) {
+            continue;
+        }
+        best = a;
+        score = v;
+    }
+    best
 }
 
 #[test]
-fn unsupported_inward_chase_does_not_displace_a_safe_opening_order() {
-    // d327c02c: 33 proposed moves to depth one with only touch modeled.
-    assert!(preserve_deep_rank(true, 0, Some(1), 1));
-    assert!(!preserve_deep_rank(true, 9, Some(1), 1));
-    assert!(!preserve_deep_rank(true, 0, Some(0), 1));
-    assert!(!preserve_deep_rank(true, 0, Some(1), 2));
-    assert!(!preserve_deep_rank(false, 0, Some(1), 1));
-}
-
-fn priority(
-    clock: &super::fair::ServiceClock<'_>,
-    i: &ControlInputs<'_>,
-    f: &Fair,
-    s: usize,
-    price: i64,
-    o: &super::execution::OrderBelief,
-) -> Option<QueueComparison> {
-    if !i.contract.capabilities.amend_loses_priority || !i.depth.ladder(s) {
-        return None;
-    }
-    let level = |p| f.ladder.get(super::risk::distance(i, s, p)?);
-    let old = level(o.price_ticks)?;
-    let keep_seconds = old.passage(clock, s, false, o.queue_ahead_lots.as_ref()?.upper + 1.)?;
-    if !keep_seconds.is_finite() { return None; }
-    // Do not erase an identified first passage just because the new
-    // depth or replacement clock cannot support a comparison.
-    let Some(replace_seconds) = level(price).and_then(|new|
-        new.passage(clock, s, true, new.projected_depth[s]? + 1.)
-    ).filter(|t| t.is_finite()) else { return Some(QueueComparison::OnlyCurrent) };
-    Some(QueueComparison::Both(Priority {
-        keep_seconds,
-        replace_seconds,
-    }))
+fn joint_admission_preserves_liquidation_and_independent_leg_safety() {
+    let mut v = [None; 9];
+    v[0] = Some(0.);
+    v[2] = Some(-1.);
+    v[6] = Some(-1.);
+    v[8] = Some(4.);
+    let allow = [[true, false, true]; 2];
+    assert_eq!(select_actions(v, [0, 0], [0, 0], allow, 0), [0, 0]);
+    v[2] = Some(1.);
+    v[6] = Some(2.);
+    assert_eq!(select_actions(v, [0, 0], [0, 0], allow, 0), [2, 2]);
+    v[8] = Some(1.);
+    assert_eq!(select_actions(v, [0, 0], [0, 0], allow, 0), [0, 2]);
+    v[6] = Some(2.);
+    v[8] = Some(5.);
+    v[2] = Some(-1.);
+    // A planned exit has not necessarily taken effect before the bid.
+    assert_eq!(
+        select_actions(v, [0, 0], [0, 2], [allow[0], [false, false, true]], 0),
+        [0, 2]
+    );
+    v[6] = None;
+    assert_eq!(select_actions(v, [0, 0], [0, 2], allow, 0), [0, 2]);
 }
 
 // Pre-reserve each feasible minimum. Closing demand beyond that minimum
 // also consumes gross resources, but precedes every discretionary increase.
-fn allocate(free: i64, demand: [i64;2], minimum: [i64;2], release: [i64;2], first: usize) -> [i64;2] {
+fn allocate(
+    free: i64,
+    demand: [i64; 2],
+    minimum: [i64; 2],
+    release: [i64; 2],
+    first: usize,
+) -> [i64; 2] {
     // When the entire incremental demand fits, projection is the identity.
     if i128::from(demand[0]) + i128::from(demand[1]) <= i128::from(free) {
         return demand;
     }
     let mut left = free;
-    let mut amount = [0;2];
+    let mut amount = [0; 2];
     let mut eligible = demand;
-    for s in [first,1-first] {
+    for s in [first, 1 - first] {
         if minimum[s] > left {
             eligible[s] = 0;
         } else {
@@ -141,12 +195,12 @@ fn allocate(free: i64, demand: [i64;2], minimum: [i64;2], release: [i64;2], firs
             left -= minimum[s];
         }
     }
-    for s in [first,1-first] {
-        let close = (release[s].min(eligible[s]) - amount[s]).clamp(0,left);
+    for s in [first, 1 - first] {
+        let close = (release[s].min(eligible[s]) - amount[s]).clamp(0, left);
         amount[s] += close;
         left -= close;
     }
-    let extra = [0,1].map(|s| i128::from(eligible[s] - amount[s]));
+    let extra = [0, 1].map(|s| i128::from(eligible[s] - amount[s]));
     let sum = extra[0] + extra[1];
     if sum != 0 {
         for s in 0..2 {
@@ -161,54 +215,81 @@ fn allocate(free: i64, demand: [i64;2], minimum: [i64;2], release: [i64;2], firs
 // For fixed active legs, grow both discretionary tails on one integer ray.
 #[cfg(test)]
 fn project_capital(
-    demand: [i64; 2], minimum: [i64; 2], closing: [i64; 2], first: usize,
+    demand: [i64; 2],
+    minimum: [i64; 2],
+    closing: [i64; 2],
+    first: usize,
     fits: impl Fn([i64; 2]) -> Result<bool>,
 ) -> Result<[i64; 2]> {
     project_bounded(demand, minimum, closing, first, |_, _| None, fits)
 }
 
 fn project_bounded(
-    demand: [i64; 2], minimum: [i64; 2], closing: [i64; 2], first: usize,
+    demand: [i64; 2],
+    minimum: [i64; 2],
+    closing: [i64; 2],
+    first: usize,
     limit: impl Fn([i64; 2], [i64; 2]) -> Option<i64>,
     fits: impl Fn([i64; 2]) -> Result<bool>,
 ) -> Result<[i64; 2]> {
-    if fits(demand)? { return Ok(demand); }
+    if fits(demand)? {
+        return Ok(demand);
+    }
     // The full request was just rejected on this exact account cut.
     let smaller_fits = |point| -> Result<bool> { Ok(point != demand && fits(point)?) };
     let grow = |base: [i64; 2], end: [i64; 2]| -> Result<[i64; 2]> {
-        if base == end || smaller_fits(end)? { return Ok(end); }
-        let delta = [0,1].map(|s| end[s] - base[s]);
+        if base == end || smaller_fits(end)? {
+            return Ok(end);
+        }
+        let delta = [0, 1].map(|s| end[s] - base[s]);
         let span = delta[0].max(delta[1]);
-        let point = |step: i64| [0,1].map(|s| base[s] +
-            (i128::from(delta[s]) * i128::from(step) / i128::from(span)) as i64);
+        let point = |step: i64| {
+            [0, 1].map(|s| {
+                base[s] + (i128::from(delta[s]) * i128::from(step) / i128::from(span)) as i64
+            })
+        };
         let bound = limit(base, delta).unwrap_or(span);
-        if bound == 0 { return Ok(base); }
+        if bound == 0 {
+            return Ok(base);
+        }
         if bound < span {
             let candidate = point(bound);
-            if fits(candidate)? { return Ok(candidate); }
+            if fits(candidate)? {
+                return Ok(candidate);
+            }
         }
         let (mut lo, mut hi) = (0, bound);
         while hi - lo > 1 {
-            let mid = lo + (hi-lo)/2;
-            if fits(point(mid))? { lo = mid; } else { hi = mid; }
+            let mid = lo + (hi - lo) / 2;
+            if fits(point(mid))? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
         Ok(point(lo))
     };
     let mut base = [0; 2];
     let mut end = [0; 2];
-    for s in [first, 1-first] {
-        if demand[s] == 0 { continue; }
+    for s in [first, 1 - first] {
+        if demand[s] == 0 {
+            continue;
+        }
         let mut block = base;
         block[s] = minimum[s];
-        if !smaller_fits(block)? { continue; }
+        if !smaller_fits(block)? {
+            continue;
+        }
         base = block;
         end[s] = demand[s];
     }
     // Both legal blocks now own their principal. Only the discretionary
     // remainder can be allocated to closing inventory ahead of new risk.
-    let close = [0,1].map(|s| end[s].min(closing[s]).max(base[s]));
+    let close = [0, 1].map(|s| end[s].min(closing[s]).max(base[s]));
     let released = grow(base, close)?;
-    if close == end { return Ok(released); }
+    if close == end {
+        return Ok(released);
+    }
     grow(released, end)
 }
 
@@ -216,41 +297,54 @@ fn project_bounded(
 fn mixed_capital_preserves_release_without_funding_a_flip() {
     // Short 82, a larger bid can flip to long. A mixed book reserves both
     // gross and counterquote principal while a pure unwind only needs 82.
-    let reserve = project_capital([80,80], [10,10], [80,0], 0,
-        |[bid,ask]| Ok(bid+ask <= 35)).unwrap();
-    assert_eq!(reserve, [25,10]);
-    let limit = |budget| project_capital([176,50], [10,10], [82,0], 0, |[bid,ask]| {
-        let reserve = if ask == 0 && bid <= 82 { 82 } else {
-            (82+bid+ask).max(2*(82+ask).max(bid-82))
-        };
-        Ok(reserve <= budget)
-    }).unwrap();
-    assert_eq!(limit(82), [82,0]);
-    assert_eq!(limit(184), [84,10]);
-    assert_eq!(limit(308), [176,50]);
-    assert!(project_capital([176,50], [10,10], [82,0], 0,
-        |_| Err("missing risk cut".into())).is_err());
+    let reserve = project_capital([80, 80], [10, 10], [80, 0], 0, |[bid, ask]| {
+        Ok(bid + ask <= 35)
+    })
+    .unwrap();
+    assert_eq!(reserve, [25, 10]);
+    let limit = |budget| {
+        project_capital([176, 50], [10, 10], [82, 0], 0, |[bid, ask]| {
+            let reserve = if ask == 0 && bid <= 82 {
+                82
+            } else {
+                (82 + bid + ask).max(2 * (82 + ask).max(bid - 82))
+            };
+            Ok(reserve <= budget)
+        })
+        .unwrap()
+    };
+    assert_eq!(limit(82), [82, 0]);
+    assert_eq!(limit(184), [84, 10]);
+    assert_eq!(limit(308), [176, 50]);
+    assert!(
+        project_capital([176, 50], [10, 10], [82, 0], 0, |_| Err(
+            "missing risk cut".into()
+        ))
+        .is_err()
+    );
 }
 
 #[test]
 fn shared_capital_preserves_minimums_and_prioritizes_release() {
-    let mut prior = [0,0];
+    let mut prior = [0, 0];
     for free in 0..=180 {
-        let funded = allocate(free,[80,80],[10,10],[0,19],1);
-        assert!(funded[0]+funded[1] <= free);
+        let funded = allocate(free, [80, 80], [10, 10], [0, 19], 1);
+        assert!(funded[0] + funded[1] <= free);
         for s in 0..2 {
             assert!(funded[s] == 0 || (10..=80).contains(&funded[s]));
             // At the exact admission of the second minimum the first
             // gives up discretionary lots. Beyond that both are monotone.
-            if free != 20 { assert!(funded[s] >= prior[s]); }
+            if free != 20 {
+                assert!(funded[s] >= prior[s]);
+            }
         }
         prior = funded;
     }
-    assert_eq!(allocate(19,[80,80],[10,10],[0,19],1), [0,19]);
-    assert_eq!(allocate(20,[80,80],[10,10],[0,19],1), [10,10]);
-    assert_eq!(allocate(29,[80,80],[10,10],[0,19],1), [10,19]);
-    assert_eq!(allocate(40,[70,30],[10,10],[0,0],0), [25,15]);
-    assert_eq!(allocate(9,[80,80],[10,10],[0,19],1), [0,0]);
+    assert_eq!(allocate(19, [80, 80], [10, 10], [0, 19], 1), [0, 19]);
+    assert_eq!(allocate(20, [80, 80], [10, 10], [0, 19], 1), [10, 10]);
+    assert_eq!(allocate(29, [80, 80], [10, 10], [0, 19], 1), [10, 19]);
+    assert_eq!(allocate(40, [70, 30], [10, 10], [0, 0], 0), [25, 15]);
+    assert_eq!(allocate(9, [80, 80], [10, 10], [0, 19], 1), [0, 0]);
 }
 
 // Intersect both positive-block price domains before projecting onto
@@ -270,9 +364,18 @@ fn unwind_price_survives_renewal_before_quantity_projection() {
     let entry = 0.21191480237499694 - 0.07126032289370104;
     let renewal = 0.16775272904719335 + 0.5 - 0.07126032289370104;
     assert_eq!(strict_passive(0, fair - entry, 6004).unwrap(), 6004);
-    assert_eq!(sustainable_price(0, fair, entry, renewal, 6004).unwrap(), 6003);
-    assert_eq!(sustainable_price(1, 12008. - fair, entry, renewal, 6004).unwrap(), 6005);
-    assert_eq!(sustainable_price(0, fair, renewal, entry, 6004).unwrap(), 6003);
+    assert_eq!(
+        sustainable_price(0, fair, entry, renewal, 6004).unwrap(),
+        6003
+    );
+    assert_eq!(
+        sustainable_price(1, 12008. - fair, entry, renewal, 6004).unwrap(),
+        6005
+    );
+    assert_eq!(
+        sustainable_price(0, fair, renewal, entry, 6004).unwrap(),
+        6003
+    );
     assert_eq!(sustainable_price(0, 6004.5, 0.5, 0.5, 6004).unwrap(), 6003);
     assert!(sustainable_price(0, fair, entry, f64::NAN, 6004).is_err());
 }
@@ -281,8 +384,11 @@ pub(super) fn strict_passive(s: usize, boundary: f64, maker: i64) -> Result<i64>
     if !boundary.is_finite() || boundary.abs() >= (1_u64 << 53) as f64 {
         return Err("quote grid out of range".into());
     }
-    Ok(if s == 0 { maker.min(boundary.ceil() as i64 - 1) }
-       else { maker.max(boundary.floor() as i64 + 1) })
+    Ok(if s == 0 {
+        maker.min(boundary.ceil() as i64 - 1)
+    } else {
+        maker.max(boundary.floor() as i64 + 1)
+    })
 }
 
 #[test]
@@ -294,27 +400,49 @@ fn positive_edge_inside_the_spread_stays_passive() {
     assert_eq!(strict_passive(1, 6008.1, 6011).unwrap(), 6011);
 }
 
-fn worth_resizing(held: f64, proposed: f64) -> bool {
-    proposed.is_finite() && proposed > held
-}
-
 #[test]
-fn unwind_resize_requires_strict_gain_and_funding_for_the_target() {
-    assert!(!worth_resizing(2., 2.));
-    assert!(!worth_resizing(2., f64::INFINITY));
-    assert!(worth_resizing(2., 3.));
+fn replacement_requires_identified_positive_increment_and_funding() {
+    let better = |keep, replace| {
+        let mut scores = [None; 9];
+        scores[1] = keep;
+        scores[2] = replace;
+        select_actions(scores, [1, 0], [1, 0], [[true; 3]; 2], 0) == [2, 0]
+    };
+    assert!(!better(None, Some(2.)));
+    assert!(!better(Some(2.), None));
+    assert!(!better(Some(2.), Some(2.)));
+    assert!(!better(Some(-2.), Some(-1.)));
+    assert!(better(Some(2.), Some(3.)));
     // Long 154, ask already rests for nine. An optional resize must
     // not be shrunk into an unpriced replacement of those nine lots.
-    let funded = |room| project_bounded([12,154], [9,154], [0,154], 1,
-        |_, _| None, |lots| Ok(lots[1] <= room)).unwrap();
-    assert_eq!(funded(153), [12,0]);
-    assert_eq!(funded(154), [12,154]);
+    let funded = |room| {
+        project_bounded(
+            [12, 154],
+            [9, 154],
+            [0, 154],
+            1,
+            |_, _| None,
+            |lots| Ok(lots[1] <= room),
+        )
+        .unwrap()
+    };
+    assert_eq!(funded(153), [12, 0]);
+    assert_eq!(funded(154), [12, 154]);
 }
 
 // On a fixed-price order remaining quantity is the only execution
 // variable. The filled prefix cancels on both sides of the comparison.
-fn entry_limit(old_price: Option<i64>, price: i64, renewal: Option<i64>, entry: i64) -> Option<i64> {
-    if old_price == Some(price) { renewal.map(|n| n.min(entry)) } else { Some(entry) }
+fn entry_limit(
+    old_price: Option<i64>,
+    price: i64,
+    renewal: Option<i64>,
+    entry: i64,
+) -> Option<i64> {
+    if old_price == Some(price) {
+        renewal.map(|n| n.min(entry))
+    } else {
+        Some(entry)
+    }
 }
 
 #[test]
@@ -325,7 +453,10 @@ fn same_price_replacement_after_failed_retention_strictly_reduces() {
         for proposed in [1, 35, 36, 37, 130] {
             let n = entry_limit(Some(6043), 6043, Some(renewal), proposed).unwrap();
             assert!(n < held && n <= proposed && n <= renewal);
-            assert_eq!(entry_limit(Some(6043), 6044, Some(renewal), proposed), Some(proposed));
+            assert_eq!(
+                entry_limit(Some(6043), 6044, Some(renewal), proposed),
+                Some(proposed)
+            );
             assert_eq!(entry_limit(None, 6043, None, proposed), Some(proposed));
         }
     }
@@ -350,7 +481,7 @@ pub(crate) fn target(
     c: &LocalContinuation,
     model: &super::model::Model,
     (fair, integrals): (Fair, super::fair::Integrals),
-    signed_prices: Option<[i64; 2]>,
+    signed: Option<([i64; 2], [Option<i64>; 2])>,
 ) -> Result<Target> {
     let clock = super::fair::ServiceClock::new(i, model, &fair, integrals)?;
     let q = i.inventory_lots;
@@ -382,7 +513,10 @@ pub(crate) fn target(
         low.saturating_sub(lo).max(0),
     ];
     let held = old.map(|o| o.map_or(0, |o| o.remaining_lots));
-    let before = [high.saturating_sub(held[0]), low.saturating_neg().saturating_sub(held[1])];
+    let before = [
+        high.saturating_sub(held[0]),
+        low.saturating_neg().saturating_sub(held[1]),
+    ];
     let closing = before.map(|x| x.saturating_neg().max(0));
     let mut risk = super::risk::assess(
         &clock,
@@ -395,35 +529,55 @@ pub(crate) fn target(
     )?;
     // Price the smallest executable block at the passive boundaries.
     // Recompute the actual notional minimum once after outward rounding.
-    let mut passive = [i.touch.ask_ticks.min(top[1]/tick) - 1,
-        i.touch.bid_ticks.max(top[0]/tick).checked_add(1).ok_or("maker grid overflow")?];
+    let mut passive = [
+        i.touch.ask_ticks.min(top[1] / tick) - 1,
+        i.touch
+            .bid_ticks
+            .max(top[0] / tick)
+            .checked_add(1)
+            .ok_or("maker grid overflow")?,
+    ];
     let rules = &i.contract.limits;
-    if rules.max_price > 0 { passive[0] = passive[0].min(rules.max_price / tick); }
+    if rules.max_price > 0 {
+        passive[0] = passive[0].min(rules.max_price / tick);
+    }
     let first = 1 + rules.min_price.saturating_sub(1).max(0) / tick;
     passive[1] = passive[1].max(first);
     if let Some(band) = &i.contract.price_band {
         let [lower, upper] = band.quote_bounds(i.official_mark)?;
         let unit = i128::from(tick);
         passive[0] = passive[0].min((upper / unit).min(i128::from(i64::MAX)) as i64);
-        passive[1] = passive[1].max(i64::try_from((lower+unit-1)/unit).map_err(|_|"ask band overflow")?);
+        passive[1] = passive[1]
+            .max(i64::try_from((lower + unit - 1) / unit).map_err(|_| "ask band overflow")?);
     }
     // A blocked side has no executable block to price. Keep its passive
     // bound for the signed cut, never inject it into the peer's valuation.
-    let pending = [0, 1].map(|s| i.locked[s]
-        || old[s].is_some_and(|o| !o.resting || o.command_pending));
+    let pending =
+        [0, 1].map(|s| i.locked[s] || old[s].is_some_and(|o| !o.resting || o.command_pending));
     let priced = [0, 1].map(|s| !pending[s] && risk[s].risk_limit_lots > 0);
     let mut keep = super::risk::keep_risk(&risk);
     let mut prices = passive;
     for s in 0..2 {
-        if !priced[s] { continue; }
-        let reference = passive[s].max(1).checked_mul(tick).ok_or("block price overflow")?;
+        if !priced[s] {
+            continue;
+        }
+        let reference = passive[s]
+            .max(1)
+            .checked_mul(tick)
+            .ok_or("block price overflow")?;
         let m = i.contract.minimum_maker_lots(reference, closing[s])?;
         let cost = super::risk::reservation_cost(&risk, s, before[s], m, &fair);
         risk[s].inventory_width = cost;
         risk[s].half_width = risk[s].required_width() + cost;
         keep[s].inventory_width = cost;
         keep[s].half_width = keep[s].required_width() + cost;
-        prices[s] = sustainable_price(s, fair.price, risk[s].half_width, keep[s].half_width, passive[s])?;
+        prices[s] = sustainable_price(
+            s,
+            fair.price,
+            risk[s].half_width,
+            keep[s].half_width,
+            passive[s],
+        )?;
     }
     if let Some(o) = old[1] {
         prices[0] = prices[0].min(o.price_ticks - 1);
@@ -431,27 +585,35 @@ pub(crate) fn target(
     if let Some(o) = old[0] {
         prices[1] = prices[1].max(o.price_ticks.checked_add(1).ok_or("price overflow")?);
     }
-    if let Some(limit) = signed_prices {
+    if let Some((limit, _)) = signed {
         prices[0] = prices[0].min(limit[0]);
         prices[1] = prices[1].max(limit[1]);
     }
     if crossed_targets(priced, prices) {
         return Err("crossed passive quotes".into());
     }
-    let resting_room = keep.map(|r| r.risk_limit_lots);
+    let resting_room = keep.each_ref().map(|r| r.risk_limit_lots);
     let mut renewal_lots = [None; 2];
     let mut entry_lots = [None; 2];
     for s in 0..2 {
         let Some(o) = old[s] else { continue };
-        if !priced[s] { continue; }
-        let Some(price) = o.price_ticks.checked_mul(tick) else { continue };
-        if !i.depth.permits(s, price, top) { continue; }
-        renewal_lots[s] = Some(super::risk::renewal_capacity(
-            &keep, s, before[s], o.price_ticks, held[s], &fair,
-        ).min(resting_room[s]));
+        if !priced[s] {
+            continue;
+        }
+        let Some(price) = o.price_ticks.checked_mul(tick) else {
+            continue;
+        };
+        if !i.depth.permits(s, price, top) {
+            continue;
+        }
+        renewal_lots[s] = Some(
+            super::risk::renewal_capacity(&keep, s, before[s], o.price_ticks, held[s], &fair)
+                .min(resting_room[s]),
+        );
     }
-    let can_keep = [0, 1].map(|s| held[s] > 0 && renewal_lots[s].is_some_and(|limit| held[s] <= limit));
-    let mut priority_checks = [None; 2];
+    use super::passage::Entry;
+    let can_keep =
+        [0, 1].map(|s| held[s] > 0 && renewal_lots[s].is_some_and(|limit| held[s] <= limit));
     let mut minimum_lots = [None; 2];
     let mut resize = [false; 2];
     let mut size = held;
@@ -473,15 +635,26 @@ pub(crate) fn target(
             sides[s] = Side::Withdraw;
             eligibility[s] = if closing[s] == 0 && fair.distinct_time_mass == [0.; 2] {
                 Eligibility::ResponseUnavailable
-            } else { Eligibility::RiskLimited };
+            } else {
+                Eligibility::RiskLimited
+            };
             continue;
         }
         // GTX reduce-only cannot change purpose through Modify. Keep the
         // original when safe, otherwise cancel before re-evaluating the slot.
         if let Some(o) = old[s] {
-            let original = o.filled_lots.checked_add(o.remaining_lots).ok_or("order total overflow")?;
-            let price = o.price_ticks.checked_mul(tick).ok_or("order price overflow")?;
-            if rules.below_notional(price, original.checked_mul(lot).ok_or("order size overflow")?) {
+            let original = o
+                .filled_lots
+                .checked_add(o.remaining_lots)
+                .ok_or("order total overflow")?;
+            let price = o
+                .price_ticks
+                .checked_mul(tick)
+                .ok_or("order price overflow")?;
+            if rules.below_notional(
+                price,
+                original.checked_mul(lot).ok_or("order size overflow")?,
+            ) {
                 if can_keep[s] && held[s] <= closing[s] {
                     eligibility[s] = Eligibility::RetainPriority;
                 } else {
@@ -494,24 +667,20 @@ pub(crate) fn target(
         }
         // A retained lot is evidence about that lot, not a ceiling on
         // liquidating a larger position acquired on the opposite side.
-        resize[s] = can_keep[s] && held[s] < closing[s]
+        resize[s] = can_keep[s]
+            && held[s] < closing[s]
             && i.contract.capabilities.amend_loses_priority
             && old[s].is_some_and(|o| o.price_ticks == prices[s]);
-        if !resize[s] && can_keep[s] && old[s].is_some_and(|o| if s == 0 {
-            o.price_ticks >= prices[s]
-        } else {
-            o.price_ticks <= prices[s]
-        })
-        {
-            eligibility[s] = Eligibility::RetainPriority;
-            continue;
-        }
         // Entry requires a separate operation clock. Unsafe resting orders
         // are withdrawn in the common retention pass below.
         if !risk[s].entry_supported {
-            eligibility[s] = if can_keep[s] { Eligibility::RetainPriority }
-                else if fair.entry_clock_supported[s] { Eligibility::RiskLimited }
-                else { Eligibility::TimingUnavailable };
+            eligibility[s] = if can_keep[s] {
+                Eligibility::RetainPriority
+            } else if fair.entry_clock_supported[s] {
+                Eligibility::RiskLimited
+            } else {
+                Eligibility::TimingUnavailable
+            };
             continue;
         }
         if !i.entry[s] {
@@ -519,7 +688,8 @@ pub(crate) fn target(
             continue;
         }
         let price = prices[s].checked_mul(tick).ok_or("price overflow")?;
-        if price <= 0 || price < rules.min_price || (rules.max_price > 0 && price > rules.max_price) {
+        if price <= 0 || price < rules.min_price || (rules.max_price > 0 && price > rules.max_price)
+        {
             eligibility[s] = Eligibility::EntryUnavailable;
             continue;
         }
@@ -527,17 +697,28 @@ pub(crate) fn target(
             eligibility[s] = Eligibility::DepthUnavailable;
             continue;
         }
-        let limit = (rules.max_quantity / lot)
+        let venue = (rules.max_quantity / lot)
             .saturating_sub(old[s].map_or(0, |o| o.filled_lots))
             .max(0);
+        let limit = signed
+            .and_then(|(_, blocks)| blocks[s])
+            .map_or(venue, |n| n.min(venue));
         let Ok(minimum) = i.contract.minimum_maker_lots(price, closing[s]) else {
             eligibility[s] = Eligibility::EntryUnavailable;
             continue;
         };
-        if old[s].is_some() && rules.below_notional(price, minimum.checked_mul(lot).ok_or("minimum overflow")?) {
-            eligibility[s] = if can_keep[s] { Eligibility::RetainPriority }
-                else { Eligibility::CancelBeforeRepost };
-            if !can_keep[s] { sides[s] = Side::Withdraw; size[s] = 0; }
+        if old[s].is_some()
+            && rules.below_notional(price, minimum.checked_mul(lot).ok_or("minimum overflow")?)
+        {
+            eligibility[s] = if can_keep[s] {
+                Eligibility::RetainPriority
+            } else {
+                Eligibility::CancelBeforeRepost
+            };
+            if !can_keep[s] {
+                sides[s] = Side::Withdraw;
+                size[s] = 0;
+            }
             continue;
         }
         minimum_lots[s] = Some(minimum);
@@ -547,7 +728,8 @@ pub(crate) fn target(
         if resize[s] {
             let n = economic_cap.min(limit).min(closing[s]);
             if n > held[s] && n >= minimum {
-                let renewed = super::risk::renewal_capacity(&keep, s, before[s], prices[s], n, &fair);
+                let renewed =
+                    super::risk::renewal_capacity(&keep, s, before[s], prices[s], n, &fair);
                 renewal_lots[s] = Some(renewed.max(held[s]));
                 if renewed >= n {
                     // Reserve one complete target. If funding cannot carry
@@ -562,7 +744,10 @@ pub(crate) fn target(
             continue;
         }
         let Some(maximum) = entry_limit(
-            old[s].map(|o| o.price_ticks), prices[s], renewal_lots[s], limit.min(economic_cap),
+            old[s].map(|o| o.price_ticks),
+            prices[s],
+            renewal_lots[s],
+            limit.min(economic_cap),
         ) else {
             eligibility[s] = Eligibility::EntryUnavailable;
             continue;
@@ -610,18 +795,106 @@ pub(crate) fn target(
     });
     let minimum = [0, 1].map(|s| minimum_lots[s].map_or(0, |m| (m - held[s]).max(0).min(add[s])));
     let release = [0, 1].map(|s| (closing[s] - held[s]).max(0).min(add[s]));
-    let preferred = if q != 0 { usize::from(q > 0) }
-    else if !priced[0] || !priced[1] { usize::from(priced[1]) }
-    else {
-        // A deeper rounded limit must not win scarce opening capital
-        // solely by adding nominal distance. Funding still uses true prices.
-        let value = [0, 1].map(|s| {
-            let touch = risk[s].touch_ticks;
-            let p = if s == 0 { prices[s].max(touch) } else { prices[s].min(touch) };
-            super::risk::edge(&risk, s, before[s], p, minimum[s] + held[s], &fair)
-        });
-        usize::from(value[1] > value[0])
+    use super::passage::{exit::Tape, paired};
+    let tape = std::cell::OnceCell::new();
+    let service_tape = || {
+        tape.get_or_init(|| {
+            Tape::published(
+                clock.paths?,
+                clock.restart_ns,
+                rules.max_quantity / lot,
+                fair.inventory_horizon_ns,
+            )
+        })
+        .as_ref()
     };
+
+    let resting = [0, 1].map(|s| {
+        let o = old[s]?;
+        if !i.depth.ladder(s) || fair.partial_depth {
+            return None;
+        }
+        let d = super::risk::distance(i, s, o.price_ticks)?;
+        let queue = super::passage::Passage::at(&clock, fair.ladder.get(d)?, s, Entry::Resting(o))?;
+        let mut leg = queue.leg(
+            d,
+            held[s],
+            [1., -1.][s] * (fair.mid - o.price_ticks as f64) - keep[s].required_width(),
+        )?;
+        if o.unsettled_rank() {
+            leg.pending_rank(o.same_level_ahead_lots?)?;
+        }
+        Some(leg)
+    });
+    // Reuse the exact table for a subset of already compared actions.
+    // Never reuse it after repricing or changing the signed remainder.
+    let evaluated = std::cell::Cell::new(None::<([Side; 2], paired::Scores)>);
+    let planned = |s: usize, price: i64, lots: i64| {
+        if fair.partial_depth || !i.depth.ladder(s) {
+            return None;
+        }
+        let d = super::risk::distance(i, s, price)?;
+        super::passage::Passage::at(&clock, fair.ladder.get(d)?, s, Entry::Planned)?.leg(
+            d,
+            lots,
+            [1., -1.][s] * (fair.mid - price as f64) - risk[s].required_width(),
+        )
+    };
+    let score_orders = |actions: [Side; 2]| -> Option<paired::Scores> {
+        if let Some((evaluated_actions, mut v)) = evaluated.get()
+            && (0..2).all(|s| {
+                !matches!(actions[s], Side::Quote { .. }) || actions[s] == evaluated_actions[s]
+            })
+        {
+            for (id, x) in v.iter_mut().enumerate() {
+                if (id % 3 == 2 && !matches!(actions[0], Side::Quote { .. }))
+                    || (id / 3 == 2 && !matches!(actions[1], Side::Quote { .. }))
+                {
+                    *x = None;
+                }
+            }
+            return Some(v);
+        }
+        if (0..2).any(|s| pending[s] || old[s].is_some() && resting[s].is_none()) {
+            return None;
+        }
+        let tape = service_tape()?;
+        let choices = [0, 1].map(|s| {
+            let new = match actions[s] {
+                Side::Quote { price, lots } => planned(s, price, lots),
+                _ => None,
+            };
+            paired::Choices {
+                new,
+                old: resting[s].clone(),
+                cancel_ns: clock.cancel_ns,
+            }
+        });
+        let v = paired::values(
+            tape,
+            choices,
+            q,
+            [0, 1].map(|s| risk[s].inventory_cost_rate),
+        )?;
+        evaluated.set(Some((actions, v)));
+        Some(v)
+    };
+    let preferred =
+        if q != 0 {
+            usize::from(q > 0)
+        } else if !priced[0] || !priced[1] {
+            usize::from(priced[1])
+        } else if add.contains(&0) {
+            usize::from(add[0] == 0)
+        } else {
+            let scores = score_orders([0, 1].map(|s| Side::Quote {
+                price: prices[s],
+                lots: minimum[s] + held[s],
+            }));
+            usize::from(scores.is_some_and(|v| {
+                v[6 + usize::from(can_keep[0])] > v[2 + 3 * usize::from(can_keep[1])]
+            }))
+        };
     let need = allocate(gross_room, add, minimum, release, preferred);
     for s in 0..2 {
         if eligibility[s] != Eligibility::Ready {
@@ -640,32 +913,7 @@ pub(crate) fn target(
             eligibility[s] = Eligibility::RetainPriority;
             continue;
         }
-        // Do not give up a safe queue position for an improvement that
-        // would already fail the next renewal on this same market cut.
-        let retain = can_keep[s] && old[s].is_some_and(|o| {
-            let block = if resize[s] { [held[s], size[s]] } else { [1, 1] };
-            let value = |terms, price, lots| super::risk::edge(terms, s, before[s], price, lots, &fair);
-            let current = value(&keep, o.price_ticks, block[0]);
-            let improved = value(&risk, price, block[1]);
-            if resize[s] && !worth_resizing(current, improved) { return true; }
-            let p = match priority(&clock, i, &fair, s, price, o) {
-                Some(QueueComparison::Both(p)) => p,
-                Some(QueueComparison::OnlyCurrent) => return true,
-                None => return preserve_deep_rank(
-                    i.contract.capabilities.amend_loses_priority, closing[s],
-                    super::risk::distance(i, s, price), fair.ladder.len(),
-                ),
-            };
-            priority_checks[s] = Some(p);
-            // First-service time is a queue cost proxy, not time to
-            // liquidate the whole order. Keep the old rank on a tie.
-            current * p.replace_seconds >= improved * p.keep_seconds
-        });
-        sides[s] = if retain {
-            eligibility[s] = Eligibility::RetainPriority;
-            size[s] = held[s];
-            Side::Hold
-        } else if size[s] <= 0 || size[s] < min {
+        sides[s] = if size[s] <= 0 || size[s] < min {
             eligibility[s] = Eligibility::BelowMinimum;
             size[s] = 0;
             Side::Withdraw
@@ -684,15 +932,31 @@ pub(crate) fn target(
         Side::Quote { lots, .. } => lots,
         _ => 0,
     });
-    if demand != [0,0] {
-        let floor = [0,1].map(|s| if demand[s] == 0 { 0 }
-            else { minimum_lots[s].expect("quoted minimum") });
-        let funded = project_bounded(demand, floor, closing, preferred,
+    if demand != [0, 0] {
+        let floor = [0, 1].map(|s| {
+            if demand[s] == 0 {
+                0
+            } else {
+                minimum_lots[s].expect("quoted minimum")
+            }
+        });
+        let funded = project_bounded(
+            demand,
+            floor,
+            closing,
+            preferred,
             |base, delta| i.funding.ray_limit(prices, base, delta),
-            i.funding.capacity(i.now_ns, i.next_order_id, prices,
-                old.map(|o| o.map(|o| o.order_id)))?)?;
+            i.funding.capacity(
+                i.now_ns,
+                i.next_order_id,
+                prices,
+                old.map(|o| o.map(|o| o.order_id)),
+            )?,
+        )?;
         for s in 0..2 {
-            if funded[s] == demand[s] { continue; }
+            if funded[s] == demand[s] {
+                continue;
+            }
             if can_keep[s] && funded[s] <= held[s] {
                 eligibility[s] = Eligibility::RetainPriority;
                 sides[s] = Side::Hold;
@@ -702,77 +966,22 @@ pub(crate) fn target(
                 sides[s] = Side::Withdraw;
                 size[s] = 0;
             } else {
-                sides[s] = Side::Quote { price: prices[s], lots: funded[s] };
+                sides[s] = Side::Quote {
+                    price: prices[s],
+                    lots: funded[s],
+                };
                 size[s] = funded[s];
             }
         }
     }
-    // Both legs see the same immutable pre-projection actions. If a
-    // peer disappears, recompute the surviving limit from the original
-    // size, never from a provisional reduction at a discarded level.
-    let original = sides;
-    let limit_for = |s: usize, peer: Side| {
-        let r = 1 - s;
-        let base = if eligibility[s] == Eligibility::RetainPriority { resting_room[s] } else { risk[s].risk_limit_lots };
-        if size[s] == 0 || eligibility[s] == Eligibility::Pending
-            || matches!(peer, Side::Hold)
-            || (peer == Side::Withdraw && (old[r].is_none()
-                || eligibility[r] == Eligibility::QueueLost))
-        {
-            return base;
-        }
-        let (terms, price) = match original[s] {
-            Side::Quote { price, .. } => (&risk, price),
-            Side::Hold => match old[s] {
-                Some(o) => (&keep, o.price_ticks),
-                None => return base,
-            },
-            Side::Withdraw => return base,
-        };
-        let minimum = match original[s] {
-            Side::Quote { .. } => Some(minimum_lots[s].expect("quoted minimum")),
-            _ => None,
-        };
-        super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, minimum, peer).min(base)
-    };
-    let mut limits = [0, 1].map(|s| limit_for(s, original[1-s]));
-    let blocked = [0, 1].map(|s| match original[s] {
-        Side::Quote { .. } => minimum_lots[s].is_none_or(|m| limits[s] < m),
-        Side::Hold => eligibility[s] == Eligibility::RetainPriority && limits[s] < held[s],
-        Side::Withdraw => false,
-    });
-    if blocked.contains(&true) {
-        let removed = if blocked[1-preferred] { 1-preferred } else { preferred };
-        let survivor = 1 - removed;
-        if original[removed] != Side::Withdraw {
-            limits[survivor] = limit_for(survivor, Side::Withdraw);
-        }
-    }
+    // One funded proposal per side. A failed price does not authorize
+    // a search for another level or another signed quantity.
     for s in 0..2 {
-        if eligibility[s] == Eligibility::Pending { continue; }
-        risk[s].risk_limit_lots = limits[s];
-        if size[s] <= limits[s] { continue; }
-        if resize[s] && held[s] <= limits[s] {
-            size[s] = held[s];
-            sides[s] = Side::Hold;
-            eligibility[s] = Eligibility::RetainPriority;
-        } else if let Side::Quote { price, .. } = original[s]
-            && minimum_lots[s].is_some_and(|min| limits[s] >= min)
-        {
-            size[s] = limits[s];
-            sides[s] = Side::Quote { price, lots: size[s] };
-        } else {
-            sides[s] = Side::Withdraw;
-            size[s] = 0;
-            eligibility[s] = Eligibility::RiskLimited;
-            priority_checks[s] = None;
-        }
-    }
-    for s in 0..2 {
-        // Normalize after all projections, before Desired and the command
+        // Normalize after funding, before Desired and the command
         // generation are derived. The filled prefix cancels in the diff.
         if let (Some(o), Side::Quote { price, lots }) = (old[s], sides[s])
-            && price == o.price_ticks && lots == held[s]
+            && price == o.price_ticks
+            && lots == held[s]
         {
             if can_keep[s] {
                 sides[s] = Side::Hold;
@@ -783,15 +992,146 @@ pub(crate) fn target(
                 eligibility[s] = Eligibility::RiskLimited;
             }
         }
+    }
+    // A projection only shrinks a quote or moves it to Hold/Withdraw.
+    // A retained order can only be withdrawn. Recheck the peer whenever
+    // its proposed reverse quantity changes, without an iteration cutoff.
+    let mut action_values = [None; 9];
+    let final_limits = loop {
+        // Both legs see the same immutable pre-projection actions. If a
+        // peer disappears, recompute the surviving limit from the original
+        // size, never from a provisional reduction at a discarded level.
+        let original = sides;
+        let limit_for = |s: usize, peer: Side| {
+            let r = 1 - s;
+            let base = if eligibility[s] == Eligibility::RetainPriority {
+                resting_room[s]
+            } else {
+                risk[s].risk_limit_lots
+            };
+            if size[s] == 0
+                || eligibility[s] == Eligibility::Pending
+                || matches!(peer, Side::Hold)
+                || (peer == Side::Withdraw
+                    && (old[r].is_none() || eligibility[r] == Eligibility::QueueLost))
+            {
+                return base;
+            }
+            let (terms, price) = match original[s] {
+                Side::Quote { price, .. } => (&risk, price),
+                Side::Hold => match old[s] {
+                    Some(o) => (&keep, o.price_ticks),
+                    None => return base,
+                },
+                Side::Withdraw => return base,
+            };
+            let minimum = match original[s] {
+                Side::Quote { .. } => Some(minimum_lots[s].expect("quoted minimum")),
+                _ => None,
+            };
+            super::risk::peer_limit(i, &fair, &clock, terms, s, held[s], price, minimum, peer)
+                .min(base)
+        };
+        let mut limits = [0, 1].map(|s| limit_for(s, original[1 - s]));
+        let blocked = [0, 1].map(|s| match original[s] {
+            Side::Quote { .. } => minimum_lots[s].is_none_or(|m| limits[s] < m),
+            Side::Hold => eligibility[s] == Eligibility::RetainPriority && limits[s] < held[s],
+            Side::Withdraw => false,
+        });
+        if blocked.contains(&true) {
+            let removed = if blocked[1 - preferred] {
+                1 - preferred
+            } else {
+                preferred
+            };
+            let survivor = 1 - removed;
+            if original[removed] != Side::Withdraw {
+                limits[survivor] = limit_for(survivor, Side::Withdraw);
+            }
+        }
+        for s in 0..2 {
+            if eligibility[s] == Eligibility::Pending {
+                continue;
+            }
+            if size[s] <= limits[s] {
+                continue;
+            }
+            if resize[s] && held[s] <= limits[s] {
+                size[s] = held[s];
+                sides[s] = Side::Hold;
+                eligibility[s] = Eligibility::RetainPriority;
+            } else if let Side::Quote { price, .. } = original[s]
+                && minimum_lots[s].is_some_and(|min| limits[s] >= min)
+            {
+                size[s] = limits[s];
+                sides[s] = Side::Quote {
+                    price,
+                    lots: size[s],
+                };
+            } else {
+                sides[s] = Side::Withdraw;
+                size[s] = 0;
+                eligibility[s] = Eligibility::RiskLimited;
+            }
+        }
+        if sides != original {
+            continue;
+        }
+        let (base, allow) = action_set(sides, held, closing, can_keep, i.cancel_allowed);
+        if !sides.iter().any(|side| matches!(side, Side::Quote { .. }))
+            && !allow.iter().any(|row| row[0] && row[1])
+        {
+            break limits;
+        }
+        let scores = score_orders(sides).unwrap_or([None; 9]);
+        action_values = scores;
+        let best = select_actions(
+            scores,
+            held.map(|n| usize::from(n > 0)),
+            base,
+            allow,
+            preferred,
+        );
+        for s in 0..2 {
+            if pending[s] || sides[s] == Side::Withdraw {
+                continue;
+            }
+            if best[s] == 1 {
+                sides[s] = Side::Hold;
+                size[s] = held[s];
+                eligibility[s] = Eligibility::RetainPriority;
+            } else if best[s] == 0 && (held[s] > 0 || matches!(sides[s], Side::Quote { .. })) {
+                eligibility[s] = if scores[base[0] + 3 * base[1]].is_none()
+                    || matches!(sides[s], Side::Quote { .. })
+                        && scores[if s == 0 { 2 + 3 * base[1] } else { base[0] + 6 }].is_none()
+                {
+                    Eligibility::ResponseUnavailable
+                } else {
+                    Eligibility::RiskLimited
+                };
+                sides[s] = Side::Withdraw;
+                size[s] = 0;
+            }
+        }
+        if sides == original {
+            break limits;
+        }
+    };
+    for s in 0..2 {
+        if eligibility[s] != Eligibility::Pending {
+            risk[s].risk_limit_lots = final_limits[s];
+        }
+    }
+    for s in 0..2 {
         if eligibility[s] == Eligibility::RetainPriority {
             let risk_limit_lots = risk[s].risk_limit_lots;
-            risk[s] = keep[s];
+            risk[s] = keep[s].clone();
             risk[s].risk_limit_lots = risk_limit_lots;
         }
     }
     Ok(Target {
         deferred: [None, None],
-        priority: priority_checks,
+        action_values,
         price_ticks: prices,
         size_lots: size,
         renewal_lots,
@@ -804,4 +1144,108 @@ pub(crate) fn target(
         risk,
         sides,
     })
+}
+
+fn action_set(
+    sides: [Side; 2],
+    held: [i64; 2],
+    closing: [i64; 2],
+    can_keep: [bool; 2],
+    cancel_allowed: bool,
+) -> ([usize; 2], [[bool; 3]; 2]) {
+    let base = [0, 1].map(|s| match sides[s] {
+        Side::Hold if held[s] > 0 => 1,
+        Side::Quote { .. } if can_keep[s] => 1,
+        Side::Quote { lots, .. } if lots <= closing[s] => 2,
+        _ => 0,
+    });
+    let allow = [0, 1].map(|s| {
+        [
+            base[s] == 0 || (base[s] == 1 && held[s] > closing[s] && cancel_allowed),
+            base[s] == 1,
+            matches!(sides[s], Side::Quote { .. }),
+        ]
+    });
+    (base, allow)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires audited ETHUSDC wire10.tsv"]
+fn recorded_service_to_joint_action() {
+    use crate::joint::service_base::PublicServiceLearner;
+    use std::collections::BTreeMap;
+    // Only a closed historical tape. Equal-ms prints at the boundary are
+    // ambiguous in paired::values. No hypothetical fill feeds the next cut.
+    let raw=std::fs::read_to_string(std::env::var("ETH_WIRE").unwrap()).unwrap();
+    let atoms=|s:&str,n:usize| {
+        let (a,b)=s.split_once('.').unwrap_or((s,""));
+        assert!(b.len()<=n);
+        format!("{a}{b:0<n$}").parse::<i64>().unwrap()
+    };
+    let mut events=BTreeMap::<u64,(Vec<_>,Vec<_>)>::new();
+    for line in raw.lines() {
+        let f:Vec<_>=line.split_whitespace().collect();
+        let ms=f[2].parse().unwrap();
+        match f[3] {
+            "bookTicker"=>events.entry(ms).or_default().1.push((
+                [atoms(f[4],2),atoms(f[5],2)],[atoms(f[6],3),atoms(f[7],3)])),
+            "aggTrade"=>{
+                let lots=atoms(f[11],3);
+                if lots>0 { events.entry(ms).or_default().0.push((usize::from(f[8]=="0"),atoms(f[9],2),lots)); }
+            }
+            _=>{}
+        }
+    }
+    let replay=|| {
+        let mut learner=PublicServiceLearner::default();
+        for (&ms,(trades,books)) in &events {
+            for &(s,px,n) in trades {learner.print(ms,s,px,n).unwrap();}
+            for &(best,shown) in books {learner.move_book(ms,best,Some(shown),ms*1_000_000).unwrap();}
+        }
+        let law=learner.law();
+        replay_actions(&law)
+    };
+    assert_eq!(replay(),replay());
+}
+
+#[test]
+#[ignore = "requires frozen public service from a completed ETHUSDC run"]
+fn installed_service_to_joint_action() {
+    let bytes=std::fs::read(std::env::var("ETH_SERVICE").unwrap()).unwrap();
+    let replay=|| replay_actions(&serde_json::from_slice(&bytes).unwrap());
+    assert_eq!(replay(),replay());
+}
+
+#[cfg(test)]
+fn replay_actions(law:&super::model::PublicServiceLaw)->Vec<([u64;9],[usize;2])> {
+    use super::passage::{Passage,exit::Tape,paired};
+    use std::time::Instant;
+        law.validate().unwrap();
+        let p=&law.paths;
+        assert!(p.iter().any(|a|!a.prints.is_empty()));
+        let cap=p.iter().flat_map(|x|x.prints.iter().map(|v|v.1)).max().unwrap();
+        let span=(p.last().unwrap().start_ms-p[0].start_ms)*1_000_000;
+        let tape=Tape::published(p,[Some(0);2],cap,span).unwrap();
+        let mut result=Vec::new();
+        // Fixed fixtures exercise the actual selector with both old/new legs.
+        // Unit inventory and unit rate are test units only.
+        for q in [-1,0,1] {
+            let sides=[0,1].map(|s| Side::Quote{price:p[0].best[s],lots:1});
+            let (base,allow)=action_set(sides,[1;2],[0;2],[true;2],true);
+            let choices=[0,1].map(|s| {
+                let depth=p[0].shown.unwrap()[s];
+                let existing=Passage::resting_fixture(span);
+                let fresh=Passage::linear(depth as f64,1.,0,span);
+                let edge=(p[0].best[1]-p[0].best[0]) as f64/2.;
+                paired::Choices{old:existing.leg(0,1,edge),new:fresh.leg(0,1,edge),cancel_ns:Some(0)}
+            });
+            let start=Instant::now();
+            let values=paired::values(&tape,choices,q,[1.;2]).unwrap();
+            assert!(values.iter().all(|v|v.is_some_and(f64::is_finite)));
+            let selected=select_actions(values,[1;2],base,allow,usize::from(q>0));
+            println!("paths={} q={q} selected={selected:?} elapsed={:?}",p.len(),start.elapsed());
+            result.push((values.map(|x|x.unwrap().to_bits()),selected));
+        }
+        result
 }

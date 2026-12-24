@@ -52,41 +52,142 @@ pub(crate) fn command_signing(key: CommandKey) -> Result<crate::network::command
         }
     }
 }
-fn encode(s: &str) -> String {
-    let mut out = String::new();
+fn encode(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char)
+            out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"))
+            out.push('%');
+            out.push(HEX[usize::from(b >> 4)] as char);
+            out.push(HEX[usize::from(b & 15)] as char);
         }
+    }
+}
+
+// REST escapes each component. ws-fapi signs the original sorted text.
+pub fn form(params: &BTreeMap<String, String>) -> String {
+    rest_form(params, None)
+}
+
+fn rest_form(params: &BTreeMap<String, String>, timing: Option<(u64, u64)>) -> String {
+    use std::fmt::Write;
+    let capacity: usize = params.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+    // Allow two u64 decimal fields and the lowercase HMAC suffix.
+    let extra = "&recvWindow=&timestamp=&signature=".len() + 40 + 64;
+    let mut out = String::with_capacity(capacity + if timing.is_some() { extra } else { 0 });
+    let mut fields = params.iter().peekable();
+    let pair = |out: &mut String, k: &str, v: &str| {
+        if !out.is_empty() { out.push('&'); }
+        encode(out, k);
+        out.push('=');
+        encode(out, v);
+    };
+    if let Some((window, timestamp)) = timing {
+        for (key, value) in [("recvWindow", window), ("timestamp", timestamp)] {
+            while let Some((k, v)) = fields.next_if(|(k, _)| k.as_str() < key) {
+                pair(&mut out, k, v);
+            }
+            // The transport has always overwritten supplied timing fields.
+            fields.next_if(|(k, _)| k.as_str() == key);
+            if !out.is_empty() { out.push('&'); }
+            write!(out, "{key}={value}").unwrap();
+        }
+    }
+    for (k, v) in fields {
+        pair(&mut out, k, v);
     }
     out
 }
-pub fn form(params: &BTreeMap<String, String>) -> String {
-    params
-        .iter()
-        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
+
+/// Merge the three reserved transport fields into the already sorted order.
+/// WireParams rejects reserved names before calling this function.
+pub(crate) fn ws_payload<'a>(
+    fields: impl Iterator<Item = (&'a str, &'a str)> + Clone, key: Option<&str>, window: Option<i64>, timestamp: i64,
+) -> String {
+    let bytes: usize = fields.clone().map(|(k, v)| k.len() + v.len() + 2).sum();
+    // Each nonnegative i64 takes at most 19 digits.
+    let mut out = String::with_capacity(bytes + key.map_or(0, |k| 8 + k.len())
+        + if window.is_some() { 31 } else { 0 } + 30);
+    write_ws_payload(&mut out, fields, key, window, timestamp);
+    out
 }
 
-pub(crate) fn hmac_hex(payload: &str, secret: &[u8]) -> Result<String> {
-    use hmac::{Hmac, Mac};
-    if secret.is_empty() {
-        return Err("invalid signing input".into());
+fn write_ws_payload<'a>(
+    out: &mut impl std::fmt::Write,
+    fields: impl Iterator<Item = (&'a str, &'a str)>,
+    key: Option<&str>, window: Option<i64>, timestamp: i64,
+) {
+    let mut fields = fields.peekable();
+    for name in ["apiKey", "recvWindow", "timestamp"] {
+        while let Some((k, v)) = fields.next_if(|&(k, _)| k < name) {
+            write!(out, "{k}={v}&").unwrap();
+        }
+        match name {
+            "apiKey" => if let Some(k) = key { write!(out, "apiKey={k}&").unwrap(); },
+            "recvWindow" => if let Some(w) = window { write!(out, "recvWindow={w}&").unwrap(); },
+            _ => write!(out, "timestamp={timestamp}").unwrap(),
+        }
     }
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).map_err(|e| e.to_string())?;
-    mac.update(payload.as_bytes());
-    Ok(mm_core::journal::hex(&mac.finalize().into_bytes()))
+    for (k, v) in fields {
+        write!(out, "&{k}={v}").unwrap();
+    }
+}
+
+#[test]
+fn sorted_payloads_preserve_transport_encoding() {
+    let params = BTreeMap::from([
+        ("z".into(), "a+b&= %中".into()),
+        ("a/".into(), "-_.~".into()),
+    ]);
+    assert_eq!(form(&params), "a%2F=-_.~&z=a%2Bb%26%3D%20%25%E4%B8%AD");
+    assert_eq!(ws_payload(params.iter().map(|(k,v)| (k.as_str(),v.as_str())), Some("k"), Some(5), 42), "a/=-_.~&apiKey=k&recvWindow=5&timestamp=42&z=a+b&= %中");
+    assert_eq!(form(&BTreeMap::new()), "");
+    assert_eq!(ws_payload(std::iter::empty(), None, None, 0), "timestamp=0");
+}
+
+struct Signer(hmac::Hmac<sha2::Sha256>);
+
+impl Signer {
+    fn new(secret: &[u8]) -> Result<Self> {
+        use hmac::Mac;
+        if secret.is_empty() { return Err("invalid signing input".into()); }
+        Ok(Self(hmac::Hmac::new_from_slice(secret).map_err(|e| e.to_string())?))
+    }
+
+    fn finish(self) -> [u8; 32] {
+        use hmac::Mac;
+        self.0.finalize().into_bytes().into()
+    }
+}
+
+impl std::fmt::Write for Signer {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        use hmac::Mac;
+        self.0.update(text.as_bytes());
+        Ok(())
+    }
+}
+
+pub(crate) fn ws_hmac<'a>(
+    fields: impl Iterator<Item = (&'a str, &'a str)>,
+    key: Option<&str>, window: Option<i64>, timestamp: i64, secret: &[u8],
+) -> Result<String> {
+    let mut signer = Signer::new(secret)?;
+    write_ws_payload(&mut signer, fields, key, window, timestamp);
+    Ok(crate::digest_hex(&signer.finish()))
 }
 
 /// Sign exactly the URL-encoded query bytes sent over REST.
-pub(crate) fn signed_query(params: &BTreeMap<String, String>, secret: &[u8]) -> Result<String> {
+pub(crate) fn signed_query(params: &BTreeMap<String, String>, secret: &[u8], timestamp: u64) -> Result<String> {
+    use std::fmt::Write;
     if params.contains_key("signature") {
         return Err("invalid signing input".into());
     }
-    let payload = form(params);
-    let hex = hmac_hex(&payload, secret)?;
-    Ok(format!("{payload}&signature={hex}"))
+    let mut payload = rest_form(params, Some((crate::rest::BINANCE_RECV_WINDOW_MS, timestamp)));
+    let mut signer = Signer::new(secret)?;
+    signer.write_str(&payload).unwrap();
+    payload.push_str("&signature=");
+    crate::append_digest_hex(&mut payload, &signer.finish());
+    Ok(payload)
 }

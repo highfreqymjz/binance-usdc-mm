@@ -62,6 +62,13 @@ impl Write for Socket {
 }
 pub type Feed = WebSocket<StreamOwned<ClientConnection, Socket>>;
 pub fn tls_config() -> Result<Arc<ClientConfig>> {
+    // Immutable embedded roots and provider. rustls scopes session resumption
+    // to the server name and creates fresh connection state for each socket.
+    static CONFIG: LazyLock<Result<Arc<ClientConfig>>> = LazyLock::new(build_tls_config);
+    CONFIG.clone()
+}
+
+fn build_tls_config() -> Result<Arc<ClientConfig>> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Ok(Arc::new(
         ClientConfig::builder_with_provider(
@@ -179,11 +186,7 @@ fn connect_at(
         // Keep the HTTP status: 451/403 and 418/429 must not look like a
         // transient transport failure to the reconnect loop.
         tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)) => {
-            let retry_after_seconds = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse().ok());
+            let retry_after_seconds = crate::rest::retry_after(response.headers());
             ConnectError::from_handshake_status(response.status().as_u16(), retry_after_seconds)
         }
         _ => io("websocket handshake failed"),

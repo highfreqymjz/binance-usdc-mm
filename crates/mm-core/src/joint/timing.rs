@@ -9,7 +9,7 @@ pub fn enable() {
     ENABLED.store(true, Relaxed);
 }
 
-pub(super) struct Cost {
+pub(crate) struct Cost {
     calls: AtomicU64,
     total: AtomicU64,
     peak: AtomicU64,
@@ -23,7 +23,7 @@ impl Cost {
             peak: AtomicU64::new(0),
         }
     }
-    pub(super) fn start(&'static self) -> Option<Span> {
+    pub(crate) fn start(&'static self) -> Option<Span> {
         ENABLED.load(Relaxed).then(|| Span(self, Instant::now()))
     }
     fn snapshot(&self) -> serde_json::Value {
@@ -31,7 +31,7 @@ impl Cost {
             "max_ns":self.peak.load(Relaxed)})
     }
 }
-pub(super) struct Span(&'static Cost, Instant);
+pub(crate) struct Span(&'static Cost, Instant);
 impl Drop for Span {
     fn drop(&mut self) {
         let dt = self.1.elapsed().as_nanos() as u64;
@@ -40,21 +40,26 @@ impl Drop for Span {
         self.0.calls.fetch_add(1, Relaxed);
     }
 }
-pub(super) static FISHER: Cost = Cost::new();
-pub(super) static BACKTRACK: Cost = Cost::new();
-pub(super) static DIRECTION: Cost = Cost::new();
-pub(super) static FACE: Cost = Cost::new();
-pub(super) static SHAPE: Cost = Cost::new();
-pub(super) static FIT: Cost = Cost::new();
-pub(super) static UPDATE: Cost = Cost::new();
-pub(super) static CROSS: Cost = Cost::new();
-pub(super) static PROPAGATE: Cost = Cost::new();
-pub(super) static CONTRACT: Cost = Cost::new();
+pub(crate) static FISHER: Cost = Cost::new();
+pub(crate) static BACKTRACK: Cost = Cost::new();
+pub(crate) static DIRECTION: Cost = Cost::new();
+pub(crate) static SWEEP: Cost = Cost::new();
+pub(crate) static SHAPE: Cost = Cost::new();
+pub(crate) static FIT: Cost = Cost::new();
+pub(crate) static UPDATE: Cost = Cost::new();
+pub(crate) static CROSS: Cost = Cost::new();
+pub(crate) static PROPAGATE: Cost = Cost::new();
+pub(crate) static CONTRACT: Cost = Cost::new();
 
+pub(crate) static REDUCE: Cost = Cost::new();
+pub(crate) static DERIVE: Cost = Cost::new();
+pub(crate) static FAIR: Cost = Cost::new();
+pub(crate) static COPY: Cost = Cost::new();
+pub(crate) static COMMIT: Cost = Cost::new();
 pub fn snapshot() -> serde_json::Value {
-    serde_json::json!({"fit":FIT.snapshot(),
+    serde_json::json!({"core_commit":COMMIT.snapshot(),"core_copy":COPY.snapshot(),"core_reduce":REDUCE.snapshot(),"core_derive":DERIVE.snapshot(),"core_fair":FAIR.snapshot(),"fit":FIT.snapshot(),
         "fisher_pass":FISHER.snapshot(), "backtrack_likelihood":BACKTRACK.snapshot(),
-        "fisher_direction":DIRECTION.snapshot(), "face_in_direction":FACE.snapshot(),
+        "fisher_direction":DIRECTION.snapshot(), "projection_sweep":SWEEP.snapshot(),
         "shape_covariance":SHAPE.snapshot(), "update":UPDATE.snapshot(),
         "cross_in_update":CROSS.snapshot(), "propagate":PROPAGATE.snapshot(),
         "contract_in_propagate":CONTRACT.snapshot()})

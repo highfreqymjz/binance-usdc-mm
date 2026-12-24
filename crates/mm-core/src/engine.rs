@@ -47,7 +47,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Trading contract identity.
-pub const STATE_VERSION: u32 = 280;
+pub const STATE_VERSION: u32 = 284;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -765,11 +765,23 @@ impl PublicPrints {
         self.trade_distance = None;
         self.touch_history.clear();
     }
-    fn note_touch(&mut self,ms:u64,id:u64,top:[Option<i64>;2]){
-        if let Some((old,_))=self.touch_history.get(&ms) && *old>id{return}
-        self.touch_history.insert(ms,(id,top));
-        if self.touch_history.len()>Self::CAPACITY{
-            self.touch_history=self.touch_history.without_min().1;
+    fn note_touch(&mut self, ms: u64, id: u64, mut top: [Option<i64>; 2]) {
+        if let Some(&(old, prior)) = self.touch_history.get(&ms) {
+            if old > id { return; }
+            if old == id {
+                // Same native update on L1 and L2: neither is entitled to
+                // override contradictory or ambiguous external liquidity.
+                for side in 0..2 {
+                    if top[side] != prior[side] { top[side] = None; }
+                }
+                if top == prior { return; }
+            }
+        }
+        self.touch_history.insert(ms, (id, top));
+        if self.touch_history.len() > Self::CAPACITY
+            && let Some(&(oldest, _)) = self.touch_history.get_min()
+        {
+            self.touch_history.remove(&oldest);
         }
     }
     fn distance_before(&self,ms:u64,side:i8,price:i64)->Option<u64>{
@@ -1537,14 +1549,15 @@ struct MarketInputs {
 }
 
 impl MarketInputs {
-    fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.model, &other.model)
-            && self.book.sequence == other.book.sequence
-            && self.book.shares_queue_depth(&other.book)
-            && Arc::ptr_eq(&self.own_displayed, &other.own_displayed)
-            && Arc::ptr_eq(&self.certain, &other.certain)
-            && self.book.epoch == other.book.epoch
-            && self.gap == other.gap
+    // Borrow the committed inputs until we know the cache has changed.
+    fn same(&self, model:&Arc<Model>, book:&crate::facts::Book, own:&OwnDisplayedIndex, gap:bool) -> bool {
+        Arc::ptr_eq(&self.model, model)
+            && self.book.sequence == book.sequence
+            && self.book.shares_queue_depth(book)
+            && Arc::ptr_eq(&self.own_displayed, &own.totals)
+            && Arc::ptr_eq(&self.certain, &own.certain)
+            && self.book.epoch == book.epoch
+            && self.gap == gap
     }
 }
 
@@ -1670,7 +1683,7 @@ pub struct State {
     pub service_identity: Option<ServiceIdentity>,
     /// Source continuity only. Never authorizes a running session.
     previous_source_commit: Option<String>,
-    pub source_epochs: BTreeMap<String, u64>,
+    pub source_epochs: Arc<BTreeMap<String, u64>>,
     pub public_sources: imbl::OrdMap<String, crate::input::PublicCursor>,
     pub funding_forecast: Option<crate::facts::FundingForecast>,
     pub funding_history: Option<crate::facts::FundingHistory>,
@@ -2904,6 +2917,7 @@ impl Engine {
         // The SHA-256 of each embedded value, or none.
         digests: &[String],
     ) -> Result<u64> {
+        let _commit=crate::joint::timing::COMMIT.start();
         // Phase times of a slow commit (event thread budget diagnostics).
         let started = std::time::Instant::now();
         let mut phases = [std::time::Duration::ZERO; 8];
@@ -2979,7 +2993,7 @@ impl Engine {
             hold();
         }
         lap(0);
-        let mut next = self.state.as_ref().clone();
+        let mut next = { let _span=crate::joint::timing::COPY.start(); self.state.as_ref().clone() };
         // Attempt reserves request capacity and Sent records the handoff.
         // Both keep the entire pending exposure, including the sibling.
         // All other transactions start without a funding proof.
@@ -3023,8 +3037,8 @@ impl Engine {
         lap(3);
         let (sequence, hash) = self.journal.propose_embedded(&pieces, digests)?;
         // The event's tag: the first key of its record.
-        let head: Vec<&str> = shell_text.split('"').nth(1).into_iter().collect();
-        self.committed(event, next, sequence, hash, class, started, phases, mark, &head)
+        let head = shell_text.split('"').nth(1);
+        self.committed(event, next, sequence, hash, class, started, phases, mark, head.as_slice())
     }
     /// The record joined the chain at `sequence`: the state it produced
     /// becomes current and the observer sees the commit.
@@ -3972,6 +3986,133 @@ fn print_distance_requires_strictly_prior_external_side() {
     assert_eq!(p.distance_before(11, -1, 98), Some(1));
     assert_eq!(p.distance_before(12, -1, 98), None);
     assert_eq!(p.distance_before(12, 1, 102), None);
+    // The later L2 delivery cannot displace an already known newer
+    // ticker. A conflict at the very same id affects only that side.
+    assert_eq!(p.distance_before(12, 1, 103), Some(0));
+    p.note_touch(11, 3, [Some(99), Some(104)]);
+    assert_eq!(p.distance_before(12, 1, 104), None);
+    assert_eq!(p.distance_before(12, -1, 99), None);
+    p.note_touch(12, 4, [Some(100), Some(102)]);
+    assert_eq!(p.distance_before(12, 1, 102), None);
+    assert_eq!(p.distance_before(13, 1, 102), Some(0));
     p.restart(2);
     assert_eq!(p.distance_before(13, 1, 103), None);
+}
+
+// Research-only observer. Preserve the learner's order and never suppress a
+// record on a slow recorder. Serialization is done by the capture thread.
+impl Engine {
+    pub fn record_public_cuts(&mut self, path:&Path, bytes:usize)
+        -> Result<std::thread::JoinHandle<Result<u64>>> {
+        use std::io::Write;
+        if !self.state.public_study() {return Err("public cut recording requires a study".into());}
+        let file=std::fs::File::create_new(path).map_err(|e|e.to_string())?;
+        let mut out=std::io::BufWriter::new(flate2::write::GzEncoder::new(std::io::BufWriter::new(file),flate2::Compression::fast()));
+        let seed=(self.wal_sequence(),&self.state.config,&self.state.adapter_binding);
+        serde_json::to_writer(&mut out,&seed).map_err(|e|e.to_string())?;
+        writeln!(out).map_err(|e|e.to_string())?;
+        type Item=(u64,[u8;32],Event,(u64,u64,u64,Option<i64>,Option<i64>));
+        let (tx,rx)=std::sync::mpsc::sync_channel::<Item>(bytes/std::mem::size_of::<Item>());
+        let handle=std::thread::Builder::new().name("public-cuts".into()).spawn(move || {
+            let mut count=0;
+            for item in rx {
+                serde_json::to_writer(&mut out,&item).map_err(|e|e.to_string())?;
+                writeln!(out).map_err(|e|e.to_string())?;
+                count+=1;
+            }
+            let encoder=out.into_inner().map_err(|e|e.to_string())?;
+            encoder.finish().and_then(|mut file|file.flush()).map_err(|e|e.to_string())?;
+            Ok(count)
+        }).map_err(|e|e.to_string())?;
+        let mut learner=self.observer.take().ok_or("missing public learner")?;
+        self.set_observer(move |seq,hash,event,state| {
+            let item=(seq,hash,event.clone(),state.public_replay_cut());
+            learner(seq,hash,event,state);
+            // A failed receiver propagates its IO error on join.
+            let _=tx.send(item);
+        });
+        Ok(handle)
+    }
+}
+
+impl State {
+    fn public_replay_cut(&self)->(u64,u64,u64,Option<i64>,Option<i64>) {
+        (self.sequence,self.clock_ns,self.book.sequence,
+         self.book.bids.last_key_value().map(|x|*x.0),
+         self.book.asks.first_key_value().map(|x|*x.0))
+    }
+}
+
+#[test]
+#[ignore="requires public study cuts"]
+fn replay_public_cuts() {
+    use std::io::BufRead;
+    let replay=||{
+        let input=std::fs::File::open(std::env::var_os("ETH_CUTS").unwrap()).unwrap();
+        let mut lines=std::io::BufReader::new(flate2::read::MultiGzDecoder::new(input)).lines();
+        let (mut seq,config,fingerprint):(u64,Config,String)=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let mut state=State::new(config).unwrap();
+        state.apply_committed(&Event::BindAdapter{fingerprint},&mut None).unwrap();
+        state.apply_committed(&Event::BeginPublicStudy,&mut None).unwrap();
+        let mut counts=[0_u64;4];
+        let mut summary=Vec::new();
+        let mut timings=Vec::new();
+        let mut identities=Vec::new();
+        for line in lines {
+            let (i,hash,mut event,expected):(u64,[u8;32],Event,_)=serde_json::from_str(&line.unwrap()).unwrap();
+            assert_eq!(i,seq+1);
+            seq=i;
+            match &mut event {
+                Event::InstallModel{cuts_verified,..}|Event::InstallControl{cuts_verified,..}|Event::SwitchModel{cuts_verified,..}=>{
+                    *cuts_verified=true;counts[1]+=1;
+                }
+                Event::Decision{..}=>counts[2]+=1,
+                Event::HealthSystem{..}=>counts[3]+=1,
+                _=>{}
+            }
+            let start=std::time::Instant::now();
+            let mut next=state.clone();
+            let cloned=start.elapsed().as_nanos();
+            // Serialized cuts lose the immutable identity cache populated
+            // by Model::encoded. Charge its reconstruction to total too.
+            if let Event::SwitchModel{model,..}|Event::InstallModel{model,..}=&event {
+                let identity=std::time::Instant::now();
+                model.sha256().unwrap();
+                identities.push(identity.elapsed().as_nanos());
+            }
+            next.apply_committed(&event,&mut None).unwrap_or_else(|e|panic!("cut {i}: {e}"));
+            next.bind_model_install(&event,i,hash);
+            assert_eq!(next.public_replay_cut(),expected,"cut {i}");
+            counts[0]+=1;
+            summary.push((expected,next.model_install.as_ref().map(|x|x.sequence),next.model_unavailable.is_some(),
+                next.execution.orders.len(),next.commands.len(),next.ledger.position));
+            state=next;
+            let total=start.elapsed().as_nanos();
+            let group=match event {
+                Event::InstallModel{..}|Event::InstallControl{..}|Event::SwitchModel{..}=>"install",
+                Event::EvidenceApplied{public_transport:true,..}=>"public",
+                _=>"other",
+            };
+            timings.push((cloned,total,group));
+        }
+        for group in ["clone","total","install","public","other"] {
+            let mut ns=timings.iter().filter_map(|&(copy,elapsed,kind)| match group {
+                "clone"=>Some(copy),
+                "total"=>Some(elapsed),
+                _ if kind==group=>Some(elapsed),
+                _=>None,
+            }).collect::<Vec<_>>();
+            if ns.is_empty() { continue; }
+            ns.sort_unstable();
+            eprintln!("{group} ns count={} p50={} p99={} max={} sum={}",ns.len(),ns[ns.len()/2],ns[ns.len()*99/100],ns.last().unwrap(),ns.iter().sum::<u128>());
+        }
+        eprintln!("identity within total ns count={} sum={}",identities.len(),identities.iter().sum::<u128>());
+        assert!(counts[0]>0);
+        eprintln!("records installs decisions health={counts:?} last={seq}");
+        summary
+    };
+    let a=replay();
+    let b=replay();
+    assert_eq!(a.len(),b.len());
+    for (i,(x,y)) in a.iter().zip(&b).enumerate(){assert_eq!(x,y,"event {i}");}
 }

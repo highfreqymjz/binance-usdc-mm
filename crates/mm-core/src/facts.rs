@@ -505,10 +505,8 @@ impl Levels {
         self.map.get(price)
     }
     pub fn insert(&mut self, price: i64, quantity: i64) -> Option<i64> {
-        if self.get(&price) == Some(&quantity) {
-            return Some(quantity);
-        }
         let old = self.map.insert(price, quantity);
+        if old == Some(quantity) { return old; }
         if let Some(old) = old {
             self.account(price, old, false);
         }
@@ -650,13 +648,17 @@ impl Book {
     fn apply_levels(
         units: &Units, book: &mut Levels, levels: &[Level], covered: impl Fn(i64) -> bool,
     ) -> Result<()> {
+        // Strict order proves uniqueness without allocating a set. Mixed
+        // wire order is legal too, and must still reject distant duplicates.
+        let ordered = levels.windows(2).all(|w| w[0].price < w[1].price)
+            || levels.windows(2).all(|w| w[0].price > w[1].price);
         let mut seen = BTreeSet::new();
         for l in levels {
             if l.price <= 0
                 || l.price % units.tick != 0
                 || l.quantity < 0
                 || l.quantity % units.lot != 0
-                || !seen.insert(l.price)
+                || (!ordered && !seen.insert(l.price))
             {
                 return Err("invalid/duplicate canonical depth level".into());
             }
@@ -794,5 +796,14 @@ impl Book {
             }
         }
         Ok(SweepPrefix { maximum_quantity: quantity, levels: prefix })
+    }
+}
+
+#[test]
+fn unordered_depth_still_rejects_nonadjacent_duplicates() {
+    let u = Units { price_decimals: 2, quantity_decimals: 2, tick: 1, lot: 1 };
+    for (prices, valid) in [([1,2,3],true),([3,2,1],true),([2,1,3],true),([2,1,2],false)] {
+        let levels = prices.map(|price| Level { price, quantity: 1 });
+        assert_eq!(Book::apply_levels(&u, &mut Levels::default(), &levels, |_| true).is_ok(), valid);
     }
 }

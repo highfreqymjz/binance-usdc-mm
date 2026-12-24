@@ -112,6 +112,9 @@ struct RateWindow {
     interval: String,
     interval_num: u64,
     limit: u64,
+    // Malformed usage never grants credit or erases a valid window.
+    #[serde(default)]
+    count: serde_json::Value,
 }
 
 impl RateWindow {
@@ -778,23 +781,37 @@ pub const WS_SESSION_STATUS: WsCost = WsCost { method: "session.status", ip_weig
 pub type WsWindows = BTreeMap<String, (Limit, Option<u64>)>;
 
 pub fn parse_ws_rate_limits(rate_limits: &serde_json::Value) -> Result<WsWindows> {
-    let rows = rate_limits.as_array().ok_or("invalid WebSocket API rateLimits")?;
-    if rows.len() > 64 {
-        return Err("excessive WebSocket API rateLimits".into());
-    }
-    let mut windows = BTreeMap::new();
-    for row in rows {
-        // Decode the window directly. An absent, negative or non-integral
-        // observation is not evidence of usage (especially not zero).
-        let window = RateWindow::deserialize(row)
-            .map_err(|e| format!("invalid WebSocket API rate window: {e}"))?;
-        let (dimension, limit) = window.dimension(Some(WS_WEIGHT_PREFIX))?;
-        let count = row.get("count").and_then(serde_json::Value::as_u64);
-        if windows.insert(dimension.clone(), (limit, count)).is_some() {
-            return Err(format!("duplicate WebSocket API rate limit dimension {dimension}"));
+    ws_windows(rate_limits)
+}
+
+pub(crate) fn ws_windows<'de>(input: impl serde::Deserializer<'de>) -> Result<WsWindows> {
+    use serde::de::{Error, SeqAccess, Visitor};
+    struct Windows;
+    impl<'de> Visitor<'de> for Windows {
+        type Value = WsWindows;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("at most 64 WebSocket API rate windows")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> std::result::Result<WsWindows, A::Error> {
+            let mut windows = WsWindows::new();
+            while let Some(row) = rows.next_element::<RateWindow>()? {
+                if windows.len() == 64 {
+                    return Err(A::Error::custom("excessive WebSocket API rateLimits"));
+                }
+                let count = row.count.as_u64();
+                let (key, limit) = row.dimension(Some(WS_WEIGHT_PREFIX)).map_err(A::Error::custom)?;
+                match windows.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(entry) => return Err(A::Error::custom(
+                        format!("duplicate WebSocket API rate limit dimension {}", entry.key()))),
+                    std::collections::btree_map::Entry::Vacant(entry) => { entry.insert((limit, count)); }
+                }
+            }
+            Ok(windows)
         }
     }
-    Ok(windows)
+    input.deserialize_seq(Windows).map_err(|e| format!("invalid WebSocket API rate window: {e}"))
 }
 
 pub fn ws_counters(windows: &WsWindows) -> BTreeMap<String, u64> {
@@ -816,6 +833,15 @@ fn ws_usage_is_independent_for_each_valid_window() {
     }
     rows[0]["count"] = serde_json::json!(0);
     assert_eq!(parse_ws_rate_limits(&rows).unwrap()["x-mbx-order-count-10s"].1, Some(0));
+    assert!(parse_ws_rate_limits(&serde_json::json!([rows[0], rows[0]])).is_err());
+    let mut many = (1..=65).map(|n| {
+        let mut row = rows[0].clone();
+        row["intervalNum"] = serde_json::json!(n);
+        row
+    }).collect::<Vec<_>>();
+    assert!(parse_ws_rate_limits(&serde_json::json!(many)).is_err());
+    many.pop();
+    assert_eq!(parse_ws_rate_limits(&serde_json::json!(many)).unwrap().len(), 64);
     rows[0]["limit"] = serde_json::json!(-1);
     assert!(parse_ws_rate_limits(&rows).is_err());
 }

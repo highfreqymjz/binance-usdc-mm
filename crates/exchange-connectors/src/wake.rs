@@ -7,40 +7,46 @@
 //! when the result exists instead of when the park times out.
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
+
+const ACTIVE: u8 = 0;
+const ARMED: u8 = 1;
+const PENDING: u8 = 2;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Waker {
     thread: std::thread::Thread,
-    pending: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
 }
 
 impl Waker {
     /// A waker of the calling thread.
     pub(crate) fn current() -> Self {
-        Self { thread: std::thread::current(), pending: Arc::default() }
+        Self {
+            thread: std::thread::current(),
+            state: Arc::default(),
+        }
     }
     /// A result is ready: the thread's next `park` returns at once.
     pub(crate) fn wake(&self) {
-        self.pending.store(true, Ordering::Release);
-        self.thread.unpark();
-    }
-    /// A record was queued for the thread: only end its park. The queue
-    /// itself tells the thread what arrived.
-    pub(crate) fn unpark(&self) {
-        self.thread.unpark();
-    }
-    /// Park the owning thread for at most `timeout` unless `queued` reports
-    /// work or a wake arrived since the last park. Never loses a wake: the
-    /// park token left by wakes the last turn already served is consumed
-    /// first, and anything arriving after that sets a new one.
-    pub(crate) fn park(&self, timeout: std::time::Duration, queued: impl FnOnce() -> bool) {
-        std::thread::park_timeout(std::time::Duration::ZERO);
-        if self.pending.swap(false, Ordering::AcqRel) || queued() {
-            return;
+        // Only the first arrival after arming needs an OS wake. A release
+        // on every arrival publishes the work even when signals coalesce.
+        if self.state.swap(PENDING, Ordering::AcqRel) == ARMED {
+            self.thread.unpark();
         }
-        std::thread::park_timeout(timeout);
-        self.pending.store(false, Ordering::Release);
+    }
+
+    /// Arm before checking both queues. Work published before arming
+    /// cancels sleep, and work published afterwards leaves a park token.
+    pub(crate) fn park(&self, timeout: std::time::Duration, queued: impl FnOnce() -> bool) {
+        let pending = self.state.swap(ARMED, Ordering::AcqRel) == PENDING;
+        if !queued() && !pending && !timeout.is_zero() {
+            std::thread::park_timeout(timeout);
+        }
+        // A racing notification must survive into the next turn.
+        let _ = self
+            .state
+            .compare_exchange(ARMED, ACTIVE, Ordering::AcqRel, Ordering::Acquire);
     }
 }

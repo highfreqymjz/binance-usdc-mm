@@ -1,5 +1,5 @@
 {
-  "symbol": "SOLUSDC",
+  "symbol": "ETHUSDC",
   "leverage": 5,
   "command_key": "hmac",
   "maximum_record_bytes": 33554432,

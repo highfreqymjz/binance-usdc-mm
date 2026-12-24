@@ -72,15 +72,12 @@ pub struct Release {
 #[serde(deny_unknown_fields)]
 pub struct LevelForecast {
     pub trade_lots: [f64; 2],
-    pub lag_increase: [f64; 2],
-    pub lag_decrease: [f64; 2],
     pub public_depth: [Option<f64>; 2],
     pub public_service: [Option<f64>; 2],
     pub service: [Option<f64>; 2],
     pub release: [Option<Release>; 2],
-    pub entry_cost: [Option<f64>; 2],
     pub service_coverage: [Option<f64>; 2],
-    pub projected_depth: [Option<f64>; 2],
+    pub external_depth: [Option<i64>; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,83 +133,6 @@ pub struct Fair {
     pub ordinary_fraction: [Option<f64>; 2],
 }
 
-impl LevelForecast {
-    pub(crate) fn exit_volume(&self, s: usize, planned: bool) -> Option<f64> {
-        let cost = if planned { self.entry_cost[s]? } else { 0. };
-        Some((self.release[s].as_ref()?.lots - cost).max(0.))
-    }
-    pub(crate) fn passage(
-        &self,
-        clock: &ServiceClock<'_>,
-        s: usize,
-        planned: bool,
-        lots: f64,
-    ) -> Option<f64> {
-        if !lots.is_finite() || lots < 0. {
-            return None;
-        }
-        if lots == 0. && !planned {
-            return Some(0.);
-        }
-        let release = self.release[s].as_ref()?;
-        let (j, per_event, mut hi, volume) = (
-            release.channel,
-            release.lots_per_mark,
-            release.through_ns,
-            release.lots,
-        );
-        let goal = lots + if planned { self.entry_cost[s]? } else { 0. };
-        if goal > volume || per_event <= 0. {
-            return None;
-        }
-        let delays = if planned {
-            let atoms = clock.delays[s];
-            let mass = atoms.iter().map(|a| a.1).sum::<f64>();
-            if !(mass > 0.) {
-                return None;
-            }
-            atoms
-                .iter()
-                .map(|&(seconds, w)| {
-                    Some((clock.count(j, ((seconds * 1e9).ceil() as u64).min(release.through_ns))?, w / mass))
-                })
-                .collect::<Option<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
-        let reached = |n: f64| {
-            let available = if planned {
-                delays
-                    .iter()
-                    .map(|&(before, p)| p * (n - before).max(0.))
-                    .sum::<f64>()
-            } else {
-                n
-            };
-            available * per_event >= lots
-        };
-        // The count curve is monotone. Reuse the exact bracket already
-        // measured for latency, queue and inventory on the same cut.
-        let mut lo = 0;
-        for (&t, counts) in clock.counts.borrow().range(..=hi) {
-            if reached(*counts.get(j)?) {
-                hi = t;
-                break;
-            }
-            lo = t;
-        }
-        if lo == hi {return None;}
-        while hi - lo > 1 {
-            let t = lo + (hi - lo) / 2;
-            if reached(clock.count(j,t)?) {
-                hi = t
-            } else {
-                lo = t
-            }
-        }
-        Some(hi as f64 * 1e-9)
-    }
-}
 type Counts = std::collections::BTreeMap<u64, std::sync::Arc<[f64]>>;
 
 /// Reuse the exact cut that produced the quote for reverse queue pricing.
@@ -220,15 +140,26 @@ pub(crate) struct Integrals {
     operator: std::sync::Arc<crate::joint::response::ResponseOperator>,
     base: Vec<f64>,
     counts: Counts,
+    levels: Vec<[EventLaw; 2]>,
+}
+
+/// Signed depth counts, evaluated separately at each effective delay.
+#[derive(Default)]
+struct EventLaw {
+    depth_channels: Vec<(usize, f64)>,
 }
 
 pub(crate) struct ServiceClock<'a> {
+    pub(super) paths: Option<&'a std::sync::Arc<[super::model::ServicePath]>>,
+    levels: Vec<[EventLaw; 2]>,
     operator: std::sync::Arc<crate::joint::response::ResponseOperator>,
     memory: &'a [Vec<f64>],
     base: Vec<f64>,
-    delays: [&'a [(f64, f64)]; 2],
+    pub(super) delays: [&'a [(f64, f64)]; 2],
+    pub(super) cancel_ns: Option<u64>,
     pub(super) restart_ns: [Option<u64>;2],
     counts: std::cell::RefCell<Counts>,
+    knots: Vec<u64>,
 }
 // Conditional on successful withdrawal. An in-flight Cancel already
 // consumes the withdrawal leg. This clock never releases account liability.
@@ -254,6 +185,32 @@ fn restart_counts_each_withdrawal_once() {
 
 impl<'a> ServiceClock<'a> {
 
+    fn event_law(&self, r: &Release, s: usize) -> Option<&EventLaw> {
+        self.levels.get(r.channel / 6)?.get(s)
+    }
+
+    pub(super) fn depth_at(&self, row: &LevelForecast, s: usize, t: u64) -> Option<f64> {
+        let law = self.event_law(row.release[s].as_ref()?, s)?;
+        let mut depth = row.external_depth[s]? as f64;
+        // The net depth channels already include trades. Never deduct them twice.
+        if t > 0 {
+            for &(channel, signed_lots) in &law.depth_channels {
+                depth += self.count(channel, t)? * signed_lots;
+            }
+        }
+        (depth >= 0. && depth.is_finite()).then_some(depth)
+    }
+
+    pub(super) fn service_knots(&self, r: &Release) -> Option<Vec<(u64,f64)>> {
+        let cache = self.counts.borrow();
+        let mut path = Vec::with_capacity(self.knots.len()+1);
+        path.push((0,0.));
+        for &t in &self.knots {
+            path.push((t,cache.get(&t)?.get(r.channel)? * r.lots_per_mark));
+        }
+        (path.last()? == &(r.through_ns,r.lots)).then_some(path)
+    }
+
     pub(super) fn count(&self, j: usize, t: u64) -> Option<f64> {
         let mut cache = self.counts.borrow_mut();
         let counts = match cache.entry(t) {
@@ -265,7 +222,7 @@ impl<'a> ServiceClock<'a> {
         counts.get(j).copied()
     }
     pub fn new(i: &'a ControlInputs<'_>, model: &'a Model, f: &Fair, integrals: Integrals) -> Result<Self> {
-        let Integrals { operator, base, counts } = integrals;
+        let Integrals { operator, base, counts, levels } = integrals;
         let latency = model
             .execution
             .confirmation_latency
@@ -275,24 +232,28 @@ impl<'a> ServiceClock<'a> {
             .amend
             .ok_or("missing entry operations")?
             .map(|a| latency.clock(if a { 2 } else { 0 }));
+        let latest = |op:usize| {
+            let lag=(latency.clock(op).last()?.0*1e9).ceil() as u64;
+            Some(match latency.basis[op].source {
+                super::model::CommandLawSource::PlanningEnvelope{timeout_ns,..}
+                    if op==1 => lag.max(timeout_ns),
+                _ => lag,
+            })
+        };
         Ok(Self {
             operator,
+            levels,
+            paths:model.execution.service.as_ref().map(|s|&s.paths),
             memory: &i.memory,
             base,
             delays,
+            cancel_ns:latest(1),
             // No current queue credit. Budget the in-flight operation,
             // a confirmed withdrawal and a new Post in sequence.
             restart_ns: [0,1].map(|s| {
-                let latest = |op:usize| {
-                    let lag=(latency.clock(op).last()?.0*1e9).ceil() as u64;
-                    Some(match latency.basis[op].source {
-                        super::model::CommandLawSource::PlanningEnvelope{timeout_ns,..}
-                            if op==1 => lag.max(timeout_ns),
-                        _ => lag,
-                    })
-                };
                 restart_delay(i.pending_clock[s], latest)
             }),
+            knots: counts.keys().copied().filter(|&t| t > 0 && t <= f.inventory_horizon_ns).collect(),
             counts: std::cell::RefCell::new(counts),
         })
     }
@@ -448,15 +409,7 @@ impl<'a> Projection<'a> {
                     i.external_ladder.get(d).and_then(|row| row[s])
                 }
                 .map(|v| v as f64);
-                let Some(depth) = i.external_ladder.get(d).and_then(|row| row[s]) else {
-                    continue;
-                };
-                // A net fall can already include executions. Never subtract them twice.
-                let ahead = depth as f64 + level.lag_increase[s] - level.lag_decrease[s];
-                if !ahead.is_finite() || ahead < 0. {
-                    continue;
-                }
-                level.projected_depth[s] = Some(ahead);
+                level.external_depth[s] = i.external_ladder.get(d).and_then(|row| row[s]);
             }
         }
         Ok((f,integrals))
@@ -566,6 +519,11 @@ impl<'a> Projection<'a> {
                     let probability = w / mass;
                     let supported = ns.min(upper);
                     let counts = integrate(supported)?;
+                    // Store each entry cut on the inventory clock, including
+                    // delays beyond the shorter price support.
+                    if operation != 1 && ns > supported {
+                        integrate(ns.min(inventory_horizon_ns))?;
+                    }
                     mean_ns += probability * ns as f64;
                     second_ns += probability * (supported as f64).powi(2);
                     last_ns = last_ns.max(ns);
@@ -701,18 +659,17 @@ impl<'a> Projection<'a> {
         };
         let mut ordinary_fraction = [None; 2];
         let mut ladder = Vec::new();
+        let mut levels = Vec::new();
         for level in 0..law.parameters.channels.len() / 6 {
+            let mut events = [EventLaw::default(), EventLaw::default()];
             let mut row = LevelForecast {
                 trade_lots: [0.; 2],
-                lag_increase: [0.; 2],
-                lag_decrease: [0.; 2],
                 public_service: [None; 2],
                 public_depth: [None; 2],
                 service: [None; 2],
                 release: Default::default(),
-                entry_cost: [None; 2],
                 service_coverage: [None; 2],
-                projected_depth: [None; 2],
+                external_depth: [None; 2],
             };
             for j in level * 6..level * 6 + 6 {
                 let channel = &law.parameters.channels[j];
@@ -722,12 +679,7 @@ impl<'a> Projection<'a> {
                 } else if let crate::joint::hawkes::EventKind::NetDepth { bid, increase, .. } =
                     channel.kind
                 {
-                    let target = if increase {
-                        &mut row.lag_increase
-                    } else {
-                        &mut row.lag_decrease
-                    };
-                    target[usize::from(!bid)] = early[j] * lots;
+                    events[usize::from(!bid)].depth_channels.push((j, if increase { lots } else { -lots }));
                 }
             }
             if amend.is_some() {
@@ -751,7 +703,6 @@ impl<'a> Projection<'a> {
                             lots: volume,
                         });
                         if entry_clock_supported[s] {
-                            row.entry_cost[s] = Some(early[j] * per_event);
                             row.service[s] = Some(active[j] * per_event);
                         }
                         row.public_service[s] = Some(total[j] * per_event);
@@ -761,6 +712,7 @@ impl<'a> Projection<'a> {
                     }
                 }
             }
+            levels.push(events);
             ladder.push(row);
         }
         // Contract each trade row with its own moments before reporting side totals.
@@ -822,12 +774,6 @@ impl<'a> Projection<'a> {
         let flow_lots = [0, 1].map(|s| ladder.iter().map(|row| row.trade_lots[s]).sum::<f64>());
         if !raw.is_finite()
             || class_adjustment_ticks.iter().any(|x| !x.is_finite())
-            || ladder.iter().any(|row| {
-                row.lag_increase
-                    .iter()
-                    .chain(&row.lag_decrease)
-                    .any(|x| !x.is_finite() || *x < 0.)
-            })
             || !impact_se_ticks.powi(2).is_finite()
             || ordinary_lots.iter().any(|n| !n.is_finite() || *n < 0.)
             || raw <= 0.
@@ -901,7 +847,7 @@ impl<'a> Projection<'a> {
         f.risk.unresolved_sensitivity_ticks = unresolved.sqrt();
         f.risk.impact_diagonal = impact_diagonal;
         f.risk.impact_cross = impact_cross;
-        Ok((f, Integrals { operator: op, base, counts: integrals }))
+        Ok((f, Integrals { operator: op, base, counts: integrals, levels }))
     }
 }
 

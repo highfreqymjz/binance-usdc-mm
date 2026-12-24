@@ -1444,7 +1444,7 @@ impl RecoveryTransport<'_> {
         pager: &mut crate::binance_history::FundingPager,
     ) -> Result<()> {
         let response = self.poll_read(engine, binding, &pager.request()?, false)?;
-        pager.accept(&response).map(|_| ())
+        pager.accept(&response)
     }
 }
 

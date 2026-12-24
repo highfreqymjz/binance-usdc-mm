@@ -226,11 +226,83 @@ impl State {
         self.reduce_event(event, joint_frame, &mut None)
     }
 
-    pub(super) fn reduce_event(&mut self, event: &Event, joint_frame: bool, withdraw: &mut Option<u64>) -> Result<()> {
-        self.invalidate_decision_inputs();
-        if !matches!(event, Event::BeginSession | Event::AuthorizeHandback { .. }) {
-            self.service_stop = None;
+    // The journal owns the frame. Borrow its levels through the same
+    // reducer as standalone deltas instead of cloning both sides.
+    pub(super) fn apply_depth_fact(&mut self, delta: &crate::facts::Delta) -> Result<()> {
+        self.begin_reduction(false);
+        self.reduce_depth(delta)?;
+        self.advance_sequence()
+    }
+
+    fn reduce_depth(&mut self, delta: &crate::facts::Delta) -> Result<()> {
+        self.clock(delta.receive_ns)?;
+        let old = self.book.clone();
+        let prior = self.external_touch().ok();
+        if self.book.delta(delta).is_err() {
+            self.public_prints.reset_depth(self.sequence.saturating_add(1));
+            self.interrupt_observation("canonical depth discontinuity")?;
+            self.invalidate_account_basis();
+            if let Some(h) = &mut self.system_health {
+                h.book = crate::health::FeedHealth::invalid(
+                    "canonical depth discontinuity".to_string(),
+                );
+            }
+        } else {
+            let mut marks = Vec::new();
+            let next=self.external_touch_bounds().ok();
+            if let Some(ms)=self.execution.depth_ms{
+                let top=next.as_ref().map(|(a,b)|[
+                    b.as_ref().is_none_or(|v|v.bid_ticks==a.bid_ticks).then_some(a.bid_ticks),
+                    b.as_ref().is_none_or(|v|v.ask_ticks==a.ask_ticks).then_some(a.ask_ticks)
+                ]).unwrap_or([None,None]);
+                self.public_prints.note_touch(ms,delta.sequence,top);
+            }
+            if let (Some(prior), Some((next,_))) = (prior, next) {
+                let own = self.own_displayed_bounds()?;
+                let certain = self.own_displayed_certain()?;
+                let units = self.book.units;
+                for (bid, changes) in [(true, &delta.bids), (false, &delta.asks)] {
+                    let sign = if bid { 1 } else { -1 };
+                    // Book::delta has validated tick alignment and per-side
+                    // uniqueness for this exact slice, including off-book prices.
+                    for level in changes {
+                        let px = level.price;
+                        let key = (i64::from(sign), px);
+                        if own.contains_key(&key) || certain.contains_key(&key) { continue; }
+                        let at = |book| crate::control::execution::covered_depth_lots(book, sign, px, units.lot);
+                        let (Some(left), Some(right)) = (at(&old), at(&self.book)) else { continue };
+                        if left == right { continue; }
+                        // A rise is located on the arriving ladder, a fall on
+                        // the departing one. A fall can include executions.
+                        let increase = right > left;
+                        let anchor = if increase { &next } else { &prior };
+                        let d = if bid { anchor.bid_ticks - px / units.tick } else { px / units.tick - anchor.ask_ticks };
+                        let Ok(ticks) = u64::try_from(d) else { continue };
+                        marks.push((crate::joint::hawkes::EventKind::NetDepth { bid, ticks, increase }, (right-left).abs()));
+                    }
+                }
+            }
+            let marks = Arc::new(marks);
+            if !marks.is_empty() {
+                if let (Some(model), Some(market)) = (self.model.as_ref(), self.market.as_mut())
+                    && self.model_unavailable.is_none()
+                {
+                    Arc::make_mut(market).observe_depth_marks(&model.market, delta.receive_ns, &marks)?;
+                }
+                self.public_prints.replay.push(self.sequence, Excitation::Depth(delta.receive_ns, Arc::clone(&marks)));
+            }
+            self.public_prints.depth_packet = Some((self.sequence, delta.sequence, marks));
         }
+        Ok(())
+    }
+
+    fn begin_reduction(&mut self, session_transition: bool) {
+        self.invalidate_decision_inputs();
+        if !session_transition { self.service_stop = None; }
+    }
+
+    pub(super) fn reduce_event(&mut self, event: &Event, joint_frame: bool, withdraw: &mut Option<u64>) -> Result<()> {
+        self.begin_reduction(matches!(event, Event::BeginSession | Event::AuthorizeHandback { .. }));
         match event {
             Event::StreamRoundTrip { ns, .. } => {
                 if *ns == 0 { return Err("zero stream round trip".into()); }
@@ -835,33 +907,11 @@ impl State {
                 // quantity is never taken for them.
                 {
                     if let Some(px) = price_ticks && ordinary != Some(0) {
-                        // The allocation law in force at the print and the
-                        // resting side's best then (`ExecutionBelief::observe_trade`).
                         let installed = self.model.as_ref().filter(|_| self.model_unavailable.is_none());
-                        let service = installed.and_then(|model| model.execution.service.as_ref());
-                        // A newer native touch can precede this print even
-                        // when the corresponding depth has not arrived.
-                        // Never infer within-millisecond matching order.
-                        let precedes_print = self.public_sources.get(crate::input::PublicStream::BookTicker.source())
-                            .filter(|top| top.native_sequence.is_some_and(|id| id > self.book.sequence))
-                            .and_then(|top| top.last.as_ref()?.transaction_ms)
-                            .filter(|&ms| self.execution.print_ms.is_some_and(|print| ms < print)
-                                && self.execution.depth_ms.is_some_and(|depth| depth <= ms))
-                            .is_some();
-                        let prior_top = if precedes_print {
-                            self.economic_bbo_at(trade.receive_ns)?
-                        } else { None };
-                        let resting_best = if let Some(top) = prior_top {
-                            Some(if trade.side > 0 { top.ask } else { top.bid })
-                        } else if trade.side > 0 {
-                            self.book.asks.first_key_value().map(|(price, _)| *price)
-                        } else {
-                            self.book.bids.last_key_value().map(|(price, _)| *price)
-                        }.filter(|price| price % units.tick == 0).map(|price| price / units.tick);
                         self.execution.observe_trade(
                             trade.side, px,
                             ordinary, trade.trade_ids,
-                            service, resting_best,
+                            installed.and_then(|model| model.execution.service.as_ref()), self.public_prints.trade_distance,
                             installed.and_then(|model| model.queue_filter_budget),
                         )?;
                     }
@@ -918,66 +968,7 @@ impl State {
                 self.public_prints.reset_depth(self.sequence.saturating_add(1));
                 self.invalidate_account_basis();
             }
-            Event::BookDelta(delta) => {
-                self.clock(delta.receive_ns)?;
-                let old = self.book.clone();
-                let prior = self.external_touch().ok();
-                if self.book.delta(delta).is_err() {
-                    self.public_prints.reset_depth(self.sequence.saturating_add(1));
-                    self.interrupt_observation("canonical depth discontinuity")?;
-                    self.invalidate_account_basis();
-                    if let Some(h) = &mut self.system_health {
-                        h.book = crate::health::FeedHealth::invalid(
-                            "canonical depth discontinuity".to_string(),
-                        );
-                    }
-                } else {
-                    let mut marks = Vec::new();
-                    let next=self.external_touch_bounds().ok();
-                    if let Some(ms)=self.execution.depth_ms{
-                        let top=next.as_ref().map(|(a,b)|[
-                            b.as_ref().is_none_or(|v|v.bid_ticks==a.bid_ticks).then_some(a.bid_ticks),
-                            b.as_ref().is_none_or(|v|v.ask_ticks==a.ask_ticks).then_some(a.ask_ticks)
-                        ]).unwrap_or([None,None]);
-                        self.public_prints.note_touch(ms,delta.sequence,top);
-                    }
-                    if let (Some(prior), Some((next,_))) = (prior, next) {
-                        let own = self.own_displayed_bounds()?;
-                        let certain = self.own_displayed_certain()?;
-                        let units = self.book.units;
-                        for (bid, changes) in [(true, &delta.bids), (false, &delta.asks)] {
-                            let sign = if bid { 1 } else { -1 };
-                            let mut seen = std::collections::BTreeSet::new();
-                            for level in changes {
-                                let px = level.price;
-                                if !seen.insert(px) || px % units.tick != 0 { continue; }
-                                let key = (i64::from(sign), px);
-                                if own.contains_key(&key) || certain.contains_key(&key) { continue; }
-                                let at = |book| crate::control::execution::covered_depth_lots(book, sign, px, units.lot);
-                                let (Some(left), Some(right)) = (at(&old), at(&self.book)) else { continue };
-                                if left == right { continue; }
-                                // A rise is located on the arriving ladder, a fall on
-                                // the departing one. A fall can include executions.
-                                let increase = right > left;
-                                let anchor = if increase { &next } else { &prior };
-                                let d = if bid { anchor.bid_ticks - px / units.tick } else { px / units.tick - anchor.ask_ticks };
-                                let Ok(ticks) = u64::try_from(d) else { continue };
-                                marks.push((crate::joint::hawkes::EventKind::NetDepth { bid, ticks, increase }, (right-left).abs()));
-                            }
-                        }
-                    }
-                    let marks = Arc::new(marks);
-                    if !marks.is_empty() {
-                        if let (Some(model), Some(market)) = (self.model.as_ref(), self.market.as_mut())
-                            && self.model_unavailable.is_none()
-                        {
-                            Arc::make_mut(market).observe_depth_marks(&model.market, delta.receive_ns, &marks)?;
-                        }
-                        self.public_prints.replay.push(self.sequence, Excitation::Depth(delta.receive_ns, Arc::clone(&marks)));
-                    }
-                    self.public_prints.depth_packet = Some((self.sequence, delta.sequence, marks));
-                }
-            }
+            Event::BookDelta(delta) => self.reduce_depth(delta)?,
             Event::BookInvalid { reason } => {
                 if reason.is_empty() {
                     return Err("empty book invalidation".into());
@@ -1089,7 +1080,7 @@ impl State {
                         let p = &model.market.parameters;
                         // The state's memory sits at its last excitation;
                         // it is carried decayed to the retirement.
-                        let mut memory = market.memory.clone();
+                        let mut memory = market.memory.as_ref().clone();
                         let time = model.model_time(*now_ns)?;
                         if time > memory.time {
                             memory.advance(p, time)?;

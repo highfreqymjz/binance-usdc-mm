@@ -267,9 +267,7 @@ pub fn after_public_frame(
         .safety_policy
         .health_ttl_ms
         .checked_mul(1_000_000)?;
-    use crate::input::PublicStream;
-    let depth_transport_ns = if source == PublicStream::DepthDelta.source()
-        || source == PublicStream::BookTicker.source()
+    let depth_transport_ns = if renews_depth(source)
     {
         receive_ns
     } else {
@@ -284,4 +282,16 @@ pub fn after_public_frame(
         account: account(state, ttl, now_ns).ok()?,
         model: model(state, ttl, now_ns).ok()?,
     })
+}
+
+
+pub fn renews_depth(source: &str) -> bool {
+    source == crate::input::PublicStream::DepthDelta.source()
+}
+
+#[test]
+fn fast_quotes_cannot_renew_a_silent_depth_route() {
+    use crate::input::PublicStream::*;
+    for stream in [DepthDelta, DepthSnapshot] { assert!(renews_depth(stream.source())); }
+    for stream in [BookTicker, Mark, AggregateTrade] { assert!(!renews_depth(stream.source())); }
 }

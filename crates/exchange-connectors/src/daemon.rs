@@ -610,8 +610,8 @@ pub(crate) fn run_claimed(
     let stop = Arc::new(AtomicBool::new(false));
     // One bounded queue per stream, so a full public queue never refuses a
     // private record; the two are taken in receive order (`Ingress`).
-    let (tx_public, rx_public) = mpsc::channel();
-    let (tx_private, rx_private) = mpsc::channel();
+    let (tx_public, rx_public) = ingress::lane();
+    let (tx_private, rx_private) = ingress::lane();
     // Receive stamps read by the public and private stream workers and not
     // yet handed to this thread (see `stream::Options::inflight`).
     let inflight = [
@@ -687,12 +687,16 @@ pub(crate) fn run_claimed(
     session.bind_private_ping(private_ping.clone());
     // The contract the stream workers decode frames for.
     let stream_binding = Arc::new(config.binding.clone());
-    for private in [false, true] {
+    let (public_pool, mut public_return) = stream::public_pool(ingress::SLOTS);
+    let (private_pool, mut private_return) = stream::private_pool(ingress::SLOTS);
+    for (private, mut tx, pool) in [
+        (false, tx_public, public_pool),
+        (true, tx_private, private_pool),
+    ] {
         startup_interrupted |= startup_stop();
         if startup_interrupted {
             continue;
         }
-        let tx = if private { tx_private.clone() } else { tx_public.clone() };
         let waker = service_waker.clone();
         let options = stream::Options {
             binding: stream_binding.clone(),
@@ -724,53 +728,43 @@ pub(crate) fn run_claimed(
             ping_now: private.then(|| private_ping.clone()),
         };
         let overload = options.overload.clone();
+        let stamp = options.inflight.clone();
         workers.push(std::thread::spawn(move || {
-            let result = stream::run(options, |r| {
+            crate::model_lifecycle::placement::leave_event_core();
+            let result = stream::run_pooled(options, pool, |r| {
                 // A queued record holds the frame as the worker decoded it
                 // (`stream::Body`); the service never reads its bytes.
                 let connection = r.connection;
                 let disconnect = matches!(r.body, stream::Body::Ended { .. });
                 let cost = r.retained_bytes().saturating_add(
                     (std::mem::size_of::<Handed>() - std::mem::size_of::<stream::Record>()) as u64);
-                let sent = if let Some(lease) = admit_ingress(private, cost) {
-                    tx.send(Ok((r, lease))).map_err(|_| mpsc::TrySendError::Disconnected(()))
-                } else {
-                    Err(mpsc::TrySendError::Full(()))
-                };
-                match sent {
-                    Ok(()) => {
-                        waker.unpark();
+                let Some(lease) = admit_ingress(private, cost) else {
+                    // Declare loss ahead of the backlog, even if no record can be queued.
+                    overload.request(connection);
+                    waker.wake();
+                    return if private {
+                        Err("private evidence queue full; service stops".into())
+                    } else if disconnect {
                         Ok(())
-                    }
-                    Err(mpsc::TrySendError::Full(_)) => {
-                        // The service learns of the lost records from
-                        // this flag, ahead of the queued backlog.
-                        overload.request(connection);
-                        if private {
-                            Err("private evidence queue full; service stops".into())
-                        } else if disconnect {
-                            // Stood in for by the overload flag.
-                            Ok(())
-                        } else {
-                            Err("public ingress overload; fresh subscription required"
-                                .into())
-                        }
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        Err("evidence consumer closed".into())
-                    }
-                }
+                    } else {
+                        Err("public ingress overload; fresh subscription required".into())
+                    };
+                };
+                tx.send(Ok((r, lease)))?;
+                // The queue now owns the stamp. A woken service must not wait
+                // for the producer to start its next network read.
+                stamp.store(0, Ordering::SeqCst);
+                waker.wake();
+                Ok(())
             });
             if let Err(reason) = result {
                 let _ = tx.send(Err((private, reason)));
             }
-            // Also when the worker ends without one: the service sees the
-            // closed queue at once.
-            waker.unpark();
+            // Publish disconnection before waking the consumer, including clean exits.
+            drop(tx);
+            waker.wake();
         }));
     }
-    drop(tx_public);
-    drop(tx_private);
     let mut records = 0u64;
     let mut maximum_ingress_lag_ns = 0u64;
     let mut last_ingress_lag_ns = None;
@@ -1271,7 +1265,7 @@ pub(crate) fn run_claimed(
                             stream::Body::Public(frame) => session
                                 .public_decoded_at(
                                     &mut engine,
-                                    *frame,
+                                    public_return.take(frame),
                                     record.receive_ns,
                                     now,
                                     Some(record.connection),
@@ -1299,7 +1293,7 @@ pub(crate) fn run_claimed(
                                 let result = session
                                     .private_decoded_at(
                                         &mut engine,
-                                        *evidence,
+                                        private_return.take(evidence),
                                         record.receive_ns,
                                         now,
                                         record.wall_time_ns,
@@ -1727,7 +1721,7 @@ pub(crate) fn run_claimed(
                 let window = operating.close_window(engine.state(), &runlog);
                 latency.flush(&runlog, Some(window));
             }
-            if drained == 0 && ingress.poll().is_err() {
+            if drained == 0 {
                 // A bounded park avoids an idle spin while preserving
                 // deadline turns. A stream record, a finished decision, a
                 // durable attempt or a venue response ends it at once

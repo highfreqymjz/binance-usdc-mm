@@ -92,27 +92,10 @@ impl OperatingMetrics {
         ];
         out.extend_from_slice(&now.levels);
         totals.fields(&mut out);
-        totals.continuous(wealth, &now.wealth, &mut out);
-        // A projection at the current reconciled target rate. These are
-        // operational opportunity proxies, never actual matched fills.
-        if totals.print_gaps == 0 && totals.unclassified_print_atoms == 0 && totals.elapsed_ns > 0 {
-            let market = totals.ordinary_print_atoms;
-            let available = totals.available_print_atoms;
-            let resting = totals.resting_print_atoms;
-            if market > 0 {
-                out.push(("available_share_ppm", (available as f64 / market as f64 * 1e6) as i128));
-            }
-            if available > 0 {
-                out.push(("resting_share_ppm", (resting as f64 / available as f64 * 1e6) as i128));
-            }
-            if let Some(rate) = now.required_atoms_per_second {
-                let target = rate * totals.elapsed_ns as f64 / 1e9;
-                out.push(("projected_target_atoms", target.ceil() as i128));
-                out.push(("resting_capacity_shortfall", i128::from(target > resting as f64)));
-                if resting > 0 {
-                    out.push(("required_resting_capture_ppm", (target / resting as f64 * 1e6).ceil() as i128));
-                }
-            }
+        // Preserve the exact conversion basis, never infer it from a symbol.
+        out.push(("operating_inputs_version", 1));
+        if wealth.factor == now.wealth.factor && wealth.factor > 0 {
+            out.push(("money_atom_scale_18", wealth.factor));
         }
         now.wealth.change(wealth, totals, &mut out);
         now.resources.change(resources, &mut out);
@@ -192,6 +175,7 @@ impl OperatingMetrics {
             .then(|| ReleaseClock::new(self.last_ns, state.ledger.position));
         event = event.diagnostic(serde_json::json!({
             "booked_inventory_release": booked_inventory_release,
+            "required_atoms_per_second": now.required_atoms_per_second,
             "requests": self.requests(state),
             "service_identity": state.service_identity,
             "model_sha256": decision.map(|record| &record.decision.model_sha256),

@@ -806,6 +806,7 @@ impl Session {
             }
             return Ok(sequence);
         }
+        let reviewed_cut = engine.state().sequence;
         if self.defer_economic_review {
             // The live ingress driver closes this review immediately or
             // after the adjacent fee report, before any dispatch.
@@ -815,7 +816,11 @@ impl Session {
         } else {
             self.observe_model(engine, Some(&source), apply_ns, Review::Evaluate)?;
         }
-        self.refresh_health(engine, apply_ns)?;
+        // Review can append decisions or protection records. Only a changed
+        // cut can change health here (transport and evaluation time are fixed).
+        if engine.state().sequence != reviewed_cut {
+            self.refresh_health(engine, apply_ns)?;
+        }
         Ok(sequence)
     }
     /// The official rules and limits of one exchangeInfo reply become the
@@ -931,16 +936,19 @@ impl Session {
             evidence_sha256,
             event,
         } = frame;
-        let event = event.map(|event| {
-            let observation = self.market.observation(
-                &event,
-                &evidence_sha256,
-                connection,
-                sampled_receive_ns,
-                connection.map(|_| self.binding.environment.as_str().into()),
-            );
-            (event, observation)
-        });
+        let event = match event {
+            Ok(event) => {
+                let observation = self.market.observation(
+                    &event,
+                    evidence_sha256,
+                    connection,
+                    sampled_receive_ns,
+                    connection.map(|_| self.binding.environment.as_str().into()),
+                );
+                Ok((event, observation))
+            }
+            Err(reject) => Err((reject, evidence_sha256)),
+        };
         let mut late_trade = false;
         if let Ok((_, observation)) = &event {
             let cursor = engine
@@ -1003,7 +1011,7 @@ impl Session {
                 receive_ns,
                 wall_time_ns: wall_time_ns.unwrap_or(0),
                 exchange_time_ns,
-                evidence_hash: evidence_sha256,
+                evidence_hash: observation.payload_sha256.clone(),
                 facts: vec![
                     mm_core::input::Fact::PublicObservation(observation),
                     historical_trade,
@@ -1039,10 +1047,8 @@ impl Session {
         // health derived while committing this frame must already see that.
         let previous = std::mem::replace(&mut self.last_public_transport_ns, receive_ns);
         let previous_depth = self.last_depth_transport_ns;
-        if event.as_ref().is_ok_and(|(_, observation)| matches!(
-            observation.stream,
-            mm_core::input::PublicStream::DepthDelta | mm_core::input::PublicStream::DepthSnapshot
-        )) {
+        if event.as_ref().is_ok_and(|(_, observation)|
+            mm_core::health::renews_depth(observation.stream.source())) {
             self.last_depth_transport_ns = receive_ns;
         }
         // The snapshot bridge state the frame leads to, adopted once the
@@ -1053,7 +1059,6 @@ impl Session {
             let (frame, awaiting) = self.market.canonical_frame(
                 engine.state(),
                 event,
-                evidence_sha256,
                 receive_ns,
             )?;
             awaiting_bridge = Some(awaiting);

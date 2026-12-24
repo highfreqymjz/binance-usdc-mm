@@ -111,7 +111,7 @@ impl Driver {
                     return Err(reason);
                 }
                 let now_ns = self.clock.now_ns()?;
-                let evidence_hash = crate::hash(&response.body);
+                let evidence_hash = response.body_sha256();
                 let event = if kind == Kind::Deadman {
                     mm_core::engine::Event::ServiceRenewed {
                         id,

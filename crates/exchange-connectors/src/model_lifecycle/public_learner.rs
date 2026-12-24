@@ -20,7 +20,7 @@ const WINDOW_FORMAT: &str = "joint-ladder-touch-v7";
 const BATCH_OBSERVATION: &str = "joint-ladder-packets-v9";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 47;
+const CANDIDATE_VERSION: u32 = 49;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -177,7 +177,6 @@ impl<'de> Deserialize<'de> for CandidateEvidence {
 #[serde(deny_unknown_fields)]
 pub(super) struct Scored {
     candidate: MarketCandidate,
-    adaptive: Option<(ProspectiveScore, Parameters)>,
     frozen: ProspectiveScore,
 }
 
@@ -193,29 +192,10 @@ struct ProspectiveScore {
 }
 
 impl Scored {
-    fn paired(&self) -> Option<(u64, f64, f64)> {
-        let (score, _) = self.adaptive.as_ref()?;
-        if score.failure.is_some() || self.frozen.failure.is_some() { return None; }
-        let a=&score.filter.stats;
-        let f=&self.frozen.filter.stats;
-        if a.unsupported_events!=0 || f.unsupported_events!=0 || a.exposure_seconds<=0.
-            || a.exposure_seconds!=f.exposure_seconds
-            || !a.channels.iter().map(|c|c.events).eq(f.channels.iter().map(|c|c.events)) { return None; }
-        let events=a.channels.iter().map(|c|c.events).sum::<u64>();
-        let (x,y)=(a.log_likelihood(),f.log_likelihood());
-        (events>0 && x.is_finite() && y.is_finite()).then_some((events,x,y))
-    }
     fn interrupt(&mut self) {
-        if let Some((score, law)) = &mut self.adaptive { score.interrupt(law); }
         self.frozen.interrupt(&mut self.candidate.parameters);
     }
     fn finish(&mut self) -> Result<()> {
-        if let Some((score, law)) = &mut self.adaptive
-            && score.failure.is_none()
-            && let Err(reason) = score.filter.finish_learning_interval(law)
-        {
-            score.failure = Some(reason);
-        }
         self.frozen.filter.finish_learning_interval(&mut self.candidate.parameters)
     }
     fn failure(&mut self) -> Option<String> {
@@ -346,7 +326,7 @@ pub(super) struct PublicState {
     last_fit: Option<FitTrace>,
     requested_channels: usize,
     incumbent: Option<MarketCandidate>,
-    /// The warmup law fixes the observation basis for the adaptive trainer.
+    /// The warmup law fixes the observation basis for the prospective score.
     trainer: Option<Scored>,
     /// While a wider law gathers prospective evidence the current law keeps learning.
     expansion: Option<Scored>,
@@ -383,6 +363,31 @@ struct PublicServiceReport {
 }
 
 type Runs = imbl::Vector<Arc<PublicRun>>;
+
+// Count records from the newest one. Keep a predecessor for the first
+// exposure, since trimming clears the initial covariates. Eligibility
+// after timestamp segmentation is checked before solving.
+fn support_span<I: IntoIterator<Item=usize>>(records: impl Iterator<Item=I>, channels: usize) -> Option<usize> {
+    let mut seen=vec![false;channels];
+    let mut left=channels;
+    for (i,marks) in records.enumerate() {
+        for j in marks {
+            if j<channels && !seen[j] {
+                seen[j]=true;
+                left-=1;
+                if left==0 {return Some(i+2);}
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn rare_channel_extends_repair_exposure() {
+    let rows=[vec![0,0,2],vec![],vec![1]];
+    assert_eq!(support_span(rows.iter().cloned(),2),Some(4));
+    assert_eq!(support_span(rows.into_iter(),4),None);
+}
 
 // Receipt clocks can regress across interruptions, never within a run.
 // Both extrema are at run boundaries, even after left truncation.
@@ -484,22 +489,11 @@ struct Status<'a> {
     expansion_scoring: bool,
     shape_repair_packets_remaining: Option<usize>,
     trainer_parameters_sha256: Option<&'a str>,
-    estimated_parameters_sha256: Option<String>,
     awaiting_directions: Option<[bool; 2]>,
-    trainer_adapting: bool,
     trainer_connected: Option<bool>,
-    trainer_accepted_seconds: Option<f64>,
-    trainer_accepted_updates: Option<u64>,
     missing_prospective_channels: Option<Vec<EventKind>>,
     trainer_log_likelihood: Option<f64>,
-    gain_nats_per_event_vs_frozen_hawkes: Option<f64>,
-    frozen_log_likelihood: Option<f64>,
-    adaptive_log_likelihood: Option<f64>,
-    paired_events: Option<u64>,
-    selected_frozen: Option<bool>,
-    adaptive_failure: Option<&'a str>,
     last_fit: Option<&'a FitTrace>,
-    trainer_declined_updates: Option<u64>,
     /// The public layer of the own-service allocation: the learner's
     /// counters and the identified services the Official-Mark learner could
     /// not record.
@@ -508,7 +502,7 @@ struct Status<'a> {
     economic_qualification: &'static str,
 }
 
-fn adaptive_evidence(learned: &Parameters, stats: &mm_core::joint::online::OnlineStats) -> bool {
+fn prospective_support(learned: &Parameters, stats: &mm_core::joint::online::OnlineStats) -> bool {
     learned.connected_ladder() && learned.imbalance_memory.rate().is_ok()
         && stats.estimator.updates > 0 && stats.unsupported_events == 0
         && learned.scored_ladder(stats.channels.iter().map(|c|c.events))
@@ -653,10 +647,6 @@ impl PublicState {
                 let packet: Vec<_> = event.marks.iter().filter_map(|&(kind, lots)|
                     trainer.candidate.parameters.channel_index(kind).map(|channel| (channel, lots))).collect();
                 let start = std::time::Instant::now();
-                if let Some((score, learned)) = &mut trainer.adaptive {
-                    score.observe(event, &packet, event.covariates[0], self.run_serial,
-                        batch.record_sequence, learned);
-                }
                 trainer.frozen.observe(event, &packet, event.covariates[0],
                     self.run_serial, batch.record_sequence, &mut trainer.candidate.parameters);
                 self.observation_ns[1] += start.elapsed().as_nanos() as u64;
@@ -756,9 +746,14 @@ impl PublicState {
                         self.public_service.observe(observation)?;
                     }
                 }
-                official_mark::IdentifiedEvent::BestMoved { resting_side, price_ticks } => {
-                    self.public_service.best_moved(resting_side, price_ticks, receive_ns)?;
+                official_mark::IdentifiedEvent::BestMoved {ms,best,shown} => {
+                    let depth = shown.filter(|x|lot>0 && x.iter().all(|v|*v>0 && *v%lot==0))
+                        .map(|x|x.map(|v|v/lot));
+                    self.public_service.move_book(ms,best,depth,receive_ns)?;
                 }
+                official_mark::IdentifiedEvent::Print {ms,side,price,lots} =>
+                    self.public_service.print(ms,side,price,lots)?,
+                official_mark::IdentifiedEvent::IncompletePath => self.public_service.break_path(),
                 official_mark::IdentifiedEvent::Break => self.public_service.interrupt(),
             }
         }
@@ -1001,18 +996,9 @@ impl PublicState {
     }
 
     pub(super) fn study_fit(&self) -> serde_json::Value {
-        let paired = self.trainer.as_ref().and_then(Scored::paired);
         serde_json::json!({
             "fit": self.last_fit,
             "seed_cut":self.trainer.as_ref().map(|s|s.candidate.trained_through.sequence),
-            "adaptive_excitation_change": self.trainer.as_ref().and_then(|seed| {
-                let (score, law) = seed.adaptive.as_ref()?;
-                score.failure.is_none().then(|| law.excitation_changes(&seed.candidate.parameters))
-            }),
-            "paired_events":paired.map(|v|v.0),
-            "adaptive_log_likelihood":paired.map(|v|v.1),
-            "frozen_log_likelihood":paired.map(|v|v.2),
-            "adaptive_failure":self.trainer.as_ref().and_then(|s|s.adaptive.as_ref()?.0.failure.as_deref())
         })
     }
 
@@ -1051,12 +1037,15 @@ impl PublicState {
         let last = self.runs.iter().rev().find_map(|run| run.events.back())?;
         if next <= last.end { return None; }
         let (sequence, hash) = self.position?;
-        // A same-width estimate uses one measured training span of records.
+        let target=if repairing {width} else if self.qualified {width+1} else {supported.min(width+1)};
+        // Preserve the previous measured span and support for every requested row.
         // Trim the fit snapshot only. Rare frontier trades stay observable.
         let mut runs = self.runs.clone();
         let mut read = self.held;
         if repairing && self.fit_read > 0 {
-            read = read.min(self.fit_read as usize);
+            let span=support_span(runs.iter().rev().flat_map(|r|r.events.iter().rev())
+                .map(|event|event.marks.iter().filter_map(|(kind,_)|kind.ladder_index())),target*6)?;
+            read=read.min(span.max(self.fit_read as usize));
             let mut skip = self.held-read;
             while skip != 0 {
                 let head = runs.front()?;
@@ -1094,7 +1083,7 @@ impl PublicState {
         self.fresh_packets = 0;
         self.fitted_at = self.collected;
         self.fit_read = read as u64;
-        self.requested_channels = if repairing { width*6 } else { (width+1)*6 };
+        self.requested_channels = target*6;
         self.fit_started = Some(std::time::Instant::now());
         self.last_fit = Some(FitTrace {
             cut: sequence, window_ns, channels: self.requested_channels, records: self.fit_read,
@@ -1120,13 +1109,13 @@ impl PublicState {
                 Some(seed) => Some(seed.frozen.filter.stats.estimator.forgetting.rate),
                 None => self.mark_discount,
             },
-            last_tick: if repairing {width-1} else {width},
+            last_tick: target-1,
             window_ns,
             deadline: None,
         })
     }
 
-    pub(super) fn adopt(&mut self, outcome: Result<Scored>, research: bool) {
+    pub(super) fn adopt(&mut self, outcome: Result<Scored>) {
         if let Some(trace) = &mut self.last_fit {
             trace.elapsed_ns = self.fit_started.take().map(|start|start.elapsed().as_nanos() as u64);
             trace.completed_at_cut = self.position.as_ref().map(|p|p.0);
@@ -1167,9 +1156,6 @@ impl PublicState {
             }
         }
         // Start prospective scoring at adoption, across no unobserved interval.
-        if research {
-            trainer.adaptive = Some((trainer.frozen.clone(), learned.clone()));
-        }
         trainer.frozen.filter.freeze_parameters();
         trainer.interrupt();
         if let Some(reason) = trainer.failure() {
@@ -1232,7 +1218,7 @@ impl PublicState {
             matches!(&law.evidence, CandidateEvidence::Online(e) if e.updates == estimator.updates)) {
             return Ok(false);
         }
-        if !adaptive_evidence(learned, stats) { return Ok(false); }
+        if !prospective_support(learned, stats) { return Ok(false); }
         let cut = CoreWatermark { sequence: *sequence, chain_hash: mm_core::journal::hex(hash) };
         let prospective = Self::prospective_evidence(stats, &cut)?;
         if prospective.is_none() { return Ok(false); }
@@ -1325,8 +1311,6 @@ impl PublicState {
     /// thread writes it.
     pub(super) fn status(&self, contract: &str, started_at: u64) -> Result<Vec<u8>> {
         let fit_running = self.fit_running();
-        let shadow = self.trainer.as_ref().and_then(|s|s.adaptive.as_ref());
-        let paired=self.trainer.as_ref().and_then(Scored::paired);
         let trainer_log_likelihood = self.trainer.as_ref().and_then(|trainer| {
             let stats = &trainer.frozen.filter.stats;
             let value = stats.log_likelihood();
@@ -1367,18 +1351,13 @@ impl PublicState {
                 fits_started: self.fits_started,
                 fits_refused: self.fits_refused,
                 parameter_publications: self.parameter_publications,
-                trainer_accepted_updates: shadow.map(|(score,_)| score.filter.stats.estimator.updates),
                 missing_prospective_channels: self.trainer.as_ref().map(|seed| {
                     let learned = &seed.candidate.parameters;
                     learned.channels.iter().enumerate().filter_map(|(i, c)| {
                         (!seed.frozen.filter.stats.channels.get(i).is_some_and(|v| v.events > 0)).then_some(c.kind)
                     }).collect()
                 }),
-                trainer_accepted_seconds: shadow.and_then(|(score,_)| score.filter.completed_learning_exposure()),
                 trainer_connected: self.trainer.as_ref().map(|seed| seed.candidate.parameters.connected_ladder()),
-                trainer_adapting: shadow.is_some_and(|(score, learned)|
-                    score.failure.is_none() && score.filter.completed_learning_exposure().is_some()
-                    && adaptive_evidence(learned, &score.filter.stats)),
                 awaiting_directions: self.trainer.as_ref().map(|seed| {
                     let learned = &seed.candidate.parameters;
                     let mut missing = [true; 2];
@@ -1387,7 +1366,6 @@ impl PublicState {
                     }
                     missing
                 }),
-                estimated_parameters_sha256: shadow.and_then(|(_, law)| fingerprint(law).ok()),
                 last_refusal: &self.last_refusal,
                 last_decision: &self.last_decision,
                 candidate_parameters_sha256: self.incumbent().map(|c| c.parameters_sha256.as_str()),
@@ -1399,14 +1377,7 @@ impl PublicState {
                 trainer_parameters_sha256: self.trainer.as_ref()
                     .map(|trainer| trainer.candidate.parameters_sha256.as_str()),
                 trainer_log_likelihood,
-                gain_nats_per_event_vs_frozen_hawkes: paired.map(|(n,a,f)|(a-f)/n as f64),
-                paired_events: paired.map(|v|v.0),
-                adaptive_log_likelihood: paired.map(|v|v.1),
-                frozen_log_likelihood: paired.map(|v|v.2),
-                selected_frozen:self.incumbent().map(|_| true),
-                adaptive_failure:shadow.and_then(|(score,_)|score.failure.as_deref()),
                 last_fit:self.last_fit.as_ref(),
-                trainer_declined_updates: shadow.map(|(score,_)| score.filter.stats.declined_updates),
                 public_service: PublicServiceReport {
                     learner: self.public_service.status(),
                     identified_services_refused: self.official_mark.identified_services_refused(),
@@ -1443,7 +1414,7 @@ fn fit_public_market(
     cancelled: &std::sync::atomic::AtomicBool,
     between: &mut dyn FnMut(),
 ) -> Result<PublicMarketFit> {
-    let mut plan = HawkesPlan {
+    let plan = HawkesPlan {
         channels: EventKind::ladder(levels).collect(),
         mark_edges: trade_lots.to_vec(),
     };
@@ -1506,20 +1477,14 @@ fn fit_public_market(
         }
     }
 
-    // Price support and imbalance depth have different units. Estimate
-    // the largest contiguous ladder whose physical mark laws exist.
+    // Refuse unsupported physical mark laws before any Fisher work.
     let mut counts=vec![0usize;plan.channels.len()];
     for w in &windows{
         for &(t,j,_) in &w.events{if t>w.start{counts[j]+=1;}}
     }
-    let width = counts.chunks_exact(6).take_while(|row| !row.contains(&0)).count()*6;
-    if width==0{
-        let missing:Vec<_>=plan.channels.iter().zip(&counts).take(6).filter_map(|(k,n)|(*n==0).then_some(k)).collect();
-        return Err(format!("no identifiable touch law: missing {missing:?}, eligible counts {counts:?}"));
-    }
-    plan.channels.truncate(width);
-    for w in windows.iter_mut().chain(open_zero_duration.iter_mut()){
-        w.events.retain(|&(_,j,_)|j<width);
+    if counts.contains(&0) {
+        let missing:Vec<_>=plan.channels.iter().zip(&counts).filter_map(|(k,n)|(*n==0).then_some(k)).collect();
+        return Err(format!("unsupported requested ladder: missing {missing:?}, eligible counts {counts:?}"));
     }
     let time_resolution = crate::learning_window::timestamp_resolution_ns(receive_times.into_iter())?;
     let request = fitting::HawkesRequest {
@@ -1690,5 +1655,5 @@ fn fit(
         last_sampled_trade_ns: fitted.last_sampled_trade_ns,
         failure: None,
     };
-    Ok(Scored {candidate, adaptive: None, frozen: score})
+    Ok(Scored {candidate, frozen: score})
 }

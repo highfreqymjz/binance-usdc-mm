@@ -62,7 +62,7 @@ pub struct OrderBelief {
     pub queue_ahead_lots: Option<Interval>,
     /// Upper bound on the external lots ahead of this generation at its own
     /// price. Later arrivals at the price join behind it under price-time
-    /// priority, so the bound only falls: the running minimum of the level.
+    /// priority, so the bound only falls: the running minimum of the verified external level bound.
     #[serde(deserialize_with = "Option::deserialize")]
     pub same_level_ahead_lots: Option<i64>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -125,6 +125,13 @@ impl OrderBelief {
     /// The last complete track is held privately until the removal
     /// integral is finished. Keep the generation open in the learner.
     pub fn removal_pending(&self) -> bool { self.deferred.is_some() }
+
+    // The cancellation posterior is conditional until the native print
+    // frontier has passed every retained cut. A late print may convert
+    // apparent removal into FIFO service without changing displayed depth.
+    pub(super) fn unsettled_rank(&self) -> bool {
+        self.queue_track.as_ref().is_some_and(|track|!track.open_cuts.is_empty())
+    }
 }
 
 /// Maximum private execution endpoints per active generation. A native
@@ -171,13 +178,6 @@ pub struct ExecutionBelief {
     /// Exchange-time span covered by one uninterrupted native trade sequence.
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub continuous_prints: Option<(u64, u64)>,
-    /// (exchange ms of a depth update, best bid and ask in ticks after it)
-    /// of the depth updates a later print may still precede: the resting
-    /// best a print's allocation condition reads is that of the last depth
-    /// update strictly before the print (`observe_trade`), not a book that
-    /// already holds updates after it. Bounded by the published budget's
-    /// live entries; the oldest leaves first.
-    best_by_depth: imbl::Vector<(u64, [Option<i64>; 2])>,
     /// Work units (`QueueFilterBudget::work`'s unit) the filter has formed
     /// since this belief was built. Excluded from persisted state.
     #[serde(skip)]
@@ -275,6 +275,31 @@ pub struct OrderFact {
     pub pending_amend: Option<(u64, i64)>,
 }
 
+/// Bound on external FIFO priority for one generation. Only this generation's
+/// confirmed displayed remainder is known not to be ahead. Other local orders
+/// at the same price may have arrived earlier. A shorter public level does
+/// not establish a fill (the public and private clocks can disagree).
+fn external_ahead_bound(
+    previous: Option<i64>, reached: bool, verified_level: Option<i64>, remaining: i64,
+) -> Option<i64> {
+    if reached { return Some(0); }
+    let current = verified_level.filter(|&q| q >= remaining).map(|q| q - remaining);
+    match (previous, current) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+#[test]
+fn generation_rank_never_counts_itself_or_credits_unknown_removals() {
+    assert_eq!(external_ahead_bound(None, false, Some(12), 5), Some(7));
+    assert_eq!(external_ahead_bound(Some(7), false, Some(18), 5), Some(7));
+    assert_eq!(external_ahead_bound(None, false, Some(4), 5), None);
+    assert_eq!(external_ahead_bound(None, false, None, 5), None);
+    assert_eq!(external_ahead_bound(Some(7), true, None, 5), Some(0));
+    assert_eq!(external_ahead_bound(None, false, Some(5), 5), Some(0));
+}
+
 impl ExecutionBelief {
     // The global tape establishes continuity and closes the right
     // boundary. Only service on this side can be missing from the left
@@ -337,26 +362,6 @@ impl ExecutionBelief {
         let mut work = FilterWork::of(budget);
         if tick <= 0 || lot <= 0 {
             return Err("invalid units".into());
-        }
-        // Never carry a pre-bridge best across an observation gap.
-        if self.depth_rebased || self.depth_ms.is_some_and(|ms|
-            self.best_by_depth.back().is_some_and(|entry| entry.0 > ms))
-        {
-            self.best_by_depth = Default::default();
-        }
-        // The best of this depth update, for prints that precede later ones.
-        if let Some(ms) = self.depth_ms
-            && self.best_by_depth.back().is_none_or(|entry| entry.0 < ms)
-        {
-            let ticks = |price: Option<&i64>| price.filter(|price| *price % tick == 0).map(|price| price / tick);
-            let best = [ticks(book.bids.last_key_value().map(|entry| entry.0)), ticks(book.asks.first_key_value().map(|entry| entry.0))];
-            while !self.best_by_depth.is_empty() && !work.has_room(self.best_by_depth.len()) {
-                self.best_by_depth.pop_front();
-            }
-            // One retained entry, charged to the event that records it.
-            if work.has_room(self.best_by_depth.len()) && work.admit(1).is_some() {
-                self.best_by_depth.push_back((ms, best));
-            }
         }
         if removal_ahead_odds.is_some_and(|v| !v.is_finite() || v <= 0.) {
             return Err("invalid queue removal odds".into());
@@ -423,14 +428,11 @@ impl ExecutionBelief {
             let reached = report.is_some();
             let revised = prior.is_some_and(|p| p.conditioned_effect_ms != fact.effective_ms);
             let prior_same = prior.filter(|p| p.resting && !revised).and_then(|p| p.same_level_ahead_lots);
-            let same_level_ahead_lots = if reached {
-                Some(0)
-            } else {
-                match (prior_same, level.filter(|_| after_entry)) {
-                    (Some(prior), Some(level)) => Some(prior.min(level)),
-                    (prior, level) => prior.or(level),
-                }
-            };
+            let verified = after_entry && fact.effect_confirmed && !fact.command_pending
+                && fact.pending_amend.is_none() && !fact.unsent_post;
+            let same_level_ahead_lots = external_ahead_bound(
+                prior_same, reached, level.filter(|_| verified), remaining_lots,
+            );
             let ahead = same_level_ahead_lots.map(|same| {
                 Interval::point(0.0).hull(Interval::from_integer(i128::from(same)))
             });
@@ -520,9 +522,9 @@ impl ExecutionBelief {
                     let state = Arc::make_mut(&mut job);
                     if state.retain_cut(now, depth, removal_ahead_odds, &mut work) {
                         if state.step(&mut work,participants)? {
-                            match state.finish(&mut work,None)? {
+                            match state.finish(&mut work, self.continuous_prints.map(|(_, last)| last))? {
                                 ReductionEnd::Settled(track) => {
-                                    queue_ahead = Some(track.settled.clone());
+                                    queue_ahead = track.view(track.others_level_lots, &mut work);
                                     queue_track = Some(*track);
                                 }
                                 ReductionEnd::Pending => deferred = Some(job),
@@ -561,10 +563,12 @@ impl ExecutionBelief {
                 track.depth_ms = self.depth_ms;
                 track.settled = held;
                 track.pending_prints.clear();
+                track.clear_cuts();
             } else if self.depth_rebased || level.is_none() {
                 queue_track = None;
                 queue_ahead = None;
             } else if let Some(track) = queue_track.as_mut() {
+                track.seal_before(self.continuous_prints.map(|(_, last)| last));
                 if track.first_depth_after_effect.is_none() && after_entry {
                     track.first_depth_after_effect = self.depth_ms.zip(level);
                 }
@@ -573,34 +577,34 @@ impl ExecutionBelief {
                     // cut. The print handler already advanced the posterior.
                     (Some(before), Some(now), Some(from), Some(to))
                         if from == to && before == now && queue_ahead.is_some() => {}
+                    (Some(before), Some(now), Some(from), Some(to)) if from == to && before != now => {
+                        entry_loss = Some("same_ms_depth_change");
+                        expansion_refused = true;
+                    }
                     (Some(before), Some(now), Some(from), Some(to)) if !self.depth_rebased && to >= from => {
                         if to > from {
                             // One depth update: its window's prints, then
                             // the rest of the fall as removals.
                             let fall = (before - now).max(0);
-                            track.pending_prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-                            let mut printed = 0_i64;
-                            let mut prints = Vec::new();
-                            track.pending_prints.retain(|&(ms, lots, allocation)| {
-                                // A print at the update's own time belongs to
-                                // it as far as the fall accounts for its lots.
-                                let inside = ms < to || (ms == to && printed.saturating_add(lots) <= fall);
-                                if inside {
-                                    printed = printed.saturating_add(lots);
-                                    prints.push((ms, lots, allocation));
-                                }
-                                !inside
-                            });
+                            // The continuous tape is already in native order.
+                            // A tied print has no proven placement relative to
+                            // this depth cut, regardless of publication order.
+                            let split = track.pending_prints.partition_point(|p| p.0 < to);
+                            if track.pending_prints.get(split).is_some_and(|p| p.0 == to) {
+                                entry_loss = Some("depth_print_tie");
+                                expansion_refused = true;
+                            }
+                            let prints = track.pending_prints.drain(..split).collect();
                             let window = QueueWindow {
                                 frozen_odds: removal_ahead_odds,
                                 before: track.settled.clone(), removals_before: track.ahead_removals,
                                 level_before_lots: before, fall_lots: fall, from_ms: from, to_ms: to, prints,
                             };
-                            match window.settle(removal_ahead_odds, &mut work)? {
+                            match if expansion_refused { None } else { window.settle(removal_ahead_odds, &mut work)? } {
                                 Some((settled, removals)) => {
                                     track.settled = settled;
                                     track.ahead_removals = window.removals_before.plus(removals);
-                                    if !track.history_has_room(&work) {
+                                    if !track.remember(window, now, self.continuous_prints.map(|(_, last)| last), &work) {
                                         expansion_refused = true;
                                     }
                                     track.depth_ms = Some(to);
@@ -632,6 +636,7 @@ impl ExecutionBelief {
                         // is identified across the gap.
                         track.others_level_lots = Some(now);
                         track.depth_ms = Some(to);
+                        track.clear_cuts();
                         track.pending_prints.retain(|&(ms, ..)| ms > to);
                         track.settled.cap(now);
                         queue_ahead = track.view(Some(now), &mut work);
@@ -679,9 +684,9 @@ impl ExecutionBelief {
                         if fact.effect_confirmed {
                             queue_entry = None;
                             if job.step(&mut work, participants)? {
-                                match job.finish(&mut work,None)? {
+                                match job.finish(&mut work, self.continuous_prints.map(|(_, last)| last))? {
                                     ReductionEnd::Settled(track) => {
-                                        queue_ahead = Some(track.settled.clone());
+                                        queue_ahead = track.view(track.others_level_lots, &mut work);
                                         queue_track = Some(*track);
                                     }
                                     ReductionEnd::Pending => deferred = Some(Arc::from(job)),
@@ -718,6 +723,9 @@ impl ExecutionBelief {
                 queue_ahead = None;
                 queue_track = None;
             }
+            // Bound the published latent fill by this generation. Keep
+            // the pre-cut law in the track for delayed recomputation.
+            if let Some(law)=&mut queue_ahead {law.cap_unreported(remaining_lots);}
             // Once both feeds have observations beyond the entry cut,
             // ordinary settlement can release the detailed entry history.
             if fact.effect_confirmed && queue_track.as_ref().is_some_and(|track|
@@ -735,7 +743,7 @@ impl ExecutionBelief {
                     else if prior.is_some_and(OrderBelief::removal_pending) {
                         if refused { "resume_budget" } else { "resume_evidence_or_progress" }
                     } else if expansion_refused || prior.is_some_and(|p| p.queue_track.is_some()) {
-                        if refused { "depth_budget" } else { "depth_evidence" }
+                        if refused { "depth_budget" } else { entry_loss.unwrap_or("depth_evidence") }
                     } else if refused { "entry_budget" } else { entry_loss.unwrap_or("entry_history_missing") });
             }
             Arc::make_mut(&mut self.orders).insert(
@@ -805,8 +813,8 @@ impl ExecutionBelief {
     /// same-price queue of an own resting order on the passive side from the
     /// front, A' = max(A − S, 0), in the window its exchange time
     /// (`print_ms`) puts it in. `service` is the allocation law of the model
-    /// installed when the print is observed and `resting_best_ticks` the
-    /// resting side's best price then: the print records p_c
+    /// installed when the print is observed and `distance_ticks` from the
+    /// same strictly preceding external BBO used by the public tape: the print records p_c
     /// (`PublicServiceLaw::public_print` of its condition) for
     /// every own order it reaches, so a later model never re-weighs it.
     /// Without an installed law, ordinary quantity, exchange time or resting best the
@@ -816,18 +824,17 @@ impl ExecutionBelief {
     /// and sets A = 0 there; a print never fills an order here.
     pub fn observe_trade(
         &mut self, aggressor: i8, price_ticks: i64, ordinary_lots: Option<i64>, native_ids: Option<(u64, u64)>,
-        service: Option<&super::model::PublicServiceLaw>, resting_best_ticks: Option<i64>,
+        service: Option<&super::model::PublicServiceLaw>, distance_ticks: Option<u64>,
         budget: Option<super::model::QueueFilterBudget>,
     ) -> Result<()> {
         let mut work = FilterWork::of(budget);
         // RPI-only prints still excite public flow but supply no ordinary
         // queue service and require no allocation law or historical best.
         if ordinary_lots == Some(0) { return Ok(()); }
-        let resting_best_ticks = self.resting_best_before_print(aggressor, resting_best_ticks);
         let allocation = |order: &OrderBelief, lots: i64| -> Option<f64> {
-            let best = resting_best_ticks?;
+            let distance = i64::try_from(distance_ticks?).ok()?;
             let side = if order.side > 0 { 0 } else { 1 };
-            service?.public_print(side, if side == 0 { best - price_ticks } else { price_ticks - best },
+            service?.public_print(side, distance,
                 u64::try_from(lots).ok()?)
         };
         let touched = |order: &OrderBelief| order.resting && order.side == -aggressor
@@ -869,26 +876,28 @@ impl ExecutionBelief {
             let refusals_before = work.refusals;
             'order: {
                 if let Some(mut job) = order.deferred.take() {
-                    let Some((ms, lots, p)) = print_ms.zip(ordinary_lots)
-                        .and_then(|(ms,n)| allocation(order,n).map(|p| (ms,n,p)))
-                        .filter(|&(_,n,p)| n > 0 && (0.0..=1.0).contains(&p))
-                        else { break 'order };
-                    let end = job.latest_ms();
-                    // The newest boundary owns a tie only if its fall
-                    // covers the print. Otherwise normal pending service
-                    // applies after this cut, exactly as on a settled track.
-                    let inside = ms < end || (ms == end && lots <= job.latest_fall());
-                    if !job.can_resume(&mut work) { break 'order; }
+                    // A print can arrive while the pure-removal posterior
+                    // is still being integrated. Keep the native mark and its
+                    // frozen allocation until the pre-print law is available.
+                    order.queue_ahead = None;
+                    let Some((lots,ms,p)) = ordinary_lots.zip(print_ms)
+                        .and_then(|(v,t)| allocation(order,v).map(|p|(v,t,p))) else {break 'order};
+                    if !job.can_resume(&mut work) {break 'order;}
                     let pending = Arc::make_mut(&mut job);
-                    let corrected = inside.then_some((ms,lots,p));
-                    if !(inside && ms <= pending.window.to_ms) && !pending.step(&mut work,1)? {
+                    if !pending.retain_print((ms,lots,p),&work) {break 'order;}
+                    if !pending.step(&mut work, 1)? {
+                        order.deferred=Some(job);
                         break 'order;
                     }
-                    let ReductionEnd::Settled(track) = pending.finish(&mut work,corrected)?
-                        else { break 'order };
-                    order.queue_ahead = Some(track.settled.clone());
-                    order.queue_track = Some(*track);
-                    if inside { break 'order; }
+                    match pending.finish(&mut work,print_ms)? {
+                        ReductionEnd::Settled(track) => {
+                            order.queue_ahead=track.view(track.others_level_lots,&mut work);
+                            order.queue_track=Some(*track);
+                        }
+                        ReductionEnd::Pending => order.deferred=Some(job),
+                        ReductionEnd::Lost => {}
+                    }
+                    break 'order;
                 }
                 if order.queue_track.as_ref().is_some_and(|track| track.reached) {
                     // Reached orders remain at risk up to the remaining size.
@@ -929,8 +938,13 @@ impl ExecutionBelief {
                     // Service only moves rank toward zero, so the settled
                     // depth cap remains valid. Keep the full evidence for
                     // the next depth settlement or out-of-order correction.
+                    if track.pending_prints.last().is_some_and(|p| p.0 > ms) {
+                        order.queue_ahead = None;
+                        order.queue_track = None;
+                        break 'order;
+                    }
                     track.pending_prints.push((ms, lots, p));
-                    track.printed_lots = track.printed_lots.saturating_add(lots);
+                    track.printed_lots = track.printed_lots.checked_add(lots).ok_or("FIFO service overflow")?;
                     if let Some(mut belief) = order.queue_ahead.take() {
                         if belief.serve(lots, p, &mut work).is_some() {
                             order.queue_ahead = Some(belief);
@@ -938,14 +952,19 @@ impl ExecutionBelief {
                         break 'order;
                     }
                 } else {
-                    // Closed depth cannot establish ordering for a late or tied print.
-                    order.queue_ahead = None;
-                    order.queue_track = None;
-                    break 'order;
+                    if !track.correct_print((ms, lots, p), &mut work)? {
+                        if track.open_cuts.front().is_some_and(|c| c.0.to_ms == ms) {
+                            order.filter_loss.0.get_or_insert("depth_print_tie");
+                        }
+                        order.queue_ahead = None;
+                        order.queue_track = None;
+                        break 'order;
+                    }
                 }
                 order.queue_ahead = track.view(track.others_level_lots, &mut work);
             }
-            if order.queue_ahead.is_none() {
+            if let Some(law)=&mut order.queue_ahead {law.cap_unreported(order.remaining_lots);}
+            if order.queue_ahead.is_none() && order.deferred.is_none() {
                 if work.refusals > refusals_before && order.filter_loss.0.is_none() { order.filter_loss.1 = work.denied; }
                 order.filter_loss.0.get_or_insert(if work.refusals > refusals_before {
                     "print_budget"
@@ -1028,25 +1047,6 @@ impl ExecutionBelief {
         Ok((work.charged, work.refusals == 0))
     }
 
-    /// Last strictly preceding observation. The closing depth in the
-    /// same exchange millisecond may already include this aggregate.
-    /// Keep the predecessor for other prints sharing the timestamp.
-    fn resting_best_before_print(&mut self, aggressor: i8, current: Option<i64>) -> Option<i64> {
-        let resting = usize::from(aggressor > 0);
-        let best = match (self.depth_ms, self.print_ms) {
-            (Some(depth), Some(print)) if depth < print => current,
-            (Some(_), Some(print)) => self.best_by_depth.iter().rev()
-                .find(|entry| entry.0 < print).and_then(|entry| entry.1[resting]),
-            _ => None,
-        };
-        if let Some(print) = self.print_ms {
-            while self.best_by_depth.len() > 1 && self.best_by_depth.get(1).is_some_and(|entry| entry.0 < print) {
-                self.best_by_depth.pop_front();
-            }
-        }
-        best
-    }
-
     /// The throughput probe of the published budget (the host times it on the
     /// Learner thread at a real cut): the entries the hot path's expansions
     /// form for the pending service of each tracked order.
@@ -1102,6 +1102,10 @@ pub struct QueueTrack {
     pub settled: QueueBelief,
     /// (exchange ms, ordinary lots) of the prints after `depth_ms`.
     pub pending_prints: Vec<Print>,
+    // Only cuts not yet passed by the continuous aggregate-trade stream.
+    // The posterior before each cut is shared across state transactions.
+    open_cuts: imbl::Vector<Arc<(QueueWindow, i64)>>,
+    cut_slots: usize,
 
 }
 
@@ -1123,8 +1127,81 @@ impl QueueTrack {
     }
 
 
+    fn clear_cuts(&mut self) {
+        self.open_cuts.clear();
+        self.cut_slots = 0;
+    }
+
+    fn slots(window: &QueueWindow) -> usize {
+        window.before.joint_len().saturating_add(window.prints.len()).saturating_add(1)
+    }
+
     fn history_has_room(&self, work: &FilterWork) -> bool {
-        work.has_room(self.pending_prints.len())
+        work.has_room(self.cut_slots.saturating_add(self.pending_prints.len()))
+    }
+
+    fn seal_before(&mut self, frontier: Option<u64>) {
+        if let Some(ms) = frontier {
+            while self.open_cuts.front().is_some_and(|cut| cut.0.to_ms < ms) {
+                let cut = self.open_cuts.pop_front().expect("observed front");
+                self.cut_slots = self.cut_slots.checked_sub(Self::slots(&cut.0)).unwrap_or(usize::MAX);
+            }
+        }
+    }
+
+    fn remember(&mut self, window: QueueWindow, depth: i64, frontier: Option<u64>, work: &FilterWork) -> bool {
+        self.seal_before(frontier);
+        if frontier.is_none_or(|ms| ms <= window.to_ms) {
+            self.cut_slots = self.cut_slots.saturating_add(Self::slots(&window));
+            self.open_cuts.push_back(Arc::new((window, depth)));
+        }
+        self.history_has_room(work)
+    }
+
+    // Recondition from the pre-fall distribution. Serving the current
+    // posterior directly would count a delayed execution again as a cancel.
+    // A failed correction invalidates the whole track at the caller.
+    fn correct_print(&mut self, print: Print, work: &mut FilterWork) -> Result<bool> {
+        let ms = print.0;
+        self.seal_before(Some(ms));
+        let Some(first) = self.open_cuts.front() else { return Ok(false) };
+        if ms <= first.0.from_ms || ms >= first.0.to_ms || self.reached {
+            return Ok(false);
+        }
+        let mut at = first.0.from_ms;
+        let mut level = first.0.level_before_lots;
+        let mut belief = first.0.before.clone();
+        let mut removals = first.0.removals_before;
+        let mut slots = 0usize;
+        for (i, cut) in self.open_cuts.iter_mut().enumerate() {
+            if work.admit_cost(1, cut.0.prints.len().saturating_add(1)).is_none() {
+                return Ok(false);
+            }
+            let (window, after) = Arc::make_mut(cut);
+            if window.from_ms != at || window.level_before_lots != level { return Ok(false); }
+            if i == 0 {
+                if window.prints.try_reserve(1).is_err() { return Ok(false); }
+                window.prints.push(print);
+            }
+            window.before = belief;
+            window.removals_before = removals;
+            slots = slots.saturating_add(Self::slots(window));
+            let Some((mut next, added)) = window.settle(window.frozen_odds, work)? else {
+                return Ok(false);
+            };
+            next.cap(*after);
+            belief = next;
+            removals = removals.plus(added);
+            level = *after;
+            at = window.to_ms;
+        }
+        self.cut_slots = slots;
+        if self.depth_ms != Some(at) || self.others_level_lots != Some(level)
+            || !self.history_has_room(work) { return Ok(false); }
+        self.settled = belief;
+        self.ahead_removals = removals;
+        self.printed_lots = self.printed_lots.checked_add(print.1).ok_or("FIFO service overflow")?;
+        Ok(true)
     }
 
     pub fn entry_covered(&self, span: Option<(u64, u64)>) -> bool {
@@ -1137,7 +1214,7 @@ impl QueueTrack {
         Self {
             entry_window_start_ms: None, effective_ms: None, others_level_lots: None, depth_ms, ahead_at_rest_lots: 0.0, first_depth_after_effect: None,
             printed_lots: 0, ahead_removals: AheadRemovals::default(),
-            entry_belief: None, entry_fall: None, reached: true, settled: QueueBelief::point(0), pending_prints: Vec::new(),
+            entry_belief: None, entry_fall: None, reached: true, settled: QueueBelief::point(0), pending_prints: Vec::new(), open_cuts: Default::default(), cut_slots: 0,
         }
     }
 
@@ -1463,8 +1540,13 @@ impl QueueEntry {
             *sealed = false;
         }
         let after_level = others(&self.updates[index]);
-        let mut prints: Vec<Print> = self.prints.iter().copied().collect();
-        prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let prints: Vec<Print> = self.prints.iter().copied().collect();
+        if prints.windows(2).any(|w| w[0].0 > w[1].0) {
+            return Ok(QueueRest::Missing("entry_print_regression"));
+        }
+        if prints.iter().any(|p| p.0 >= from && self.updates.binary_search_by_key(&p.0, |x| x.0).is_ok()) {
+            return Ok(QueueRest::Missing("entry_depth_print_tie"));
+        }
         // No current model parameter can stand in for a missing historical cut.
         let Some((_, &entry_odds)) = self.odds_by_cut.range(..=to).next_back() else {
             return Ok(QueueRest::Missing("entry_odds_cut_absent"));
@@ -1682,7 +1764,7 @@ impl QueueEntry {
             others_level_lots: Some(after_level), depth_ms: Some(to), ahead_at_rest_lots,
             entry_belief, entry_fall,
             printed_lots: self.prints.iter().filter(|print| print.0 > effective_ms).map(|print| print.1).sum(),
-            ahead_removals: removals, reached: false, settled, pending_prints: Vec::new(),
+            ahead_removals: removals, reached: false, settled, pending_prints: Vec::new(), open_cuts: Default::default(), cut_slots: 0,
         };
         for (i, (before, after)) in self.updates.iter().skip(index).zip(self.updates.iter().skip(index + 1)).enumerate() {
             let (level_before, level_now) = (others(before), others(after));
@@ -1721,10 +1803,11 @@ impl QueueEntry {
             track.ahead_removals = window.removals_before.plus(added);
             track.others_level_lots = Some(level_now);
             track.depth_ms = Some(after.0);
-            if !track.history_has_room(work) { return Ok(QueueRest::Unknown); }
+            if !track.remember(window, level_now, Some(last), work) { return Ok(QueueRest::Unknown); }
         }
         let last = track.depth_ms.unwrap_or(to);
         track.pending_prints = self.prints.iter().copied().filter(|print| print.0 > last).collect();
+        if !track.history_has_room(work) { return Ok(QueueRest::Unknown); }
         Ok(QueueRest::Placed(Box::new(track)))
     }
 }
@@ -1818,6 +1901,14 @@ enum ReductionEnd {
 }
 
 impl RemovalReduction {
+    fn retain_print(&mut self, print: Print, work: &FilterWork) -> bool {
+        if print.1<=0 || !self.track.history_has_room(work)
+            || self.track.pending_prints.last().is_some_and(|p| p.0>print.0)
+            || self.track.pending_prints.try_reserve(1).is_err() {return false;}
+        self.track.pending_prints.push(print);
+        true
+    }
+
     fn latest_ms(&self) -> u64 {
         self.cuts.last().map_or(self.window.to_ms, |cut| cut.0)
     }
@@ -1837,12 +1928,6 @@ impl RemovalReduction {
 
     fn latest_depth(&self) -> i64 {
         self.cuts.last().map_or_else(|| self.closing_depth(), |cut| cut.1)
-    }
-
-    fn latest_fall(&self) -> i64 {
-        let Some(&(_, depth, _)) = self.cuts.last() else { return self.window.fall_lots };
-        let previous = self.cuts.iter().rev().nth(1).map_or_else(|| self.closing_depth(), |cut| cut.1);
-        (previous-depth).max(0)
     }
 
     fn closing_depth(&self) -> i64 {
@@ -1904,17 +1989,16 @@ impl RemovalReduction {
     }
 
     fn finish(&mut self, work: &mut FilterWork,
-        mut correction: Option<Print>) -> Result<ReductionEnd> {
+        frontier: Option<u64>) -> Result<ReductionEnd> {
         let mut track = self.track.clone();
+        let watermark = frontier;
+        let frontier = track.pending_prints.first().map(|p| p.0).or(frontier);
         track.others_level_lots = Some(self.closing_depth());
         track.depth_ms = Some(self.window.to_ms);
-        let correcting = correction.is_some();
-        if let Some(print) = correction {
-            track.printed_lots = track.printed_lots.saturating_add(print.1);
-        }
-        if correction.is_some_and(|p| p.0 <= self.window.to_ms) {
+        if !track.remember(self.window.clone(), self.closing_depth(), frontier, work) {
             return Ok(ReductionEnd::Lost);
-        } else {
+        }
+        {
             if self.cursor != self.window.before.atoms.len() { return Ok(ReductionEnd::Lost); }
             let Some(atoms) = self.mass.atoms() else { return Ok(ReductionEnd::Lost) };
             track.settled = QueueBelief { atoms, beyond: Default::default() };
@@ -1928,26 +2012,19 @@ impl RemovalReduction {
             let Some((from_ms, level)) = track.depth_ms.zip(track.others_level_lots)
                 else { return Ok(ReductionEnd::Lost) };
             if to_ms <= from_ms || depth < 0 { return Ok(ReductionEnd::Lost); }
-            let mut window = QueueWindow {
+            let window = QueueWindow {
                 frozen_odds: odds, before: track.settled.clone(),
                 removals_before: track.ahead_removals, level_before_lots: level,
                 fall_lots: (level - depth).max(0), from_ms, to_ms, prints: Vec::new(),
             };
-            if let Some(print) = correction.filter(|p| p.0 <= to_ms) {
-                if print.0 <= from_ms || (print.0 == to_ms && !window.covers(print.1)) {
-                    return Ok(ReductionEnd::Lost);
-                }
-                window.prints.push(print);
-                correction = None;
-            }
-            if depth < level || !window.prints.is_empty() {
+            if depth < level {
                 let refusals = work.refusals;
                 if let Some((law, added)) = window.settle(odds, work)? {
                     track.settled = law;
                     track.settled.cap(depth);
                     track.ahead_removals = track.ahead_removals.plus(added);
                 } else {
-                    if correcting || work.refusals == refusals { return Ok(ReductionEnd::Lost); }
+                    if work.refusals == refusals { return Ok(ReductionEnd::Lost); }
                     let Some(mut next) = Self::start(&track, window, work)
                         else { return Ok(ReductionEnd::Lost) };
                     // Never recurse or retain a second accumulator. Each
@@ -1961,10 +2038,22 @@ impl RemovalReduction {
                     return Ok(ReductionEnd::Pending);
                 }
             }
+            if !track.remember(window, depth, frontier, work) { return Ok(ReductionEnd::Lost); }
             track.others_level_lots = Some(depth);
             track.depth_ms = Some(to_ms);
         }
-        Ok(if correction.is_none() && track.history_has_room(work) { ReductionEnd::Settled(Box::new(track)) }
+        // No partial posterior escapes. Marks later than the final cut
+        // remain pending and are applied exactly once by QueueTrack::view.
+        for print in std::mem::take(&mut track.pending_prints) {
+            if print.0 <= track.depth_ms.ok_or("missing deferred depth time")? {
+                if !track.correct_print(print,work)? {return Ok(ReductionEnd::Lost);}
+            } else {
+                track.printed_lots=track.printed_lots.checked_add(print.1).ok_or("FIFO service overflow")?;
+                track.pending_prints.push(print);
+            }
+        }
+        track.seal_before(watermark);
+        Ok(if track.history_has_room(work) { ReductionEnd::Settled(Box::new(track)) }
             else { ReductionEnd::Lost })
     }
 }
@@ -3131,25 +3220,6 @@ pub fn covered_depth_lots(
     (level >= 0 && level % lot == 0).then_some(level / lot)
 }
 
-#[cfg(test)]
-#[test]
-fn equal_time_and_delayed_prints_never_borrow_the_closing_book() {
-    let mut belief = ExecutionBelief::default();
-    belief.depth_ms = Some(30);
-    for ms in [10, 20, 30] {
-        belief.best_by_depth.push_back((ms, [Some(ms as i64), Some(ms as i64 + 1)]));
-    }
-    belief.print_ms = Some(10);
-    assert_eq!(belief.resting_best_before_print(1, Some(31)), None);
-    belief.print_ms = Some(20);
-    assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(11));
-    assert_eq!(belief.resting_best_before_print(-1, Some(30)), Some(10));
-    belief.print_ms = Some(30);
-    assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(21));
-    belief.print_ms = Some(31);
-    assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(31));
-}
-
 #[test]
 fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
     let mut work = FilterWork::of(Some(super::model::QueueFilterBudget { states: 1024, work: 4096 }));
@@ -3161,6 +3231,19 @@ fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
     assert!(matches!(entry.rest(15, 1, Some((1, 21)), &mut work).unwrap(), QueueRest::Placed(_)));
     QueueEntry::follow(&mut track, Some(21), true, None, 0, Some(1.0), &work);
     assert!(track.is_none());
+}
+
+#[test]
+fn identical_displayed_fall_can_leave_different_fifo_positions() {
+    // One external lot before and one after this order. A one-lot
+    // cancellation does not identify which one left. Both positions survive.
+    let mut q = QueueBelief::point(1);
+    q.remove(1, 2, 1.).unwrap();
+    let states = q.joint_atoms().collect::<Vec<_>>();
+    assert_eq!(states, vec![(0, 0, 0.5), (1, 0, 0.5)]);
+    // The next one-lot trade either reaches us or just clears the queue.
+    assert_eq!(QueueBelief::displace(0, 1), (0, 1));
+    assert_eq!(QueueBelief::displace(1, 1), (0, 0));
 }
 
 #[test]
@@ -3223,4 +3306,153 @@ fn pre_send_anchor_must_cover_missing_service_without_an_effect_tie() {
     let QueueRest::Placed(track) = rest(&entry, &mut work) else { panic!() };
     assert_eq!(track.entry_window_start_ms, Some(13));
     assert_eq!(track.settled.mean(), 4.);
+}
+
+#[cfg(test)]
+mod delayed_depth {
+    use super::*;
+
+    fn fixture() -> (QueueTrack, FilterWork<'static>) {
+        let mut work = FilterWork::of(Some(super::super::model::QueueFilterBudget {
+            states: 4096, work: 65536,
+        }));
+        let mut track = QueueTrack::reached(Some(100));
+        track.reached = false;
+        track.settled = QueueBelief::point(6);
+        track.others_level_lots = Some(10);
+        for (end, after) in [(200,6),(300,9)] {
+            let before = track.others_level_lots.unwrap();
+            let w = QueueWindow {
+                before: track.settled.clone(), removals_before: track.ahead_removals,
+                level_before_lots: before, fall_lots: (before-after).max(0),
+                frozen_odds: Some(1.), from_ms: track.depth_ms.unwrap(), to_ms: end,
+                prints: Vec::new(),
+            };
+            let (mut next, removed) = w.settle(w.frozen_odds, &mut work).unwrap().unwrap();
+            next.cap(after);
+            track.settled = next;
+            track.ahead_removals = track.ahead_removals.plus(removed);
+            track.others_level_lots = Some(after);
+            track.depth_ms = Some(end);
+            assert!(track.remember(w, after, Some(99), &work));
+        }
+        (track, work)
+    }
+
+    #[test]
+    fn deferred_fall_reconditions_late_and_keeps_future_marks_once() {
+        let (track,mut work)=fixture();
+        let window=QueueWindow {
+            before:track.settled.clone(), removals_before:track.ahead_removals,
+            level_before_lots:9, fall_lots:2, frozen_odds:Some(1.),
+            from_ms:300,to_ms:400,prints:Vec::new(),
+        };
+        let mut job=RemovalReduction::start(&track,window.clone(),&mut work).unwrap();
+        assert!(job.retain_print((350,2,1.),&work));
+        assert!(job.retain_print((450,1,1.),&work));
+        assert!(job.step(&mut work,1).unwrap());
+        let ReductionEnd::Settled(mut out)=job.finish(&mut work,Some(450)).unwrap() else {panic!()};
+        let direct=QueueWindow {prints:vec![(350,2,1.)],..window};
+        let (law,_)=direct.settle(Some(1.),&mut work).unwrap().unwrap();
+        assert_eq!(out.settled,law);
+        assert_eq!(out.printed_lots,3);
+        assert_eq!(out.pending_prints,[(450,1,1.)]);
+        assert_eq!(out.cut_slots,0);
+        let once=out.view(Some(7),&mut work).unwrap();
+        out.pending_prints.clear();
+        assert_ne!(once,out.settled);
+    }
+
+    #[test]
+    fn late_print_replaces_cancellation_and_preserves_later_depth() {
+        let (mut track, mut work) = fixture();
+        let old = track.clone();
+        assert!(track.correct_print((150, 4, 1.), &mut work).unwrap());
+        assert_eq!(track.settled.atoms(), &[(2,1.)]);
+        assert_eq!(track.printed_lots, 4);
+        assert_eq!(track.ahead_removals.expected_lots, 0.);
+        assert_eq!(track.others_level_lots, Some(9));
+        assert!(old.open_cuts[0].0.prints.is_empty());
+        assert_eq!(old.printed_lots, 0);
+        let wire = serde_json::to_vec(&track).unwrap();
+        assert_eq!(track, serde_json::from_slice(&wire).unwrap());
+    }
+
+    #[test]
+    fn multiple_delayed_prints_rebuild_only_unsealed_suffix() {
+        let (mut track, mut work) = fixture();
+        for ms in [150,150] {
+            assert!(track.correct_print((ms, 2, 1.), &mut work).unwrap());
+        }
+        assert_eq!(track.settled.atoms(), &[(2,1.)]);
+        assert!(track.correct_print((250, 1, 1.), &mut work).unwrap());
+        assert_eq!(track.open_cuts.len(), 1);
+        assert_eq!(track.cut_slots, QueueTrack::slots(&track.open_cuts[0].0));
+        assert_eq!(track.settled.atoms(), &[(1,1.)]);
+        assert_eq!(track.printed_lots, 5);
+        track.seal_before(Some(301));
+        assert!(track.open_cuts.is_empty());
+        assert_eq!(track.cut_slots, 0);
+        assert!(!track.correct_print((250,1,1.), &mut work).unwrap());
+    }
+
+    #[test]
+    fn tied_missing_and_unbudgeted_service_are_not_inferred() {
+        let (track, mut work) = fixture();
+        for ms in [99,100,200,300] {
+            assert!(!track.clone().correct_print((ms,1,1.), &mut work).unwrap());
+        }
+        assert!(!track.clone().correct_print((150,1,1.), &mut FilterWork::of(None)).unwrap());
+    }
+    #[test]
+    fn ordinary_late_service_conditions_only_the_matching_resting_order() {
+        use super::super::model::{PublicServiceCell, PublicServiceLaw, QueueFilterBudget};
+        let (track, _) = fixture();
+        let mut e = ExecutionBelief::default();
+        let mut book = Book::new(crate::Units { price_decimals: 2, quantity_decimals: 3, tick: 1, lot: 1 }).unwrap();
+        let level = |price,quantity| crate::facts::Level { price, quantity };
+        book.snapshot(&crate::facts::Snapshot {
+            epoch: 1, sequence: 123, receive_ns: 1,
+            bids: vec![level(300000,10)], asks: vec![level(300001,20)],
+            coverage: crate::facts::Coverage { bid_floor: 300000, ask_ceiling: 300001 },
+        }).unwrap();
+        let budget = Some(QueueFilterBudget { states: 4096, work: 65536 });
+        let key = OrderKey { id: 7, generation: 1 };
+        let fact = || OrderFact {
+            unsent_post: false, post_anchor: None, service_through_ms: None, order_id: key.id,
+            generation: key.generation, side: 1, price_atoms: 300000, remaining_atoms: 1,
+            filled_atoms: 0, resting: true, command_pending: false, reduce_only: false,
+            effective_ms: Some(80), effect_confirmed: true, pending_amend: None,
+        };
+        e.depth_ms = Some(300);
+        e.condition([fact()], &book, 1, 1, Some(1.), budget, true).unwrap();
+        let order = Arc::make_mut(&mut e.orders).get_mut(&key).unwrap();
+        order.queue_ahead = Some(track.settled.clone());
+        order.queue_track = Some(track);
+        let law = PublicServiceLaw { paths: Default::default(), cells: vec![PublicServiceCell {
+            distance_ticks: 0, side: 0, ordinary_lots: 4, served: 4., ordinary: 4., effective_blocks: 1.,
+        }] };
+        e.print_ms = Some(150);
+        e.continuous_prints = Some((1,150));
+        let original = e.orders.clone();
+        e.observe_trade(1,300000,Some(4),None,Some(&law),Some(0),budget).unwrap();
+        e.observe_trade(-1,300000,Some(0),None,Some(&law),Some(0),budget).unwrap();
+        assert!(Arc::ptr_eq(&original,&e.orders));
+        e.observe_trade(-1,300000,Some(4),None,Some(&law),Some(0),budget).unwrap();
+        e.condition([fact()], &book, 1, 1, Some(1.), budget, true).unwrap();
+        assert_eq!(e.orders[&key].queue_ahead.as_ref().unwrap().atoms(), &[(2,1.)]);
+        assert_eq!(e.orders[&key].filled_lots,0);
+        assert_eq!(book.bids.last_key_value(),Some((&300000,&10)));
+    }
+
+}
+
+#[test]
+fn hidden_service_caps_at_generation_then_conditions_on_partial_report(){
+    let mut law=QueueBelief::from_joint([(0,1,0.25),(0,10,0.25),(3,0,0.5)]).unwrap();
+    law.cap_unreported(4);
+    assert_eq!(law.joint_atoms().collect::<Vec<_>>(),[(0,1,0.25),(0,4,0.25),(3,0,0.5)]);
+    let held=QueueBelief::reached_after_report(Some(&law),2);
+    assert_eq!(held.joint_atoms().collect::<Vec<_>>(),[(0,2,1.)]);
+    assert!(QueueBelief::from_joint([(1,1,1.)]).is_err());
 }

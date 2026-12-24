@@ -99,3 +99,9 @@ class JointPrice(TestCase):
         self.assertIsNone(missing)
         self.assertGreater(later['history'],frozen['history'])
         self.assertAlmostEqual(later['total'],sum(later[k] for k in ('history','baseline','offspring')))
+
+    def test_unequal_stationary_rates_repeat_across_kernels(self):
+        mu,a = _fit(np.eye(5),np.array([[1.,.2,.5,.4,.1],[3.,.4,.3,.2,.1]]))
+        state = np.array([1.,3.,1.,3.])
+        np.testing.assert_allclose(mu+a@state,[1.,3.])
+        np.testing.assert_allclose(_counts(mu,a,state,np.array([.3,4.]),2.),[2.,6.])

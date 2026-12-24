@@ -1,6 +1,8 @@
-# SOLUSDC 生产范围核对
+# 单合约范围核对
 
-本次按 22ab1720 之后的本地源码和部署入口核对。交易范围由 deploy/live.json 及 daemon/configuration.rs 的 validate_execution_scope 共同限定。查询、核账、历史回放和保护仍要求显式身份，不能在读到不同合约的证据时直接替换为 SOLUSDC。
+当前公开验证品种为 ETHUSDC。生产范围由 deploy/live.json 与 daemon/configuration.rs 的 validate_execution_scope 共同限定。合约、账户、环境及授权须分别核对。旧 SOLUSDC 记录只用于对应历史身份，不能授权 ETHUSDC。
+
+## 22ab1720 之后的历史静态检查
 
 | 核对项 | 源码结论及处理 |
 | --- | --- |

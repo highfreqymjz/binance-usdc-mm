@@ -2,17 +2,13 @@
 use crate::{
     Result, decimal,
     execution::Binding,
-    hash,
+    json_hash,
     private::{Fill, Order},
 };
 use mm_core::input::Fact;
 use serde_json::Value;
-fn text(v: &Value) -> Result<String> {
-    match v {
-        Value::String(s) if !s.is_empty() => Ok(s.clone()),
-        Value::Number(n) => Ok(n.to_string()),
-        _ => Err("missing history identifier".into()),
-    }
+fn text(v: &Value) -> Result<&str> {
+    crate::scalar_text(v).filter(|s| !s.is_empty()).ok_or_else(|| "missing history identifier".into())
 }
 pub fn fills(
     binding: &Binding,
@@ -21,8 +17,7 @@ pub fn fills(
 ) -> Result<(Vec<Fill>, String)> {
     let mut fills = Vec::with_capacity(rows.len());
     let scale = binding.contract.units();
-    let raw = serde_json::to_vec(rows).map_err(|e| e.to_string())?;
-    let evidence_hash = hash(&raw);
+    let evidence_hash = json_hash(rows)?;
     for row in rows {
         let fill = {
             if row["symbol"].as_str() != Some(&binding.contract.identity.instrument) {
@@ -33,9 +28,9 @@ pub fn fills(
                 &row["commission"], row["commissionAsset"].as_str(), binding,
             );
             Fill {
-                external_id: text(&row["id"])?,
-                client_id: order_clients.get(&order_id).cloned(),
-                exchange_order_id: order_id,
+                external_id: text(&row["id"])?.to_owned(),
+                client_id: order_clients.get(order_id).cloned(),
+                exchange_order_id: order_id.to_owned(),
                 symbol: binding.contract.identity.instrument.clone(),
                 side: match row["side"].as_str() {
                     Some("BUY") => 1,
@@ -62,7 +57,7 @@ pub fn fills(
 pub fn orders(binding: &Binding, rows: &[Value]) -> Result<Vec<Order>> {
     let mut out = std::collections::BTreeMap::new();
     for row in rows {
-        let evidence = hash(&serde_json::to_vec(row).map_err(|e| e.to_string())?);
+        let evidence = json_hash(row)?;
         let order = crate::reconcile::order_row(binding, row, evidence)?;
         // Overlapping pages may repeat evidence, never overwrite a conflict.
         match out.entry(order.exchange_order_id.clone()) {
@@ -155,7 +150,7 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
             IncomeClass::ContractCash | IncomeClass::WalletCash | IncomeClass::Capital => {}
         }
         let (delta, residual) =
-            mm_core::rounded_atoms(&text(&row["income"])?, binding.contract.money_decimals)?;
+            mm_core::rounded_atoms(text(&row["income"])?, binding.contract.money_decimals)?;
         let id = format!("income:{kind}:{}", text(&row["tranId"])?);
         out.push(Fact::Cash {
             id: format!("{}:{id}", binding.contract.identity.venue),

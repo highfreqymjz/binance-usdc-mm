@@ -13,9 +13,9 @@ async def measure(seconds, arrival_ms, clock_error_ms):
     delays = {}
     post = post_hits = early = ambiguous = 0
     signed_bps = 0.0
-    endpoint = "wss://fstream.binance.com/public/stream?streams=solusdt@bookTicker/solusdc@bookTicker"
+    endpoint = "wss://fstream.binance.com/public/stream?streams=ethusdt@bookTicker/ethusdc@bookTicker"
     previous = {}
-    count = {"SOLUSDT": 0, "SOLUSDC": 0}
+    count = {"ETHUSDT": 0, "ETHUSDC": 0}
     pending = None
     trials = hits = censored = 0
     async with websockets.connect(endpoint, max_queue=4, open_timeout=10) as ws:
@@ -49,8 +49,8 @@ async def measure(seconds, arrival_ms, clock_error_ms):
             count[sym] += 1
             if not old or mid == old[2]:
                 continue
-            if sym == "SOLUSDT":
-                local = previous.get("SOLUSDC")
+            if sym == "ETHUSDT":
+                local = previous.get("ETHUSDC")
                 if pending is None and local and t > local[1]:
                     pending = t, mid > old[2], received_ns
             elif pending is not None:

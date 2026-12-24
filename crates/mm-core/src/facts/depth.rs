@@ -112,21 +112,37 @@ fn update(root: &mut Link, price: i64, size: Option<i64>) -> Option<i64> {
         }
         return None;
     };
-    let n = Arc::make_mut(arc);
-    let old = match price.cmp(&n.price) {
-        Ordering::Less => update(&mut n.left, price, size),
-        Ordering::Greater => update(&mut n.right, price, size),
+    // Descend once. Shared ancestors are copied only on the way back
+    // from a real edit. A redundant absolute update keeps both roots.
+    let old = match price.cmp(&arc.price) {
         Ordering::Equal => {
-            let old = n.size;
+            let old = arc.size;
+            if size == Some(old) { return Some(old); }
             if let Some(value) = size {
-                n.size = value;
-            } else if n.left.is_none() || n.right.is_none() {
-                *root = n.left.take().or_else(|| n.right.take());
+                Arc::make_mut(arc).size = value;
+            } else if arc.left.is_none() || arc.right.is_none() {
+                *root = arc.left.as_ref().or(arc.right.as_ref()).cloned();
                 return Some(old);
             } else {
+                let n = Arc::make_mut(arc);
                 (n.price, n.size) = pop_min(&mut n.right);
             }
             Some(old)
+        }
+        direction => {
+            let right = direction == Ordering::Greater;
+            let old = if let Some(n) = Arc::get_mut(arc) {
+                update(if right { &mut n.right } else { &mut n.left }, price, size)
+            } else {
+                let mut branch = arc.children(right).0.clone();
+                let prior = update(&mut branch, price, size);
+                if prior == size { return prior; }
+                let n = Arc::make_mut(arc);
+                if right { n.right = branch; } else { n.left = branch; }
+                prior
+            };
+            if old == size { return old; }
+            old
         }
     };
     balance(root);
@@ -167,8 +183,6 @@ impl Tree {
         update(&mut self.0, price, Some(size))
     }
     pub(super) fn remove(&mut self, price: &i64) -> Option<i64> {
-        // Absent deletes are common outside a partial snapshot.
-        self.get(price)?;
         update(&mut self.0, *price, None)
     }
     pub(super) fn edge(&self, descending: bool) -> Option<(&i64, &i64)> {

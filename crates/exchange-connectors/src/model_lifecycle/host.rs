@@ -30,7 +30,7 @@ pub struct LearningCost {
     pub backlog_lag_ns: u64,
     pub backlog_maximum_records: u64,
     pub backlog_maximum_lag_ns: u64,
-    /// Lost live observations and the current queue capacity.
+    /// Lost live observations and the upper bound in empty records.
     pub queue_overflows: u64,
     pub queue_capacity: u64,
     pub observed_records: u64,
@@ -167,7 +167,7 @@ impl Learning {
 /// A committed record as the commit path hands it over: the event and the
 /// writer's state after it.
 struct Record {
-    slots: u64,
+    charge_bytes: u64,
     sequence: u64,
     hash: [u8; 32],
     event: Event,
@@ -200,7 +200,7 @@ struct Flow {
     /// The last record observed and the Core clock there.
     cut: AtomicU64,
     cut_clock_ns: AtomicU64,
-    /// Record-sized slots released by the observation thread.
+    /// Charged bytes released by the observation thread.
     dequeued: AtomicU64,
     capacity: AtomicU64,
     overflows: AtomicU64,
@@ -246,6 +246,23 @@ impl Flow {
     }
 }
 
+// Charge the record and its retained allocations in the same units.
+// One indivisible record may enter an empty queue to ensure progress.
+fn admits_record(occupied:u64, charge:u64, budget:u64)->bool {
+    occupied==0 || charge<=budget.saturating_sub(occupied)
+}
+
+#[test]
+fn partial_record_allocations_share_unused_budget() {
+    let record=size_of::<Record>() as u64;
+    let charge=record+1;
+    let budget=2*charge;
+    assert!(admits_record(charge,charge,budget));
+    assert!(!admits_record(charge,charge,budget-1));
+    assert!(admits_record(0,charge,record));
+    assert!(!admits_record(charge,charge,record));
+}
+
 /// The commit path's whole part in learning: hand the committed event and
 /// the state after it to the observation thread if its queue has room.
 fn commit_observer(records: mpsc::Sender<Record>, flow: Arc<Flow>)
@@ -253,7 +270,8 @@ fn commit_observer(records: mpsc::Sender<Record>, flow: Arc<Flow>)
 {
     let mut queued = 0u64;
     move |sequence, chain_hash, event, after| {
-        let capacity = (u64::from(after.calibration_index_budget_bytes()) / size_of::<Record>() as u64).max(1);
+        let budget = u64::from(after.calibration_index_budget_bytes());
+        let capacity = (budget / size_of::<Record>() as u64).max(1);
         flow.capacity.store(capacity, Ordering::Relaxed);
         // Charge the retained facts without serializing the event on the writer.
         let facts = match &event {
@@ -269,14 +287,14 @@ fn commit_observer(records: mpsc::Sender<Record>, flow: Arc<Flow>)
                 }).sum::<usize>(),
             _ => 0,
         };
-        let slots = 1 + facts.div_ceil(size_of::<Record>()) as u64;
-        let occupied = queued.saturating_sub(flow.dequeued.load(Ordering::Acquire));
-        if occupied == 0 || occupied.saturating_add(slots) <= capacity {
-            let record = Record { slots, sequence, hash: chain_hash, event, after: Arc::clone(after) };
+        let charge_bytes = size_of::<Record>() as u64 + facts as u64;
+        let occupied = queued.wrapping_sub(flow.dequeued.load(Ordering::Acquire));
+        if admits_record(occupied,charge_bytes,budget) {
+            let record = Record { charge_bytes, sequence, hash: chain_hash, event, after: Arc::clone(after) };
             if records.send(record).is_err() {
                 flow.stopped.store(true, Ordering::Release);
             }
-            queued += slots;
+            queued = queued.wrapping_add(charge_bytes);
         } else {
             flow.last_gap.store(sequence, Ordering::Release);
             flow.overflows.fetch_add(1, Ordering::Relaxed);
@@ -1000,13 +1018,13 @@ impl Driver {
     }
 
     fn take(&mut self, record: Record) -> bool {
-        self.flow.dequeued.fetch_add(record.slots, Ordering::Release);
+        self.flow.dequeued.fetch_add(record.charge_bytes, Ordering::Release);
         let Record { sequence, hash, event, after, .. } = record;
         let previous = self.follower.cut().0;
         if sequence <= previous { return false; }
         // After an actual overflow nothing up to the last dropped record
         // can reach a publishable cut (Host::tick fences that prefix).
-        // Release its charged slots above. Adopt the first later state via
+        // Release its charged bytes above. Adopt the first later state via
         // the ordinary discontinuity path below, never as a contiguous event.
         if self.public_only && sequence <= self.flow.last_gap.load(Ordering::Acquire) {
             self.learning.cost.discarded_gap_prefix += 1;
@@ -1036,7 +1054,7 @@ impl Driver {
                 if generation != self.generation {
                     return Ok(());
                 }
-                self.learning.public.adopt(outcome, self.public_only);
+                self.learning.public.adopt(outcome);
             }
             Outcome::Solved {
                 generation, publication, refusal, awaits, measured,
@@ -1474,10 +1492,10 @@ impl Driver {
                 if !progressed { self.requests.lapse(); }
             }
             self.report(refusal);
-            // Background work yields while this pass ended short of the
-            // records committed when it began: the observation thread is
-            // behind, by the Core clock between the head and its cut.
-            background::observation_turn((self.follower.cut().0 < target).then(|| {
+            // The original target is already drained. Report records
+            // committed during the pass, including publication work.
+            let head = self.flow.head.load(Ordering::Acquire);
+            background::observation_turn((self.follower.cut().0 < head).then(|| {
                 self.flow.head_clock_ns.load(Ordering::Relaxed)
                     .saturating_sub(self.flow.cut_clock_ns.load(Ordering::Relaxed))
             }));

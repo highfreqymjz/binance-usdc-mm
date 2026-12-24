@@ -11,7 +11,7 @@ use mm_core::{
     engine::{CommandStatus, Engine, Event, Receipt, ReceiptOutcome, State},
     fencing::Authority,
     joint::{
-        control::{Action, Command},
+        control::Action,
         controller::fingerprint,
     },
     request_budget::TimeRange,
@@ -71,18 +71,15 @@ impl Binding {
     }
     /// Stable through amendments, unique across environment/account/deployment.
     pub fn client_id(&self, order_id: u64) -> Result<String> {
-        let namespace = hash(
-            serde_json::to_string(&(
-                self.venue,
-                self.environment,
-                &self.contract.identity.account,
-                &self.contract.identity.instrument,
-                &self.deployment,
-            ))
-            .map_err(|e| e.to_string())?
-            .as_bytes(),
-        );
-        Ok(format!("mm{}{:016x}", &namespace[..16], order_id))
+        let digest = crate::json_digest(&(
+            self.venue,
+            self.environment,
+            &self.contract.identity.account,
+            &self.contract.identity.instrument,
+            &self.deployment,
+        ))?;
+        let namespace = crate::digest_prefix(&digest);
+        Ok(format!("mm{namespace:016x}{order_id:016x}"))
     }
     pub fn bind_engine(&self, engine: &mut Engine) -> Result<()> {
         self.check_state(engine.state())?;
@@ -118,112 +115,121 @@ pub struct WireRequest {
 /// failure of the trading WebSocket never takes protection with it.
 #[derive(Debug, Clone)]
 pub enum Wire {
-    Ws { method: crate::network::command::WsMethod, params: BTreeMap<String, String> },
+    Ws { params: OrderParams },
     Rest(WireRequest),
+}
+
+/// One immutable set of fields feeds both signing and JSON. Only the
+/// protective REST path materializes a string map.
+#[derive(Debug, Clone)]
+pub struct OrderParams {
+    symbol: String,
+    action: OrderAction,
+}
+
+#[derive(Debug, Clone)]
+enum OrderAction {
+    Place { id: String, side: &'static str, price: String, qty: String, reduce_only: bool },
+    Modify { id: String, side: &'static str, price: String, qty: String, modify_id: String },
+    Cancel { id: String },
+}
+
+impl OrderParams {
+    fn method(&self) -> crate::network::command::WsMethod {
+        use crate::network::command::WsMethod;
+        match &self.action {
+            OrderAction::Place { .. } => WsMethod::Place,
+            OrderAction::Modify { .. } => WsMethod::Modify,
+            OrderAction::Cancel { .. } => WsMethod::Cancel,
+        }
+    }
+}
+
+impl crate::network::command::CommandFields for &OrderParams {
+    fn fields(&self) -> impl Iterator<Item = (&str, &str)> + Clone {
+        let symbol = Some(("symbol", self.symbol.as_str()));
+        // Binance signs ASCII key order. No transport fields belong here.
+        let fields: [Option<(&str, &str)>; 9] = match &self.action {
+            OrderAction::Place { id, side, price, qty, reduce_only } => [
+                Some(("newClientOrderId", id)), Some(("newOrderRespType", "ACK")),
+                Some(("price", price)), Some(("quantity", qty)),
+                reduce_only.then_some(("reduceOnly", "true")), Some(("side", side)),
+                symbol, Some(("timeInForce", "GTX")), Some(("type", "LIMIT")),
+            ],
+            OrderAction::Modify { id, side, price, qty, modify_id } => [
+                Some(("modifyId", modify_id)), Some(("origClientOrderId", id)),
+                Some(("price", price)), Some(("quantity", qty)), Some(("side", side)),
+                symbol, None, None, None,
+            ],
+            OrderAction::Cancel { id } => [
+                Some(("origClientOrderId", id)), symbol, None, None, None, None, None, None, None,
+            ],
+        };
+        fields.into_iter().flatten()
+    }
+}
+
+fn wire_side(side: i8) -> Result<&'static str> {
+    match side {
+        1 => Ok("BUY"),
+        -1 => Ok("SELL"),
+        _ => Err("invalid wire side".into()),
+    }
 }
 
 /// Encode only the durable intent borrowed from the bound engine.
 fn prepare(binding: &Binding, state: &State, intent: &mm_core::engine::Intent) -> Result<Wire> {
     let command = &intent.command;
+    let ordinary = intent.is_ordinary();
     if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
         if crate::session::quote_read_only() {
             return Err("maker write inhibited by MM_QUOTE_READ_ONLY".into());
         }
-        if !intent.is_ordinary() || intent.prepared_working_cut.is_none() {
+        if !ordinary || intent.prepared_working_cut.is_none() {
             return Err("maker write lacks certified economic preparation".into());
         }
     }
-    use crate::network::command::WsMethod;
-    let mut params = command_parameters(binding, state, command)?;
-    let ordinary = intent.is_ordinary();
-    let rest = |path: &str, method: &str, parameters| Wire::Rest(WireRequest {
-        method: method.into(), path: path.into(), parameters,
-    });
-    Ok(match &command.action {
-        Action::Post { .. } => {
-            // The order state comes from the user data stream (private
-            // facts before the acknowledgement); the answer only
-            // acknowledges.
-            params.insert("newOrderRespType".into(), "ACK".into());
-            Wire::Ws { method: WsMethod::Place, params }
-        }
-        Action::Amend { .. } => Wire::Ws { method: WsMethod::Modify, params },
-        Action::Cancel { .. } if ordinary => Wire::Ws { method: WsMethod::Cancel, params },
-        Action::Cancel { .. } => rest("/fapi/v1/order", "DELETE", params),
-        Action::Reduce { .. } => rest("/fapi/v1/order", "POST", params),
-    })
-}
-
-/// The parameters of a durable command, named as both transports name them.
-fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Result<BTreeMap<String, String>> {
     let u = binding.contract.units();
     let caps = &binding.contract.capabilities;
-    let mut p = BTreeMap::new();
-    let qty = |q: i64| {
-        wire_decimal(
-            q.checked_mul(u.lot).ok_or("wire quantity overflow")?,
-            u.quantity_decimals,
-        )
-    };
-    let price = |v: i64| {
-        wire_decimal(
-            v.checked_mul(u.tick).ok_or("wire price overflow")?,
-            u.price_decimals,
-        )
-    };
-    match &command.action {
+    let symbol = &binding.contract.identity.instrument;
+    let qty = |q: i64| q.checked_mul(u.lot).ok_or("wire quantity overflow");
+    let price = |v: i64| v.checked_mul(u.tick).ok_or("wire price overflow");
+    let rest = |method: &str, parameters| Wire::Rest(WireRequest {
+        method: method.into(), path: "/fapi/v1/order".into(), parameters,
+    });
+    let action = match &command.action {
         Action::Cancel { key } => {
-            if !caps.cancel {
-                return Err("cancel capability missing".into());
+            if !caps.cancel { return Err("cancel capability missing".into()); }
+            let id = binding.client_id(key.id)?;
+            if !ordinary {
+                return Ok(rest("DELETE", BTreeMap::from([
+                    ("origClientOrderId".into(), id), ("symbol".into(), symbol.clone()),
+                ])));
             }
-            p.insert("origClientOrderId".into(), binding.client_id(key.id)?);
-            p.insert(
-                "symbol".into(),
-                binding.contract.identity.instrument.clone(),
-            );
+            OrderAction::Cancel { id }
         }
-        Action::Post {
-            key,
-            side,
-            price: limit,
-            lots,
-        } => {
-            if !caps.post_only {
-                return Err("post-only capability missing".into());
+        Action::Post { key, side, price: limit, lots } => {
+            if !caps.post_only { return Err("post-only capability missing".into()); }
+            let price_atoms = price(*limit)?;
+            let quantity_atoms = qty(*lots)?;
+            OrderAction::Place {
+                id: binding.client_id(key.id)?,
+                side: wire_side(*side)?,
+                reduce_only: binding.contract.maker_reduce_only(price_atoms, quantity_atoms)?,
+                price: wire_decimal(price_atoms, u.price_decimals)?,
+                qty: wire_decimal(quantity_atoms, u.quantity_decimals)?,
             }
-            p.insert("newClientOrderId".into(), binding.client_id(key.id)?);
-            p.insert("type".into(), "LIMIT".into());
-            p.insert("timeInForce".into(), "GTX".into());
-            let price_atoms = limit.checked_mul(u.tick).ok_or("wire price overflow")?;
-            let quantity_atoms = lots.checked_mul(u.lot).ok_or("wire quantity overflow")?;
-            if binding.contract.maker_reduce_only(price_atoms, quantity_atoms)? {
-                p.insert("reduceOnly".into(), "true".into());
-            }
-            order_fields(
-                &mut p, binding, *side, wire_decimal(quantity_atoms, u.quantity_decimals)?,
-                Some(wire_decimal(price_atoms, u.price_decimals)?),
-            )?;
         }
-        Action::Amend {
-            key,
-            price: limit,
-            total_lots,
-            ..
-        } => {
-            if !caps.amend_loses_priority {
-                return Err("amend capability missing".into());
-            }
+        Action::Amend { key, price: limit, total_lots, .. } => {
+            if !caps.amend_loses_priority { return Err("amend capability missing".into()); }
             let order = state.orders.get(&key.id).ok_or("missing amend order")?;
-            p.insert("origClientOrderId".into(), binding.client_id(key.id)?);
-            let modify_id = i64::try_from(command.id).map_err(|_| "modifyId exceeds venue integer range")?;
-            p.insert("modifyId".into(), modify_id.to_string());
-            order_fields(
-                &mut p,
-                binding,
-                i8::try_from(order.order.side).map_err(|_| "invalid side")?,
-                qty(*total_lots)?,
-                Some(price(*limit)?),
-            )?;
+            OrderAction::Modify {
+                id: binding.client_id(key.id)?,
+                modify_id: i64::try_from(command.id).map_err(|_| "modifyId exceeds venue integer range")?.to_string(),
+                side: wire_side(i8::try_from(order.order.side).map_err(|_| "invalid side")?)?,
+                price: wire_decimal(price(*limit)?, u.price_decimals)?,
+                qty: wire_decimal(qty(*total_lots)?, u.quantity_decimals)?,
+            }
         }
         Action::Reduce { side, lots, limit } => {
             if (limit.is_some() && !caps.reduce_only_limit)
@@ -231,52 +237,22 @@ fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Re
             {
                 return Err("reduce capability missing".into());
             }
-            p.insert("newClientOrderId".into(), binding.client_id(command.id)?);
-            p.insert("reduceOnly".into(), "true".into());
-            p.insert(
-                "type".into(),
-                match limit.is_some() {
-                    true => "LIMIT",
-                    false => "MARKET",
-                }
-                .into(),
-            );
-            if limit.is_some() {
-                p.insert("timeInForce".into(), "IOC".into());
+            let mut fields = BTreeMap::from([
+                ("newClientOrderId".into(), binding.client_id(command.id)?),
+                ("reduceOnly".into(), "true".into()),
+                ("side".into(), wire_side(*side)?.into()),
+                ("symbol".into(), symbol.clone()),
+                ("quantity".into(), wire_decimal(qty(*lots)?, u.quantity_decimals)?),
+                ("type".into(), if limit.is_some() { "LIMIT" } else { "MARKET" }.into()),
+            ]);
+            if let Some(limit) = limit {
+                fields.insert("timeInForce".into(), "IOC".into());
+                fields.insert("price".into(), wire_decimal(price(*limit)?, u.price_decimals)?);
             }
-            order_fields(
-                &mut p,
-                binding,
-                *side,
-                qty(*lots)?,
-                limit.map(price).transpose()?,
-            )?;
+            return Ok(rest("POST", fields));
         }
-    }
-    Ok(p)
-}
-fn order_fields(
-    p: &mut BTreeMap<String, String>,
-    b: &Binding,
-    side: i8,
-    qty: String,
-    price: Option<String>,
-) -> Result<()> {
-    p.insert(
-        "side".into(),
-        match side {
-            1 => "BUY",
-            -1 => "SELL",
-            _ => return Err("invalid wire side".into()),
-        }
-        .into(),
-    );
-    p.insert("symbol".into(), b.contract.identity.instrument.clone());
-    p.insert("quantity".into(), qty);
-    if let Some(price) = price {
-        p.insert("price".into(), price);
-    }
-    Ok(())
+    };
+    Ok(Wire::Ws { params: OrderParams { symbol: symbol.clone(), action } })
 }
 pub struct DispatchOptions<'a> {
     pub accounting_time: TimeRange,
@@ -577,8 +553,7 @@ struct WsWriter {
     completion_deadline_ns: u64,
     command_id: u64,
     attempt: Option<u64>,
-    method: crate::network::command::WsMethod,
-    params: BTreeMap<String, String>,
+    params: OrderParams,
     /// The request handed to the connection, awaiting its answer.
     sent: Option<crate::network::command::Handoff>,
     sibling: Option<(u64, crate::network::command::Handoff)>,
@@ -659,8 +634,10 @@ impl WsWriter {
                     let write = crate::network::command::CommandWrite {
                         command_id: self.command_id,
                         attempt: self.attempt.ok_or("ws-fapi write without its Attempt")?,
-                        method: self.method,
-                        params: self.params.clone(),
+                        method: self.params.method(),
+                        // A ready sibling pauses this write. Borrow through the handoff
+                        // so the same unsigned parameters survive the next validation.
+                        params: &self.params,
                         // The closure checks quote expiry immediately before send.
                         deadline_ns: self.completion_deadline_ns,
                     };
@@ -942,7 +919,7 @@ impl AsyncDispatch {
                 // The ordinary command: handed to the one long-lived command
                 // connection from this (the service) thread when its permit is
                 // given, under the same final checks; no thread of its own.
-                Wire::Ws { method, params } => Writer::Ws(std::sync::Mutex::new(WsWriter {
+                Wire::Ws { params } => Writer::Ws(std::sync::Mutex::new(WsWriter {
                     commands: commands.ok_or("ws-fapi write without its command channel")?,
                     authority: options.authority.clone(),
                     owner: options.owner.to_owned(),
@@ -956,7 +933,6 @@ impl AsyncDispatch {
                     completion_deadline_ns,
                     command_id: id,
                     attempt: durable_attempt,
-                    method,
                     params,
                     sent: None,
                     sibling,
@@ -1305,13 +1281,13 @@ impl AsyncDispatch {
                     let uncertainty = if let Some(at) = receive_ns.filter(|&at|
                         sent_ns != 0 && at >= sent_ns && at < self.completion_deadline_ns)
                     {
-                        let body = serde_json::from_slice(&raw.body).ok();
+                        let body = raw.json("invalid order response").ok();
                         apply_usage(engine, &raw, self.accounting_time, Some(format!("core/{}", self.id)),
-                            raw.usage_of(body.as_ref()))?;
+                            raw.usage_or_else(|| raw.usage_of(body.as_deref())))?;
                         if !raw.complete {
                             Some("incomplete order response requires reconciliation".into())
                         } else if awaiting_response(engine, self.id) {
-                            settle(engine, &self.binding, self.id, raw.status, body.as_ref(), &evidence_hash, at)?
+                            settle(engine, &self.binding, self.id, raw.status, body.as_deref(), &evidence_hash, at)?
                         } else {
                             Some("order write requires private/query reconciliation".into())
                         }

@@ -33,7 +33,7 @@ bash deploy/bin/mm-deploy.sh start tokyo
 
 查看状态用 `bash deploy/bin/mm-deploy.sh status tokyo`。首次准备空主机才需要 `bash deploy/bin/mm-deploy.sh install tokyo`。
 
-- 首次安装只准备系统账户和目录。安装后在目标机准备 `/etc/mm/mm.env`，属主和组为 `mm:mm`，权限为 `0600`。使用普通 KEY=VALUE 行，设置 `VENUE=binance`、`SYMBOL=SOLUSDC`、`ENVIRONMENT=live` 和账户凭据。REST 使用 `BINANCE_API_KEY`、`BINANCE_API_SECRET`。使用 Ed25519 会话时按签名配置提供 `BINANCE_ED25519_API_KEY` 和 `BINANCE_ED25519_PRIVATE_KEY_PATH`。密钥留在主机上。
+- 首次安装只准备系统账户和目录。安装后在目标机准备 `/etc/mm/mm.env`，属主和组为 `mm:mm`，权限为 `0600`。使用普通 KEY=VALUE 行，设置 `VENUE=binance`、`SYMBOL=ETHUSDC`、`ENVIRONMENT=live` 和账户凭据。REST 使用 `BINANCE_API_KEY`、`BINANCE_API_SECRET`。使用 Ed25519 会话时按签名配置提供 `BINANCE_ED25519_API_KEY` 和 `BINANCE_ED25519_PRIVATE_KEY_PATH`。密钥留在主机上。
 - `start` 根据目标机环境构建本地干净提交，上传并安装程序和两个 systemd 单元，随后启动实盘。仍有运行进程或未完成交还时拒绝启动。首次启动读取交易所信息和包内 `live.json`，生成实例配置。恢复时沿用配置和账本。替换单元和 current 前，候选程序以 mm 身份离线校验配置并只读检查主账本。缺少原发送者身份或源码提交变化时，必须有账本末端的结清证明。尾部处理策略由配置确定。仅空目录初始化会获得一次性建账标记，启动器在建账前消耗标记。启动中断后若主 WAL 与标记均缺失，须核实初始化和历史证据，禁止手工补标记。
 - `status` 展示已安装 Git SHA 和发布目录（`installed_release`）、服务、本次运行最近快照的年龄、交易授权、保护、账户、学习、报价和延迟。每个单元另列 cgroup 内全部进程及其实际可执行文件（`processes`）和由此得出的发布目录（`running_release`）：进程启动后不随 `current` 变化，两者不一致时输出 `RELEASE MISMATCH`。`takeover` 一行列出应急账本、未完成交还和待消费交还标记是否存在，接管未交还时输出 `TAKEOVER UNFINISHED`。快照有独立水位。缺测值保留为空，历史快照不能证明当前交易资格。报价下界使用效用单位，财富变动包含估值变化。
 - `stop` 请求撤单、只减仓退出和核账。没有本次干净平仓凭据时保留独立保护。Trader 无法核清时不能完成干净停机，systemd 在单元停机超时后终止它，`OnFailure` 启动 Watchdog；这次 `stop` 以未确认平仓结束，待 `status` 显示 Watchdog 已接管并核清后再次执行 `stop` 完成交还。

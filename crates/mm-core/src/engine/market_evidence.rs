@@ -131,9 +131,15 @@ impl State {
         let cursor = |stream: PublicStream| self.public_sources.get(stream.source()).map(|c| {
             (c.epoch, c.native_sequence, c.last.as_ref().and_then(|o| o.transaction_ms), c.last_receive_ns)
         });
+        let depth = cursor(PublicStream::DepthDelta);
+        let ticker = cursor(PublicStream::BookTicker);
+        let lead = ticker.zip(depth).filter(|(a,b)| a.0 == b.0)
+            .and_then(|(a,b)| Some((a.1? > b.1?, i128::from(a.2?) - i128::from(b.2?))));
         serde_json::json!({
+            "ticker_ahead": lead.map(|p| p.0),
+            "ticker_minus_depth_ms": lead.map(|p| p.1),
             "cursor_fields": ["epoch", "native_id", "transaction_ms", "receive_ns"],
-            "ticker": cursor(PublicStream::BookTicker), "depth": cursor(PublicStream::DepthDelta),
+            "ticker": ticker, "depth": depth,
             "trade": cursor(PublicStream::AggregateTrade), "live_trade_ms": self.execution.print_ms,
             "service_ms_bid_ask": self.service_through_ms, "queue_bid_ask": evidence.touch(),
             "inside": evidence.usable(), "full": evidence.full(), "reason": evidence.reason()

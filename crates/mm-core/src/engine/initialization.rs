@@ -37,7 +37,7 @@ impl State {
             previous_service_stop: None,
             service_identity: None,
             previous_source_commit: None,
-            source_epochs: BTreeMap::new(),
+            source_epochs: Default::default(),
             public_sources: imbl::OrdMap::new(),
             funding_forecast: None,
             funding_history: None,

@@ -560,7 +560,10 @@ pub fn fit_hawkes_batches(
     // incumbent or the search ray. No in-sample factor enters online learning.
     let mut score = BatchScore::new(start.len(), n, bases)
         .ok_or("Unknown: Fisher factor allocation failed")?;
-    let mut current_factor=true;
+    // An interrupted or rejected full step must leave the certified
+    // covariance intact without another objective evaluation.
+    let mut trial_score = BatchScore::new(start.len(), n, bases)
+        .ok_or("Unknown: trial Fisher allocation failed")?;
     let mut backtracks = 0;
     let (mut best, mut parameters) = evaluate(&start, &mut score)?;
     if !best.is_finite() { return Err("non-finite initial objective".into()); }
@@ -607,8 +610,7 @@ pub fn fit_hawkes_batches(
             // need only the likelihood until accepted. Avoid a QR update per
             // packet for every rejected point along the same search ray.
             let proposal = if step == 1. {
-                current_factor = false;
-                evaluate(&trial, &mut score)
+                evaluate(&trial, &mut trial_score)
             } else {
                 backtracks += 1;
                 between_evaluations();
@@ -625,7 +627,7 @@ pub fn fit_hawkes_batches(
                     }
                 }
                 std::mem::swap(&mut start, &mut trial);
-                current_factor=true;
+                if step == 1. { std::mem::swap(&mut score, &mut trial_score); }
                 parameters = law;
                 best = value;
                 continue 'fisher;
@@ -658,7 +660,6 @@ pub fn fit_hawkes_batches(
     }
     parameters.mean_baseline = mass.into_iter().map(|v| v / exposure).collect();
     parameters.validate(0., 10_000)?;
-    if !current_factor { evaluate(&start,&mut score)?; evaluations+=1; }
     let (shape_covariance, shape_null)=score.shape_covariance(n*k)?;
     let fit = Fit { parameters: start, objective: best, evaluations, termination };
     Ok(HawkesFit {

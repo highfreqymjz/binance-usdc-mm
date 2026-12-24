@@ -101,12 +101,12 @@ impl WsMethod {
 /// `timestamp`, `recvWindow` and, without a logged-on session, `apiKey` and
 /// `signature`.
 #[derive(Debug, Clone)]
-pub(crate) struct CommandWrite {
+pub(crate) struct CommandWrite<P = BTreeMap<String, String>> {
     pub command_id: u64,
     /// The durable Attempt this write belongs to.
     pub attempt: u64,
     pub method: WsMethod,
-    pub params: BTreeMap<String, String>,
+    pub params: P,
     /// Monotonic deadline of the write (`execution::write_deadline`): past
     /// it, an unanswered request is reported Unknown.
     pub deadline_ns: u64,
@@ -144,6 +144,86 @@ pub(crate) enum NotSent {
 }
 
 type RateLimits = crate::Result<crate::binance_request_load::WsWindows>;
+
+// A malformed optional rateLimits block must not turn a known order result
+// into Unknown. Defer its typed decode until the answer is correlated.
+// Keep result as Value: the durable response and the ledger both consume it.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Reply<'a> {
+    id: Value,
+    status: Value,
+    result: Value,
+    error: Value,
+    retry_after: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, deserialize_with = "present_limits")]
+    rate_limits: Option<&'a serde_json::value::RawValue>,
+}
+
+fn present_limits<'de, D: serde::Deserializer<'de>>(d: D)
+    -> Result<Option<&'de serde_json::value::RawValue>, D::Error>
+{
+    serde::Deserialize::deserialize(d).map(Some)
+}
+
+impl<'a> Reply<'a> {
+    fn parse(text: &'a str) -> crate::Result<Self> {
+        // serde also accepts positional arrays for structs. Only objects are replies.
+        if !text.trim_start().starts_with('{') {
+            return Err("expected command response object".into());
+        }
+        serde_json::from_str(text).map_err(|_| "invalid command response JSON".into())
+    }
+
+    fn retry_seconds(&self, error: Option<&Value>) -> Option<u64> {
+        // WS retryAfter denotes a server timestamp in milliseconds.
+        // Prefer the venue's own timestamp when it accompanies the error.
+        self.retry_after
+            .map_or_else(|| error?.get("data")?.get("retryAfter")?.as_u64(), |v| v.get().parse::<u64>().ok())
+            .and_then(|until| {
+                let now = error.and_then(|e| e.get("data")?.get("serverTime")).and_then(Value::as_u64)
+                    .or_else(|| crate::rest::system_wall_ms().ok().map(|wall|
+                        wall.saturating_sub(crate::rest::BINANCE_RECV_WINDOW_MS)))?;
+                Some(until.saturating_sub(now).div_ceil(1000))
+            })
+    }
+
+    fn limits(&self) -> RateLimits {
+        match self.rate_limits {
+            Some(rows) => crate::binance_request_load::ws_windows(
+                &mut serde_json::Deserializer::from_str(rows.get())),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    fn error(&self) -> Option<&Value> {
+        if !self.error.is_null() {
+            Some(&self.error)
+        } else {
+            self.result.get("code").and_then(Value::as_i64)
+                .is_some_and(|code| code < 0).then_some(&self.result)
+        }
+    }
+}
+
+#[test]
+fn typed_reply_keeps_order_and_restrictions_independent_of_limits() {
+    assert!(Reply::parse(r#"["a",200,{},null,null,[]]"#).is_err());
+    let throttle = Reply::parse(r#"{"status":429,"error":{"code":-1003,"data":{"retryAfter":2001,"serverTime":1000}}}"#).unwrap();
+    assert_eq!(throttle.retry_seconds(throttle.error()), Some(2));
+    for raw in ["null", "{}", "[false]", "[1]"] {
+        let text = format!(r#"{{"id":"a","status":200,"result":{{"orderId":7}},"rateLimits":{raw}}}"#);
+        let reply: Reply = serde_json::from_str(&text).unwrap();
+        assert!(reply.limits().is_err());
+        assert_eq!(reply.result["orderId"], 7);
+    }
+    let reply: Reply = serde_json::from_str(r#"{"status":200,"result":{"code":-1003}}"#).unwrap();
+    assert_eq!(reply.error().unwrap()["code"], -1003);
+    assert!(reply.limits().unwrap().is_empty());
+    let reply: Reply = serde_json::from_str(r#"{"rateLimits":[{"rateLimitType":"ORDERS","interval":"SECOND","intervalNum":10,"limit":300,"count":7}]}"#).unwrap();
+    assert_eq!(reply.limits().unwrap()["x-mbx-order-count-10s"].1, Some(7));
+}
+
 
 /// Why the outcome of a sent request is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +274,7 @@ pub(crate) enum CommandEvent {
 // Account-wide cooldowns and restrictions only. System overload (-1008)
 // remains an order outcome unless the status itself imposes a cooldown.
 fn account_limit(status: u16, code: Option<i64>) -> bool {
-    matches!(status, 418 | 429) || matches!(code, Some(-1003 | -1015))
+    crate::outcome::rate_limited(status, code)
         || code.as_ref().is_some_and(crate::outcome::is_account_restricted)
 }
 
@@ -222,12 +302,12 @@ pub(crate) enum WriteError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Incoming {
-    Text(String),
+    Text(tungstenite::Utf8Bytes),
     Ping,
     Closed,
 }
 
-pub(crate) fn send_text(feed: &mut Feed, text: &str) -> std::result::Result<(), WriteError> {
+pub(crate) fn send_text(feed: &mut Feed, text: String) -> std::result::Result<(), WriteError> {
     match feed.send(tungstenite::Message::text(text)) {
         Ok(()) => Ok(()),
         // The message is in tungstenite's write buffer; a later flush
@@ -250,7 +330,7 @@ pub(crate) fn flush(feed: &mut Feed) -> std::result::Result<(), String> {
 pub(crate) fn receive(feed: &mut Feed) -> std::result::Result<Option<Incoming>, String> {
     loop {
         return match feed.read() {
-            Ok(tungstenite::Message::Text(text)) => Ok(Some(Incoming::Text(text.as_str().to_owned()))),
+            Ok(tungstenite::Message::Text(text)) => Ok(Some(Incoming::Text(text))),
             Ok(tungstenite::Message::Ping(_)) => Ok(Some(Incoming::Ping)),
             Ok(tungstenite::Message::Close(_)) => Ok(Some(Incoming::Closed)),
             // Pongs and binary frames carry nothing for this channel.
@@ -306,12 +386,6 @@ impl Signing {
     }
 }
 
-/// The signature payload: every parameter, sorted by name, `name=value`
-/// joined by `&`, values as sent (general info, signed requests).
-fn payload(params: &BTreeMap<String, String>) -> String {
-    params.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("&")
-}
-
 /// A request sent and not yet answered.
 #[derive(Debug, Clone)]
 struct InFlight {
@@ -320,6 +394,39 @@ struct InFlight {
     deadline_ns: u64,
     /// Unknown was reported at the deadline; a later answer is still passed on.
     reported: bool,
+}
+
+impl InFlight {
+    fn report_unknown(&mut self, events: &mut VecDeque<CommandEvent>, epoch: u64,
+                      id: impl Into<String>, cause: UnknownCause) {
+        if !self.reported {
+            self.reported = true;
+            events.push_back(CommandEvent::Unknown {
+                epoch, request_id: id.into(), command_id: self.command_id, attempt: self.attempt, cause,
+            });
+        }
+    }
+
+    fn expire(&mut self, events: &mut VecDeque<CommandEvent>, epoch: u64, id: &str, now_ns: u64) {
+        if now_ns >= self.deadline_ns {
+            self.report_unknown(events, epoch, id, UnknownCause::DeadlinePassed);
+        }
+    }
+}
+
+#[test]
+fn late_invalid_answer_does_not_repeat_unknown() {
+    let mut request = InFlight { command_id: 7, attempt: 2, deadline_ns: 10, reported: false };
+    let mut events = VecDeque::new();
+    request.expire(&mut events, 1, "a", 9);
+    assert!(events.is_empty());
+    request.expire(&mut events, 1, "a", 10);
+    request.expire(&mut events, 1, "a", 11);
+    request.report_unknown(&mut events, 1, "a", UnknownCause::InvalidResponse);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events.front(), Some(CommandEvent::Unknown {
+        cause: UnknownCause::DeadlinePassed, command_id: 7, attempt: 2, ..
+    })));
 }
 
 /// Binance USDⓈ-M WebSocket API: at most five ping/pong frames per
@@ -410,13 +517,12 @@ impl CommandChannel {
         let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, logon: None, last_ping_ns: started_ns, pongs: command_pongs(), aborted: false };
         match &self.signing {
             Signing::Ed25519 { api_key, signer } => {
-                let mut params = BTreeMap::from([
-                    ("apiKey".to_owned(), api_key.clone()),
-                    ("timestamp".to_owned(), wall_ms.to_string()),
-                ]);
-                let signature = signer.sign(payload(&params).as_bytes()).map_err(|error| NotSent::Invalid(error.to_string()))?;
+                let fields = BTreeMap::new();
+                let mut params = WireParams::new(&fields, wall_ms, None)?;
+                params.api_key = Some(api_key);
+                let signature = signer.sign(params.payload().as_bytes()).map_err(|error| NotSent::Invalid(error.to_string()))?;
                 use base64::Engine;
-                params.insert("signature".into(), base64::engine::general_purpose::STANDARD.encode(signature));
+                params.signature = Some(base64::engine::general_purpose::STANDARD.encode(signature));
                 let id = format!("{}-logon-{}", self.run, self.logons);
                 self.logons += 1;
                 let frame = frame(&id, "session.logon", params)?;
@@ -425,7 +531,7 @@ impl CommandChannel {
                     .and_then(|timeout| now_ns.checked_add(timeout))
                     .ok_or_else(|| NotSent::Invalid("session logon deadline overflow".into()))?;
                 permit.check().map_err(NotSent::Budget)?;
-                match send_text(&mut connection.transport, &frame) {
+                match send_text(&mut connection.transport, frame) {
                     Ok(_) => {}
                     Err(WriteError::NotTaken(error) | WriteError::MaybeWritten(error)) => {
                         close(&mut connection.transport);
@@ -469,31 +575,17 @@ impl CommandChannel {
         }
     }
 
-    fn send_with_clock(&mut self, write: CommandWrite, wall_ms: u64, clock: impl FnOnce() -> std::result::Result<u64, NotSent>) -> std::result::Result<Handoff, NotSent> {
+    fn send_with_clock(&mut self, write: CommandWrite<impl CommandFields>, wall_ms: u64, clock: impl FnOnce() -> std::result::Result<u64, NotSent>) -> std::result::Result<Handoff, NotSent> {
         if self.revoked {
             return Err(NotSent::AuthRevoked);
         }
         super::process_egress().check().map_err(NotSent::Egress)?;
-        let mut params = write.params;
-        for reserved in ["timestamp", "recvWindow", "apiKey", "signature"] {
-            if params.contains_key(reserved) {
-                return Err(NotSent::Invalid(format!("{reserved} is added by the channel")));
-            }
-        }
-        // The signature payload carries names and values unencoded: every
-        // command parameter is plain (client order ids are 34 [a-z0-9]
-        // characters, prices and quantities decimals, the rest names and
-        // integers), and anything else is refused rather than signed.
-        let plain = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-        if let Some((name, _)) = params.iter().find(|(name, value)| !plain(name) || !plain(value)) {
-            return Err(NotSent::Invalid(format!("parameter {name} is not plain")));
-        }
-        params.insert("timestamp".into(), wall_ms.to_string());
-        params.insert("recvWindow".into(), crate::rest::BINANCE_RECV_WINDOW_MS.to_string());
+        let mut params = WireParams::new(&write.params, wall_ms, Some(crate::rest::BINANCE_RECV_WINDOW_MS))?;
         if let Signing::Hmac(credentials) = &self.signing {
-            params.insert("apiKey".into(), credentials.key.clone());
-            let signature = crate::auth::hmac_hex(&payload(&params), &credentials.secret).map_err(NotSent::Invalid)?;
-            params.insert("signature".into(), signature);
+            params.api_key = Some(&credentials.key);
+            params.signature = Some(crate::auth::ws_hmac(
+                params.fields.fields(), params.api_key, params.recv_window, params.timestamp, &credentials.secret,
+            ).map_err(NotSent::Invalid)?);
         }
         let Some((connection, _)) = self.current.as_mut() else { return Err(NotSent::NoConnection) };
         let epoch = connection.epoch.expect("a sending connection has its epoch");
@@ -503,7 +595,7 @@ impl CommandChannel {
         if now_ns >= write.deadline_ns {
             return Err(NotSent::Invalid("command deadline expired before socket handoff".into()));
         }
-        let written = send_text(&mut connection.transport, &text);
+        let written = send_text(&mut connection.transport, text);
         if let Err(WriteError::NotTaken(error)) = written {
             // Nothing was taken: the write did not happen. A closed
             // connection ends; a full buffer keeps it.
@@ -575,13 +667,7 @@ impl CommandChannel {
     fn expire(&mut self, connection: &mut Connection, now_ns: u64) {
         let Some(epoch) = connection.epoch else { return };
         for (request_id, request) in &mut connection.in_flight {
-            if !request.reported && request.deadline_ns <= now_ns {
-                request.reported = true;
-                self.events.push_back(CommandEvent::Unknown {
-                    epoch, request_id: request_id.clone(), command_id: request.command_id,
-                    attempt: request.attempt, cause: UnknownCause::DeadlinePassed,
-                });
-            }
+            request.expire(&mut self.events, epoch, request_id, now_ns);
         }
     }
 
@@ -626,53 +712,31 @@ impl CommandChannel {
 
     /// One response frame.
     fn answer(&mut self, connection: &mut Connection, text: &str, now_ns: u64) -> crate::Result<()> {
-        let response: Value = serde_json::from_str(text).map_err(|_| "invalid command response JSON")?;
-        let status = response.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok());
-        // rateLimits is optional on individual answers. Its absence gives
-        // no counter credit but cannot erase a correlated order result.
-        let rate_limits = match response.get("rateLimits") {
-            Some(rows) => crate::binance_request_load::parse_ws_rate_limits(rows),
-            None => Ok(BTreeMap::new()),
-        };
-        let result = response.get("result").filter(|value| !value.is_null());
-        let error = response.get("error").filter(|value| !value.is_null())
-            .or_else(|| result.filter(|value| value.get("code").and_then(Value::as_i64).is_some_and(|code| code < 0)));
+        let response = Reply::parse(text)?;
+        let status = response.status.as_u64().and_then(|s| u16::try_from(s).ok());
+        let error = response.error();
         let code = error.and_then(|e| e.get("code")).and_then(Value::as_i64);
-        // WS retryAfter denotes a server timestamp in milliseconds.
-        // Prefer the venue's own timestamp when it accompanies the error.
-        let retry_after_seconds = response.get("retryAfter")
-            .or_else(|| error?.get("data")?.get("retryAfter"))
-            .and_then(Value::as_u64).and_then(|until| {
-                let now = error.and_then(|e| e.get("data")?.get("serverTime")).and_then(Value::as_u64)
-                    .or_else(|| crate::rest::system_wall_ms().ok().map(|wall|
-                        wall.saturating_sub(crate::rest::BINANCE_RECV_WINDOW_MS)))?;
-                Some(until.saturating_sub(now).div_ceil(1000))
-            });
+        let retry_after_seconds = response.retry_seconds(error);
         let msg = error.and_then(|e| e.get("msg")).and_then(Value::as_str).map(str::to_owned);
         if code == Some(-2015) || status == Some(401) {
             self.revoked = true;
             self.events.push_back(CommandEvent::AuthRevoked { epoch: connection.epoch, receive_ns: now_ns, code, msg: msg.clone() });
         }
-        let Some(id) = response.get("id").and_then(Value::as_str).filter(|&id| {
-            connection.in_flight.contains_key(id)
-                || connection.logon.as_ref().is_some_and(|(pending, ..)| pending.as_str() == id)
-        }) else {
-            if let Some(status) = status.filter(|s| (100..600).contains(s))
-                && account_limit(status, code)
-            {
-                self.events.push_back(CommandEvent::SessionRestriction {
-                    receive_ns: now_ns, status, code, retry_after_seconds,
-                });
-            }
-            return Ok(());
+        let id = response.id.as_str();
+        let logon = connection.logon.as_ref().is_some_and(|(pending, ..)| Some(pending.as_str()) == id);
+        let Some(status) = status.filter(|s| (100..600).contains(s)) else {
+            // Leave malformed replies pending for the connection's Unknown handling.
+            return if logon || id.is_some_and(|id| connection.in_flight.contains_key(id)) {
+                Err("invalid command response status".into())
+            } else {
+                Ok(())
+            };
         };
-        let id = id.to_owned();
-        let status = status.filter(|s| (100..600).contains(s)).ok_or("invalid command response status")?;
-        let throttled = matches!(status, 418 | 429) || matches!(code, Some(-1003 | -1015 | -1008));
-        if let Some((_, handshake, permit, deadline_ns)) = connection.logon.take_if(|(pending, _, _, _)| *pending == id) {
+        if let Some((_, handshake, permit, deadline_ns)) = connection.logon.take_if(|_| logon) {
+            let rate_limits = response.limits();
             let services = [handshake, permit.id()];
-            let throttle = if matches!(code, Some(-1003 | -1015)) && status != 418 { 429 } else { status };
-            let accepted = status == 200 && error.is_none() && result.is_some_and(Value::is_object);
+            let throttle = if code.is_some_and(crate::outcome::rate_limit_code) && status != 418 { 429 } else { status };
+            let accepted = status == 200 && error.is_none() && response.result.is_object();
             permit.finish(accepted, Some(throttle), retry_after_seconds);
             self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, code, rate_limits, services });
             if !accepted {
@@ -683,17 +747,21 @@ impl CommandChannel {
             }
             return Ok(());
         }
-        let Some(epoch) = connection.epoch else { return Ok(()) };
-        let Some(mut request) = connection.in_flight.remove(&id) else { return Ok(()) };
+        let Some((epoch, (id, mut request))) = connection.epoch.and_then(|epoch| {
+            connection.in_flight.remove_entry(id?).map(|entry| (epoch, entry))
+        }) else {
+            if account_limit(status, code) {
+                self.events.push_back(CommandEvent::SessionRestriction {
+                    receive_ns: now_ns, status, code, retry_after_seconds,
+                });
+            }
+            return Ok(());
+        };
+        let rate_limits = response.limits();
+        let throttled = crate::outcome::rate_limited(status, code) || code == Some(-1008);
         // A batch of readable frames can span several request deadlines.
         // Preserve a late answer for restrictions, after notifying its waiter.
-        if !request.reported && now_ns >= request.deadline_ns {
-            request.reported = true;
-            self.events.push_back(CommandEvent::Unknown {
-                epoch, request_id: id.clone(), command_id: request.command_id,
-                attempt: request.attempt, cause: UnknownCause::DeadlinePassed,
-            });
-        }
+        request.expire(&mut self.events, epoch, &id, now_ns);
         let (request_id, command_id, attempt, after_unknown) = (id, request.command_id, request.attempt, request.reported);
         if let Ok(windows) = &rate_limits
             && let Some(limit) = windows.iter().filter(|(name, _)| name.starts_with("x-mbx-order-count-"))
@@ -701,14 +769,15 @@ impl CommandChannel {
         {
             self.orders_limit = Some(self.orders_limit.map_or(limit, |known| known.max(limit)));
         }
-        let event = match (status, code, result) {
-            (200, None, Some(result)) if error.is_none() => CommandEvent::Accepted {
+        let event = match (status, code, !response.result.is_null()) {
+            (200, None, true) if error.is_none() => CommandEvent::Accepted {
                 epoch, request_id, command_id, attempt, receive_ns: now_ns,
-                result: result.clone(), rate_limits, after_unknown,
+                result: response.result, rate_limits, after_unknown,
             },
-            (200, None, _) => CommandEvent::Unknown {
-                epoch, request_id, command_id, attempt, cause: UnknownCause::InvalidResponse,
-            },
+            (200, None, _) => {
+                request.report_unknown(&mut self.events, epoch, request_id, UnknownCause::InvalidResponse);
+                return Ok(());
+            }
             _ if throttled => CommandEvent::Throttled {
                 epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code, retry_after_seconds, rate_limits, after_unknown,
             },
@@ -725,37 +794,120 @@ impl CommandChannel {
         if !connection.aborted {
             close(&mut connection.transport);
         }
-        for (request_id, request) in std::mem::take(&mut connection.in_flight) {
-            if let Some(epoch) = connection.epoch
-                && !request.reported
-            {
-                self.events.push_back(CommandEvent::Unknown {
-                    epoch, request_id, command_id: request.command_id, attempt: request.attempt, cause,
-                });
+        if let Some(epoch) = connection.epoch {
+            for (request_id, mut request) in std::mem::take(&mut connection.in_flight) {
+                request.report_unknown(&mut self.events, epoch, request_id, cause);
             }
         }
         self.events.push_back(CommandEvent::EpochEnded { epoch: connection.epoch, receive_ns: now_ns, reason });
     }
 }
 
-fn frame(id: &str, method: &str, params: BTreeMap<String, String>) -> std::result::Result<String, NotSent> {
-    // The signature uses sorted text, while ws-fapi requires JSON integers
-    // for INT parameters and exact decimal strings for price and quantity.
-    let mut wire = serde_json::Map::new();
-    for (name, value) in params {
-        let field = match name.as_str() {
-            "timestamp" | "recvWindow" | "modifyId" => {
-                let number = value.parse::<i64>().map_err(|_| NotSent::Invalid(format!("invalid {name}")))?;
-                if number.to_string() != value {
-                    return Err(NotSent::Invalid(format!("noncanonical {name}")));
-                }
-                Value::from(number)
-            }
-            _ => Value::String(value),
-        };
-        wire.insert(name, field);
+pub(crate) trait CommandFields {
+    fn fields(&self) -> impl Iterator<Item = (&str, &str)> + Clone;
+}
+
+impl CommandFields for BTreeMap<String, String> {
+    fn fields(&self) -> impl Iterator<Item = (&str, &str)> + Clone {
+        self.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
-    Ok(serde_json::json!({ "id": id, "method": method, "params": wire }).to_string())
+}
+
+/// Borrow the durable command through serialization. Only the transport
+/// owns the volatile fields. The signature never includes itself.
+struct WireParams<'a, P> {
+    fields: &'a P,
+    timestamp: i64,
+    recv_window: Option<i64>,
+    api_key: Option<&'a str>,
+    signature: Option<String>,
+}
+
+impl<'a, P: CommandFields> WireParams<'a, P> {
+    fn new(params: &'a P, wall_ms: u64, window: Option<u64>) -> Result<Self, NotSent> {
+        // The signature payload carries names and values unencoded: every
+        // command parameter is plain (client order ids are 34 [a-z0-9]
+        // characters, prices and quantities decimals, the rest names and
+        // integers), and anything else is refused rather than signed.
+        let plain = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        let mut previous = None;
+        for (name, value) in params.fields() {
+            if matches!(name, "timestamp" | "recvWindow" | "apiKey" | "signature") {
+                return Err(NotSent::Invalid(format!("{name} is added by the channel")));
+            }
+            if !plain(name) || !plain(value) {
+                return Err(NotSent::Invalid(format!("parameter {name} is not plain")));
+            }
+            if previous.is_some_and(|last| last >= name) {
+                return Err(NotSent::Invalid("unsorted or duplicate command fields".into()));
+            }
+            previous = Some(name);
+        }
+        let integer = |n| i64::try_from(n).map_err(|_| NotSent::Invalid("command time overflow".into()));
+        Ok(Self { fields: params, timestamp: integer(wall_ms)?, recv_window: window.map(integer).transpose()?,
+            api_key: None, signature: None })
+    }
+
+    fn payload(&self) -> String {
+        crate::auth::ws_payload(self.fields.fields(), self.api_key, self.recv_window, self.timestamp)
+    }
+}
+
+impl<P: CommandFields> serde::Serialize for WireParams<'_, P> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeMap};
+        let mut map = serializer.serialize_map(None)?;
+        for (name, value) in self.fields.fields() {
+            if name == "modifyId" {
+                let id = value.parse::<i64>().map_err(|_| S::Error::custom("invalid modifyId"))?;
+                if value.starts_with('+') || value.starts_with("-0") || (value.len() > 1 && value.starts_with('0')) {
+                    return Err(S::Error::custom("noncanonical modifyId"));
+                }
+                map.serialize_entry(name, &id)?;
+            } else {
+                map.serialize_entry(name, value)?;
+            }
+        }
+        map.serialize_entry("timestamp", &self.timestamp)?;
+        if let Some(window) = self.recv_window { map.serialize_entry("recvWindow", &window)?; }
+        if let Some(key) = self.api_key { map.serialize_entry("apiKey", key)?; }
+        if let Some(signature) = &self.signature { map.serialize_entry("signature", signature)?; }
+        map.end()
+    }
+}
+
+fn frame<P: CommandFields>(id: &str, method: &str, params: WireParams<'_, P>) -> Result<String, NotSent> {
+    #[derive(serde::Serialize)]
+    #[serde(bound(serialize = "P: CommandFields"))]
+    struct Request<'a, P> {
+        id: &'a str,
+        method: &'a str,
+        params: WireParams<'a, P>,
+    }
+    serde_json::to_string(&Request { id, method, params })
+        .map_err(|error| NotSent::Invalid(error.to_string()))
+}
+
+#[test]
+fn command_frame_preserves_signed_types() {
+    let mut fields: BTreeMap<String, String> = BTreeMap::from([
+        ("price".into(), "1.2300".into()), ("quantity".into(), "2".into()), ("modifyId".into(), "42".into()),
+    ]);
+    for now in [123, 124] {
+        let mut params = WireParams::new(&fields, now, Some(5000)).unwrap();
+        params.api_key = Some("test");
+        params.signature = Some("sample".into());
+        assert_eq!(params.payload(), format!("apiKey=test&modifyId=42&price=1.2300&quantity=2&recvWindow=5000&timestamp={now}"));
+        let text = frame("a", "order.modify", params).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), serde_json::json!({
+            "id":"a","method":"order.modify","params":{"timestamp":now,"price":"1.2300","quantity":"2",
+                "recvWindow":5000,"modifyId":42,"apiKey":"test","signature":"sample"}
+        }));
+    }
+    fields.insert("modifyId".into(), "042".into());
+    assert!(frame("a","order.modify",WireParams::new(&fields,123,Some(5000)).unwrap()).is_err());
+    fields.insert("timestamp".into(), "123".into());
+    assert!(WireParams::new(&fields,123,None).is_err());
 }
 
 /// The next instant (monotonic ns) the channel has something to do without
@@ -906,7 +1058,7 @@ impl CommandIo {
     /// Revalidate the caller's authority window after locking and signing,
     /// immediately before the transport takes the frame.
     pub(crate) fn send_validated(
-        &self, write: CommandWrite, sibling: Option<&(u64, Handoff)>,
+        &self, write: CommandWrite<impl CommandFields>, sibling: Option<&(u64, Handoff)>,
         validate: impl FnOnce() -> crate::Result<u64>,
     ) -> std::result::Result<Handoff, NotSent> {
         let mut shared = self.lock();
@@ -1117,10 +1269,9 @@ fn io_loop(
             let shared = lock();
             (!shared.channel.connected() || shared.channel.rotation_due(now_ns), shared.halted.is_some())
         };
-        // A retry no connection needs any more (the rotation stopped being
-        // due once its requests were answered) is dropped: a retry time
-        // already past would otherwise keep the poll timeout at zero.
-        if !want || halted {
+        // A temporary change in rotation demand cannot cancel a venue
+        // cooldown. Retire only an elapsed timer to avoid zero-time polling.
+        if halted || (!want && retry_at.is_some_and(|at| now_ns >= at)) {
             retry_at = None;
         }
         if want && !halted && connecting.is_none() && retry_at.is_none_or(|at| now_ns >= at) {
@@ -1209,10 +1360,10 @@ fn io_loop(
                 CommandEvent::Accepted { request_id, .. }
                 | CommandEvent::ErrorResponse { request_id, .. }
                 | CommandEvent::Throttled { request_id, .. }
-                | CommandEvent::Unknown { request_id, .. } => Some(request_id.clone()),
+                | CommandEvent::Unknown { request_id, .. } => Some(request_id),
                 _ => None,
             };
-            match id.and_then(|id| shared.waiting.get_mut(&id).filter(|slot| slot.is_none())) {
+            match id.and_then(|id| shared.waiting.get_mut(id).filter(|slot| slot.is_none())) {
                 Some(slot) => *slot = Some(event),
                 None => shared.session.push_back(event),
             }

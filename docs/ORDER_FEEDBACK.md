@@ -10,8 +10,8 @@
 
 ```sh
 set -o pipefail
-node verification/public_feed.mjs SOLUSDC "$TRANSPORT_TIMEOUT_MS" "$MAX_BUFFER_BYTES" |
-  exchange-connectors --venue binance --environment live --symbol SOLUSDC --maximum-bytes "$MAX_PACKET_BYTES" research --config "$CONFIG" --output "$NEW_DIR" > "$REPORT_JSONL"
+node verification/public_feed.mjs ETHUSDC "$TRANSPORT_TIMEOUT_MS" "$MAX_BUFFER_BYTES" |
+  exchange-connectors --venue binance --environment live --symbol ETHUSDC --maximum-bytes "$MAX_PACKET_BYTES" research --config "$CONFIG" --output "$NEW_DIR" > "$REPORT_JSONL"
 ```
 
 REPORT_JSONL 应指向独立的新文件。研究时钟记录管道读入时间，包含上游排队。断线后需要新快照。若订单簿失效并退出，该段不能拼接为连续观测。按基底和期限读取 fair_calibration，累计报告不可逐行相加。比较共同样本及中价发生变化的子集，同时披露总覆盖和缺失原因。公开消耗事件为事后标签，不能作为起点特征或真实成交替代。冻结版本后另取未参与选择的时段复核。

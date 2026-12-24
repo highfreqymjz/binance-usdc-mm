@@ -185,3 +185,18 @@ pub fn permit(broker: &Broker, kind: Kind) -> Result<Permit> {
     permit.check()?;
     Ok(permit)
 }
+
+
+#[test]
+fn probe_reserves_pong_and_capacity_recovers_at_window_boundary() {
+    let mut window = MessageWindow::new(mm_core::request_budget::Limit { capacity: 2, window_ms: 1000 });
+    let start = Instant::now();
+    window.sends.push_back(start);
+    assert!(window.check_slot(start, true).is_err());
+    assert!(window.check_slot(start, false).is_ok());
+    window.sends.push_back(start + Duration::from_millis(1));
+    assert!(window.check_slot(start + Duration::from_millis(999), false).is_err());
+    assert!(window.check_slot(start + Duration::from_millis(1000), false).is_ok());
+    assert!(window.check_slot(start + Duration::from_millis(1000), true).is_err());
+    assert!(window.check_slot(start + Duration::from_millis(1001), true).is_ok());
+}

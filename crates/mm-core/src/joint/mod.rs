@@ -9,6 +9,7 @@ pub mod hawkes;
 pub mod numeric;
 pub mod online;
 pub mod response;
+pub mod service_moments;
 pub mod service_base;
 pub mod statistics;
 

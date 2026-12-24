@@ -34,6 +34,9 @@ pub struct Response {
 pub struct Derived {
     /// `crate::hash` of the body.
     pub body_sha256: String,
+    // Shared until the read consumer drops the response. exchangeInfo is
+    // reduced to OfficialRules on the worker and never retained here.
+    reconciliation: Option<serde_json::Value>,
     /// Complete, 2xx, and a JSON body that is not an error object.
     pub accepted: bool,
     pub throttle: Option<Throttle>,
@@ -70,25 +73,10 @@ pub struct Throttle {
     pub retry_after_ms: Option<u64>,
     pub ban: bool,
 }
-/// Binance error codes that mean a request rate limit was hit, whatever the
-/// HTTP status: -1003 TOO_MANY_REQUESTS (also "IP banned until"), -1015
-/// TOO_MANY_ORDERS. <https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code>
-const BINANCE_RATE_LIMIT_CODES: &[i64] = &[-1003, -1015];
 impl Response {
-    /// Whether this response says a venue request limit was hit: HTTP 429
-    /// (limit) or 418 (IP ban after ignoring 429s), or a Binance rate-limit
-    /// error code. Every request path then applies one cooldown before anything
-    /// else may be sent.
-    fn rate_limited(&self, parsed: Option<&serde_json::Value>) -> bool {
-        matches!(self.status, 418 | 429)
-            || parsed.is_some_and(|v| {
-                v["code"]
-                    .as_i64()
-                    .is_some_and(|code| BINANCE_RATE_LIMIT_CODES.contains(&code))
-            })
-    }
     fn throttle_of(&self, parsed: Option<&serde_json::Value>) -> Option<Throttle> {
-        self.rate_limited(parsed).then(|| Throttle {
+        let code = parsed.and_then(|v| v["code"].as_i64());
+        crate::outcome::rate_limited(self.status, code).then(|| Throttle {
             retry_after_ms: self.retry_after_seconds.map(|s| s.saturating_mul(1000)),
             ban: self.status == 418,
         })
@@ -106,10 +94,13 @@ impl Response {
     /// Use the worker's evidence when available. Parse an inline reply
     /// once for all account and request-budget decisions.
     pub(crate) fn usage(&self) -> (bool, Option<Throttle>, Option<i64>) {
-        match &self.derived {
-            Some(d) => (d.accepted, d.throttle, d.restriction),
-            None => self.usage_of(serde_json::from_slice(&self.body).ok().as_ref()),
-        }
+        self.usage_or_else(|| self.usage_of(serde_json::from_slice(&self.body).ok().as_ref()))
+    }
+
+    pub(crate) fn usage_or_else(
+        &self, inline: impl FnOnce() -> (bool, Option<Throttle>, Option<i64>),
+    ) -> (bool, Option<Throttle>, Option<i64>) {
+        self.derived.as_ref().map_or_else(inline, |d| (d.accepted, d.throttle, d.restriction))
     }
     /// `crate::hash` of the body: the worker's when it derived one.
     pub fn body_sha256(&self) -> String {
@@ -124,6 +115,11 @@ impl Response {
     pub fn derive(&mut self, rules: Option<&crate::execution::Binding>) {
         let parsed =
             serde_json::from_slice::<serde_json::Value>(&self.body).map_err(|e| e.to_string());
+        self.derive_json(rules, parsed);
+    }
+
+    pub(crate) fn derive_json(&mut self, rules: Option<&crate::execution::Binding>,
+                              parsed: Result<serde_json::Value>) {
         let (accepted, throttle, restriction) = self.usage_of(parsed.as_ref().ok());
         let derived = Derived {
             body_sha256: crate::hash(&self.body),
@@ -131,8 +127,17 @@ impl Response {
             throttle,
             restriction,
             rules: rules.map(|binding| crate::instrument::official_rules(binding, &parsed)),
+            reconciliation: if rules.is_none() { parsed.ok() } else { None },
         };
         self.derived = Some(Arc::new(derived));
+    }
+
+    // Inline replies and deserialized WAL records have no worker cache.
+    pub(crate) fn json(&self, invalid: &str) -> Result<std::borrow::Cow<'_, serde_json::Value>> {
+        if let Some(value) = self.derived.as_ref().and_then(|d| d.reconciliation.as_ref()) {
+            return Ok(std::borrow::Cow::Borrowed(value));
+        }
+        serde_json::from_slice(&self.body).map(std::borrow::Cow::Owned).map_err(|_| invalid.to_owned())
     }
 }
 /// `recvWindow` sent with every signed Binance request: the documented
@@ -475,30 +480,6 @@ impl Client {
             private,
         })
     }
-    /// The exact query string a request sends and its authentication
-    /// headers. Every parameter travels in the URL query (the body is empty)
-    /// and the signature is computed over this same encoded string: Binance
-    /// appends `timestamp`, `recvWindow` and finally `signature`
-    /// (general-info, SIGNED endpoints). The endpoint specifications declare
-    /// every parameter `in: query` and define no request body.
-    fn signed_parts(
-        params: &BTreeMap<String, String>,
-        credentials: Option<&Credentials>,
-        timestamp_ms: u64,
-    ) -> Result<(String, Vec<(&'static str, String)>)> {
-        let mut headers = Vec::new();
-        let Some(c) = credentials else {
-            return Ok((form(params), headers));
-        };
-        let encoded = {
-            let mut params = params.clone();
-            params.insert("timestamp".into(), timestamp_ms.to_string());
-            params.insert("recvWindow".into(), BINANCE_RECV_WINDOW_MS.to_string());
-            headers.push(("X-MBX-APIKEY", c.key.clone()));
-            crate::auth::signed_query(&params, &c.secret)?
-        };
-        Ok((encoded, headers))
-    }
     pub(crate) fn request(
         &self,
         method: &str,
@@ -509,7 +490,10 @@ impl Client {
     ) -> Result<Response> {
         // After a compliance signal nothing leaves this process, cancels included.
         self.egress.check()?;
-        let (encoded, headers) = Self::signed_parts(params, credentials, timestamp_ms)?;
+        let encoded = match credentials {
+            Some(c) => crate::auth::signed_query(params, &c.secret, timestamp_ms)?,
+            None => form(params),
+        };
         let host = self.venue.rest_host();
         let url = format!(
             "https://{}{}{}{}",
@@ -527,35 +511,21 @@ impl Client {
             self.trading_sends.lock().unwrap_or_else(|error| error.into_inner()).transport_attempts += 1;
         }
         // Do not propagate HTTP library errors: they may contain signed URLs.
+        // ureq uses distinct request types for methods with and without a body.
+        macro_rules! request {
+            ($method:ident) => {{
+                let request = self.agent.$method(&url);
+                match credentials {
+                    Some(c) => request.header("X-MBX-APIKEY", c.key.as_str()),
+                    None => request,
+                }
+            }};
+        }
         let response = match method {
-            "GET" => {
-                let mut r = self.agent.get(&url);
-                for (k, v) in &headers {
-                    r = r.header(*k, v);
-                }
-                r.call()
-            }
-            "DELETE" => {
-                let mut r = self.agent.delete(&url);
-                for (k, v) in &headers {
-                    r = r.header(*k, v);
-                }
-                r.call()
-            }
-            "POST" => {
-                let mut r = self.agent.post(&url);
-                for (k, v) in &headers {
-                    r = r.header(*k, v);
-                }
-                r.send_empty()
-            }
-            "PUT" => {
-                let mut r = self.agent.put(&url);
-                for (k, v) in &headers {
-                    r = r.header(*k, v);
-                }
-                r.send_empty()
-            }
+            "GET" => request!(get).call(),
+            "DELETE" => request!(delete).call(),
+            "POST" => request!(post).send_empty(),
+            "PUT" => request!(put).send_empty(),
             _ => return Err("unsupported HTTP method".into()),
         };
         if trading_write {
@@ -589,12 +559,16 @@ impl Client {
     }
 }
 
-fn rate_headers(headers: &ureq::http::HeaderMap) -> (Option<u64>, BTreeMap<String, u64>) {
-    let retry_after_seconds = headers
-        .get_all("retry-after")
-        .iter()
+// HTTP upgrades and REST share the same IP cooldown. A repeated header
+// must never shorten the wait that another valid value imposed.
+pub(crate) fn retry_after(headers: &ureq::http::HeaderMap) -> Option<u64> {
+    headers.get_all("retry-after").iter()
         .filter_map(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-        .max();
+        .max()
+}
+
+fn rate_headers(headers: &ureq::http::HeaderMap) -> (Option<u64>, BTreeMap<String, u64>) {
+    let retry_after_seconds = retry_after(headers);
     // Repeated valid headers must not lower the debit just because a
     // smaller value happened to arrive later in the same response.
     let mut counters = BTreeMap::<String, u64>::new();
@@ -619,6 +593,42 @@ fn rate_headers(headers: &ureq::http::HeaderMap) -> (Option<u64>, BTreeMap<Strin
 #[cfg(test)]
 mod response_encoding_tests {
     use super::Response;
+
+    #[test]
+    fn repeated_retry_after_never_shortens_the_upgrade_or_rest_cooldown() {
+        use crate::network::{ConnectError, reconnect_delay};
+        use std::time::Duration;
+        let mut headers = ureq::http::HeaderMap::new();
+        for value in ["1", "bad", "17", "2"] {
+            headers.append("retry-after", value.parse().unwrap());
+        }
+        let (delay, _) = super::rate_headers(&headers);
+        assert_eq!(delay, Some(17));
+        let limit = ConnectError::from_handshake_status(429, super::retry_after(&headers));
+        assert_eq!(reconnect_delay(Some(&limit), 0), Some(Duration::from_secs(17)));
+        let ban = ConnectError::from_handshake_status(418, delay);
+        assert!(reconnect_delay(Some(&ban), 0).is_none());
+    }
+
+    #[test]
+    fn reconciliation_cache_is_shared_and_never_journaled() {
+        use std::borrow::Cow;
+        let mut response = Response {
+            complete: true, status: 200, body: br#"[{"orderId":123}]"#.to_vec(),
+            retry_after_seconds: None, counters: Default::default(), derived: None,
+        };
+        let envelope = serde_json::to_vec(&response).unwrap();
+        response.derive(None);
+        assert!(matches!(response.clone().json("bad"), Ok(Cow::Borrowed(_))));
+        assert_eq!(serde_json::to_vec(&response).unwrap(), envelope);
+        let restored: Response = serde_json::from_slice(&envelope).unwrap();
+        assert_eq!(response.json("bad").unwrap(), restored.json("bad").unwrap());
+        assert!(matches!(restored.json("bad"), Ok(Cow::Owned(_))));
+        response.body = b"[".to_vec();
+        response.derive(None);
+        assert!(!response.usage().0);
+        assert!(response.json("bad").is_err());
+    }
 
     #[test]
     fn reject_noncanonical_text_bytes_and_preserve_binary_evidence() {

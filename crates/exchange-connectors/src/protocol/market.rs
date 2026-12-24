@@ -4,20 +4,21 @@
 //!
 //! Each public event has its own structure with the fields the venue
 //! documents and the kernel consumes: decimals are borrowed from the frame
-//! and go straight to atoms, sequences are `u64`, levels are borrowed
-//! `(price, quantity)` pairs. A field the structure does not name is
+//! and go straight to atoms, sequences are `u64`, depth sides decode directly
+//! into their final integer levels. A field the structure does not name is
 //! ignored; a missing or mistyped field refuses the frame. What depends on the book or on the ingress epoch (snapshot bridge,
 //! parent sequence, duplicates) is decided by `market::MarketAdapter` on the
 //! event thread, from the typed frame alone.
 use crate::{Result, wide_atoms};
 use mm_core::{
-    Units, atoms,
+    Units,
     facts::{FundingForecast, Level, OfficialMark, PublicTrade, Ticker},
     input::{Fact, PublicStream},
     joint::controller::Identity,
 };
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
+use serde::de::Error as _;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, fmt, marker::PhantomData};
@@ -84,7 +85,129 @@ fn field<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
     map.next_value()
         .map_err(|e| de::Error::custom(format_args!("field `{key}`: {e}")))
 }
-type Levels<'a> = Vec<(&'a str, &'a str)>;
+// Carry the instrument scale into serde without a thread-local binding or
+// an intermediate vector of borrowed strings.
+struct SideSeed<'a> {
+    units: &'a Units,
+    key: &'static str,
+    snapshot: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for SideSeed<'_> {
+    type Value = Vec<Level>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SideSeed<'_> {
+    type Value = Vec<Level>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an array of price/quantity pairs")
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut rows: A) -> std::result::Result<Vec<Level>, A::Error> {
+        // The core owns Vec<Level>. Stage small deltas inline so conversion
+        // allocates exactly once; spilled sides transfer their allocation.
+        let mut levels = smallvec::SmallVec::<[Level; 32]>::new();
+        let invalid = |e: String| A::Error::custom(format_args!("field `{}`: {e}", self.key));
+        while let Some((price, quantity)) = rows.next_element::<(&'de str, &'de str)>()? {
+            if self.snapshot && levels.len() == REST_DEPTH_LEVELS {
+                return Err(A::Error::custom("snapshot exceeds requested depth"));
+            }
+            if self.snapshot && levels.is_empty() {
+                levels.reserve_exact(REST_DEPTH_LEVELS);
+            }
+            levels.push(Level {
+                price: atoms(price, self.units.price_decimals).map_err(invalid)?,
+                quantity: atoms(quantity, self.units.quantity_decimals).map_err(invalid)?,
+            });
+        }
+        // Charge actual capacity at ingress instead of reallocating to shrink.
+        Ok(levels.into_vec())
+    }
+}
+
+struct DepthSeed<'a> {
+    scope: &'a Scope,
+    snapshot: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for DepthSeed<'_> {
+    type Value = Event;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Event, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DepthSeed<'_> {
+    type Value = Event;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a Binance depth object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Event, A::Error> {
+        let (mut event, mut symbol, mut first, mut last, mut parent) = (None, None, None, None, None);
+        let (mut event_ms, mut transaction_ms, mut bids, mut asks) = (None, None, None, None);
+        let keys: &[&'static str] = if self.snapshot {
+            &["lastUpdateId", "E", "T", "bids", "asks"]
+        } else {
+            &["e", "E", "T", "s", "U", "u", "pu", "b", "a"]
+        };
+        while let Some(name) = map.next_key_seed(Key(keys))? {
+            let Some(key) = name else {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            };
+            macro_rules! read {
+                ($slot:ident, $value:expr) => {{
+                    if $slot.is_some() { return Err(A::Error::duplicate_field(key)); }
+                    $slot = Some($value);
+                }};
+            }
+            let side = SideSeed { units: &self.scope.units, key, snapshot: self.snapshot };
+            match key {
+                "e" => read!(event, field::<_, &'de str>(&mut map, key)?),
+                "s" => read!(symbol, field::<_, &'de str>(&mut map, key)?),
+                "U" => read!(first, field(&mut map, key)?),
+                "u" | "lastUpdateId" => read!(last, field(&mut map, key)?),
+                "pu" => read!(parent, field(&mut map, key)?),
+                "E" => read!(event_ms, field::<_, Option<u64>>(&mut map, key)?),
+                "T" => read!(transaction_ms, field::<_, Option<u64>>(&mut map, key)?),
+                "b" | "bids" => read!(bids, map.next_value_seed(side)?),
+                "a" | "asks" => read!(asks, map.next_value_seed(side)?),
+                _ => return Err(A::Error::custom("unknown depth key")),
+            }
+        }
+        let missing = |key: &'static str| A::Error::missing_field(key);
+        let event_ms = event_ms.flatten();
+        let transaction_ms = transaction_ms.flatten();
+        let (stream, native_sequence, content) = if self.snapshot {
+            (PublicStream::DepthSnapshot, last.ok_or_else(|| missing("lastUpdateId"))?,
+             Content::Snapshot {
+                 bids: bids.ok_or_else(|| missing("bids"))?,
+                 asks: asks.ok_or_else(|| missing("asks"))?,
+             })
+        } else {
+            if event.ok_or_else(|| missing("e"))? != "depthUpdate" {
+                return Err(A::Error::custom("field `e`: not a depth update"));
+            }
+            if symbol.ok_or_else(|| missing("s"))? != self.scope.instrument.as_str() {
+                return Err(A::Error::custom("foreign Binance product"));
+            }
+            event_ms.ok_or_else(|| missing("E"))?;
+            transaction_ms.ok_or_else(|| missing("T"))?;
+            let first = first.ok_or_else(|| missing("U"))?;
+            let last = last.ok_or_else(|| missing("u"))?;
+            if first > last { return Err(A::Error::custom("fields `U`, `u`: invalid depth event")); }
+            (PublicStream::DepthDelta, last, Content::Depth {
+                first, parent: parent.ok_or_else(|| missing("pu"))?,
+                bids: bids.ok_or_else(|| missing("b"))?,
+                asks: asks.ok_or_else(|| missing("a"))?,
+            })
+        };
+        Ok(Event { source: Source { stream, native_sequence, event_ms, transaction_ms }, content })
+    }
+}
+
 /// `<symbol>@bookTicker`: the best bid and ask.
 #[derive(Deserialize)]
 struct BookTicker<'a> {
@@ -106,28 +229,6 @@ struct BookTicker<'a> {
     transaction_ms: u64,
     #[serde(rename = "E")]
     event_ms: u64,
-}
-/// `<symbol>@depth@100ms`: absolute quantities of the changed levels.
-#[derive(Deserialize)]
-struct DepthUpdate<'a> {
-    #[serde(rename = "e")]
-    event: &'a str,
-    #[serde(rename = "E")]
-    event_ms: u64,
-    #[serde(rename = "T")]
-    transaction_ms: u64,
-    #[serde(rename = "s")]
-    symbol: &'a str,
-    #[serde(rename = "U")]
-    first: u64,
-    #[serde(rename = "u")]
-    last: u64,
-    #[serde(rename = "pu")]
-    parent: u64,
-    #[serde(borrow, rename = "b")]
-    bids: Levels<'a>,
-    #[serde(borrow, rename = "a")]
-    asks: Levels<'a>,
 }
 /// `<symbol>@aggTrade`. `nq` is the quantity excluding RPI orders.
 #[derive(Deserialize)]
@@ -174,20 +275,6 @@ struct MarkPrice<'a> {
     #[serde(rename = "T")]
     next_funding_ms: u64,
 }
-/// `GET /fapi/v1/depth`.
-#[derive(Deserialize)]
-struct DepthSnapshot<'a> {
-    #[serde(rename = "lastUpdateId")]
-    last_update_id: u64,
-    #[serde(borrow)]
-    bids: Levels<'a>,
-    #[serde(borrow)]
-    asks: Levels<'a>,
-    #[serde(default, rename = "E")]
-    event_ms: Option<u64>,
-    #[serde(default, rename = "T")]
-    transaction_ms: Option<u64>,
-}
 /// The stream a combined-stream frame names (`<symbol>@<stream>...`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -198,7 +285,7 @@ enum Kind {
 }
 enum Wire<'a> {
     Ticker(BookTicker<'a>),
-    Depth(DepthUpdate<'a>),
+    Depth(Event),
     Trade(AggTrade<'a>),
     Mark(MarkPrice<'a>),
 }
@@ -209,7 +296,7 @@ enum Wire<'a> {
 struct Combined<'k, 'a> {
     /// The named stream, kept for the caller when the event is refused.
     kind: &'k Cell<Option<Kind>>,
-    instrument: &'k str,
+    scope: &'k Scope,
     lifetime: PhantomData<&'a ()>,
 }
 impl<'de: 'a, 'a> Visitor<'de> for Combined<'_, 'a> {
@@ -229,7 +316,7 @@ impl<'de: 'a, 'a> Visitor<'de> for Combined<'_, 'a> {
                     }
                     let name: &str = field(&mut map, "stream")?;
                     let suffix = name.split_once('@')
-                        .filter(|(symbol, _)| symbol.eq_ignore_ascii_case(self.instrument))
+                        .filter(|(symbol, _)| symbol.eq_ignore_ascii_case(&self.scope.instrument))
                         .map(|(_, suffix)| suffix);
                     self.kind.set(Some(match suffix {
                         Some("bookTicker") => Kind::BookTicker,
@@ -244,7 +331,7 @@ impl<'de: 'a, 'a> Visitor<'de> for Combined<'_, 'a> {
                 }
                 Some("data") => match self.kind.get() {
                     Some(Kind::BookTicker) => wire = Some(Wire::Ticker(field(&mut map, "data")?)),
-                    Some(Kind::Depth) => wire = Some(Wire::Depth(field(&mut map, "data")?)),
+                    Some(Kind::Depth) => wire = Some(Wire::Depth(map.next_value_seed(DepthSeed { scope: self.scope, snapshot: false })?)),
                     Some(Kind::AggTrade) => wire = Some(Wire::Trade(field(&mut map, "data")?)),
                     Some(Kind::MarkPrice) => wire = Some(Wire::Mark(field(&mut map, "data")?)),
                     None => unread = Some(map.next_value()?),
@@ -266,7 +353,9 @@ impl<'de: 'a, 'a> Visitor<'de> for Combined<'_, 'a> {
             }
             wire = Some(match self.kind.get() {
                 Some(Kind::BookTicker) => Wire::Ticker(event(unread)?),
-                Some(Kind::Depth) => Wire::Depth(event(unread)?),
+                Some(Kind::Depth) => Wire::Depth(DepthSeed { scope: self.scope, snapshot: false }
+                    .deserialize(&mut serde_json::Deserializer::from_str(unread.get()))
+                    .map_err(A::Error::custom)?),
                 Some(Kind::AggTrade) => Wire::Trade(event(unread)?),
                 Some(Kind::MarkPrice) => Wire::Mark(event(unread)?),
                 None => return Err(de::Error::custom("field `stream`: not a subscribed stream")),
@@ -309,7 +398,8 @@ pub enum Content {
         asks: Vec<Level>,
     },
     Trade(PublicTrade),
-    /// The facts of a mark price update or a book ticker.
+    Ticker(Ticker),
+    /// The facts of a mark price update.
     Facts(Vec<Fact>),
 }
 #[derive(Debug, Clone)]
@@ -330,21 +420,32 @@ pub struct PublicFrame {
 }
 /// Feeds the fields of one event to its identity hash, each at a fixed
 /// width in a fixed order.
-struct Hasher(Sha256);
+// Two SHA-256 blocks cover each ordinary ticker, trade or mark.
+// Depth sides stream through the same staging area regardless of size.
+#[derive(Default)]
+struct Hasher {
+    digest: Sha256,
+    pending: smallvec::SmallVec<[u8; 128]>,
+}
+
 impl Hasher {
-    fn u64(&mut self, value: u64) {
-        self.0.update(value.to_le_bytes());
+    fn append<const N: usize>(&mut self, bytes: [u8; N]) {
+        if self.pending.len() + N > self.pending.capacity() {
+            self.digest.update(&self.pending);
+            self.pending.clear();
+        }
+        self.pending.extend_from_slice(&bytes);
     }
-    fn i64(&mut self, value: i64) {
-        self.0.update(value.to_le_bytes());
-    }
-    fn i128(&mut self, value: i128) {
-        self.0.update(value.to_le_bytes());
-    }
+
+    fn u64(&mut self, value: u64) { self.append(value.to_le_bytes()); }
+    fn i64(&mut self, value: i64) { self.append(value.to_le_bytes()); }
+    fn i128(&mut self, value: i128) { self.append(value.to_le_bytes()); }
+
     fn option(&mut self, value: Option<u64>) {
-        self.0.update([u8::from(value.is_some())]);
+        self.append([u8::from(value.is_some())]);
         self.u64(value.unwrap_or(0));
     }
+
     fn levels(&mut self, levels: &[Level]) {
         self.u64(levels.len() as u64);
         for level in levels {
@@ -352,11 +453,17 @@ impl Hasher {
             self.i64(level.quantity);
         }
     }
+
+    fn finish(mut self) -> [u8; 32] {
+        self.digest.update(&self.pending);
+        self.digest.finalize().into()
+    }
 }
+
 fn identity(event: &Event) -> String {
-    let mut hash = Hasher(Sha256::new());
+    let mut hash = Hasher::default();
     let source = &event.source;
-    hash.0.update([match source.stream {
+    hash.append([match source.stream {
         PublicStream::DepthSnapshot => 1u8,
         PublicStream::DepthDelta => 2,
         PublicStream::AggregateTrade => 3,
@@ -386,21 +493,21 @@ fn identity(event: &Event) -> String {
             hash.i64(trade.side.into());
             hash.i64(trade.price);
             hash.i64(trade.quantity);
-            hash.0.update([u8::from(trade.normal_quantity.is_some())]);
+            hash.append([u8::from(trade.normal_quantity.is_some())]);
             hash.i64(trade.normal_quantity.unwrap_or(0));
             let (first, last) = trade.trade_ids.unwrap_or((0, 0));
             hash.u64(first);
             hash.u64(last);
         }
+        Content::Ticker(ticker) => {
+            hash.i64(ticker.bid);
+            hash.i64(ticker.bid_quantity);
+            hash.i64(ticker.ask);
+            hash.i64(ticker.ask_quantity);
+        }
         Content::Facts(facts) => {
             for fact in facts {
                 match fact {
-                    Fact::Ticker(ticker) => {
-                        hash.i64(ticker.bid);
-                        hash.i64(ticker.bid_quantity);
-                        hash.i64(ticker.ask);
-                        hash.i64(ticker.ask_quantity);
-                    }
                     Fact::OfficialMark(mark) | Fact::ReferencePrice(mark) => {
                         hash.i64(mark.price_atoms);
                         let residual = mark.residual.map_or((0, 0), |r| (r.numerator, r.scale));
@@ -417,8 +524,71 @@ fn identity(event: &Event) -> String {
             }
         }
     }
-    format!("{:x}", hash.0.finalize())
+    crate::digest_hex(&hash.finish())
 }
+// Binance normally publishes unsigned prices and sizes at exactly the
+// instrument scale. Up to 18 digits fit in i64 without overflow checks.
+// Other representations retain the kernel's exact parser and diagnostics.
+#[inline]
+fn atoms(text: &str, decimals: u8) -> Result<i64> {
+    let bytes = text.as_bytes();
+    let scale = usize::from(decimals);
+    if scale > 0 && bytes.len() <= 19 && bytes.len() > scale + 1 {
+        let dot = bytes.len() - scale - 1;
+        if bytes[dot] == b'.' {
+            let mut n = 0i64;
+            for &b in bytes[..dot].iter().chain(&bytes[dot + 1..]) {
+                if !b.is_ascii_digit() {
+                    return mm_core::atoms(text, decimals);
+                }
+                n = n * 10 + i64::from(b - b'0');
+            }
+            return Ok(n);
+        }
+    }
+    mm_core::atoms(text, decimals)
+}
+
+fn amount(key: &str, text: &str, decimals: u8) -> std::result::Result<i64, Reject> {
+    atoms(text, decimals).map_err(|e| Reject::Frame(format!("field `{key}`: {e}")))
+}
+
+#[test]
+fn depth_batches_preserve_every_level_and_identity_bytes() {
+    let units = Units { price_decimals: 0, quantity_decimals: 0, tick: 1, lot: 1 };
+    let side = || SideSeed { units: &units, key: "b", snapshot: false };
+    for n in [0, 1, 3, 4, 5, 31, 32, 33, 1000] {
+        let pairs: Vec<_> = (0..n).map(|i| [i.to_string(), (i + 1).to_string()]).collect();
+        let json = serde_json::to_string(&pairs).unwrap();
+        let levels = side().deserialize(&mut serde_json::Deserializer::from_str(&json)).unwrap();
+        assert_eq!(levels.len(), n);
+        let mut expected = Sha256::new();
+        expected.update((n as u64).to_le_bytes());
+        for (i, level) in levels.iter().enumerate() {
+            assert_eq!((level.price, level.quantity), (i as i64, i as i64 + 1));
+            expected.update(level.price.to_le_bytes());
+            expected.update(level.quantity.to_le_bytes());
+        }
+        let mut actual = Hasher::default();
+        actual.levels(&levels);
+        assert_eq!(actual.finish(), <[u8; 32]>::from(expected.finalize()));
+    }
+    for invalid in [r#"[["1"]]"#, r#"[["1","2","3"]]"#, r#"[["1",2]]"#] {
+        assert!(side().deserialize(&mut serde_json::Deserializer::from_str(invalid)).is_err());
+    }
+}
+
+#[test]
+fn wire_decimal_matches_exact_parser() {
+    for scale in 0..=19 {
+        for text in ["0.00", "12.34", "1.0000", "0.1", "001.020", "-1.25", "1e-2",
+                     "99999999999999999.9", "92233720368547758.08", "1.", ".5", "1.2.3",
+                     "é.12", "1.é", "1.2x", "", "00", "1.000000000000000000"] {
+            assert_eq!(atoms(text, scale), mm_core::atoms(text, scale), "{text} at {scale}");
+        }
+    }
+}
+
 /// The contract a public session decodes for.
 #[derive(Debug, Clone)]
 pub struct Scope {
@@ -439,13 +609,13 @@ impl Scope {
         let wire = deserializer
             .deserialize_map(Combined {
                 kind: &kind,
-                instrument: &self.instrument,
+                scope: self,
                 lifetime: PhantomData,
             })
             .and_then(|wire| deserializer.end().map(|()| wire));
         let event = match wire {
             Ok(Wire::Ticker(ticker)) => self.ticker(&ticker, receive_ns),
-            Ok(Wire::Depth(depth)) => self.depth(&depth),
+            Ok(Wire::Depth(depth)) => Ok(depth),
             Ok(Wire::Trade(trade)) => self.trade(&trade, receive_ns),
             Ok(Wire::Mark(mark)) => self.mark(&mark, receive_ns),
             // JSON, but not the documented event. A depth event that cannot
@@ -461,24 +631,11 @@ impl Scope {
     }
     /// The typed frame of a REST depth snapshot. `Err`: not JSON.
     pub fn snapshot(&self, raw: &[u8]) -> Result<PublicFrame> {
-        let event = match serde_json::from_slice::<DepthSnapshot<'_>>(raw) {
-            Ok(snapshot) => (|| {
-                if snapshot.bids.len() > REST_DEPTH_LEVELS || snapshot.asks.len() > REST_DEPTH_LEVELS {
-                    return Err(Reject::Book("snapshot exceeds requested depth".into()));
-                }
-                Ok(Event {
-                    source: Source {
-                        stream: PublicStream::DepthSnapshot,
-                        native_sequence: snapshot.last_update_id,
-                        event_ms: snapshot.event_ms,
-                        transaction_ms: snapshot.transaction_ms,
-                    },
-                    content: Content::Snapshot {
-                        bids: self.levels("bids", &snapshot.bids)?,
-                        asks: self.levels("asks", &snapshot.asks)?,
-                    },
-                })
-            })(),
+        let mut d = serde_json::Deserializer::from_slice(raw);
+        let parsed = DepthSeed { scope: self, snapshot: true }.deserialize(&mut d)
+            .and_then(|event| d.end().map(|()| event));
+        let event = match parsed {
+            Ok(event) => Ok(event),
             Err(e) if e.is_data() => Err(Reject::Book(e.to_string())),
             Err(_) => return Err("invalid snapshot".into()),
         };
@@ -493,44 +650,6 @@ impl Scope {
             event,
         }
     }
-    fn levels(&self, key: &str, levels: &[(&str, &str)]) -> std::result::Result<Vec<Level>, Reject> {
-        levels
-            .iter()
-            .map(|(price, quantity)| {
-                Ok(Level {
-                    price: atoms(price, self.units.price_decimals)?,
-                    quantity: atoms(quantity, self.units.quantity_decimals)?,
-                })
-            })
-            .collect::<Result<_>>()
-            .map_err(|e| Reject::Book(format!("field `{key}`: {e}")))
-    }
-    fn depth(&self, depth: &DepthUpdate<'_>) -> std::result::Result<Event, Reject> {
-        if depth.event != "depthUpdate" {
-            return Err(Reject::Book("field `e`: not a depth update".into()));
-        }
-        if depth.first > depth.last {
-            return Err(Reject::Book("fields `U`, `u`: invalid depth event".into()));
-        }
-        if depth.symbol != self.instrument {
-            return Err(Reject::Book("foreign Binance product".into()));
-        }
-        Ok(Event {
-            source: Source {
-                stream: PublicStream::DepthDelta,
-                native_sequence: depth.last,
-                event_ms: Some(depth.event_ms),
-                transaction_ms: Some(depth.transaction_ms),
-            },
-            content: Content::Depth {
-                first: depth.first,
-                parent: depth.parent,
-                bids: self.levels("b", &depth.bids)?,
-                asks: self.levels("a", &depth.asks)?,
-            },
-        })
-    }
-    /// One observed print: not latent order counts.
     fn trade(&self, trade: &AggTrade<'_>, receive_ns: u64) -> std::result::Result<Event, Reject> {
         if trade.event != "aggTrade" {
             return Err(Reject::Frame("field `e`: not an aggregate trade".into()));
@@ -539,9 +658,6 @@ impl Scope {
         if trade.symbol != self.instrument {
             return Err(Reject::Book("foreign Binance aggregate trade".into()));
         }
-        let amount = |key: &str, text: &str, decimals: u8| {
-            atoms(text, decimals).map_err(|e| Reject::Frame(format!("field `{key}`: {e}")))
-        };
         let price = amount("p", trade.price, self.units.price_decimals)?;
         let quantity = amount("q", trade.quantity, self.units.quantity_decimals)?;
         let normal_quantity = trade
@@ -625,9 +741,6 @@ impl Scope {
             return Err(Reject::Book("foreign Binance book ticker".into()));
         }
         let units = &self.units;
-        let amount = |key: &str, text: &str, decimals: u8| {
-            atoms(text, decimals).map_err(|e| Reject::Frame(format!("field `{key}`: {e}")))
-        };
         let touch = Ticker {
             bid: amount("b", ticker.bid, units.price_decimals)?,
             bid_quantity: amount("B", ticker.bid_quantity, units.quantity_decimals)?,
@@ -642,7 +755,7 @@ impl Scope {
                 event_ms: Some(ticker.event_ms),
                 transaction_ms: Some(ticker.transaction_ms),
             },
-            content: Content::Facts(vec![Fact::Ticker(touch)]),
+            content: Content::Ticker(touch),
         })
     }
 }

@@ -18,7 +18,7 @@ pub struct MarketState {
     pub(crate) calibration: super::fair::Calibration,
     pub model_sha256: String,
     /// Hawkes memory on the model clock (seconds since its origin).
-    pub memory: Memory,
+    pub memory: std::sync::Arc<Memory>,
     /// Baseline covariates in `MarketLaw::features` order.
     /// Absent while the displayed own-quantity bounds disagree in a
     /// consumed level. Excitation is still observed during that interval.
@@ -47,7 +47,7 @@ impl MarketState {
         self.advance(law, at)?;
         for &(kind, quantity) in marks {
             if let Some(channel) = law.parameters.channel_index(kind) {
-                self.memory.excite(&law.parameters, channel, &Mark { quantity, offset: 0 })?;
+                std::sync::Arc::make_mut(&mut self.memory).excite(&law.parameters, channel, &Mark { quantity, offset: 0 })?;
             }
         }
         Ok(())
@@ -62,7 +62,7 @@ impl MarketState {
             evaluation: Default::default(),
             calibration: Default::default(),
             model_sha256,
-            memory: Memory::empty(&model.market.parameters, time)?,
+            memory: Memory::empty(&model.market.parameters, time)?.into(),
             features: None,
             degraded: Some("market covariates not yet observed".into()),
             last_trade_receive_ns: None,
@@ -85,7 +85,7 @@ impl MarketState {
         let mean = law.parameters.stationary_mean_memory(
             self.features.as_deref().ok_or("missing initial market coordinates")?,
         )?;
-        self.memory = self.memory.with_decayed_prior(&law.parameters, cut, &mean)?;
+        self.memory = self.memory.with_decayed_prior(&law.parameters, cut, &mean)?.into();
         self.omitted_prehistory_from_ns = None;
         Ok(())
     }
@@ -93,7 +93,7 @@ impl MarketState {
     pub fn advance(&mut self, law: &MarketLaw, now_ns: u64) -> Result<()> {
         let time = law.model_time(now_ns)?;
         if time > self.memory.time {
-            self.memory.advance(&law.parameters, time)?;
+            std::sync::Arc::make_mut(&mut self.memory).advance(&law.parameters, time)?;
         }
         Ok(())
     }
@@ -126,7 +126,7 @@ impl MarketState {
             self.calibration.trade(trade.side, row, trade.receive_ns, normal.map(|q| q / lot), self.features.as_deref())?;
             if let Some(channel) = channel {
                 self.evaluation.trade(trade.side);
-                self.memory.excite(&law.parameters, channel, &Mark { quantity: trade.quantity / lot, offset: 0 })?;
+                std::sync::Arc::make_mut(&mut self.memory).excite(&law.parameters, channel, &Mark { quantity: trade.quantity / lot, offset: 0 })?;
             }
         }
         self.last_trade_receive_ns = Some(trade.receive_ns);

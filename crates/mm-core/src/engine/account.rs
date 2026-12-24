@@ -346,7 +346,7 @@ pub(super) fn open(
     state.previous_service_stop = a.previous_service_stop;
     state.service_identity = a.service_identity;
     state.previous_source_commit = a.previous_source_commit;
-    state.source_epochs = a.source_epochs;
+    state.source_epochs = a.source_epochs.into();
     state.source_sequences = a.private_cursors;
     state.funding_history = a.funding_history;
     state.last_service_id = a.last_service_id;

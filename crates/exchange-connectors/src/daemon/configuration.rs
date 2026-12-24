@@ -302,6 +302,10 @@ fn validate_execution_timing(config: &ConfigFile) -> Result<()> {
 }
 
 impl ConfigFile {
+    pub(crate) fn prepare_public_stream(&mut self)->Result<()>{
+        derive_network_timing(self)
+    }
+
     /// Shared by offline release activation and the claimed writer before recovery.
     pub fn has_account(&self) -> Result<bool> {
         match std::fs::symlink_metadata(&self.core_wal) {

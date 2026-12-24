@@ -190,6 +190,14 @@ pub struct Retirement {
 /// Last and largest event-thread time of each lifecycle step, ns.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timings {
+    #[serde(default)]
+    pub host_total_ns: u64,
+    #[serde(default)]
+    pub consume_total_ns: u64,
+    #[serde(default)]
+    pub finish_total_ns: u64,
+    #[serde(default)]
+    pub consume_calls: u64,
     pub host_tick_last_ns: u64,
     pub host_tick_maximum_ns: u64,
     pub consume_last_ns: Option<u64>,
@@ -559,6 +567,7 @@ impl Lifecycle {
                 let host_started = std::time::Instant::now();
                 let release = learning.tick(engine);
                 let tick_ns = elapsed_ns(host_started);
+                self.status.timings.host_total_ns = self.status.timings.host_total_ns.saturating_add(tick_ns);
                 self.status.timings.host_tick_last_ns = tick_ns;
                 self.status.timings.host_tick_maximum_ns = self.status.timings.host_tick_maximum_ns.max(tick_ns);
                 self.status.learning = Some(learning.status().clone());
@@ -622,7 +631,10 @@ impl Lifecycle {
                 let consume_started = std::time::Instant::now();
                 let consumed = self.consume(engine, session, &publication, now_ns, &mut notes);
                 let consume_ns = elapsed_ns(consume_started);
-                self.status.timings.consume_last_ns = Some(consume_ns);
+                let t = &mut self.status.timings;
+                t.consume_total_ns = t.consume_total_ns.saturating_add(consume_ns);
+                t.consume_calls = t.consume_calls.saturating_add(1);
+                t.consume_last_ns = Some(consume_ns);
                 self.status.timings.consume_maximum_ns = self.status.timings.consume_maximum_ns.max(consume_ns);
                 consumed?;
             }
@@ -630,7 +642,9 @@ impl Lifecycle {
             Err(reason) => self.status.refusal = Some(format!("learning: {reason}")),
         }
         let now_ns = now_ns.max(engine.state().clock_ns);
+        let finish = std::time::Instant::now();
         self.finish(engine.state(), now_ns, &mut notes);
+        self.status.timings.finish_total_ns = self.status.timings.finish_total_ns.saturating_add(elapsed_ns(finish));
         if now_ns.saturating_sub(self.observed_ns) >= 1_000_000_000 {
             self.observed_ns = now_ns;
             let state = engine.state();
@@ -680,7 +694,16 @@ impl Lifecycle {
         }
         self.status.publication_lag_records = engine.committed_watermark().0
             .checked_sub(model.built_through.sequence);
-        let installed = engine.state().market.as_ref().map(|market| market.model_sha256.clone());
+        // An unchanged verified market-only publication has no install or
+        // control withdrawal to authorize. Never skip a pending handoff.
+        let state=engine.state();
+        if self.draining_cut.is_none() && snapshot.is_none() && state.control.is_none()
+            && state.market.as_ref().is_some_and(|m| &m.model_sha256==model_sha256)
+            && state.model_cuts_verified() && state.model.is_some()
+        {
+            return Ok(());
+        }
+        let installed = state.market.as_ref().map(|market| market.model_sha256.clone());
         // Finish a ready decision while its actual certificate still binds.
         // Any resulting Prepare participates in the ordinary handoff barrier
         // below. The host retains only its latest publication.

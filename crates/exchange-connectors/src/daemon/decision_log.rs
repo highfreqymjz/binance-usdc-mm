@@ -36,7 +36,7 @@ pub(super) fn record_decisions(
                 let preview = read_only && record.plan.commands.iter().any(|command| matches!(command.action,
                     mm_core::joint::control::Action::Post { .. } | mm_core::joint::control::Action::Amend { .. }));
                 let prepared = if preview || note.superseded { &[][..] } else { record.plan.commands.as_slice() };
-                let diagnostic = json!({
+                let mut diagnostic = json!({
                     "engine_sequence": note.sequence,
                     "now_ns": note.now_ns,
                     "trigger": note.trigger,
@@ -56,14 +56,16 @@ pub(super) fn record_decisions(
                     "quote_read_only": read_only,
                     "proposed_commands": record.plan.commands.len(),
                     "prepared_commands": prepared.len(),
-                    "prepared_command_ids": prepared.iter().map(|command| command.id).collect::<Vec<_>>(),
                     "certificate": record.certificate,
                 });
+                diagnostic["prepared_command_ids"] = serde_json::Value::Array(
+                    prepared.iter().map(|command| json!(command.id)).collect(),
+                );
                 // A prepared id is not a send or fill. Join those through the ledger.
-                if !prepared.is_empty() && !note.superseded {
+                if !prepared.is_empty() {
                     // Keep generation-specific counts with the preparation.
                     // A prior refusal is not proof of the final loss cause.
-                    let cancel_filter = record.plan.commands.iter().filter_map(|cmd| {
+                    let cancel_filter = prepared.iter().filter_map(|cmd| {
                         let mm_core::joint::control::Action::Cancel { key } = &cmd.action else { return None };
                         let order = state.execution.orders.get(key)?;
                         Some(json!({
@@ -77,41 +79,36 @@ pub(super) fn record_decisions(
                             "track_present": order.queue_track.is_some(),
                         }))
                     }).collect::<Vec<_>>();
-                    let preparation = json!({
-                            "cancel_filter": cancel_filter,
-                            "quantity_limits": record.decision.target.as_ref().map(|t| json!({
-                                "touch_ticks": t.risk.map(|r| r.touch_ticks),
-                                "inventory_width_ticks": t.risk.map(|r| r.inventory_width),
-                                "half_width_ticks": t.risk.map(|r| r.half_width),
-                                "renewal_lots": t.renewal_lots,
-                                "fair_ticks": t.fair.price,
-                                "mid_ticks": t.fair.mid,
-                                "class_support": t.fair.class_support,
-                                "distinct_time_mass": t.fair.distinct_time_mass,
-                                "expected_marks": t.fair.marks,
-                                "jump_ticks": t.fair.jump_ticks,
-                                "opening_stress_ticks": t.risk.map(|r| r.opening_stress_ticks),
-                                "public_horizon_ns": t.fair.public_horizon_ns,
-                                "horizon_ns": t.fair.horizon_ns,
-                                "entry_ns": t.fair.entry_ns,
-                                "side_lag_ns": t.fair.side_lag_ns,
-                                "partial_depth": t.fair.partial_depth,
-                                "inventory_lots": t.inventory_lots,
-                                "inventory_horizon_ns": t.fair.inventory_horizon_ns,
-                                "price_ticks": t.price_ticks,
-                                "risk_limit_lots": t.risk.map(|r| r.risk_limit_lots),
-                                "inventory_cost_rate": t.risk.map(|r| r.inventory_cost_rate),
-                                "capital_lots": t.risk.map(|r| r.capital_lots),
-                                "entry_lots": t.entry_lots,
-                                "final_lots": t.size_lots,
-                                "eligibility": t.eligibility,
-                            })),
+                    let quantity_limits = record.decision.target.as_ref().map(|t| json!({
+                        "touch_ticks": t.risk.each_ref().map(|r| r.touch_ticks),
+                        "inventory_width_ticks": t.risk.each_ref().map(|r| r.inventory_width),
+                        "half_width_ticks": t.risk.each_ref().map(|r| r.half_width),
+                        "renewal_lots": t.renewal_lots,
+                        "fair_ticks": t.fair.price,
+                        "mid_ticks": t.fair.mid,
+                        "class_support": t.fair.class_support,
+                        "distinct_time_mass": t.fair.distinct_time_mass,
+                        "expected_marks": t.fair.marks,
+                        "jump_ticks": t.fair.jump_ticks,
+                        "opening_stress_ticks": t.risk.each_ref().map(|r| r.opening_stress_ticks),
+                        "public_horizon_ns": t.fair.public_horizon_ns,
+                        "horizon_ns": t.fair.horizon_ns,
+                        "entry_ns": t.fair.entry_ns,
+                        "side_lag_ns": t.fair.side_lag_ns,
+                        "partial_depth": t.fair.partial_depth,
+                        "inventory_lots": t.inventory_lots,
+                        "inventory_horizon_ns": t.fair.inventory_horizon_ns,
+                        "price_ticks": t.price_ticks,
+                        "risk_limit_lots": t.risk.each_ref().map(|r| r.risk_limit_lots),
+                        "inventory_cost_rate": t.risk.each_ref().map(|r| r.inventory_cost_rate),
+                        "capital_lots": t.risk.each_ref().map(|r| r.capital_lots),
+                        "entry_lots": t.entry_lots,
+                        "final_lots": t.size_lots,
+                        "eligibility": t.eligibility,
+                    })).unwrap_or(serde_json::Value::Null);
+                    let mut preparation = json!({
                             "cut_ns": note.cut_ns,
-                            "certificate": record.certificate,
-                            "model_sha256": record.decision.model_sha256,
-                            "prepared_command_ids": diagnostic["prepared_command_ids"],
-                            "commands": record.plan.commands,
-                            "desired_state": record.decision.desired_state,
+                            "commands": prepared,
                             "cut_to_diff_ns": note.cut_to_diff_ns,
                             "cut_to_proposal_ns": note.cut_to_proposal_ns,
                             "tick_atoms": state.config.contract.units().tick,
@@ -120,6 +117,11 @@ pub(super) fn record_decisions(
                             "elapsed_ns": note.elapsed_ns,
                             "applied_at_ns": note.applied_at_ns,
                     });
+                    preparation["cancel_filter"] = serde_json::Value::Array(cancel_filter);
+                    preparation["quantity_limits"] = quantity_limits;
+                    for field in ["certificate", "model_sha256", "prepared_command_ids", "desired_state"] {
+                        preparation[field] = diagnostic[field].clone();
+                    }
                     runlog.emit(Log::new(Category::Operating, Reason::CommandPreparation)
                         .wal_seq(note.wal_sequence).state_sequence(note.sequence)
                         .diagnostic(preparation));

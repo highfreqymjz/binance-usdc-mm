@@ -451,7 +451,7 @@ pub fn redact(text: &str) -> String {
 
 /// One run log record. Fields are few and fixed; numbers are integers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Entry<D = serde_json::Value> {
+pub struct Entry<D = serde_json::Value, K: Ord = String> {
     pub seq: u64,
     /// Same clock domain as WAL receive_ns/clock_ns (service base + monotonic).
     pub mono_ns: u64,
@@ -469,7 +469,7 @@ pub struct Entry<D = serde_json::Value> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub values: std::collections::BTreeMap<String, i128>,
+    pub values: std::collections::BTreeMap<K, i128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Public SHA-256 hex digest (e.g. config hash); never free text.
@@ -573,7 +573,8 @@ impl Event {
 
 // Keep only the bounded wire representation in the queue, never the
 // original tree (which can own arbitrarily large spare capacities).
-type QueuedEntry = Entry<Box<serde_json::value::RawValue>>;
+// The writer borrows static metric names. Deserialized entries own their keys.
+type QueuedEntry = Entry<Box<serde_json::value::RawValue>, &'static str>;
 
 fn encode_diagnostic(value: &serde_json::Value) -> Option<Box<serde_json::value::RawValue>> {
     let mut bytes = Vec::new();
@@ -599,7 +600,8 @@ fn bounded_diagnostic(value: serde_json::Value, shared: &Shared, event: &Event)
 }
 
 enum Message {
-    Entry(Box<QueuedEntry>),
+    // Keep the producer's flat values until a writer actually accepts the record.
+    Entry(Box<(QueuedEntry, Vec<(&'static str, i128)>)>),
     Close,
 }
 /// State shared by emitters and the writer. It holds no sender, so the
@@ -683,16 +685,12 @@ impl RunLog {
             command: event.command,
             wal_seq: event.wal_seq,
             state_sequence: event.state_sequence,
-            values: event
-                .values
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v))
-                .collect(),
+            values: Default::default(),
             detail: event.detail,
             hash: event.hash,
             diagnostic,
         };
-        match tx.try_send(Message::Entry(Box::new(entry))) {
+        match tx.try_send(Message::Entry(Box::new((entry, event.values)))) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 shared.dropped.fetch_add(1, Ordering::Relaxed);

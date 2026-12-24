@@ -60,7 +60,9 @@ impl Answer {
                 }
                 Ok((id, mm_core::engine::Encoded::<str>::of(raw.into())?))
             });
-        response.derive(rules);
+        if response.derived.is_none() {
+            response.derive(rules);
+        }
         Self { response, record, channel_timing: None }
     }
 }
@@ -117,8 +119,7 @@ pub fn validate_deadman_response(
     if !response.complete || response.status != 200 {
         return Err("incomplete deadman response".into());
     }
-    let v: serde_json::Value =
-        serde_json::from_slice(&response.body).map_err(|_| "invalid deadman response")?;
+    let v = response.json("invalid deadman response")?;
     let valid = {
         v["symbol"].as_str() == Some(&binding.contract.identity.instrument)
             && v["countdownTime"]
@@ -154,8 +155,7 @@ pub fn validate_sweep_response(response: &Response) -> Result<()> {
     if !response.complete || response.status != 200 {
         return Err("incomplete venue cancel-all response".into());
     }
-    let v: serde_json::Value =
-        serde_json::from_slice(&response.body).map_err(|_| "invalid cancel-all response")?;
+    let v = response.json("invalid cancel-all response")?;
     if v["code"].as_i64() != Some(200) {
         return Err("venue cancel-all not confirmed".into());
     }
@@ -175,6 +175,8 @@ pub(crate) struct WriteAuthority {
     pub clock: crate::driver::Clock,
     pub watchdog: Option<crate::watchdog::Readiness>,
 }
+type ReadResult = (Result<Answer>, std::time::Instant);
+
 pub(crate) struct PendingRead {
     // A request hash identifies the query, not the lease that admitted it.
     owner: String,
@@ -187,8 +189,30 @@ pub(crate) struct PendingRead {
     completion_deadline: std::time::Instant,
     /// The worker's result and the instant it was produced: lateness is
     /// judged on arrival, not on when the event thread next looked.
-    receiver: std::sync::mpsc::Receiver<(Result<Answer>, std::time::Instant)>,
+    receiver: std::sync::mpsc::Receiver<ReadResult>,
     permit: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl PendingRead {
+    fn new(
+        options: &DispatchOptions<'_>, kind: Kind, id: u64, request_hash: String,
+        completion_deadline: std::time::Instant,
+    ) -> (Self, std::sync::mpsc::SyncSender<ReadResult>) {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let pending = Self {
+            owner: options.owner.to_owned(),
+            term: options.term,
+            abandoned: false,
+            kind,
+            id,
+            request_hash,
+            accounting_time: options.accounting_time,
+            completion_deadline,
+            receiver,
+            permit: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        };
+        (pending, sender)
+    }
 }
 
 type ReadTask = Box<dyn FnOnce() + Send>;
@@ -238,6 +262,7 @@ pub(crate) struct AsyncReads {
     completed_id: Option<u64>,
     capacity: usize,
     ws_worker: TaskPool,
+    rest_worker: TaskPool,
     /// Set for the one step of a cycle past its time bound
     /// (`driver::RecoveryTransport::collect_only`).
     collect_only: bool,
@@ -289,6 +314,7 @@ impl AsyncReads {
             completed_id: None,
             capacity: capacity.max(1),
             ws_worker: TaskPool::new("account-read-ws"),
+            rest_worker: TaskPool::new("recovery-read"),
             collect_only: false,
         }
     }
@@ -299,10 +325,34 @@ impl AsyncReads {
         self.collect_only
     }
 
-    fn dispatch_ws(&mut self, task: impl FnOnce() + Send + 'static) -> Result<()> {
-        let in_flight = self.pending.iter().filter(|pending| pending.kind == Kind::WsAccountRead).count();
-        self.ws_worker.dispatch(task, in_flight + 1)
+    fn dispatch_pending(
+        &mut self, engine: &mut Engine, pending: PendingRead, task: impl FnOnce() + Send + 'static,
+    ) -> Result<Response> {
+        let kind = pending.kind;
+        let started = if kind.reads_only() {
+            // settle() bounds total admitted work, including abandoned reads.
+            // Separate transports so a slow REST request cannot block WS reads.
+            let ws = kind == Kind::WsAccountRead;
+            let concurrent = 1 + self.pending.iter().filter(|p|
+                p.kind.reads_only() && (p.kind == Kind::WsAccountRead) == ws
+            ).count();
+            let pool = if ws { &mut self.ws_worker } else { &mut self.rest_worker };
+            pool.dispatch(task, concurrent)
+        } else {
+            // A protective write must never queue behind reads.
+            std::thread::Builder::new().name("protective-service".into()).spawn(move || {
+                crate::model_lifecycle::placement::leave_event_core();
+                task()
+            }).map(|_| ()).map_err(|_| "unable to start protective service worker".to_owned())
+        };
+        if let Err(reason) = started {
+            engine.apply(Event::ServiceResult { id: pending.id, evidence_hash: None })?;
+            return Err(reason);
+        }
+        self.pending.push(pending);
+        Err(READ_PENDING.into())
     }
+
     /// Whether a command-connection read of `method` with `params`
     /// (`poll_ws`) is in flight.
     pub(crate) fn ws_in_flight(
@@ -422,9 +472,8 @@ impl AsyncReads {
             let maximum_response_bytes = options.maximum_response_bytes;
             let wire = wire.clone();
             let timestamp = options.timestamp_ms;
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            let permit = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-            let worker_permit = permit.clone();
+            let (pending, sender) = PendingRead::new(&options, kind, id, request_hash, completion_deadline);
+            let worker_permit = pending.permit.clone();
             // Reads cannot mutate venue state. Do not hold the authority file
             // lock across slow network I/O and thereby prevent lease renewal.
             drop(guard);
@@ -524,30 +573,7 @@ impl AsyncReads {
             if !kind.reads_only() {
                 engine.commit_pending()?;
             }
-            if std::thread::Builder::new()
-                .name("recovery-read".into())
-                .spawn(move || {
-                    crate::model_lifecycle::placement::leave_event_core();
-                    worker()
-                })
-                .is_err()
-            {
-                engine.apply(Event::ServiceResult { id, evidence_hash: None })?;
-                return Err("unable to start recovery read worker".into());
-            }
-            self.pending.push(PendingRead {
-                owner: options.owner.to_owned(),
-                term: options.term,
-                abandoned: false,
-                kind,
-                id,
-                request_hash,
-                accounting_time: options.accounting_time,
-                completion_deadline,
-                receiver,
-                permit,
-            });
-            Err(READ_PENDING.into())
+            self.dispatch_pending(engine, pending, worker)
         }
     }
 
@@ -614,9 +640,8 @@ impl AsyncReads {
         }))?;
         drop(guard);
         let maximum_response_bytes = options.maximum_response_bytes;
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let permit = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let worker_permit = permit.clone();
+        let (pending, sender) = PendingRead::new(&options, kind, id, request_hash, completion_deadline);
+        let worker_permit = pending.permit.clone();
         let worker_io = std::sync::Arc::clone(io);
         let authority = (*options.authority).clone();
         let owner = options.owner.to_owned();
@@ -658,23 +683,7 @@ impl AsyncReads {
             });
             let _ = sender.send((answer, arrived));
         };
-        if let Err(reason) = self.dispatch_ws(worker) {
-            engine.apply(Event::ServiceResult { id, evidence_hash: None })?;
-            return Err(reason);
-        }
-        self.pending.push(PendingRead {
-            owner: options.owner.to_owned(),
-            term: options.term,
-            abandoned: false,
-            kind,
-            id,
-            request_hash,
-            accounting_time: options.accounting_time,
-            completion_deadline,
-            receiver,
-            permit,
-        });
-        Err(READ_PENDING.into())
+        self.dispatch_pending(engine, pending, worker)
     }
 
     /// A discarded wave may still report a throttle or account lock.
@@ -846,7 +855,7 @@ impl AsyncReads {
                     }
                     if !complete {
                         let absent = pending.kind.is_query() && response.complete && response.status == 400
-                            && serde_json::from_slice::<serde_json::Value>(&response.body).ok()
+                            && response.json("invalid order refusal").ok()
                                 .and_then(|body| body.get("code")?.as_i64()) == Some(BINANCE_NO_SUCH_ORDER);
                         return Err(if absent { ORDER_ABSENT } else { QUERY_REJECTED }.into());
                     }

@@ -107,6 +107,7 @@ def study(labels, origins, books, trades):
     stats = Counter(selected=len(labels))
     volumes, moves = defaultdict(list), defaultdict(list)
     challengers = ("M1","M2","M3","M3_frozen")
+    incremental = ("M1","M1_residual","M2")
     last_end = last_native = -1
     for r in labels:
         start, end = r['start_ns'], r['end_ns']
@@ -158,6 +159,9 @@ def study(labels, origins, books, trades):
             if all(r.get(model) is not None for model in challengers):
                 for model in challengers:
                     moves[side, "common_"+model, -side*r[model]>0].append(outcome)
+            if all(r.get(model) is not None for model in incremental):
+                for model in incremental:
+                    moves[side,"increment_"+model,-side*r[model]>0].append(outcome)
         for side,v in qty.items():
             if v is None:
                 stats['unknown_ordinary'] += 1
@@ -165,6 +169,9 @@ def study(labels, origins, books, trades):
             value = side*(r['mid']+r['y']-top[int(side<0)])
             observation = (float(v), r['y'], r['mid'], value, side, r['x'])
             volumes[side,'all'].append(observation)
+            if all(r.get(model) is not None for model in incremental):
+                for model in incremental:
+                    volumes[side,model].append((*observation[:-1], r[model]))
             if top[1]-top[0] == 1:
                 volumes[side,'one_tick'].append(observation)
     def panel(side, model):
@@ -178,6 +185,8 @@ def study(labels, origins, books, trades):
     return dict(coverage=stats, **{
         name:dict(origin_price=volume(volumes[side,'all']),
                   one_tick=volume(volumes[side,'one_tick']),
+                  incremental={m:dict(warnings=panel(side,"increment_"+m),
+                                      volume=volume(volumes[side,m])) for m in incremental},
                   paired_warnings={m:panel(side,m) for m in ('M2','M3')},
                   common_warnings={m:panel(side,"common_"+m) for m in challengers},
                   **panel(side,'all'))

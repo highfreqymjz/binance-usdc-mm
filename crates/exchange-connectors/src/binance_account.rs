@@ -2,6 +2,7 @@
 //! Multi-collateral FX, hedge mode, external positions and inexact conversion
 //! fail closed instead of inheriting unproven account-mode assumptions.
 use crate::{Result, decimal, execution::Binding};
+use crate::rest::Response;
 use serde::Serialize;
 use serde_json::Value;
 pub(crate) const SNAPSHOT_CHANGED: &str =
@@ -12,9 +13,8 @@ pub(crate) const SNAPSHOT_CHANGED: &str =
 /// bool, ...}]}, "updateTime": ms}`, where KEY is a symbol or `ACCOUNT` and
 /// an unrestricted account has empty `indicators`. Locked when any listed
 /// indicator is locked; a malformed entry fails closed.
-pub(crate) fn api_trading_status(raw: &[u8]) -> Result<bool> {
-    let value: Value = serde_json::from_slice(raw)
-        .map_err(|_| "invalid Binance apiTradingStatus JSON")?;
+pub(crate) fn api_trading_status(raw: &Response) -> Result<bool> {
+    let value = raw.json("invalid Binance apiTradingStatus JSON")?;
     let indicators = value["indicators"]
         .as_object()
         .ok_or("Binance apiTradingStatus omitted the indicators object")?;
@@ -49,12 +49,8 @@ pub struct Observation {
     pub isolated_account: Option<mm_core::engine::IsolatedAccountCut>,
     pub evidence_hashes: Vec<String>,
 }
-fn money_text(v: &Value) -> Result<String> {
-    match v {
-        Value::String(s) => Ok(s.clone()),
-        Value::Number(n) => Ok(n.to_string()),
-        _ => Err("missing account money field".into()),
-    }
+fn money_text(v: &Value) -> Result<&str> {
+    crate::scalar_text(v).ok_or_else(|| "missing account money field".into())
 }
 /// A wallet amount in money atoms, rounded to the nearest atom when the
 /// venue reports more decimals (neither venue documents a precision for
@@ -92,7 +88,7 @@ pub(crate) fn check_order_delta(
     let quantity = mm_core::atoms(p.amount.as_deref().ok_or("missing exact decimal")?, c.units().quantity_decimals)?;
     if quantity != state.ledger.position { return Err("position mismatch".into()); }
     let (wallet, wt) = wallet_money(money(&b.wallet)?, c.money_decimals)?;
-    let (entry, et) = entry_notional(binding, quantity, || Ok(money(&p.entry_price)?.to_owned()))?;
+    let (entry, et) = entry_notional(binding, quantity, || money(&p.entry_price))?;
     if wallet < 0 { return Err("negative wallet".into()); }
     let cash = wallet.checked_sub(entry).ok_or("ORDER cash overflow")?;
     let tolerance = wt.checked_add(et).ok_or("ORDER precision overflow")?;
@@ -118,7 +114,7 @@ pub(crate) fn matches_observation(binding: &Binding, state: &mm_core::engine::St
     let wallet = exact(&balance.wallet)?;
     let isolated = exact(&position.isolated_wallet)?;
     let (entry,tolerance) = entry_notional(binding,state.ledger.position,
-        || position.entry_price.clone().ok_or_else(|| "missing entry".into()))?;
+        || position.entry_price.as_deref().ok_or_else(|| "missing entry".into()))?;
     let expected = observed.isolated_account.as_ref().map_or([0,0],|cut| cut.wallet);
     Ok(wallet == observed.wallet && isolated >= 0 && expected == [isolated,isolated]
         // A nonzero entry has a precision allowance even when it divides
@@ -130,7 +126,7 @@ pub(crate) fn matches_observation(binding: &Binding, state: &mm_core::engine::St
 /// An equity or free-margin amount rounded down to the atom when finer, so
 /// the resources the risk checks see are never overstated.
 fn resource_money(v: &Value, scale: u8) -> Result<i128> {
-    let (atoms, residual) = mm_core::rounded_atoms(&money_text(v)?, scale)?;
+    let (atoms, residual) = mm_core::rounded_atoms(money_text(v)?, scale)?;
     Ok(if residual < 0 { atoms - 1 } else { atoms })
 }
 /// Relative bound on the venue's average entry price: `2^-AVERAGE_PRICE_BITS`
@@ -148,16 +144,16 @@ const AVERAGE_PRICE_BITS: u32 = 40;
 /// compares with the ledger's cash (`Snapshot::equivalent_cash_tolerance`):
 /// the ledger books each fill at its exact price, so wallet minus the
 /// position at the true average entry equals the ledger's cash.
-fn entry_notional(
+fn entry_notional<'a>(
     binding: &Binding,
     position: i64,
-    entry: impl FnOnce() -> Result<String>,
+    entry: impl FnOnce() -> Result<&'a str>,
 ) -> Result<(i128, i128)> {
     if position == 0 {
         return Ok((0, 0));
     }
     let c = &binding.contract;
-    let price = mm_core::nearest_atoms(&entry()?, 18)?;
+    let price = mm_core::nearest_atoms(entry()?, 18)?;
     if price <= 0 {
         return Err("invalid average entry price".into());
     }
@@ -210,9 +206,9 @@ fn entry_notional(
         .ok_or("entry tolerance overflow")?;
     Ok((notional, tolerance))
 }
-pub(crate) fn validated_position(binding: &Binding, positions_raw: &[u8]) -> Result<Option<Value>> {
-    let positions: Vec<Value> =
-        serde_json::from_slice(positions_raw).map_err(|_| "invalid Binance position array")?;
+pub(crate) fn validated_position(binding: &Binding, positions_raw: &Response) -> Result<Option<Value>> {
+    let root = positions_raw.json("invalid Binance position array")?;
+    let positions = root.as_array().ok_or("invalid Binance position array")?;
     let mut bound = None;
     for row in positions {
         let symbol = row["symbol"].as_str().ok_or("missing position symbol")?;
@@ -223,7 +219,7 @@ pub(crate) fn validated_position(binding: &Binding, positions_raw: &[u8]) -> Res
             {
                 return Err("unsupported hedge/margin position mode".into());
             }
-            bound = Some(row);
+            bound = Some(row.clone());
         } else if decimal(&row["positionAmt"], binding.contract.units().quantity_decimals)? != 0 {
             return Err("external position in dedicated Binance account".into());
         }
@@ -232,9 +228,9 @@ pub(crate) fn validated_position(binding: &Binding, positions_raw: &[u8]) -> Res
 }
 
 pub(crate) fn decode(
-    binding: &Binding, account_raw: &[u8], bound: Option<Value>, evidence_hashes: Vec<String>,
+    binding: &Binding, account_raw: &Response, bound: Option<Value>, evidence_hashes: Vec<String>,
 ) -> Result<Observation> {
-    let account: Value = serde_json::from_slice(account_raw).map_err(|_| "invalid account JSON")?;
+    let account = account_raw.json("invalid account JSON")?;
     let c = &binding.contract;
     let (position, entry, wallet, equity, free_margin, open_order_margin, position_equity, isolated_account) = {
         // `/fapi/v3/account` (Account-Information-V3) has no permission,
@@ -311,9 +307,9 @@ pub(crate) fn decode(
         let (position, entry) = match row {
             Some(row) => (
                 decimal(&row["positionAmt"], c.units().quantity_decimals)?,
-                row["entryPrice"].clone(),
+                &row["entryPrice"],
             ),
-            None => (0, Value::Null),
+            None => (0, &Value::Null),
         };
         // Separate REST snapshots must agree before their cash and quantity
         // can be combined. A missing risk row does not erase a position
@@ -332,7 +328,7 @@ pub(crate) fn decode(
         // is refused. Not verified against the live venue.
         let floor = |v: &Value| resource_money(v, c.money_decimals);
         let bounds = |value: &Value, scale| -> Result<[i128; 2]> {
-            let (atoms, residual) = mm_core::rounded_atoms(&money_text(value)?, scale)?;
+            let (atoms, residual) = mm_core::rounded_atoms(money_text(value)?, scale)?;
             let lower = atoms.checked_sub(i128::from(residual < 0)).ok_or("amount lower bound overflow")?;
             let upper = atoms.checked_add(i128::from(residual > 0)).ok_or("amount upper bound overflow")?;
             Ok([lower, upper])
@@ -362,7 +358,7 @@ pub(crate) fn decode(
         };
         let position_equity = isolated_account.as_ref().map(|cut| cut.position_equity())
             .transpose()?.map_or(0, |equity| equity[0]);
-        let wallet = wallet_money(&money_text(&asset["walletBalance"])?, c.money_decimals)?;
+        let wallet = wallet_money(money_text(&asset["walletBalance"])?, c.money_decimals)?;
         // Equity is the asset's `marginBalance` ("margin balance": the
         // wallet plus unrealized PnL); free margin its `availableBalance`
         // ("available balance"), never above equity. Both rounded down.
@@ -387,7 +383,7 @@ pub(crate) fn decode(
     if equity < 0 || free_margin < 0 || wallet < 0 {
         return Err("negative or invalid available account resources".into());
     }
-    let (notional, notional_tolerance) = entry_notional(binding, position, || money_text(&entry))?;
+    let (notional, notional_tolerance) = entry_notional(binding, position, || money_text(entry))?;
     let equivalent_cash = wallet
         .checked_sub(notional)
         .ok_or("economic account cash overflow")?;
@@ -415,9 +411,8 @@ pub(crate) fn decode(
 /// field, refuses.
 /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Account-Config>,
 /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Symbol-Config>
-pub(crate) fn account_mode(binding: &Binding, account_config_raw: &[u8]) -> Result<()> {
-    let account: Value =
-        serde_json::from_slice(account_config_raw).map_err(|_| "invalid account config JSON")?;
+pub(crate) fn account_mode(binding: &Binding, account_config_raw: &Response) -> Result<()> {
+    let account = account_config_raw.json("invalid account config JSON")?;
     if account["canTrade"] != true {
         return Err("Binance account cannot trade".into());
     }
@@ -433,9 +428,8 @@ pub(crate) fn account_mode(binding: &Binding, account_config_raw: &[u8]) -> Resu
     Ok(())
 }
 
-pub(crate) fn symbol_mode(binding: &Binding, symbol_config_raw: &[u8]) -> Result<()> {
-    let symbols: Value =
-        serde_json::from_slice(symbol_config_raw).map_err(|_| "invalid symbol config JSON")?;
+pub(crate) fn symbol_mode(binding: &Binding, symbol_config_raw: &Response) -> Result<()> {
+    let symbols = symbol_config_raw.json("invalid symbol config JSON")?;
     let instrument = &binding.contract.identity.instrument;
     let mut rows = symbols
         .as_array()

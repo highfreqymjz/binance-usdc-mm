@@ -114,28 +114,33 @@ def summarize(rows):
                    raw_residual_ticks=residual("raw"), published_residual_ticks=residual("published"))
 
 
-def joint_value(outcomes, position, potential):
+def joint_value(outcomes, position, potential, *, reference=None):
     """Value identified outcomes for one proposed two-sided action.
 
     An outcome contains probability, terminal mid, signed execution legs
     (buy positive, sell negative) at their own prices, and total execution
     costs. A pending cancellation is not proof its leg has disappeared.
     """
-    mass = value = 0.
+    mass = spread = adverse = fees = inventory = 0.
     for probability, terminal, legs, costs in outcomes:
         if probability < 0 or not all(map(isfinite, (probability, terminal, costs))):
             raise ValueError("invalid outcome")
         after = position
-        cash = -costs
+        mark = terminal if reference is None else reference
+        fees += probability * costs
         for lots, price in legs:
             if not isinstance(lots, int) or not isfinite(price) or price <= 0:
                 raise ValueError("invalid execution leg")
             after += lots
-            cash += lots * (terminal-price)
-        value += probability * (cash - (potential(after)-potential(position)))
+            spread += probability * lots * (mark-price)
+            adverse += probability * lots * (mark-terminal)
+        inventory += probability * (potential(after)-potential(position))
         mass += probability
+    value = spread - adverse - fees - inventory
     if not isfinite(value) or abs(mass-1.) > len(outcomes)*2**-52:
         raise ValueError("incomplete joint distribution")
+    if reference is not None:
+        return dict(spread=spread, adverse=adverse, fees=fees, inventory=inventory, value=value)
     return value
 
 

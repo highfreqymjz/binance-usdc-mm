@@ -126,7 +126,7 @@ impl State {
     }
 
     pub(super) fn decayed_memory(model: &Model, market: &MarketState, now_ns: u64) -> Result<Vec<Vec<f64>>> {
-        let mut memory = market.memory.clone();
+        let mut memory = market.memory.as_ref().clone();
         memory.advance(&model.market.parameters, model.model_time(now_ns)?)?;
         Ok(memory.h)
     }

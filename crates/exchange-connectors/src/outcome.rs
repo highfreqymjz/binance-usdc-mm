@@ -42,10 +42,19 @@ pub enum Verdict {
     Unknown(String),
 }
 
-/// Binance codes that mean "this request was refused", valid for any write.
-/// -1003/-1015 rate limits, -1021 timestamp outside recvWindow, -1102/-1111
-/// malformed parameter or precision. Only with a 4xx status.
-const BINANCE_REQUEST_REFUSED: &[i64] = &[-1003, -1015, -1021, -1102, -1111];
+/// Shared REST and WebSocket cooldown. System overload (-1008) alone
+/// is an order outcome, not an account-wide cooldown.
+pub(crate) fn rate_limit_code(code: i64) -> bool {
+    matches!(code, -1003 | -1015)
+}
+
+pub(crate) fn rate_limited(status: u16, code: Option<i64>) -> bool {
+    matches!(status, 418 | 429) || code.is_some_and(rate_limit_code)
+}
+
+/// Additional 4xx refusals for any write: -1021 outside recvWindow,
+/// -1102/-1111 malformed parameter or precision.
+const BINANCE_REQUEST_REFUSED: &[i64] = &[-1021, -1102, -1111];
 /// Binance new-order rejections (POST /fapi/v1/order).
 /// -1116/-1117 invalid order type/side, -2010 NEW_ORDER_REJECTED, -2018/-2019 balance/margin insufficient,
 /// -2020 unable to fill, -2022 ReduceOnly rejected, -2024 position not
@@ -109,7 +118,7 @@ pub(crate) fn classify(
         let Some(code) = code.as_i64() else {
             return Verdict::Unknown("binance error code is not an integer".into());
         };
-        let listed = BINANCE_REQUEST_REFUSED.contains(&code)
+        let listed = rate_limit_code(code) || BINANCE_REQUEST_REFUSED.contains(&code)
             || match operation {
                 Operation::Place => BINANCE_NOT_PLACED.contains(&code),
                 Operation::Amend { .. } => BINANCE_NOT_AMENDED.contains(&code),

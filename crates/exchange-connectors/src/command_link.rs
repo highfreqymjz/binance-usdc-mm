@@ -30,7 +30,7 @@ pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> 
     crate::network::register(&poll, &mut feed, mio::Token(0))?;
     let mut events = mio::Events::with_capacity(1);
     let request = serde_json::json!({ "id": "limits", "method": crate::binance_request_load::WS_SESSION_STATUS.method }).to_string();
-    command::send_text(&mut feed, &request).map_err(|error| format!("ws-fapi write: {error:?}"))?;
+    command::send_text(&mut feed, request).map_err(|error| format!("ws-fapi write: {error:?}"))?;
     command::flush(&mut feed)?;
     let mut pongs = command::command_pongs();
     let answer = loop {
@@ -146,6 +146,8 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
         counters: BTreeMap::new(),
         derived: None,
     };
+    // The channel already decoded this result. Keep the serialized bytes as evidence.
+    response.derive_json(None, Ok(body));
     // Only valid counters inform usage. Keep the local reservation and
     // preserve correlated results, errors, throttles and restrictions even
     // when the optional usage metadata is malformed.

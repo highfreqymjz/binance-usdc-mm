@@ -756,17 +756,9 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// each event admitted only if its allocation succeeds.
     #[serde(skip)]
     identified_events: Vec<IdentifiedEvent>,
-    /// Best moves `(ms, resting side, new best ticks)` not yet placed: a
-    /// move is placed once every node before its millisecond is settled,
-    /// and after the nodes of its own millisecond (the quote reports the
-    /// state after them).
+    /// Native millisecond groups, closed only by the trade watermark.
     #[serde(skip)]
-    pending_moves: std::collections::VecDeque<(u64, usize, i64)>,
-    /// The latest millisecond whose best moves were placed while no node
-    /// was open (a quiet stretch). A node settled at or before it would
-    /// follow a move it preceded: the stream breaks there instead.
-    #[serde(skip)]
-    moves_placed_through_ms: Option<u64>,
+    pending_moves: std::collections::VecDeque<(u64, [i64;2], Option<[i64;2]>)>,
     /// The (bid, ask) ticks of the latest accepted quote, for best moves.
     #[serde(skip)]
     last_best: Option<(i64, i64)>,
@@ -844,8 +836,9 @@ pub(in crate::model_lifecycle) enum IdentifiedEvent {
     /// change, a refused observation, an overflow, a refused allocation):
     /// no block may span it.
     Break,
-    /// The resting best of `resting_side` moved to `price_ticks`.
-    BestMoved { resting_side: usize, price_ticks: i64 },
+    BestMoved { ms:u64, best:[i64;2], shown:Option<[i64;2]> },
+    Print { ms:u64, side:usize, price:i64, lots:i64 },
+    IncompletePath,
 }
 
 /// One distinct price in a same-direction node. Before/after quantities
@@ -1148,6 +1141,9 @@ impl TradeImpacts {
         if std::mem::take(&mut self.pending_break) {
             self.identified_events.push(IdentifiedEvent::Break);
         }
+        if matches!(event, IdentifiedEvent::IncompletePath)
+            && matches!(self.identified_events.last(), Some(IdentifiedEvent::Break | IdentifiedEvent::IncompletePath))
+        { return; }
         self.identified_events.push(event);
     }
 
@@ -1155,42 +1151,17 @@ impl TradeImpacts {
     /// run, and no block may span the break.
     fn break_identification(&mut self) {
         self.pending_moves.clear();
-        self.moves_placed_through_ms = None;
         self.last_best = None;
         self.push_event(IdentifiedEvent::Break);
     }
 
-    /// No node is open: nothing known waits for the held moves, so they are
-    /// placed now rather than held through a stretch without trades. Held
-    /// moves are therefore bounded by the open attribution window (at most
-    /// two per retained quote, which `settle` bounds and clears with a
-    /// Break), not by a separate cap.
-    fn place_moves_when_quiet(&mut self) {
-        if self.open.is_empty()
-            && let Some(&(latest, _, _)) = self.pending_moves.back()
-        {
-            self.place_moves_before(latest.saturating_add(1));
-            self.moves_placed_through_ms = self.moves_placed_through_ms.max(Some(latest));
-        }
-    }
-
-    /// A node at or before a millisecond whose best moves were placed while
-    /// quiet would follow a move it preceded: the stream breaks first.
-    fn guard_node_order(&mut self, ms: u64) {
-        if self.moves_placed_through_ms.is_some_and(|placed| ms <= placed) {
-            self.push_event(IdentifiedEvent::Break);
-            self.moves_placed_through_ms = None;
-        }
-    }
-
-    /// Place the best moves of milliseconds before `ms`.
+    // Absence of a visible print does not certify a quiet matching engine.
+    // Pending moves are bounded by the same retention/pressure check as quotes.
     fn place_moves_before(&mut self, ms: u64) {
-        while let Some(&(move_ms, resting_side, price_ticks)) = self.pending_moves.front() {
-            if move_ms >= ms {
-                break;
-            }
+        while let Some(&(stamp, best, shown)) = self.pending_moves.front() {
+            if stamp >= ms { break; }
             self.pending_moves.pop_front();
-            self.push_event(IdentifiedEvent::BestMoved { resting_side, price_ticks });
+            self.push_event(IdentifiedEvent::BestMoved { ms:stamp, best, shown });
         }
     }
 
@@ -1367,19 +1338,20 @@ impl TradeImpacts {
         let quantities = (!price_only && ticker.bid_quantity > 0 && ticker.ask_quantity > 0)
             .then_some([ticker.bid_quantity, ticker.ask_quantity]);
         self.quote_ms = Some(ms);
-        if let Some((last_bid, last_ask)) = self.last_best {
-            for (resting_side, before, after) in [(0, last_bid, bid), (1, last_ask, ask)] {
-                if before != after {
-                    if self.pending_moves.try_reserve(1).is_err() {
-                        // The move is lost: the stream owes a Break, and the
-                        // moves held before it no longer have a complete order.
-                        self.pending_moves.clear();
-                        self.pending_break = true;
-                        self.identified_services_refused = self.identified_services_refused.saturating_add(1);
-                        break;
-                    }
-                    self.pending_moves.push_back((ms, resting_side, after));
-                }
+        if self.last_best.is_some() {
+            // Keep the visible size trajectory for entry ties. If price
+            // changed within the bucket, its intermediate FIFO is unknown.
+            let mut quantities=quantities;
+            if self.pending_moves.back().is_some_and(|x|x.0==ms && x.1!=[bid,ask]) {
+                while self.pending_moves.back().is_some_and(|x|x.0==ms){self.pending_moves.pop_back();}
+                quantities=None;
+            }
+            if self.pending_moves.try_reserve(1).is_ok() {
+                self.pending_moves.push_back((ms,[bid,ask],quantities));
+            } else {
+                self.pending_moves.clear();
+                self.pending_break=true;
+                self.identified_services_refused=self.identified_services_refused.saturating_add(1);
             }
         }
         self.last_best = Some((bid, ask));
@@ -1392,7 +1364,6 @@ impl TradeImpacts {
             _ => self.quotes.push_back(TouchQuote(ms, bid, ask, quantities, false)),
         }
         self.settle();
-        self.place_moves_when_quiet();
     }
 
     fn observe_trade(
@@ -1571,7 +1542,6 @@ impl TradeImpacts {
             self.quote_ms.is_some_and(|quote| quote > *ms)
                 && self.trade_ms.is_some_and(|trade| trade > *ms)
         }) {
-            self.guard_node_order(ms);
             self.place_moves_before(ms);
             let count = self.open.iter().take_while(|trade| trade.ms == ms).count();
             let node: Vec<OpenTrade> = self.open.drain(..count).collect();
@@ -1582,12 +1552,28 @@ impl TradeImpacts {
                 _ => quotes.find(|quote| quote.0 < ms),
             };
             let (Some(mut before), Some(at)) = (before, at) else {
+                self.push_event(IdentifiedEvent::IncompletePath);
                 for trade in node { self.settle_quantity(trade); }
                 self.attribution.nodes_without_quote += 1;
                 continue;
             };
             if self.service_cut_ms.is_some_and(|cut| before.0 <= cut) {
                 before.3 = None;
+            }
+            // Count ordinary volume once even when no ticker was emitted
+            // for that print. Do not infer a net reduction on such a node.
+            if before.3.is_none() {
+                // Missing alignment cannot certify an empty price spell.
+                self.push_event(IdentifiedEvent::IncompletePath);
+            } else {
+                for trade in &node {
+                    match trade.aligned_quantities {
+                        Some((_,Some(lots),price)) if lots>0 =>
+                            self.push_event(IdentifiedEvent::Print {ms,side:trade.side,price,lots}),
+                        Some((_,Some(0),_))=>{},
+                        _=>self.push_event(IdentifiedEvent::IncompletePath),
+                    }
+                }
             }
             let side = node[0].side;
             let alignable = node.iter().all(|trade| trade.side == side && trade.aligned_quantities
@@ -1767,16 +1753,8 @@ impl TradeImpacts {
                 }
             }
         }
-        // The trade stream is ordered in exchange time: no later trade is
-        // earlier than the oldest open one, or than the last one seen.
-        let needed = self.open.front().map(|trade| trade.ms).or(self.trade_ms);
-        // Every node before `needed` is settled, and no later node is
-        // earlier: the moves before it have their place.
-        if let Some(frontier) = needed {
-            self.place_moves_before(frontier);
-        }
-        self.trim_quotes(needed);
-        if (!self.open.is_empty() || self.quotes.len() > 1) && memory_short() {
+        self.advance_watermark();
+        if (!self.open.is_empty() || !self.pending_moves.is_empty() || self.quotes.len() > 1) && memory_short() {
             // The trades already contributed to their frequencies. Drop the
             // incomplete association window without assigning it an outcome.
             self.attribution.discarded_open += self.open.len() as u64;
@@ -1788,6 +1766,21 @@ impl TradeImpacts {
             self.quotes.clear();
             self.quotes.extend(latest.filter(|quote| self.trade_ms.is_none_or(|trade| quote.0 > trade)));
         }
+    }
+
+    fn advance_watermark(&mut self) {
+        // The trade stream is ordered in exchange time: no later trade is
+        // earlier than the oldest open one, or than the last one seen.
+        let needed = self.open.front().map(|trade| trade.ms).or(self.trade_ms);
+        // Every node before `needed` is settled, and no later node is
+        // earlier: the moves before it have their place.
+        // Even when trades lead, a second quote can revise the current
+        // millisecond. Only a strictly later quote closes that bucket.
+        let closed = needed.zip(self.quote_ms).map(|(trade, quote)| trade.min(quote));
+        if let Some(frontier) = closed {
+            self.place_moves_before(frontier);
+        }
+        self.trim_quotes(closed);
     }
 
     fn trim_quotes(&mut self, frontier: Option<u64>) {
@@ -2309,7 +2302,7 @@ impl Learning {
             let response = model.public_response.as_ref().ok()
                 .filter(|response| response.market_parameters_sha256 == model.market.parameters_sha256)
                 .ok_or("no installed conditional price response")?;
-            let mut memory = market.memory.clone();
+            let mut memory = market.memory.as_ref().clone();
             memory.advance(&model.market.parameters,
                 mm_core::control::model::model_time(model.market.time_origin_ns, current.receive_ns)?)?;
             let touch = state.observed_touch(state.clock_ns)?;
@@ -2751,7 +2744,7 @@ fn coordinates_for_market(
     if !std::ptr::eq(law, &installed.market) && installed.market_basis_sha256()? != basis {
         return Err("Official Mark candidate does not share the installed observation basis".into());
     }
-    let mut memory = market.memory.clone();
+    let mut memory = market.memory.as_ref().clone();
     memory.advance(&law.parameters,
         mm_core::control::model::model_time(law.time_origin_ns, receive_ns)?)?;
     let features = state.observed_features(state.clock_ns)?;
@@ -2791,6 +2784,26 @@ mod receipt_tests {
         upper.insert((1,100), 0);
         upper.insert((-1,101), 12);
         assert!(!TradeImpacts::external_prices(&ticker, 2, &upper));
+    }
+
+    #[test]
+    fn silent_trade_stream_does_not_settle_later_book_moves() {
+        let mut x = TradeImpacts::default();
+        x.quote_ms = Some(103);
+        x.trade_ms = Some(99);
+        x.pending_moves.extend([(100,[10,11],None),(101,[9,11],None)]);
+        x.advance_watermark();
+        assert_eq!(x.pending_moves.len(), 2);
+        x.trade_ms = Some(101);
+        x.advance_watermark();
+        assert_eq!(x.pending_moves.pop_front(), Some((101,[9,11],None)));
+        x.trade_ms = Some(105);
+        x.pending_moves.push_back((103, [9, 10],None));
+        x.advance_watermark();
+        assert_eq!(x.pending_moves.len(), 1);
+        x.quote_ms = Some(104);
+        x.advance_watermark();
+        assert!(x.pending_moves.is_empty());
     }
 
     fn pending_node() -> TradeImpacts {

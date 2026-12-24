@@ -214,13 +214,8 @@ impl Evaluation {
             self.failure = model.public_response.as_ref().err().cloned();
             return;
         };
-        if !p.joint_support()
-            || model.market.qualification.is_none()
-
-        {
-            return;
-        }
         let Some(LiveForecast { horizon: t, change, moments: (current, delta, qv) }) = production else { return };
+        if model.market.qualification.is_none() || !p.joint_support() {return;}
         let lag = 0;
         let Some(end) = now.checked_add(t) else { return };
         let first = self.reference.is_none();

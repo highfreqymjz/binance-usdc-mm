@@ -1,6 +1,6 @@
 //! Command-specific evidence checks and recovery barriers. Missing orders never
 //! mean rejected orders, and balances never silently become economic cash.
-use crate::{Result, decimal, execution::Binding, hash, private::Order};
+use crate::{Result, decimal, execution::Binding, json_hash, private::Order};
 use mm_core::{
     engine::{CommandStatus, Receipt, ReceiptOutcome, State},
     joint::control::Action,
@@ -45,7 +45,7 @@ pub(crate) fn placement_time_matches(interval: mm_core::request_budget::TimeRang
 }
 
 pub(crate) fn order_status(binding: &Binding, response: &crate::rest::Response) -> Result<Order> {
-    let row: Value = serde_json::from_slice(&response.body).map_err(|_| "invalid order query JSON")?;
+    let row = response.json("invalid order query JSON")?;
     order_row(binding, &row, response.body_sha256())
 }
 
@@ -356,11 +356,7 @@ pub fn snapshot(
         equivalent_cash_tolerance: coverage.equivalent_cash_tolerance,
         money_decimals: binding.contract.money_decimals,
         orders: facts,
-        evidence_hash: hash(
-            serde_json::to_string(&coverage.evidence_hashes)
-                .map_err(|e| e.to_string())?
-                .as_bytes(),
-        ),
+        evidence_hash: json_hash(&coverage.evidence_hashes)?,
     })
 }
 
@@ -369,9 +365,9 @@ pub fn snapshot(
 /// `symbol`, `algoStatus`, ...). Every row of the symbol counts: the kernel
 /// never places one, so any is an order it does not manage and blocks new
 /// risk until a stop's sweep or the operator removes it.
-pub fn open_algo_orders(binding: &Binding, bytes: &[u8]) -> Result<u64> {
+pub(crate) fn open_algo_orders(binding: &Binding, response: &crate::rest::Response) -> Result<u64> {
     binding.validate()?;
-    let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid open algo orders JSON")?;
+    let root = response.json("invalid open algo orders JSON")?;
     let rows = root
         .as_array()
         .ok_or("missing open algo order array")?;
@@ -393,46 +389,44 @@ pub fn open_algo_orders(binding: &Binding, bytes: &[u8]) -> Result<u64> {
 /// `GET /fapi/v1/leverageBracket` reply, in the contract's units:
 /// notional floor/cap and cumulative amount in money atoms, the
 /// maintenance margin ratio as an exact decimal fraction.
-pub fn leverage_brackets(binding: &Binding, bytes: &[u8]) -> Result<Vec<mm_core::risk::Bracket>> {
+pub(crate) fn leverage_brackets(binding: &Binding, response: &crate::rest::Response) -> Result<Vec<mm_core::risk::Bracket>> {
     binding.validate()?;
-    brackets_for_symbol(&binding.contract.identity.instrument, binding.contract.money_decimals, bytes)
+    let root = response.json("invalid leverage bracket JSON")?;
+    bracket_rows(&binding.contract.identity.instrument, binding.contract.money_decimals, &root)
 }
 
 /// Decode signed account tiers in the same monetary units used by the ledger.
 pub fn brackets_for_symbol(symbol: &str, decimals: u8, bytes: &[u8]) -> Result<Vec<mm_core::risk::Bracket>> {
+    let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid leverage bracket JSON")?;
+    bracket_rows(symbol, decimals, &root)
+}
+
+fn bracket_rows(symbol: &str, decimals: u8, root: &Value) -> Result<Vec<mm_core::risk::Bracket>> {
     if decimals > 18 {
         return Err("unsupported bracket money scale".into());
     }
-    let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid leverage bracket JSON")?;
-    let entry = match &root {
+    let entry = match root {
         Value::Array(rows) => {
-            let matches = rows
-                .iter()
-                .filter(|r| r["symbol"].as_str() == Some(symbol))
-                .collect::<Vec<_>>();
-            match matches.as_slice() {
-                [entry] => *entry,
-                [] => return Err("leverage brackets of another symbol".into()),
-                _ => return Err("duplicate leverage bracket symbol".into()),
+            let mut matches = rows.iter().filter(|r| r["symbol"].as_str() == Some(symbol));
+            let entry = matches.next().ok_or("leverage brackets of another symbol")?;
+            if matches.next().is_some() {
+                return Err("duplicate leverage bracket symbol".into());
             }
+            entry
         }
-        Value::Object(_) if root["symbol"].as_str() == Some(symbol) => &root,
+        Value::Object(_) if root["symbol"].as_str() == Some(symbol) => root,
         _ => return Err("missing leverage bracket entry".into()),
     };
     // Numbers or strings, read exactly from their decimal text.
-    let text = |v: &Value| -> Result<String> {
-        match v {
-            Value::String(s) => Ok(s.clone()),
-            Value::Number(n) => Ok(n.to_string()),
-            _ => Err("leverage bracket field absent".into()),
-        }
-    };
+    fn text(v: &Value) -> Result<&str> {
+        crate::scalar_text(v).ok_or_else(|| "leverage bracket field absent".into())
+    }
     const RATIO_DECIMALS: u8 = 12;
     // Account-specific notionalCoef changes the bracket interpretation.
     // Until the venue contract confirms whether returned bounds/cumulative
     // amounts are already adjusted, neither ignore nor apply it a second time.
     if let Some(coefficient) = entry.get("notionalCoef") {
-        if mm_core::decimal::scaled_wide(&text(coefficient)?, RATIO_DECIMALS)?
+        if mm_core::decimal::scaled_wide(text(coefficient)?, RATIO_DECIMALS)?
             != 10_i128.pow(u32::from(RATIO_DECIMALS))
         {
             return Err("nonunit notionalCoef leverage brackets are not verified".into());
@@ -441,14 +435,14 @@ pub fn brackets_for_symbol(symbol: &str, decimals: u8, bytes: &[u8]) -> Result<V
     let mut out: Vec<mm_core::risk::Bracket> = Vec::new();
     for b in entry["brackets"].as_array().ok_or("missing brackets")? {
         let bracket = mm_core::risk::Bracket {
-            floor: mm_core::decimal::scaled_wide(&text(&b["notionalFloor"])?, decimals)?,
-            cap: mm_core::decimal::scaled_wide(&text(&b["notionalCap"])?, decimals)?,
+            floor: mm_core::decimal::scaled_wide(text(&b["notionalFloor"])?, decimals)?,
+            cap: mm_core::decimal::scaled_wide(text(&b["notionalCap"])?, decimals)?,
             rate_numerator: mm_core::decimal::scaled_wide(
-                &text(&b["maintMarginRatio"])?,
+                text(&b["maintMarginRatio"])?,
                 RATIO_DECIMALS,
             )?,
             rate_denominator: 10_i128.pow(u32::from(RATIO_DECIMALS)),
-            cumulative: mm_core::decimal::scaled_wide(&text(&b["cum"])?, decimals)?,
+            cumulative: mm_core::decimal::scaled_wide(text(&b["cum"])?, decimals)?,
         };
         out.push(bracket);
     }
@@ -476,12 +470,13 @@ pub fn same_brackets(a: &[mm_core::risk::Bracket], b: &[mm_core::risk::Bracket])
 /// `executedQty`, and `status`. Never interpret an empty history page as proof
 /// of no currently active orders.
 pub(crate) fn open_orders(binding: &Binding, response: &crate::rest::Response) -> Result<Vec<Order>> {
-    let rows: Vec<Value> = serde_json::from_slice(&response.body).map_err(|_| "invalid open orders JSON")?;
+    let root = response.json("invalid open orders JSON")?;
+    let rows = root.as_array().ok_or("invalid open orders JSON")?;
     let evidence_hash = response.body_sha256();
     let mut result = Vec::with_capacity(rows.len());
     let mut ids = BTreeSet::new();
     for row in rows {
-        let order = order_row(binding, &row, evidence_hash.clone())?;
+        let order = order_row(binding, row, evidence_hash.clone())?;
         if order.terminal {
             return Err("terminal order in active snapshot".into());
         }

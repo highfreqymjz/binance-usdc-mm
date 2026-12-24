@@ -67,16 +67,24 @@ impl Study {
                 f64::from(dy > 0.),
                 f64::from(dy < 0.),
             ];
+            // The four event pairs share the fast and slow decays.
+            // Evaluate the integrated products once per distinct pair.
+            let class=|i:usize| if i<2 {0} else {1+i%2};
+            let rates=[0.,self.beta[2],self.beta[3]];
+            let decay=rates.map(|b|(-b*dt).exp());
+            let area=rates.map(|u|rates.map(|v|{
+                let b=u+v;
+                if b==0. {dt} else {-(-b*dt).exp_m1()/b}
+            }));
             for i in 0..D {
-                for j in 0..D {
-                    let b = self.beta[i] + self.beta[j];
-                    let area = if b == 0. { dt } else { -(-b * dt).exp_m1() / b };
-                    self.gram[i][j] += self.x[i] * self.x[j] * area;
+                for j in i..D {
+                    self.gram[i][j]+=self.x[i]*self.x[j]*area[class(i)][class(j)];
+                    self.gram[j][i]=self.gram[i][j];
                 }
             }
             // Every arrival in one packet sees the same left limit.
             for j in 0..D {
-                self.x[j] *= (-self.beta[j] * dt).exp();
+                self.x[j] *= decay[class(j)];
                 if dt > 0. {
                     self.left[j] = self.x[j];
                 }
@@ -197,4 +205,21 @@ fn same_time_price_event_cannot_learn_excitation_from_its_sibling() {
     assert_eq!(s.rhs[2][4], 0.);
     assert_eq!(s.rhs[2][0], 0.5);
     assert_eq!(s.counts, [0., 1., 1., 0.]);
+}
+
+#[test]
+fn shared_decay_gram_equals_entrywise_integral() {
+    let mut s=Study::default();
+    let beta=[0.3,1.2,7.];
+    s.observe(0,100.,2_000_000_000,0.25,&beta);
+    for i in 2..D { s.x[i]=(i+1) as f64; }
+    let initial=s.x;
+    s.observe(250_000_000,100.,2_000_000_000,-0.1,&beta);
+    for i in 0..D {
+        for j in 0..D {
+            let rate=s.beta[i]+s.beta[j];
+            let integral=if rate==0. {0.25} else {-(-rate*0.25).exp_m1()/rate};
+            assert_eq!(s.gram[i][j],initial[i]*initial[j]*integral);
+        }
+    }
 }

@@ -58,7 +58,7 @@ struct Evidence {
     remaining_effective_seconds: Option<f64>,
     fx: Vec<Fx>,
     official_30d_usd: Option<f64>,
-    solusdc_market_30d_usd: Option<f64>,
+    instrument_market_30d_usd: Option<f64>,
     week_start_ns: u64,
     all: Option<Group>,
     excluding_btc_eth: Option<Group>,
@@ -176,7 +176,7 @@ pub struct Volume {
     target_status: &'static str,
     required_usd_per_calendar_second: Option<f64>,
     required_usd_per_effective_second: Option<f64>,
-    necessary_solusdc_participation: Option<f64>,
+    necessary_instrument_participation: Option<f64>,
     weekly_share_all: Option<f64>,
     weekly_share_excluding_btc_eth: Option<f64>,
     volume_progress: Option<mm_core::operating_ledger::VolumeProgress>,
@@ -254,8 +254,8 @@ pub(super) fn build(
             || e.remaining_effective_seconds
                 .is_some_and(|s| !(0. ..=remaining).contains(&s))
             || e.official_30d_usd.is_some_and(|x| x < 0.)
-            || e.solusdc_market_30d_usd
-                .is_some_and(|x| x <= 0. || id.instrument != "SOLUSDC")
+            || e.instrument_market_30d_usd
+                .is_some_and(|x| !x.is_finite() || x <= 0.)
             || e.fx.iter().any(|r| {
                 r.from_ns >= r.until_ns || r.usd_nanos_per_unit <= 0 || r.source.trim().is_empty()
             })
@@ -550,8 +550,8 @@ pub(super) fn build(
         required_usd_per_effective_second: ev
             .and_then(|e| e.remaining_effective_seconds)
             .and_then(required),
-        necessary_solusdc_participation: ev
-            .and_then(|e| e.solusdc_market_30d_usd)
+        necessary_instrument_participation: ev
+            .and_then(|e| e.instrument_market_30d_usd)
             .map(|v| TARGET_USD / v).filter(|ratio| ratio.is_finite()),
         weekly_share_all: share(ev.and_then(|e| e.all.as_ref()))?,
         weekly_share_excluding_btc_eth: share(ev.and_then(|e| e.excluding_btc_eth.as_ref()))?,

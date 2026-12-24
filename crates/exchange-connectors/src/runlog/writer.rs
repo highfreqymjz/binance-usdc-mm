@@ -81,7 +81,11 @@ impl Writer {
                 .take(self.config.queue_capacity)
             {
                 match message {
-                    Message::Entry(entry) => self.write_entry(&entry),
+                    Message::Entry(record) => {
+                        let (mut entry, values) = *record;
+                        entry.values = values.into_iter().collect();
+                        self.write_entry(&entry);
+                    }
                     Message::Close => open = false,
                 }
                 if !open {
@@ -121,10 +125,10 @@ impl Writer {
                 state_sequence: None,
                 values: [
                     (
-                        "dropped".to_owned(),
+                        "dropped",
                         i128::from(dropped - self.last_dropped),
                     ),
-                    ("dropped_total".to_owned(), i128::from(dropped)),
+                    ("dropped_total", i128::from(dropped)),
                 ]
                 .into_iter()
                 .collect(),

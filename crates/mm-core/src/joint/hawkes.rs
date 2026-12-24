@@ -331,19 +331,6 @@ impl Parameters {
         observed == [true, true]
     }
 
-    /// Per-target L2 displacement from the accepted batch seed in physical A.
-    pub fn excitation_changes(&self,seed:&Self)->Vec<f64> {
-        if seed.beta!=self.beta || seed.channels.len()!=self.channels.len()
-            || seed.excitation.len()!=self.excitation.len()
-            || self.channels.iter().zip(&seed.channels).any(|(a,b)| a.kind != b.kind)
-            || self.excitation.iter().zip(&seed.excitation).any(|(row,base)|
-                row.len()!=base.len() || row.iter().zip(base).any(|(a,b)|a.len()!=b.len()))
-        {return Vec::new();}
-        self.excitation.iter().zip(&seed.excitation).map(|(row,base)| {
-            row.iter().flatten().zip(base.iter().flatten()).fold(0_f64,|norm,(x,y)|norm.hypot(x-y))
-        }).collect()
-    }
-
     pub fn joint_support(&self) -> bool {
         let n = self.channels.len();
         n >= 6 && n.is_multiple_of(6)

@@ -3,7 +3,6 @@
 use crate::{
     Result,
     execution::Binding,
-    hash,
     protocol::private as wire,
 };
 use mm_core::{
@@ -131,13 +130,6 @@ pub struct PrivateEvidence {
     pub account: Option<AccountUpdate>,
     pub evidence_hash: String,
 }
-pub(crate) fn text(v: &Value) -> Result<String> {
-    match v {
-        Value::String(s) if !s.is_empty() => Ok(s.clone()),
-        Value::Number(n) => Ok(n.to_string()),
-        _ => Err("missing private identifier".into()),
-    }
-}
 /// Reported signed commission in settlement atoms and its exact residual.
 /// Retain a fill with missing fees when the venue asset or precision cannot
 /// be booked in the bound settlement ledger. The original frame remains evidence.
@@ -155,9 +147,8 @@ pub(crate) fn reported_fee(
     asset: Option<&str>,
     binding: &Binding,
 ) -> (Option<i128>, i128) {
-    let amount = text(amount).ok();
     settlement_commission(
-        amount.as_deref(),
+        crate::scalar_text(amount).filter(|s| !s.is_empty()),
         asset,
         &binding.contract.identity.settlement_currency,
         binding.contract.money_decimals,
@@ -290,20 +281,20 @@ pub fn decode(
             let exchange_order_id = identifier(&o.order_id)?;
             let total = decimal(&o.quantity, u.quantity_decimals)?;
             let filled = decimal(&o.filled, u.quantity_decimals)?;
-            evidence.orders.push(Order {
-                client_id: client_id.clone(),
-                exchange_order_id: exchange_order_id.clone(),
-                symbol: symbol.clone(),
+            let order = Order {
+                client_id,
+                exchange_order_id,
+                symbol,
                 price: Some(decimal(&o.price, u.price_decimals)?),
                 side: side(&o.side, "invalid order side")?,
                 total,
                 filled,
-                terminal: order_terminal(string(&o.status), total, filled)?,
+                terminal: order_terminal(evidence.update.status.as_deref(), total, filled)?,
                 placed_ms: None,
                 updated_ms: o.transaction_ms.0.filter(|&ms| ms > 0),
                 evidence_hash: h.clone(),
-            });
-            if string(&o.execution) == Some("TRADE") {
+            };
+            if evidence.update.execution.as_deref() == Some("TRADE") {
                 let quantity = decimal(&o.last_quantity, u.quantity_decimals)?;
                 if quantity > filled { return Err("trade exceeds cumulative order fill".into()); }
                 let currency = string(&o.fee_asset).map(str::to_owned);
@@ -315,10 +306,10 @@ pub fn decode(
                 );
                 evidence.fills.push(Fill {
                     external_id: identifier(&o.trade_id)?,
-                    client_id,
-                    exchange_order_id,
-                    symbol,
-                    side: side(&o.side, "invalid fill side")?,
+                    client_id: order.client_id.clone(),
+                    exchange_order_id: order.exchange_order_id.clone(),
+                    symbol: order.symbol.clone(),
+                    side: order.side,
                     quantity,
                     price: decimal(&o.last_price, u.price_decimals)?,
                     fee: fee_atoms,
@@ -326,9 +317,10 @@ pub fn decode(
                     fee_currency: currency,
                     maker: o.maker.0,
                     event_ms: o.transaction_ms.0.ok_or("missing fill clock")?,
-                    evidence_hash: h.clone(),
+                    evidence_hash: h,
                 });
             }
+            evidence.orders.push(order);
             evidence
         }
         // "Fast trade stream ... only pushes TRADE Execution Type, and fewer
@@ -359,7 +351,7 @@ pub fn decode(
                 fee_currency: None,
                 maker: v.maker.0,
                 event_ms: v.transaction_ms.0.ok_or("missing fill clock")?,
-                evidence_hash: h.clone(),
+                evidence_hash: h,
             });
             evidence
         }
@@ -399,19 +391,27 @@ pub fn decode(
 fn bare(event: &str, clock: &wire::Clock, evidence_hash: String) -> PrivateEvidence {
     PrivateEvidence::bare(event, (clock.event_ms, clock.transaction_ms), evidence_hash)
 }
-/// Core trade id for a venue execution; stable across stream and history.
+// The persisted key is the first 16 hex digits in big-endian order.
+// Keep the tuple shared between evidence exports and the live lookup.
+fn trade_fields<'a>(binding: &'a Binding, symbol: &'a str, external_id: &'a str) -> impl serde::Serialize + 'a {
+    (binding.venue, binding.environment, &binding.contract.identity.account, symbol, external_id)
+}
+
+pub(crate) fn trade_key(binding: &Binding, symbol: &str, external_id: &str) -> Result<u64> {
+    let digest = crate::json_digest(&trade_fields(binding, symbol, external_id))?;
+    Ok(crate::digest_prefix(&digest))
+}
+
+/// Core trade id and its original serialized identity for external callers.
 pub fn trade_identity(binding: &Binding, symbol: &str, external_id: &str) -> Result<(u64, String)> {
-    let identity = serde_json::to_string(&(
-        binding.venue, binding.environment, &binding.contract.identity.account, symbol, external_id,
-    ))
+    use sha2::{Digest, Sha256};
+    let identity = serde_json::to_string(&trade_fields(binding, symbol, external_id))
         .map_err(|e| e.to_string())?;
-    let id = u64::from_str_radix(&hash(identity.as_bytes())[..16], 16)
-        .map_err(|_| "fill identifier overflow")?;
-    Ok((id, identity))
+    Ok((crate::digest_prefix(&Sha256::digest(identity.as_bytes()).into()), identity))
 }
 pub(crate) fn native_trade_id(external_id: &str) -> Result<u64> {
     let id: u64 = external_id.parse().map_err(|_| "invalid Binance trade ID")?;
-    if id.to_string() != external_id {
+    if external_id.starts_with('+') || (external_id.len() > 1 && external_id.starts_with('0')) {
         return Err("noncanonical Binance trade ID".into());
     }
     Ok(id)
@@ -439,7 +439,7 @@ pub(crate) fn stage_fills(
         }
         // One order can have many trades. Only the scoped trade key is
         // shared by TRADE_LITE, ORDER_TRADE_UPDATE and account history.
-        let (trade_id, _) = trade_identity(binding, &fill.symbol, &fill.external_id)?;
+        let trade_id = trade_key(binding, &fill.symbol, &fill.external_id)?;
         let reason = match fill.client_id.as_deref() {
             Some(client) => crate::session::forced_close_halt(client).map(str::to_owned),
             None => state.ledger.lookup_trade(trade_id)?.and_then(|booked| booked.forced_close_reason.clone()),
@@ -625,3 +625,7 @@ pub(crate) fn order_generation(
     excluded.is_none_or(|old| old == generation).then_some(generation)
 }
 
+
+
+#[cfg(test)]
+mod account_tests;

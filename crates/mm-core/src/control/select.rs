@@ -630,15 +630,16 @@ pub(crate) fn current_target(
     model: &super::model::Model,
     continuation: &super::snapshot::LocalContinuation,
     prices: [i64; 2],
+    signed: [Option<i64>; 2],
 ) -> Result<super::quote::Target> {
-    target_at(inputs, model, continuation, Some(prices))
+    target_at(inputs, model, continuation, Some((prices,signed)))
 }
 
 fn target_at(
     inputs: &ControlInputs<'_>,
     model: &super::model::Model,
     continuation: &super::snapshot::LocalContinuation,
-    price_bounds: Option<[i64; 2]>,
+    price_bounds: Option<([i64;2],[Option<i64>;2])>,
 ) -> Result<super::quote::Target> {
     let forecast = super::fair::Projection::new(model).project(inputs, continuation)?;
     super::quote::target(inputs, continuation, model, forecast, price_bounds)

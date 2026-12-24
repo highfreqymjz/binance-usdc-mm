@@ -225,7 +225,7 @@ impl BatchScore {
         for v in &mut delta[b..b + self.bases] { *v = -*v; }
         for v in &mut delta[caps..] { *v = -*v; }
         delta[b..].rotate_left(constrained);
-        Qr::solve_identified(&self.factor, &mut delta).ok()?;
+
         let free = b + n;
         let constrained = constrained + n;
         let distance = |j: usize| if j < n {
@@ -238,24 +238,17 @@ impl BatchScore {
         if (0..constrained).any(|j| !distance(j).is_finite() || distance(j) < 0.) {
             return None;
         }
-        if (0..constrained).any(|j| delta[free + j] < -distance(j)) {
-            for j in 0..constrained { delta[free + j] += distance(j); }
-            let mut projected = Vec::new();
-            Qr::project(
-                &self.factor,
-                free,
-                &delta,
-                &mut projected,
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-            )
-            .ok()?;
-            for j in 0..constrained { projected[free + j] -= distance(j); }
-            delta = projected;
+        let mut lower=vec![f64::NEG_INFINITY;delta.len()];
+        for j in 0..constrained { lower[free+j]= -distance(j); }
+        let mut groups=Vec::with_capacity(n+1);
+        let k=b/n;
+        let width=n*self.bases;
+        for i in 0..n {
+            let first=free+n+self.bases+i*width;
+            groups.push((i*k..(i+1)*k).chain([free+i]).chain(first..first+width).collect());
         }
+        groups.push((b..free).chain(free+n..free+n+self.bases).collect());
+        delta=Qr::bounded(&self.factor,&delta,&lower,&groups).ok()?;
         delta[b..].rotate_right(constrained - n);
         for v in &mut delta[caps..] { *v = -*v; }
         for v in &mut delta[b..b + self.bases] { *v = -*v; }

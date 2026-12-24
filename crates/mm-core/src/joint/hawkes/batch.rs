@@ -256,6 +256,13 @@ pub(in crate::joint) fn nll(
             for (i, channel) in law.channels.iter().enumerate() {
                 let (p, q) = channel.baseline_fractions(features)?;
                 let b = channel.cap * p;
+                // Reject a saturated fitted background on observed support.
+                // Even a positive analytic complement can round cap*p to cap.
+                // The common line search handles this domain violation for
+                // both the full scoring step and likelihood-only backtracks.
+                if !(b > 0. && b < channel.cap) {
+                    return Err(format!("unrepresentable fitted baseline channel={i} rate={b} cap={}",channel.cap));
+                }
                 baseline.push(b);
                 if let Some(s) = score.as_deref_mut() {
                     s.slopes[i] = b * q;

@@ -6,13 +6,12 @@ use crate::Result;
 use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 mod service;
-pub use service::{PublicServiceCell, PublicServiceLaw};
+pub use service::{PublicServiceCell, PublicServiceLaw, ServicePath};
 
 
 /// Format of [`Model`].
-/// Version 105 measures exchange-node jumps from the strict predecessor.
-/// Receipt residuals have different first and second moments.
-pub const MODEL_SCHEMA_VERSION: u32 = 105;
+/// Version 106 carries watermark-closed public volume and continuation paths.
+pub const MODEL_SCHEMA_VERSION: u32 = 109;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1399,11 +1398,7 @@ impl Model {
         }
     }
     pub fn supported_schema(&self) -> bool {
-        // The first normalized publications still carried version 102.
-        // PriceResponse requires normalized_cluster_products and rejects
-        // the legacy raw field. Keep the original bytes and identity on replay.
         self.schema_version == MODEL_SCHEMA_VERSION
-            || (self.schema_version == 102 && self.public_response.is_ok())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1473,12 +1468,13 @@ impl Model {
     }
     /// `self.market.basis_sha256()`, cached like `sha256`: the same digest.
     pub fn market_basis_sha256(&self) -> Result<String> {
-        if let Some(cached) = self.basis_sha256_cache.get() {
-            return Ok(cached.clone());
+        self.market_basis_ref().map(str::to_owned)
+    }
+    pub(crate) fn market_basis_ref(&self) -> Result<&str> {
+        if self.basis_sha256_cache.get().is_none() {
+            let _ = self.basis_sha256_cache.set(self.market.basis_sha256()?);
         }
-        let hash = self.market.basis_sha256()?;
-        let _ = self.basis_sha256_cache.set(hash.clone());
-        Ok(hash)
+        self.basis_sha256_cache.get().map(String::as_str).ok_or_else(|| "missing market identity".into())
     }
     /// `ControlSnapshot::market_scope(self)`, cached like `sha256`.
     pub(crate) fn market_scope_sha256(&self, compute: impl FnOnce() -> Result<String>) -> Result<String> {

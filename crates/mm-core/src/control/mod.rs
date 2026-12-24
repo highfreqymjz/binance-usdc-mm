@@ -2,6 +2,7 @@ pub mod fair;
 pub mod evaluation;
 pub mod quote;
 pub mod risk;
+mod passage;
 
 pub mod condition;
 pub mod execution;

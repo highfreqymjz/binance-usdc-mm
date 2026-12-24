@@ -213,15 +213,8 @@ impl State {
         self.maker_admission(intent, now_ns, &mut None).map_err(MakerAdmission::reason)
     }
 
-    pub(super) fn maker_admission(
-        &self, intent: &Intent, now_ns: u64,
-        paired_target: &mut Option<(u64, u64, [crate::control::quote::Side; 2])>,
-    )
-        -> std::result::Result<(), MakerAdmission>
-    {
-        let refused = MakerAdmission::Withdraw;
-        let model = self.check_maker_commitment(intent, now_ns)?;
-        let (side, ticks, lots) = match &intent.command.action {
+    fn maker_terms(&self,action:&Action) -> std::result::Result<(i64,i64,i64),MakerAdmission> {
+        Ok(match action {
             Action::Post {
                 side, price, lots, ..
             } => (i64::from(*side), *price, *lots),
@@ -245,7 +238,18 @@ impl State {
                 )
             }
             _ => return Err("expected maker action".into()),
-        };
+        })
+    }
+
+    pub(super) fn maker_admission(
+        &self, intent: &Intent, now_ns: u64,
+        paired_target: &mut Option<(u64, u64, [crate::control::quote::Side; 2])>,
+    )
+        -> std::result::Result<(), MakerAdmission>
+    {
+        let refused = MakerAdmission::Withdraw;
+        let model = self.check_maker_commitment(intent, now_ns)?;
+        let (side,ticks,lots)=self.maker_terms(&intent.command.action)?;
         let s = usize::from(side < 0);
         let pricing = intent
             .decision_certificate
@@ -271,6 +275,7 @@ impl State {
             // Reconstruct only the unsent local mutations on a private view.
             // The authoritative state below still funds every live liability.
             let mut view=self.clone();
+            let mut signed=[None;2];
             for id in [Some(intent.command.id),peer].into_iter().flatten() {
                 let local=view.commands.get_mut(&id).ok_or("missing dispatch peer")?;
                 if local.sent_ns.is_some() || local.status==CommandStatus::Confirmed {
@@ -280,6 +285,12 @@ impl State {
                 if !matches!(local.status,CommandStatus::Prepared|CommandStatus::Attempted)
                     || local.decision_certificate!=intent.decision_certificate {
                     return Err(refused("maker preparation changed".into()));
+                }
+                if matches!(local.command.action, Action::Post{..}|Action::Amend{..}) {
+                    let (dir,_,n)=self.maker_terms(&local.command.action)?;
+                    if n<=0 || signed[usize::from(dir<0)].replace(n).is_some() {
+                        return Err(refused("inconsistent signed maker blocks".into()));
+                    }
                 }
                 let order=view.orders.get_mut(&Self::command_order_id(&local.command))
                     .ok_or("missing prepared generation")?;
@@ -311,7 +322,7 @@ impl State {
                 inputs.entry[r] = false;
             }
             let target = crate::control::select::current_target(
-                &inputs, model, &control.continuation, pricing.planned_prices,
+                &inputs, model, &control.continuation, pricing.planned_prices, signed,
             ).map_err(&refused)?;
             let cancel = target.fair.timing.iter().find(|t| t.operation==1).ok_or("missing cancel timing")?;
             if hard.saturating_sub(now_ns) <= pricing.cancel_ns.max(cancel.last_ns) {

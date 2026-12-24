@@ -3,7 +3,7 @@
 use crate::{
     Result,
     execution::{Binding, WireRequest},
-    hash,
+    json_hash,
     rest::Response,
 };
 use mm_core::facts::{FundingHistory, FundingRateRange, FundingSettlementObservation};
@@ -32,7 +32,7 @@ pub struct FundingPager {
     /// Identities at `next_start_ms`, the only rows that can overlap the
     /// following inclusive page. Retaining the whole interval would make a
     /// bounded page cursor consume memory in proportion to history length.
-    boundary: BTreeMap<(u64, String), String>,
+    boundary: BTreeMap<String, String>,
     regular: Option<FundingRateRange>,
     special: Option<FundingRateRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,22 +118,22 @@ impl FundingPager {
     /// Accept one ascending Binance page. A full page advances from the last
     /// fundingTime with inclusive overlap, so same-time records are deduped.
     /// If the API cannot prove further progress, the pager refuses completion.
-    pub fn accept(&mut self, response: &Response) -> Result<Vec<Value>> {
-        self.request()?;
+    pub fn accept(&mut self, response: &Response) -> Result<()> {
+        if self.complete { return Err("funding history complete".into()); }
         if !response.complete || response.status != 200 {
             return Err("incomplete/rejected funding history response".into());
         }
-        let value: Value =
-            serde_json::from_slice(&response.body).map_err(|_| "invalid funding history JSON")?;
+        let value = response.json("invalid funding history JSON")?;
         let rows = value.as_array().ok_or("missing funding history records")?;
         if rows.len() > HISTORY_PAGE_ROWS {
             return Err("funding history page exceeds requested count".into());
         }
 
-        let mut next = self.clone();
-        let mut output = Vec::new();
+        let mut regular = self.regular.clone();
+        let mut special = self.special.clone();
+        let mut latest_regular = self.latest_regular;
         let mut page_identities = BTreeMap::new();
-        let mut previous_time = None;
+        let mut overlap = 0usize;
         let mut last_time = None;
         for row in rows {
             if row["symbol"].as_str() != Some(self.symbol.as_str()) {
@@ -143,10 +143,14 @@ impl FundingPager {
             if funding_time < self.next_start_ms || funding_time > self.before_ms {
                 return Err("funding history outside requested range".into());
             }
-            if previous_time.is_some_and(|previous| funding_time < previous) {
+            if last_time.is_some_and(|previous| funding_time < previous) {
                 return Err("funding history is not ascending".into());
             }
-            previous_time = Some(funding_time);
+            // The page is ascending. Only the current timestamp can repeat,
+            // and the persisted boundary time is already next_start_ms.
+            if last_time != Some(funding_time) {
+                page_identities.clear();
+            }
             last_time = Some(funding_time);
             let rate_type = row["rateType"].as_str().ok_or("missing funding rateType")?;
             if !matches!(rate_type, "Regular" | "Special") {
@@ -159,35 +163,31 @@ impl FundingPager {
             if settlement_mark <= 0 {
                 return Err("invalid funding markPrice".into());
             }
-            let identity = (funding_time, rate_type.to_owned());
-            let digest = hash(
-                serde_json::to_string(row)
-                    .map_err(|error| error.to_string())?
-                    .as_bytes(),
-            );
-            if let Some(previous) = page_identities.get(&identity) {
+            let digest = json_hash(row)?;
+            if let Some(previous) = page_identities.get(rate_type) {
                 if previous != &digest {
                     return Err("conflicting funding history identity".into());
                 }
                 continue;
             }
             if funding_time == self.next_start_ms
-                && let Some(previous) = self.boundary.get(&identity)
+                && let Some(previous) = self.boundary.get(rate_type)
             {
                 if previous != &digest {
                     return Err("conflicting funding history identity".into());
                 }
-                page_identities.insert(identity, digest);
+                overlap += 1;
+                page_identities.insert(rate_type.to_owned(), digest);
                 continue;
             }
-            page_identities.insert(identity, digest);
+            page_identities.insert(rate_type.to_owned(), digest);
             let range = if rate_type == "Regular" {
-                next.latest_regular = Some(FundingSettlementObservation {
+                latest_regular = Some(FundingSettlementObservation {
                     settlement_ms: funding_time, rate_atoms, mark_price_18: Some(settlement_mark),
                 });
-                &mut next.regular
+                &mut regular
             } else {
-                &mut next.special
+                &mut special
             };
             match range {
                 Some(range) => {
@@ -201,32 +201,31 @@ impl FundingPager {
                     maximum_rate_atoms: rate_atoms,
                 }),
             }
-            output.push(row.clone());
         }
 
         // An empty or shifted response cannot prove an inclusive overlap.
-        if !self.boundary.keys().all(|key| page_identities.contains_key(key)) {
+        if overlap != self.boundary.len() {
             return Err("funding history missing previous page boundary".into());
         }
-        next.pages += 1;
-        next.evidence_hashes.push(response.body_sha256());
-        // A full page may split Regular and Special at the inclusive end.
-        // Re-read that timestamp using the same overlap proof as any other.
+        let pages = self.pages.checked_add(1).ok_or("funding page count overflow")?;
+        // Commit only after proving inclusive overlap and forward progress.
         if rows.len() < HISTORY_PAGE_ROWS {
-            next.complete = true;
+            self.complete = true;
+            self.boundary.clear();
         } else {
             let last_time = last_time.ok_or("full funding page has no rows")?;
             if last_time <= self.next_start_ms {
                 return Err("funding history pagination made no progress".into());
             }
-            next.next_start_ms = last_time;
-            next.boundary = page_identities
-                .into_iter()
-                .filter(|((funding_time, _), _)| *funding_time == last_time)
-                .collect();
+            self.next_start_ms = last_time;
+            self.boundary = page_identities;
         }
-        *self = next;
-        Ok(output)
+        self.pages = pages;
+        self.evidence_hashes.push(response.body_sha256());
+        self.latest_regular = latest_regular;
+        self.regular = regular;
+        self.special = special;
+        Ok(())
     }
 }
 /// Longest Binance time-range query (userTrades, allOrders).
@@ -306,33 +305,21 @@ impl Pager {
         }
         let mut p = BTreeMap::new();
         let path = match self.kind {
-            Kind::Fills => {
-                p.insert(
-                    "symbol".into(),
-                    self.binding.contract.identity.instrument.clone(),
-                );
+            Kind::Fills | Kind::Orders => {
+                let (path, cursor) = if matches!(self.kind, Kind::Fills) {
+                    ("/fapi/v1/userTrades", "fromId")
+                } else {
+                    ("/fapi/v1/allOrders", "orderId")
+                };
+                p.insert("symbol".into(), self.binding.contract.identity.instrument.clone());
                 p.insert("limit".into(), HISTORY_PAGE_ROWS.to_string());
                 if let Some(id) = self.next_id {
-                    p.insert("fromId".into(), id.to_string());
+                    p.insert(cursor.into(), id.to_string());
                 } else {
                     p.insert("startTime".into(), self.since_ms.to_string());
                     p.insert("endTime".into(), (self.before_ms - 1).to_string());
                 }
-                "/fapi/v1/userTrades"
-            }
-            Kind::Orders => {
-                p.insert(
-                    "symbol".into(),
-                    self.binding.contract.identity.instrument.clone(),
-                );
-                p.insert("limit".into(), HISTORY_PAGE_ROWS.to_string());
-                if let Some(id) = self.next_id {
-                    p.insert("orderId".into(), id.to_string());
-                } else {
-                    p.insert("startTime".into(), self.since_ms.to_string());
-                    p.insert("endTime".into(), (self.before_ms - 1).to_string());
-                }
-                "/fapi/v1/allOrders"
+                path
             }
             Kind::Cash => {
                 // No `symbol`: the page does not say whether a symbol filter
@@ -357,13 +344,16 @@ impl Pager {
         })
     }
     pub fn accept(&mut self, response: &Response) -> Result<Vec<Value>> {
-        self.request()?;
+        if self.complete { return Err("history complete".into()); }
         if !response.complete || response.status != 200 {
             return Err("incomplete/rejected history response".into());
         }
-        let v: Value =
-            serde_json::from_slice(&response.body).map_err(|_| "invalid history JSON")?;
-        let mut next = self.clone();
+        let v = response.json("invalid history JSON")?;
+        // Stage this page only. A conflict must leave all previous evidence intact.
+        let mut additions = BTreeMap::new();
+        let mut cash_ranges = self.cash_ranges.clone();
+        let mut next_id = self.next_id;
+        let complete;
         let rows = v.as_array().ok_or("missing history records")?;
         if rows.len() > HISTORY_PAGE_ROWS {
             return Err("history page exceeds requested count".into());
@@ -419,17 +409,13 @@ impl Pager {
                     return Err("history outside lower time bound".into());
                 }
             }
-            let digest = hash(
-                serde_json::to_string(row)
-                    .map_err(|e| e.to_string())?
-                    .as_bytes(),
-            );
-            if let Some(old) = next.seen.get(&id) {
+            let digest = json_hash(row)?;
+            if let Some(old) = additions.get(&id).or_else(|| self.seen.get(&id)) {
                 if old != &digest {
                     return Err("conflicting historical identity".into());
                 }
             } else {
-                next.seen.insert(id, digest);
+                additions.insert(id, digest);
                 out.push(row.clone());
             }
         }
@@ -439,7 +425,7 @@ impl Pager {
                 // page proves nothing about the rest of the range (the page
                 // documents no row order), so read both halves of it again;
                 // rows already seen are deduplicated by `seen`.
-                let (start, end) = next.cash_ranges.pop().ok_or("history complete")?;
+                let (start, end) = cash_ranges.pop().ok_or("history complete")?;
                 if rows.len() >= HISTORY_PAGE_ROWS {
                     if start == end {
                         return Err(
@@ -447,15 +433,15 @@ impl Pager {
                         );
                     }
                     let middle = start + (end - start) / 2;
-                    next.cash_ranges.push((middle + 1, end));
-                    next.cash_ranges.push((start, middle));
+                    cash_ranges.push((middle + 1, end));
+                    cash_ranges.push((start, middle));
                 }
-                next.complete = next.cash_ranges.is_empty();
+                complete = cash_ranges.is_empty();
             }
             Kind::Fills | Kind::Orders => {
-                next.complete = rows.len() < HISTORY_PAGE_ROWS || reached_end;
-                if !next.complete {
-                    next.next_id = Some(
+                complete = rows.len() < HISTORY_PAGE_ROWS || reached_end;
+                if !complete {
+                    next_id = Some(
                         max_id
                             .ok_or("full history page lacks progress")?
                             .checked_add(1)
@@ -466,12 +452,16 @@ impl Pager {
         }
         // Binance income progresses by narrowing its range, not by new rows.
         let narrowing = matches!(self.kind, Kind::Cash);
-        if !next.complete && out.is_empty() && !narrowing {
+        if !complete && out.is_empty() && !narrowing {
             return Err("history pagination made no progress".into());
         }
-        next.pages += 1;
-        next.evidence_hashes.push(response.body_sha256());
-        *self = next;
+        let pages = self.pages.checked_add(1).ok_or("history page count overflow")?;
+        self.seen.extend(additions);
+        self.cash_ranges = cash_ranges;
+        self.next_id = next_id;
+        self.complete = complete;
+        self.pages = pages;
+        self.evidence_hashes.push(response.body_sha256());
         Ok(out)
     }
 }

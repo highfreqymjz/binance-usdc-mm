@@ -78,6 +78,9 @@ impl PingNow {
     /// Requests one immediate ping and wakes the worker.
     pub fn request(&self) {
         self.0.requested.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+    fn wake(&self) {
         if let Ok(waker) = self.0.waker.lock()
             && let Some(waker) = waker.as_ref()
         {
@@ -135,12 +138,12 @@ impl Record {
                         protocol::market::Content::Snapshot { bids, asks }
                         | protocol::market::Content::Depth { bids, asks, .. } =>
                             (bids.capacity() + asks.capacity()) * size_of::<mm_core::facts::Level>(),
-                        protocol::market::Content::Trade(_) => 0,
+                        protocol::market::Content::Trade(_) | protocol::market::Content::Ticker(_) => 0,
                         protocol::market::Content::Facts(facts) => {
                             use mm_core::input::Fact;
-                            // Keep in sync with the mark and ticker decoder.
+                            // Keep in sync with the mark decoder.
                             // A new heap-owning variant needs its own accounting.
-                            if !facts.iter().all(|fact| matches!(fact, Fact::Ticker(_) |
+                            if !facts.iter().all(|fact| matches!(fact,
                                 Fact::OfficialMark(_) | Fact::ReferencePrice(_) | Fact::FundingForecast(_))) {
                                 return u64::MAX;
                             }
@@ -211,7 +214,7 @@ pub struct Options {
     pub base_ns: u64,
     pub restart: Restart,
     /// Connections whose next record could not be queued (set here). The
-    /// resubscription after an overload never consumes `reconnects`: it
+    /// resubscription after an overload waits for the gap declaration. It
     /// fetches its snapshot through the broker's request budget, and the
     /// book stays invalid until it is applied (`daemon::PUBLIC_OVERLOAD_HALT`).
     pub overload: Restart,
@@ -259,13 +262,27 @@ struct Keepalive {
 #[derive(Default)]
 struct KeepaliveState {
     stop: bool,
-    failed: Option<String>,
+    failed: Option<(String, Option<network::ConnectError>)>,
+}
+
+fn rest_throttle(status: u16, retry_after_seconds: Option<u64>) -> Option<network::ConnectError> {
+    matches!(status, 418 | 429).then_some(network::ConnectError::Throttled { status, retry_after_seconds })
+}
+
+#[test]
+fn rest_reconnect_respects_bans_and_cooldowns() {
+    let delay = |status, retry| network::reconnect_delay(rest_throttle(status, retry).as_ref(), 1);
+    assert_eq!(delay(429, Some(37)), Some(Duration::from_secs(37)));
+    assert_eq!(delay(418, Some(37)), None);
+    assert_eq!(delay(429, None), None);
+    assert_eq!(delay(429, Some(0)), None);
+    assert!(delay(503, None).is_some());
 }
 
 impl Keepalive {
     fn start(
         client: Client, credentials: &Credentials, key: String, broker: std::sync::Arc<crate::broker::Broker>,
-        created: Instant, interval: Duration,
+        created: Instant, interval: Duration, wake: Option<PingNow>,
     ) -> Result<Self> {
         let credentials = credentials.clone();
         let shared = std::sync::Arc::new((std::sync::Mutex::new(KeepaliveState::default()), std::sync::Condvar::new()));
@@ -288,15 +305,18 @@ impl Keepalive {
                         }
                     }
                     let requested = Instant::now();
+                    let mut throttle = None;
                     let renewed = (|| -> Result<()> {
                         let ticket = crate::broker::permit(&broker, mm_core::service::Kind::ListenKey)?;
                         let result = client.binance_listen_key(&credentials, Some(&key), |status, retry, counters| {
+                            throttle = rest_throttle(status, retry);
                             ticket.finish_counted(status == 200, Some(status), retry, counters);
                         });
                         result.map(|_| ())
                     })();
                     if let Err(reason) = renewed {
-                        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed = Some(reason);
+                        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed = Some((reason, throttle));
+                        if let Some(signal) = &wake { signal.wake(); }
                         return;
                     }
                     due = requested + interval;
@@ -307,8 +327,8 @@ impl Keepalive {
     }
 
     /// The keepalive's failure, once it failed.
-    fn failed(&self) -> Option<String> {
-        self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed.clone()
+    fn failed(&self) -> Option<(String, Option<network::ConnectError>)> {
+        self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed.take()
     }
 }
 
@@ -336,11 +356,146 @@ struct Link {
     pending_since: Option<Instant>,
     messages: crate::broker::MessageWindow,
 }
+fn reader_order<T>(links: &mut [T], first: usize) -> impl Iterator<Item = &mut T> {
+    let (left, right) = links.split_at_mut(first);
+    right.iter_mut().chain(left.iter_mut())
+}
+
+#[test]
+fn saturated_reader_rotation_keeps_every_registration_once() {
+    let mut links = ["depth", "trades"];
+    let mut first = 0;
+    for expected in [["depth", "trades"], ["trades", "depth"], ["depth", "trades"]] {
+        assert!(reader_order(&mut links, first).map(|s| *s).eq(expected));
+        first = (first + 1) % links.len();
+    }
+    assert_eq!(links, ["depth", "trades"]);
+    assert!(reader_order(&mut ["private"], 0).map(|s| *s).eq(["private"]));
+}
+
+/// A completed handshake does not mean the depth stream is publishing yet.
+/// Keep the public socket FIFO intact until the first depth envelope arrives.
+/// The suffix is only a wake hint. Scope and MarketAdapter still validate every
+/// frame, including the snapshot overlap and subsequent parent sequence.
+fn buffer_depth_start(
+    feed: &mut network::Feed,
+    poll: &mut mio::Poll,
+    deadline: Instant,
+    mut remaining: usize,
+    stop: &AtomicBool,
+    mut admit_pong: impl FnMut() -> Result<()>,
+) -> Result<std::collections::VecDeque<tungstenite::Utf8Bytes>> {
+    use tungstenite::Message;
+    let mut events = mio::Events::with_capacity(1);
+    let mut frames = std::collections::VecDeque::new();
+    loop {
+        if stop.load(Ordering::Relaxed) { return Err("stream stopped during depth setup".into()); }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err("depth startup timeout".into()); }
+        match feed.read() {
+            Ok(Message::Text(raw)) => {
+                remaining = remaining.checked_sub(raw.len() + std::mem::size_of_val(&raw))
+                    .ok_or("depth startup buffer exceeds message budget")?;
+                let depth = raw.contains("@depth@100ms");
+                frames.push_back(raw);
+                if depth { return Ok(frames); }
+            }
+            Ok(Message::Ping(_)) => {
+                admit_pong()?;
+                if let Err(e) = feed.flush() && !network::pending(&e) {
+                    return Err("startup pong write failed".into());
+                }
+            }
+            Ok(Message::Close(_)) => return Err("websocket closed during depth setup".into()),
+            Ok(_) => {}
+            Err(e) if network::pending(&e) => network::wait_ready(poll, &mut events, Some(left))?,
+            Err(_) => return Err("websocket read failed during depth setup".into()),
+        }
+    }
+}
+
+// Reverse SPSC rings retain only empty boxes. Prewarm one ingress
+// segment per stream. Overflow boxes are released when the pool is full.
+pub(crate) struct Reuse<T>(rtrb::Consumer<Box<T>>);
+pub(crate) struct Return<T> {
+    free: rtrb::Producer<Box<T>>,
+    empty: fn() -> T,
+}
+
+fn pool<T>(slots: usize, empty: fn() -> T) -> (Reuse<T>, Return<T>) {
+    let (mut free, receiver) = rtrb::RingBuffer::new(slots);
+    for _ in 0..slots {
+        let _ = free.push(Box::new(empty()));
+    }
+    (Reuse(receiver), Return { free, empty })
+}
+
+impl<T> Reuse<T> {
+    fn pack(pool: &mut Option<&mut Self>, value: T) -> Box<T> {
+        if let Some(mut slot) = pool.as_mut().and_then(|p| p.0.pop().ok()) {
+            *slot = value;
+            slot
+        } else {
+            Box::new(value)
+        }
+    }
+}
+
+impl<T> Return<T> {
+    pub(crate) fn take(&mut self, mut slot: Box<T>) -> T {
+        let value = std::mem::replace(&mut *slot, (self.empty)());
+        let _ = self.free.push(slot);
+        value
+    }
+}
+
+pub(crate) fn public_pool(slots: usize) -> (Pool, Return<PublicFrame>) {
+    let (reuse, give_back) = pool(slots, || PublicFrame {
+        evidence_sha256: String::new(),
+        event: Err(protocol::market::Reject::Frame(String::new())),
+    });
+    (Pool::Public(reuse), give_back)
+}
+
+pub(crate) fn private_pool(slots: usize) -> (Pool, Return<Result<PrivateEvidence>>) {
+    let (reuse, give_back) = pool(slots, || Err(String::new()));
+    (Pool::Private(reuse), give_back)
+}
+
+pub(crate) enum Pool {
+    Public(Reuse<PublicFrame>),
+    Private(Reuse<Result<PrivateEvidence>>),
+}
+
 /// The production session: the venue's REST client (depth snapshots and
 /// Binance listen keys), the account credentials from the environment for
 /// a private session, and the direct WebSocket dialer. The only place a
 /// stream session reads credentials.
 pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
+    run_observed(options, |record,_| callback(record))
+}
+
+pub(crate) fn run_observed(
+    options: Options,
+    callback: impl FnMut(Record, Option<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    run_inner(options, None, callback)
+}
+
+pub(crate) fn run_pooled(options: Options, pool: Pool, mut callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
+    run_inner(options, Some(pool), |record, _| callback(record))
+}
+
+fn run_inner(
+    options: Options,
+    mut pool: Option<Pool>,
+    mut callback: impl FnMut(Record, Option<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    let (mut public_pool, mut private_pool) = match &mut pool {
+        Some(Pool::Public(p)) => (Some(p), None),
+        Some(Pool::Private(p)) => (None, Some(p)),
+        None => (None, None),
+    };
     let tuning = options.tuning;
     let client = Client::new(
         options.binding.venue,
@@ -393,14 +548,14 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
         last_ns.set(ns);
         Ok(ns)
     };
-    let mut emit = |connection: u32, body: Body, receive_ns: u64| -> Result<()> {
+    let mut emit = |connection: u32, body: Body, receive_ns: u64, raw:Option<&[u8]>| -> Result<()> {
         callback(Record {
             connection,
             receive_ns,
             sampled_receive_ns: sampled_receive_ns.get(),
             wall_time_ns: receive_wall_ns.get(),
             body,
-        })
+        },raw)
     };
     let mut poll = mio::Poll::new().map_err(|e| e.to_string())?;
     if let Some(ping_now) = &options.ping_now {
@@ -437,9 +592,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 let key = client.binance_listen_key(credentials.as_ref().ok_or("missing credentials")?, None,
                     |status, retry_after_seconds, counters| {
                         ticket.finish_counted(status == 200, Some(status), retry_after_seconds, counters);
-                        if matches!(status, 418 | 429) {
-                            failure = Some(network::ConnectError::Throttled { status, retry_after_seconds });
-                        }
+                        failure = rest_throttle(status, retry_after_seconds);
                     })?;
                 let route = venue.private_websocket_route(&key);
                 listen_key = Some(key);
@@ -485,32 +638,33 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     messages: crate::broker::MessageWindow::new(crate::binance_request_load::WS_MESSAGE_LIMIT),
                 });
             }
+            let mut buffered = std::collections::VecDeque::new();
             if !private {
-                // Sockets established before the REST snapshot: subsequent
-                // reads include the updates buffered since.
+                let depth = links.iter_mut().find(|link| link.depth).ok_or("missing public depth route")?;
+                buffered = buffer_depth_start(
+                    &mut depth.feed, &mut poll, depth.last_message + tuning.silence_timeout,
+                    cli.maximum_bytes, &options.stop,
+                    || options.broker.message(&mut depth.messages, false),
+                )?;
+                depth.last_message = Instant::now();
                 let ticket =
                     crate::broker::permit(&options.broker, mm_core::service::Kind::PublicRead)?;
                 let book = Client::prepare_query(Query::Book, symbol, None, None, None)?;
                 let (_, snapshot) = client.query(book, None, crate::rest::system_wall_ms()?)?;
                 ticket.finish_counted(snapshot.complete, Some(snapshot.status),
                         snapshot.retry_after_seconds, snapshot.counters.clone());
-                if matches!(snapshot.status, 418 | 429) {
-                    failure = Some(network::ConnectError::Throttled {
-                        status: snapshot.status,
-                        retry_after_seconds: snapshot.retry_after_seconds,
-                    });
-                }
+                failure = rest_throttle(snapshot.status, snapshot.retry_after_seconds);
                 if snapshot.status != 200 || !snapshot.complete {
                     return Err("Binance snapshot unavailable".into());
                 }
                 ready_at = Some(Instant::now());
                 // The snapshot is decoded here like any public frame.
                 let frame = scope.snapshot(&snapshot.body)?;
-                emit(attempt, Body::Public(Box::new(frame)), clock(false)?)?;
+                emit(attempt, Body::Public(Reuse::pack(&mut public_pool, frame)), clock(false)?,Some(&snapshot.body))?;
             }
             if private {
                 ready_at = Some(Instant::now());
-                emit(attempt, Body::PrivateReady, clock(false)?)?;
+                emit(attempt, Body::PrivateReady, clock(false)?,None)?;
             }
             // Reserve the measured cost of rebuilding every link and snapshot,
             // plus time to detect a silent socket. Start at the first request.
@@ -530,12 +684,14 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     connected,
                     LISTEN_KEY_VALIDITY.checked_sub(lead).filter(|v| !v.is_zero())
                         .ok_or("no time to renew listen key")? / 2,
+                    options.ping_now.clone(),
                 )?),
                 None => None,
             };
             // The handshake may already have buffered frames that no readiness
             // event will announce: the first pass must not wait.
             let mut backlog = true;
+            let mut first_link = 0usize;
             let connections = u32::try_from(links.len()).map_err(|_| "too many stream links")?;
             if connections == 0 { return Err("stream has no links".into()); }
             let registered = links.len() + usize::from(options.ping_now.is_some());
@@ -547,13 +703,21 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     wake = wake
                         .min(link.last_ping + tuning.ping_interval)
                         .min(link.last_message + tuning.silence_timeout);
+                    if let Some(since) = link.pending_since {
+                        wake = wake.min(since + Duration::from_millis(options.timeout_ms));
+                    }
                 }
-                let read_timeout = if backlog {
-                    Duration::ZERO
-                } else {
-                    wake.saturating_duration_since(now)
-                };
-                network::wait_ready(&mut poll, &mut events, Some(read_timeout))?;
+                // A yielded socket can still have frames inside TLS or the
+                // websocket decoder. Drain it without a zero-time poll. Every
+                // pass still checks rotation, restart, keepalive and pings.
+                if !backlog {
+                    network::wait_ready(&mut poll, &mut events, Some(wake.saturating_duration_since(now)))?;
+                    if let Some(index) = events.iter().filter(|e| e.is_readable())
+                        .filter_map(|e| e.token().0.checked_sub(1)).find(|&i| i < links.len())
+                    {
+                        first_link = index;
+                    }
+                }
                 if options.restart.requested(attempt) {
                     return Err("protocol recovery requested; fresh subscription required".into());
                 }
@@ -566,7 +730,8 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 // A failed keepalive (e.g. -1125, key unknown) ends the
                 // connection: the next attempt creates a new key and the
                 // private disconnect forces account reconciliation.
-                if let Some(reason) = keepalive.as_ref().and_then(Keepalive::failed) {
+                if let Some((reason, throttle)) = keepalive.as_ref().and_then(Keepalive::failed) {
+                    failure = throttle;
                     return Err(reason);
                 }
                 // Each socket is edge-triggered: read until WouldBlock, or the
@@ -574,7 +739,9 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 backlog = false;
                 let share = wake.saturating_duration_since(Instant::now())
                     .min(tuning.control_interval) / connections;
-                for link in &mut links {
+                // Rotate the first reader after a saturated round. Preserve
+                // socket registration tokens, per-link FIFO and probe state.
+                for link in reader_order(&mut links, first_link) {
                     let feed = &mut link.feed;
                     let started = Instant::now();
                     let mut read = 0usize;
@@ -584,7 +751,12 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                             backlog = true;
                             break;
                         }
-                        let message = match feed.read() {
+                        let incoming = if link.depth && let Some(raw) = buffered.pop_front() {
+                            Ok(tungstenite::Message::Text(raw))
+                        } else {
+                            feed.read()
+                        };
+                        let message = match incoming {
                             Ok(message) => message,
                             Err(e) if network::pending(&e) => break,
                             Err(_) => return Err("websocket read failed".into()),
@@ -616,11 +788,11 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                                     }
                                     Err(_) => return Err("invalid websocket JSON".into()),
                                 };
-                                emit(attempt, Body::Private(Box::new(evidence)), receive_ns)?;
+                                emit(attempt, Body::Private(Reuse::pack(&mut private_pool, evidence)), receive_ns,None)?;
                             }
                             tungstenite::Message::Text(raw) => {
                                 let frame = scope.frame(raw.as_str(), receive_ns)?;
-                                emit(attempt, Body::Public(Box::new(frame)), receive_ns)?;
+                                emit(attempt, Body::Public(Reuse::pack(&mut public_pool, frame)), receive_ns,Some(raw.as_bytes()))?;
                             }
                             tungstenite::Message::Close(_) => {
                                 return Err("websocket closed".into());
@@ -647,12 +819,13 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                                     .map(|(_, sent)| link.last_message.saturating_duration_since(sent))
                                     .filter(|elapsed| !elapsed.is_zero() && *elapsed < tuning.silence_timeout)
                                     .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok());
-                                emit(attempt, Body::Heartbeat { private, depth: link.depth, round_trip_ns }, receive_ns)?;
+                                emit(attempt, Body::Heartbeat { private, depth: link.depth, round_trip_ns }, receive_ns,None)?;
                             }
                             _ => {}
                         }
                     }
                 }
+                first_link = if backlog { (first_link + 1) % links.len() } else { 0 };
                 let now = Instant::now();
                 for link in &mut links {
                     if now.saturating_duration_since(link.last_message) >= tuning.silence_timeout {
@@ -676,17 +849,18 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                                 let sent = Instant::now();
                                 let nonce = sent.saturating_duration_since(started).as_nanos() as u64;
                                 let result = link.feed.send(tungstenite::Message::Ping(nonce.to_be_bytes().to_vec().into()));
-                                if result.is_ok() && (private || link.batch_receive_time) {
+                                // WouldBlock leaves the frame queued. Flush it under
+                                // the existing write deadline without sending it twice.
+                                if let Err(error) = result && !network::pending(&error) {
+                                    return Err("websocket ping failed".into());
+                                }
+                                if private || link.batch_receive_time {
                                     while link.probes.front().is_some_and(|(_, at)|
                                         sent.saturating_duration_since(*at) >= tuning.silence_timeout)
                                     {
                                         link.probes.pop_front();
                                     }
                                     link.probes.push_back((nonce, sent));
-                                }
-                                if result.is_err() {
-                                    return Err("websocket ping failed: websocket write incomplete; \
-                                        reconnect without repeating mutation".into());
                                 }
                             }
                             Err(e) => eprintln!("websocket ping skipped: {e}"),
@@ -725,7 +899,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                         private,
                         reason: reason.clone(),
                     },
-                    clock(false)?,
+                    clock(false)?,None,
                 )?;
                 // A compliance halt (WebSocket or REST) ends the worker at once.
                 if network::halt_notice().is_some() {
@@ -766,7 +940,9 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     {
                         std::thread::sleep(tuning.control_interval);
                     }
-                    continue;
+                    if failure.is_none() {
+                        continue;
+                    }
                 }
                 // 418 stops the worker and 429 waits out the venue's cool-down.
                 let Some(delay) = network::reconnect_delay(failure.as_ref(), unstable) else {

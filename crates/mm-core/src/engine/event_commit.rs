@@ -52,7 +52,7 @@ impl State {
             _=>None,
         };
         let before=self.ledger.position;
-        self.reduce_inner(event, withdraw)?;
+        { let _span=crate::joint::timing::REDUCE.start(); self.reduce_inner(event, withdraw)?; }
         if matches!(event,Event::ClockDiscontinuity {..}) {
             self.maker_valid_until_ns=[None;2];
             self.realized=Default::default();
@@ -62,7 +62,7 @@ impl State {
         }
         let advanced = public_frame.filter(|(frame, _, before)|
             self.source_sequences.get(&frame.source).map(|(sequence, _)| *sequence) != *before);
-        self.derive_committed(advanced.is_some())?;
+        { let _span=crate::joint::timing::DERIVE.start(); self.derive_committed(advanced.is_some())?; }
         // Replaces the per-frame HealthSystem record: a pure function of this
         // event and the committed state after its derivation (it reads the
         // covariates' coverage).
@@ -71,7 +71,7 @@ impl State {
         {
             self.system_health = Some(health);
         }
-        if advanced.is_some() { self.observe_public_fair(); }
+        let quality = advanced.is_some().then(|| self.observe_public_fair());
         let covered = match event {
             Event::Reconciliation(snapshot) | Event::ResumeReconciliation(snapshot)
                 if snapshot.complete_fills && self.recovery.as_ref().is_some_and(|r| r.issues.is_empty()) => {
@@ -86,7 +86,13 @@ impl State {
         if closed { self.realized.attribution.reconcile(&self.settled_native_terminals, covered); }
         let live = self.live_quality_keys();
         self.realized.attribution.acknowledge(live, self.clock_ns);
-        if advanced.is_some() || receipt.is_some() || closed {self.observe_quality(receipt);}
+        if quality.is_some() || receipt.is_some() || closed {
+            let cut = match quality {
+                Some(observed) => observed,
+                None => self.public_mid(self.clock_ns).ok(),
+            };
+            self.observe_quality(receipt,cut);
+        }
         Ok(())
     }
     /// One event's transitions, with the frames of its ledger rows. Nested
@@ -200,11 +206,8 @@ impl State {
     /// instrument and not yet seen (`public_seen`): one entry for
     /// `EvidenceFrame` and `EvidenceApplied`, so each frame is validated once.
     pub(super) fn apply_frame(&mut self, frame: &crate::input::Frame, joint_frame: bool) -> Result<()> {
-        if self
-            .source_epochs
-            .get(&frame.source)
-            .is_some_and(|epoch| *epoch > frame.epoch)
-        {
+        let epoch = self.source_epochs.get(&frame.source).copied();
+        if epoch.is_some_and(|held| held > frame.epoch) {
             return Err("canonical source epoch regression".into());
         }
         if let Some((sequence, hash)) = self.source_sequences.get(&frame.source) {
@@ -215,7 +218,9 @@ impl State {
                 return Err("duplicate/conflicting or backward input source".into());
             }
         }
-        self.source_epochs.insert(frame.source.clone(), frame.epoch);
+        if epoch != Some(frame.epoch) {
+            Arc::make_mut(&mut self.source_epochs).insert(frame.source.clone(), frame.epoch);
+        }
         self.clock(frame.receive_ns)?;
         // Payload and source watermark belong to the same atomic frame.
         // The connector may append the watermark after its trade/depth.
@@ -317,7 +322,10 @@ impl State {
                     Event::Ticker(ticker.clone())
                 }
                 Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
-                Fact::BookDelta(d) => Event::BookDelta(d.clone()),
+                Fact::BookDelta(d) => {
+                    self.apply_depth_fact(d)?;
+                    continue;
+                }
                 Fact::BookInvalid(reason) => Event::BookInvalid {
                     reason: reason.clone(),
                 },

@@ -9,26 +9,26 @@ impl State {
     /// consumer advances a copy to its own clock and the state is not
     /// decayed at every frame.
     pub(super) fn refresh_market(&mut self) -> Result<()> {
-        let Some(model) = self.model.clone().filter(|_| {
+        let Some(model) = self.model.as_ref().filter(|_| {
             self.market.is_some() && self.model_unavailable.is_none()
         }) else {
             self.market_inputs = None;
             return Ok(());
         };
         let own = self.own_displayed_index()?;
+        let gap = self.has_model_input_gap() || self.has_depth_gap();
+        if self.market.as_ref().is_some_and(|m| m.degraded.is_none())
+            && self.market_inputs.as_ref().is_some_and(|last| last.same(model,&self.book,own,gap))
+        {
+            return Ok(());
+        }
         let inputs = MarketInputs {
             own_displayed: Arc::clone(&own.totals),
             certain: Arc::clone(&own.certain),
             book: self.book.clone(),
-            gap: self.has_model_input_gap() || self.has_depth_gap(),
-            model,
+            gap,
+            model: Arc::clone(model),
         };
-        let market = self.market.as_ref().ok_or("market state missing")?;
-        if market.degraded.is_none()
-            && self.market_inputs.as_ref().is_some_and(|last| last.same(&inputs))
-        {
-            return Ok(());
-        }
         let market = Arc::make_mut(self.market.as_mut().ok_or("market state missing")?);
         if inputs.book.invalid.is_some() {
             market.degrade("canonical book invalid");
@@ -127,6 +127,24 @@ impl State {
         Ok((mid, z))
     }
 
+    /// Current passive bid/ask consumption intensities at the committed cut.
+    pub fn public_service_dynamics(&self) -> Result<crate::joint::service_moments::ServiceDynamics> {
+        let (_,z)=self.visible_market_cut()?;
+        let model=self.model.as_deref().filter(|_|self.model_unavailable.is_none()).ok_or("no active model")?;
+        let m=self.market.as_deref().ok_or("no market")?;
+        let p=&model.market.parameters;
+        let h=Self::decayed_memory(model,m,self.clock_ns)?;
+        use crate::joint::hawkes::EventKind;
+        let idx=[p.channel_index(EventKind::ConsumeBid).ok_or("missing bid")?,
+            p.channel_index(EventKind::ConsumeAsk).ok_or("missing ask")?];
+        let base=p.baseline(&z)?;
+        Ok(crate::joint::service_moments::ServiceDynamics {
+            base:idx.map(|i|base[i]),beta:p.beta.clone(),
+            initial:(0..p.beta.len()).map(|k|idx.map(|i|p.excitation[i].iter().zip(&h).map(|(a,v)|a[k]*v[k]).sum())).collect(),
+            impulses:p.beta.iter().enumerate().map(|(k,b)|idx.map(|j|idx.map(|i|p.excitation[i][j][k]*b))).collect(),
+        })
+    }
+
     pub(super) fn public_mid(&self, now: u64) -> Result<(f64, u64)> {
         self.public_cut(now).map(|(mid, until, _, _)| (mid, until))
     }
@@ -141,15 +159,18 @@ impl State {
     }
 
     /// Run after transport health advances, even on trades without an L2 change.
-    pub(super) fn observe_public_fair(&mut self) {
+    pub(super) fn observe_public_fair(&mut self) -> Option<(f64,u64)> {
+        let _span=crate::joint::timing::FAIR.start();
         let now=self.clock_ns;
-        let Some(m) = self.market.as_mut() else { return };
+        let Some(m) = self.market.as_mut() else { return self.public_mid(now).ok() };
         let market = Arc::make_mut(m);
         let mut evaluation = std::mem::take(&mut market.evaluation);
         let mut calibration = std::mem::take(&mut market.calibration);
+        let cut = self.public_cut(now).ok();
+        let quality = cut.as_ref().map(|v| (v.0,v.1));
         if let (Some(model), Some(m)) = (self.model.as_deref(), self.market.as_deref())
             && m.degraded.is_none()
-            && let Ok((mid, until, ticker, scope)) = self.public_cut(now)
+            && let Some((mid, until, ticker, scope)) = cut
         {
             // The two consumers share this exact cut. Neither forces a
             // decay on events where both have only outstanding windows.
@@ -161,7 +182,7 @@ impl State {
             calibration.observe_clock(model, now, mid, until);
             calibration.advance_labels(now, mid, until, features.and_then(|z| z.get(1)).copied());
             let update = observed.as_ref().map_err(Clone::clone).and_then(|v| v.as_deref().ok_or_else(|| "missing market features".to_owned()))
-                .and_then(|z| calibration.observe(model, now, mid, until, self.external_microprice(ticker, mid), z, &memory));
+                .and_then(|z| calibration.observe(model, now, mid, until, || self.external_microprice(ticker, mid), z, &memory));
             let live = match update {
                 Ok(live) => live,
                 Err(reason) => { calibration.refuse(reason); None }
@@ -178,6 +199,7 @@ impl State {
             m.calibration=calibration;
             m.evaluation=evaluation;
         }
+        quality
     }
 
     /// `ExecutionBelief::condition` on the authoritative order and command

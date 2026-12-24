@@ -286,187 +286,236 @@ impl ProjectedNaturalGradient {
             }
         }
     }
-    /// The minimizer x of (x − y)ᵀ RᵀR (x − y) over x_j ≥ 0 for
-    /// j ≥ `unconstrained`, by the primal active-set method: `held` marks
-    /// the coordinates at 0, whose multipliers are nonnegative at the
-    /// result. Keep R in square-root form even on a constrained face.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn project(
-        r: &[f64],
-        unconstrained: usize,
-        y: &[f64],
-        x: &mut Vec<f64>,
-        held: &mut Vec<bool>,
-        information: &mut Vec<f64>,
-        factor: &mut Vec<f64>,
-        free: &mut Vec<usize>,
-        offset: &mut Vec<f64>,
-    ) -> Result<Option<Identified>> {
-        let n = y.len();
-        if y.iter().any(|v| !v.is_finite()) {
-            return Err("online estimator: nonfinite projection input".into());
+    // Constrained Fisher step in physical coordinates. Every target owns its
+    // baseline, cap and excitation row. Decays and mark scales are shared.
+    // Apply the joint metric as R' (R p), never assemble a free-face Gram.
+    pub(super) fn bounded(r:&[f64], score:&[f64], lower:&[f64], groups:&[Vec<usize>])->Result<Vec<f64>> {
+        let n=score.len();
+        if n==0 || n.checked_mul(n)!=Some(r.len()) || lower.len()!=n ||
+            r.iter().chain(score).any(|x|!x.is_finite()) || lower.iter().any(|x|x.is_nan()||*x>0.) {
+            return Err("invalid bounded Fisher problem".into());
         }
-        x.clear();
-        x.extend(y.iter().enumerate().map(|(j, value)| if j >= unconstrained { value.max(0.0) } else { *value }));
-        held.clear();
-        held.extend(y.iter().enumerate().map(|(j, value)| j >= unconstrained && *value < 0.0));
-        if !held.contains(&true) {
-            return Ok(None);
+        // Exact support graph of the square-root rows. Sharing a row,
+        // including a silent compensator, forbids independent minimization.
+        let mut parent:Vec<_>=(0..n).collect();
+        fn root(p:&mut [usize],mut i:usize)->usize {
+            while p[i]!=i {p[i]=p[p[i]]; i=p[i];}
+            i
         }
-        // The model value at the last point a held coordinate was released
-        // from: a release that does not lower it is rounding, not descent.
-        let mut released_at = f64::INFINITY;
-        let singular = !Self::full_rank(r, n);
-        loop {
-            let _face = super::timing::FACE.start();
-            // z: the minimizer with the held coordinates at 0.
-            offset.clear();
-            offset.resize(n, 0.0);
-            let face = if singular {
-                // Minimum change in free coordinates solving
-                // R_F offset = R_held y_held in least squares.
-                factor.clear();
-                factor.extend_from_slice(r);
-                for (row, original) in factor.chunks_exact_mut(n).zip(r.chunks_exact(n)) {
-                    let mut target = 0.;
-                    for k in 0..n {
-                        if held[k] {
-                            target += original[k]*y[k];
-                            row[k] = 0.;
-                        }
-                    }
-                    for (v, &a) in offset.iter_mut().zip(row.iter()) { *v += a*target; }
-                }
-                let basis = Identified::new(factor,n);
-                basis.apply(offset)?;
-                Some(basis)
-            } else {
-                Self::factor_free(r, held, factor, free)?;
-                Self::backsolve_free(factor, held, free, offset, |k| y[k])?;
-                None
-            };
-            // The first bound the segment x → z meets.
-            let mut step = 1.0;
-            let mut blocking = None;
-            for j in unconstrained..n {
-                let target = y[j] + offset[j];
-                if !held[j] && target < 0.0 {
-                    // A strictly negative target can hit the bound even
-                    // when rounding makes the blocking fraction exactly one.
-                    let distance = x[j] - target;
-                    let fraction = if distance.is_finite() {
-                        x[j] / distance
-                    } else {
-                        1. / (1. - target / x[j])
-                    };
-                    if !fraction.is_finite() { return Err("invalid projection step".into()); }
-                    if fraction < step || (fraction == step && blocking.is_none()) {
-                        step = fraction;
-                        blocking = Some(j);
-                    }
-                }
-            }
-            for j in 0..n {
-                if !held[j] {
-                    let target = y[j] + offset[j];
-                    if !target.is_finite() { return Err("nonfinite projection target".into()); }
-                    let delta = target - x[j];
-                    let point = if blocking.is_none() || step == 1. { target }
-                        else if delta.is_finite() { x[j] + step * delta }
-                        else { (1. - step) * x[j] + step * target };
-                    if !point.is_finite() { return Err("nonfinite projection point".into()); }
-                    x[j] = if j >= unconstrained { point.max(0.) } else { point };
-                }
-            }
-            if let Some(j) = blocking {
-                x[j] = 0.0;
-                held[j] = true;
-                continue;
-            }
-            // Multipliers of the held coordinates: the model's gradient there.
-            // Evaluate ||R(x-y)||² and RᵀR(x-y) without subtracting
-            // nearly equal entries of a normal matrix.
-            information.clear();
-            information.extend((0..n).map(|i| {
-                (i..n).map(|j| r[i*n+j] * (x[j]-y[j])).sum::<f64>()
-            }));
-            let gradient = |a: usize| (0..=a).map(|k| r[k*n+a] * information[k]).sum::<f64>();
-            let value = information.iter().map(|z| z*z).sum::<f64>();
-            if !value.is_finite() {
-                return Err("online estimator: nonfinite information projection".into());
-            }
-            let mut release = None;
-            let mut lowest = 0.0;
-            for a in (0..n).filter(|&a| held[a]) {
-                let multiplier = gradient(a);
-                if !multiplier.is_finite() {
-                    return Err("online estimator: nonfinite projection multiplier".into());
-                }
-                if multiplier < lowest {
-                    lowest = multiplier;
-                    release = Some(a);
-                }
-            }
-            match release {
-                Some(a) if value < released_at => {
-                    released_at = value;
-                    held[a] = false;
-                }
-                _ => return Ok(face),
+        let mut owner=vec![None;n];
+        for (k,group) in groups.iter().enumerate(){
+            for &j in group {
+                if j>=n || owner[j].replace(k).is_some(){return Err("overlapping Fisher coordinates".into());}
             }
         }
-    }
-    /// Orthogonal row rotations on the existing square root. With F
-    /// the free coordinates and Z the held ones, Q R_F = [T; 0].
-    /// Apply the same rotations to R_Z for projection.
-    /// Factor the free columns directly to avoid squaring the condition number.
-    fn factor_free(r: &[f64], held: &[bool], factor: &mut Vec<f64>, free: &mut Vec<usize>) -> Result<()> {
-        let n = held.len();
-        free.clear();
-        free.extend((0..n).filter(|&j| !held[j]));
-        factor.clear();
-        factor.extend_from_slice(r);
-        // R is upper triangular. Before the first held column every
-        // column is already pivoted. Every subsequent rotation mixes
-        // rows whose entries in that prefix are identically zero.
-        let prefix = held.iter().position(|&h| h).unwrap_or(n);
-        for (i, &column) in free.iter().enumerate() {
-            for k in (i+1..=column).rev() {
-                let b = factor[k*n+column];
-                if b == 0.0 { continue; }
-                let a = factor[i*n+column];
-                let norm = a.hypot(b);
-                let (c, s) = (a / norm, b / norm);
-                let (top, bottom) = factor.split_at_mut(k*n);
-                let pivot_row = &mut top[i*n+prefix..(i+1)*n];
-                for (x, y) in pivot_row.iter_mut().zip(&mut bottom[prefix..n]) {
-                    let (u, v) = (*x, *y);
-                    *x = c.mul_add(u, s*v);
-                    *y = c.mul_add(v, -s*u);
-                }
-                factor[i*n+column] = norm;
-                factor[k*n+column] = 0.0;
+        if owner.contains(&None){return Err("missing Fisher coordinate".into());}
+        let mut scale=vec![0_f64;n];
+        let mut rows=Vec::new();
+        for (i,row) in r.chunks_exact(n).enumerate(){
+            let Some(first)=row[i..].iter().position(|&v|v!=0.).map(|j|j+i) else {continue};
+            let last=row.iter().rposition(|&v|v!=0.).unwrap();
+            let a=root(&mut parent,first);
+            for j in first..=last {
+                if row[j]==0. {continue;}
+                scale[j]=scale[j].hypot(row[j]);
+                let b=root(&mut parent,j);
+                parent[b]=a;
             }
-            let pivot = factor[i*n+column];
-            if !(pivot > 0.0 && pivot.is_finite()) {
-                return Err("online estimator: singular free information factor".into());
-            }
+            rows.push((first,&row[first..=last]));
         }
-        Ok(())
+        let mut blocks=std::collections::BTreeMap::<usize,Vec<usize>>::new();
+        for j in 0..n {
+            if !scale[j].is_finite() || (scale[j]==0. && score[j]!=0.) {return Err("unsupported Fisher score".into());}
+            if scale[j]!=0. {blocks.entry(root(&mut parent,j)).or_default().push(j);}
+        }
+        let mut result=vec![0.;n];
+        let mut local=vec![0;n];
+        let mut component_rows=vec![Vec::new();n];
+        for (first,row) in rows {
+            component_rows[root(&mut parent,first)].push((first,row));
+        }
+        for (&component,cols) in &blocks {
+            let indices=|v:&[f64]|cols.iter().map(|&j|v[j]).collect::<Vec<_>>();
+            let mut partition=vec![Vec::new();groups.len()];
+            for (k,&j) in cols.iter().enumerate() {
+                local[j]=k;
+                partition[owner[j].unwrap()].push(k);
+            }
+            let mut spans:Vec<(usize,std::borrow::Cow<'_,[f64]>)>=Vec::new();
+            for &(first,row) in &component_rows[component] {
+                let start=local[first];
+                let end=local[first+row.len()-1];
+                let values=if end-start+1==row.len() {
+                    std::borrow::Cow::Borrowed(row)
+                } else {
+                    std::borrow::Cow::Owned(cols[start..=end].iter().map(|&j|row[j-first]).collect())
+                };
+                spans.push((start,values));
+            }
+            let rows:Vec<_>=spans.iter().map(|(j,row)|(*j,row.as_ref())).collect();
+            let x=Self::solve_component(&rows,&indices(score),&indices(lower),&indices(&scale),&partition)?;
+            for (&j,v) in cols.iter().zip(x){result[j]=v;}
+        }
+        Ok(result)
     }
 
-    fn backsolve_free(
-        factor: &[f64], held: &[bool], free: &[usize], b: &mut [f64],
-        z: impl Fn(usize) -> f64,
-    ) -> Result<()> {
-        let n = held.len();
-        for (i, &f) in free.iter().enumerate().rev() {
-            let rhs = (0..n).filter(|&k| held[k]).map(|k| factor[i*n+k] * z(k)).sum::<f64>();
-            let cross = free[i+1..].iter().map(|&k| factor[i*n+k] * b[k]).sum::<f64>();
-            b[f] = (b[f] + rhs - cross) / factor[i*n+f];
-            if !b[f].is_finite() { return Err("online estimator: nonfinite information solve".into()); }
+    fn solve_component(rows:&[(usize,&[f64])],score:&[f64],lower:&[f64],scale:&[f64],groups:&[Vec<usize>])->Result<Vec<f64>>{
+        let n=score.len();
+        // Store contiguous nonzero runs once. All runs of a row share
+        // one inner product, including disjoint target and shared columns.
+        let mut runs = Vec::new();
+        fn row_dot(row:&[(usize,&[f64])],x:&[f64])->f64 {
+            row.iter().flat_map(|&(i,r)|r.iter().zip(&x[i..]).map(|(a,b)|a*b)).sum::<f64>()
         }
-        Ok(())
+        let mut ends = Vec::with_capacity(rows.len());
+        for &(base,row) in rows {
+            let mut j=0;
+            while j<row.len() {
+                if row[j]==0. { j+=1; continue; }
+                let start=j;
+                while j<row.len() && row[j]!=0. { j+=1; }
+                runs.push((base+start,&row[start..j]));
+            }
+            ends.push(runs.len());
+        }
+        let mut x=vec![0.;n];
+        let mut p=vec![0.;n];
+        let mut residual=vec![0.;n];
+        let mut tmp=vec![0.;n];
+        let mut face=vec![false;n];
+        let mut prev=0.;
+        let mut initial=0.;
+        let mut age=0;
+        let mut transitions=0;
+        // Propagate R*x using the R*p already evaluated for curvature.
+        // Re-anchor at every bound and before accepting any solution.
+        let mut image=vec![0.;ends.len()];
+        let mut ray=vec![0.;ends.len()];
+        let mut exact=true;
+        let mut rebuild=false;
+        let dot=|a:&[f64],b:&[f64]|a.iter().zip(b).map(|(u,v)|u*v).sum::<f64>();
+        loop {
+            let _span=super::timing::SWEEP.start();
+            residual.copy_from_slice(score);
+            // x starts at zero, so the first residual is exactly score.
+            if initial != 0. {
+                let mut start=0;
+                for (slot,&end) in image.iter_mut().zip(&ends) {
+                    let row=&runs[start..end];
+                    if rebuild {*slot=row_dot(row,&x);}
+                    let v=*slot;
+                    if v!=0. {
+                        for &(i,r) in row {
+                            for (a,&b) in residual[i..].iter_mut().zip(r) { *a-=b*v; }
+                        }
+                    }
+                    start=end;
+                }
+            }
+            if rebuild {exact=true; rebuild=false;}
+            if residual.iter().any(|g|!g.is_finite()) {return Err("nonfinite Fisher gradient".into());}
+            let mut changed=false;
+            let mut norm2=0.;
+            for group in groups {
+                let mut local=0.;
+                for &j in group {
+                    let active=x[j]<=lower[j] && (residual[j]<=0. || face[j]);
+                    changed|=face[j]!=active;
+                    face[j]=active;
+                    tmp[j]=if active||scale[j]==0. {0.} else {residual[j]/scale[j]};
+                    local+=tmp[j]*tmp[j];
+                }
+                norm2+=local;
+            }
+            if !norm2.is_finite(){return Err("nonfinite Fisher residual".into());}
+            if initial==0. { initial=norm2; }
+            if norm2<=initial*f64::EPSILON*f64::EPSILON.sqrt(){
+                if !exact {rebuild=true;prev=0.;continue;}
+                let mut released=false;
+                for j in 0..n {
+                    if face[j] && residual[j]>(initial*f64::EPSILON*f64::EPSILON.sqrt()).sqrt()*scale[j] {
+                        face[j]=false;
+                        released=true;
+                    }
+                }
+                if !released {return Ok(x);}
+                // Released coordinates enlarge the Krylov space. The old
+                // face's steps cannot count against this face's dimension.
+                age=0;
+                prev=0.;
+                continue;
+            }
+            // Inexact Newton direction. A fixed face has at most n independent
+            // conjugate directions. Never restart indefinitely on a weak mode.
+            if changed {
+                transitions+=1;
+                age=0;
+            }
+            if age==n || transitions>n {
+                if !exact {rebuild=true;prev=0.;continue;}
+                let predicted_twice=dot(score,&x)+dot(&residual,&x);
+                if predicted_twice.is_finite() && predicted_twice>0. {return Ok(x);}
+                return Err("unresolved projected Fisher residual".into());
+            }
+            let beta=if changed||age==0||prev==0. {0.} else {norm2/prev};
+            for j in 0..n {
+                p[j]=if scale[j]==0. {0.} else {tmp[j]/scale[j]+beta*p[j]};
+            }
+            let mut gain=dot(&residual,&p);
+            if gain<=0. || (0..n).any(|j|x[j]<=lower[j]&&p[j]<0.) {
+                for j in 0..n { p[j]=if scale[j]==0. {0.} else {tmp[j]/scale[j]}; }
+                gain=dot(&residual,&p);
+            }
+            let mut start=0;
+            let mut curvature=0.;
+            for (slot,&end) in ray.iter_mut().zip(&ends) {
+                let v=row_dot(&runs[start..end],&p);
+                *slot=v;
+                curvature+=v*v;
+                start=end;
+            }
+            let mut step=gain/curvature;
+            let mut hit=None;
+            for j in 0..n {
+                if p[j]<0. {
+                    let bound=(lower[j]-x[j])/p[j];
+                    if bound<=step {step=bound;hit=Some(j);}
+                }
+            }
+            if !step.is_finite()||step<=0. {return Err("invalid Fisher ray".into());}
+            for j in 0..n {
+                let v=x[j]+step*p[j];
+                if !v.is_finite(){return Err("nonfinite Fisher coordinate".into());}
+                if v<lower[j] {rebuild=true;}
+                x[j]=if hit==Some(j){lower[j]}else{v.max(lower[j])};
+            }
+            exact=false;
+            rebuild|=hit.is_some();
+            if !rebuild {
+                for (v,d) in image.iter_mut().zip(&ray) {*v+=step*d;}
+            }
+            prev=if rebuild {0.}else{norm2};
+            age+=1;
+        }
+    }
+
+    #[cfg(test)]
+    fn project(r:&[f64], free:usize,y:&[f64])->Result<Vec<f64>> {
+        let n=y.len();
+        let unit=r.iter().fold(f64::MIN_POSITIVE,|a,x|a.max(x.abs()));
+        let r:Vec<_>=r.iter().map(|x|x/unit).collect();
+        let mut x=y.to_vec();
+        for a in &mut x[free..] {*a=a.max(0.);}
+        let mut g=vec![0.;n];
+        for row in r.chunks_exact(n) {
+            let v=(0..n).map(|i|row[i]*(y[i]-x[i])).sum::<f64>();
+            for i in 0..n {g[i]+=v*row[i];}
+        }
+        let mut lower:Vec<_>=x.iter().map(|a|-a).collect();
+        lower[..free].fill(f64::NEG_INFINITY);
+        let d=Self::bounded(&r,&g,&lower,&[(0..n).collect()])?;
+        for (v,step) in x.iter_mut().zip(d) {*v+=step;}
+        Ok(x)
     }
     /// Solve RᵀR x = b in place by triangular substitution.
     /// The returned squared whitened norm equals the original bᵀ(RᵀR)⁻¹b.
@@ -1809,8 +1858,15 @@ pub(crate) struct Identified {
 }
 impl Identified {
     pub(crate) fn new(r:&[f64], n:usize)->Self {
-        let mut rows: Vec<_> = r.chunks_exact(n).map(<[f64]>::to_vec).collect();
-        let norm = |v:&[f64]| v.iter().fold(0f64,|a,&b|a.hypot(b));
+        let width=n;
+        if width==0 {return Self{q:vec![],triangle:vec![]};}
+        let mut rows:Vec<_>=r.chunks_exact(width)
+            .filter(|row|row.iter().any(|&x|x!=0.)).map(<[f64]>::to_vec).collect();
+        // Scale before squaring so extreme finite columns retain their rank.
+        let norm=|v:&[f64]| {
+            let scale=v.iter().fold(0f64,|a,b|a.max(b.abs()));
+            if scale==0. {0.} else {scale*v.iter().map(|x|(x/scale).powi(2)).sum::<f64>().sqrt()}
+        };
         let tolerance = f64::EPSILON * n as f64 * rows.iter().map(|v|norm(v)).fold(0.,f64::max);
         let mut q = vec![];
         while let Some((i,len)) = rows.iter().enumerate().map(|(i,v)|(i,norm(v)))
@@ -1828,7 +1884,7 @@ impl Identified {
         }
         let mut triangle = vec![0.;q.len()*q.len()];
         let mut row = vec![0.;q.len()];
-        for v in r.chunks_exact(n) {
+        for v in r.chunks_exact(width) {
             for (out,b) in row.iter_mut().zip(&q) { *out = Self::dot(b,v); }
             ProjectedNaturalGradient::rank_one(&mut triangle,&mut row);
         }
@@ -1893,17 +1949,8 @@ fn sandwich_discounts_diagonal_and_cross_scores_twice() {
 }
 
 #[test]
-fn constrained_singular_projection_reuses_the_actual_free_face() {
-    let mut x = Vec::new();
-    let mut held = Vec::new();
-    // One observation constrains w + A. A >= 0 forces w down by 2.
-    let basis = ProjectedNaturalGradient::project(
-        &[1.,1.,0.,0.], 1, &[1.,-2.], &mut x, &mut held,
-        &mut vec![], &mut vec![], &mut vec![], &mut vec![],
-    ).unwrap().unwrap();
-    assert_eq!(x, [-1.,0.]);
-    assert_eq!(held, [false,true]);
-    assert_eq!(basis.reject(&[1.,1.]), [0.,1.]);
+fn constrained_singular_projection_moves_the_free_intercept() {
+    assert_eq!(ProjectedNaturalGradient::project(&[1.,1.,0.,0.],1,&[1.,-2.]).unwrap(),[-1.,0.]);
 }
 
 #[test]
@@ -1973,5 +2020,126 @@ fn frozen_packets_move_memory_and_information_without_reestimating_the_seed() {
         assert_eq!(memory.time, now);
         assert!(memory.h.iter().flatten().any(|&h| h > 0.));
         assert!(filter.stats.estimator.information_factors.iter().flatten().any(|&x| x != 0.));
+    }
+}
+
+#[test]
+fn constrained_columns_handle_extreme_units_and_zero_information() {
+    for v in [1e-250,1e250] {
+        assert_eq!(ProjectedNaturalGradient::project(&[v,v,0.,0.],1,&[1.,-2.]).unwrap(),[-1.,0.]);
+    }
+    assert_eq!(ProjectedNaturalGradient::project(&[0.;4],0,&[-1.,2.]).unwrap(),[0.,2.]);
+}
+
+#[test]
+fn correlated_held_block_needs_simultaneous_release() {
+    // At the clipped origin the three multipliers are (3,-2,-2).
+    // Solving either released coordinate alone leaves the peer violated.
+    let r=[1.,-1.,-1., 0.,1.,0., 0.,0.,1.];
+    let x=ProjectedNaturalGradient::project(&r,0,&[-5.,-1.,-1.]).unwrap();
+    assert_eq!(x[0],0.);
+    for a in &x[1..] { assert!((a-2./3.).abs() <= 8.*f64::EPSILON); }
+}
+
+#[test]
+fn fisher_block_kkt_for_mixed_sign_couplings() {
+    for a in -3..=3 {
+        for b in -3..=3 {
+            for c in -3..=3 {
+                let r=[1.,a as f64,b as f64,0.,1.,c as f64,0.,0.,1.];
+                for y in [[-3.,-2.,-1.],[1.,-2.,-3.],[-1.,2.,-1.],[-2.,-1.,1.]] {
+                    let x=ProjectedNaturalGradient::project(&r,0,&y).unwrap();
+                    let residual:Vec<f64>=r.chunks_exact(3).map(|row|
+                        (0..3).map(|j| row[j]*(x[j]-y[j])).sum()).collect();
+                    for j in 0..3 {
+                        let g:f64=(0..3).map(|i| r[3*i+j]*residual[i]).sum();
+                        assert!(x[j]>=0. && g>=-1e-10 && (x[j]*g).abs()<1e-10,
+                            "R={r:?}, y={y:?}, x={x:?}, gradient[{j}]={g}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn target_groups_keep_shared_pressure_and_zero_information_unknown() {
+    // X'X = [[1,1],[1,2]], optimum (1,1); dropping the coupling gives (2,1.5).
+    let solve=|groups:&[Vec<usize>]|ProjectedNaturalGradient::bounded(
+        &[1.,1.,0.,1.],&[2.,3.],&[0.;2],groups).unwrap();
+    let split=solve(&[vec![0],vec![1]]);
+    let joined=solve(&[vec![0,1]]);
+    for i in 0..2 {
+        assert!((split[i]-1.).abs()<1e-12);
+        assert_eq!(split[i],joined[i]);
+    }
+    assert!(ProjectedNaturalGradient::bounded(&[0.],&[1.],&[0.],&[vec![0]]).is_err());
+}
+
+#[test]
+fn weak_shared_mode_returns_feasible_joint_ascent() {
+    let e=f64::EPSILON.sqrt();
+    let r=[1.,1.,1., 0.,e,0., 0.,0.,e];
+    let score=[1.,1.+e,1.-e];
+    let x=ProjectedNaturalGradient::bounded(&r,&score,&[0.,-1.,-1.],
+        &[vec![0],vec![1],vec![2]]).unwrap();
+    assert!(x[0]>=0. && x[1]>=-1. && x[2]>=-1.);
+    let gain=score.iter().zip(&x).map(|(a,b)|a*b).sum::<f64>();
+    let cost=r.chunks_exact(3).map(|row|row.iter().zip(&x).map(|(a,b)|a*b).sum::<f64>().powi(2)).sum::<f64>();
+    assert!(2.*gain>cost);
+}
+
+
+#[test]
+fn interleaved_independent_rows_preserve_joint_column_support() {
+    let r=[1.,0.,1.,0., 0.,2.,0.,0., 0.,0.,1.,0., 0.,0.,0.,0.];
+    let x=ProjectedNaturalGradient::bounded(&r,&[2.,-4.,3.,0.],&[0.,-0.5,0.,0.],
+        &[vec![0,1],vec![2,3]]).unwrap();
+    for (a,b) in x.iter().zip([1.,-0.5,1.,0.]) {assert!((a-b).abs()<1e-12);}
+    assert!(ProjectedNaturalGradient::bounded(&r,&[0.;4],&[0.;4],&[vec![0,1,1,2,3]]).is_err());
+}
+
+#[test]
+fn disjoint_runs_in_one_fisher_row_still_share_curvature() {
+    // R x = (4,2,3). Splitting the two nonzero runs as independent
+    // observations would incorrectly give x0=4 and x2=3.5.
+    let x = ProjectedNaturalGradient::bounded(
+        &[1.,0.,1., 0.,1.,0., 0.,0.,1.], &[4.,2.,7.], &[0.;3],
+        &[vec![0],vec![1],vec![2]],
+    ).unwrap();
+    for (actual,want) in x.iter().zip([1.,2.,3.]) {
+        assert!((actual-want).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn coupled_fisher_known_solution() {
+    // Observed three-level fit dimension. Synthetic triangular square root,
+    // known unconstrained optimum; this is not a production fit timer.
+    let n=722;
+    let mut r=vec![0.;n*n];
+    let mut score=vec![0.;n];
+    let mut goal=vec![0.;n];
+    for (i,x) in goal.iter_mut().enumerate(){*x=1.+(i%3) as f64;}
+    for (i,row) in r.chunks_mut(n).enumerate(){
+        row[i]=1.;
+        for j in i+1..n {row[j]=1./(1+j-i) as f64;}
+        let v:f64=row.iter().zip(&goal).map(|(a,b)|a*b).sum();
+        for (a,b) in score.iter_mut().zip(row){*a+=v* *b;}
+    }
+    let now=std::time::Instant::now();
+    let x=ProjectedNaturalGradient::bounded(&r,&score,&vec![0.;n],&[(0..n).collect()]).unwrap();
+    eprintln!("coupled solve {:?}",now.elapsed());
+    assert!(x.iter().zip(goal).all(|(a,b)|(a-b).abs()<1e-8));
+}
+
+#[test]
+fn interleaved_independent_fisher_components_share_no_rows() {
+    // Components {0,2} and {1,3}. Neither component occupies a single slice.
+    let r=[1.,0.,1.,0., 0.,1.,0.,-1., 0.,0.,1.,0., 0.,0.,0.,1.];
+    let x=ProjectedNaturalGradient::bounded(&r,&[4.,-2.,7.,6.],&[0.;4],
+        &[vec![0,1],vec![2,3]]).unwrap();
+    for (v,expected) in x.iter().zip([1.,2.,3.,4.]) {
+        assert!((v-expected).abs()<1e-12);
     }
 }
