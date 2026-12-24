@@ -1,0 +1,2 @@
+../core13 {'pairs': 30302, 'writer_conflicts': 10513, 'receipt_conflicts': 0, 'maximum_inversion_ns': 371093865}
+. {'pairs': 32575, 'writer_conflicts': 10807, 'receipt_conflicts': 0, 'maximum_inversion_ns': 168233413}

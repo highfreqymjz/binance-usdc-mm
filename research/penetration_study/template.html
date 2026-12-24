@@ -1,0 +1,27 @@
+<!doctype html><html lang="zh"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>ETHUSDC · FIFO 队位穿透曲线</title>
+<style>
+*{box-sizing:border-box}body{max-width:1080px;margin:30px auto;padding:0 22px;background:#f6f6f1;color:#152f38;font:15px/1.55 system-ui;font-variant-numeric:tabular-nums}h1{font-size:clamp(24px,4vw,36px);margin:6px 0}small,p{color:#49616c}header{font-weight:650;color:#007c75;letter-spacing:2px}section{background:white;border:1px solid #dbe0df;border-radius:12px;padding:16px;margin:14px 0}.row{display:flex;gap:14px;flex-wrap:wrap}label{flex:1;min-width:130px}input,select{display:block;font:inherit;width:100%;padding:7px;color:inherit;background:white;border:1px solid #becbcb;border-radius:6px}table{width:100%;border-collapse:collapse}td,th{text-align:right;padding:6px;border-bottom:1px solid #e4e9e8}th:first-child,td:first-child{text-align:left}td:nth-child(2),b{color:#067971}td:nth-child(3),em{color:#ad5522;font-style:normal}svg{width:100%;display:block}h3{margin:6px 0}.key{float:right}strong{font-size:17px}
+</style><header>ETHUSDC　/　CORE 8–12</header><h1>哪一手还能覆盖成交后的价格变化？</h1><p>首次 BBO 变价为止 · 严格排除终止毫秒 · 买卖方向统一为正值有利 · 1 手 = 0.001 ETH</p>
+<section><div class=row><label>录制<select id=run><option value=0>五轮合并</option><option>8</option><option>9</option><option>10</option><option>11</option><option>12</option></select></label><label>方向<select id=side><option value=both>买卖侧合并</option><option value=bid>Bid 买入</option><option value=ask>Ask 卖出</option></select></label><label>队前量 a（手）<input id=rank type=number value=0 min=0 max=20000000></label><label>挂单量 r（手）<input id=size type=number value=14 min=1 max=20000000></label></div>
+<p id=note></p><table><thead><tr><th>固定队位代理</th><th>实际公开标签</th><th>逐次预测均值</th></tr></thead><tbody id=vals></tbody></table></section>
+<section><span class=key><b>━ 实际</b>　<em>┄ 预测</em></span><h3>从队首开始的逐手边际</h3><small>横轴为第 u+1 手之前的数量，按 log(1+u) 展示。蓝色带为选中的订单。点击曲线可设队前量。</small><div id=charts></div></section>
+<p>每个预测只使用此前已成熟数据，按变价、同价更新、成交到达分组并向总体收缩。预测条件均值按预测成交量加权。成交概率指有正服务穿透的起点比例。每个起点等权，同价代可重复出现，不能将标记相加为策略盈亏。固定队位为假设位置，不保证当时能排到。无样本的条件均值显示为 —。未计私人队位、真实下单延迟、费用、库存退出或市场冲击。</p>
+<script>
+const [d,support]=/*DATA*/;
+const el=id=>document.getElementById(id),fmt=(x,k=4)=>isFinite(x)?x.toFixed(k):'—'
+function render(){
+const id=el('side').value+el('run').value,a=Math.max(0,Math.floor(+el('rank').value)),r=Math.max(1,Math.floor(+el('size').value)),rows=d[id],at=u=>rows.find(z=>z[0]<=u&&z[1]>u)||Array(8).fill(0),m=at(a),e=at(a+r-1),b=at(a+r),sum=i=>rows.reduce((p,z)=>p+z[i]*Math.max(0,Math.min(a+r,z[1])-Math.max(a,z[0])),0),h=support[id].find(z=>z[0]<=a&&z[1]>a)||[0,0,0,0]
+el('note').textContent='发生穿透的侧别起点 '+h[2]+' 个，涉及 '+h[3]+' 个价代。'+(r<14?'不足 14 手，仅作边际诊断。':'')+(h[3]<30?' 尾部样本稀少。':'')
+el('vals').innerHTML=[['正成交概率',i=>fmt(m[i]*100,3)+'%'],['完全成交概率',i=>fmt(e[i]*100,3)+'%'],['平均成交量（手）',i=>fmt(sum(i))],['成交条件价格变化（tick）',i=>fmt(sum(i+1)/sum(i))],['每成交手毛价值（tick）',i=>fmt(sum(i+2)/sum(i))],['每起点毛价值（tick·手）',i=>fmt(sum(i+2))],['再加一手的增量（tick·手）',i=>fmt(b[i+2],6)]].map(([n,f])=>'<tr><td>'+n+'</td><td>'+f(2)+'</td><td>'+f(5)+'</td></tr>').join('')
+let top=rows.at(-1)[1],X=u=>76+872*Math.log1p(Math.min(u,top))/Math.log1p(top)
+el('charts').innerHTML=[['穿透概率（%）',(z,i)=>100*z[i]],['该手成交时的毛价值（tick）',(z,i)=>z[i+2]/z[i]],['该手每起点的边际价值（tick·手）',(z,i)=>z[i+2]]].map(([name,f])=>{
+ let v=rows.flatMap(z=>[f(z,2),f(z,5)]).filter(Number.isFinite),min=Math.min(0,...v),max=Math.max(0,...v),Y=x=>158-141*(x-min)/(max-min)
+ let s='<svg viewBox="0 0 970 200"><rect x="'+X(a)+'" y="15" width="'+Math.max(2,X(a+r)-X(a))+'" height="145" fill="#d4eafe"/>'
+ for(let y of new Set([min,(min+max)/2,max,0]))s+='<path stroke="#ccd7d8" d="M76 '+Y(y)+'H948"/><text x="69" text-anchor="end" y="'+(Y(y)+4)+'">'+fmt(y,3)+'</text>'
+ for(let t of [0,10,100,1000,10000,100000])if(t<top)s+='<text text-anchor="middle" x="'+X(t)+'" y="184">'+t+'</text>'
+ for(let i of [2,5]){let p='';for(let z of rows){let y=f(z,i);if(isFinite(y))p+=(p?'L':'M')+X(z[0])+','+Y(y)+'H'+X(z[1])}s+='<path d="'+p+'" fill="none" stroke="'+(i==2?'#067971':'#c56931')+'" stroke-width="2" stroke-dasharray="'+(i==2?'none':'6 4')+'"/>'}
+ return '<h3>'+name+'</h3>'+s+'</svg>'}).join('')
+ document.querySelectorAll('svg').forEach(s=>s.onclick=event=>{let box=s.getBoundingClientRect();el('rank').value=Math.max(0,Math.round(Math.expm1(((event.clientX-box.left)/box.width*970-76)/872*Math.log1p(top))));render()})
+}
+document.querySelectorAll('input,select').forEach(e=>e.oninput=render);render()
+</script></html>

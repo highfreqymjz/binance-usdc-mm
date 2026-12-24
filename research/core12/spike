@@ -1,0 +1,23 @@
+1798011000 854 Counter({'bookTicker': 822, 'aggTrade': 22, 'depthUpdate': 9, 'markPriceUpdate': 1})
+ms by event [('depthUpdate', 12.721), ('markPriceUpdate', 0.372), ('bookTicker', 259.526), ('aggTrade', 6.934)]
+service total,apply,lifecycle ms 279.553359 253.015678 24.734379
+study wall/cpu/wait ms [1024.751976  364.751806  140.597053]
+trader-learning wall/cpu/wait ms [1024.811699  681.58723   342.364921]
+trader-observe wall/cpu/wait ms [1024.835346  820.328011  106.289645]
+public-cuts wall/cpu/wait ms [1024.856029   37.847431  271.766107]
+1798011001 475 Counter({'bookTicker': 460, 'depthUpdate': 9, 'aggTrade': 5, 'markPriceUpdate': 1})
+ms by event [('depthUpdate', 14.878), ('markPriceUpdate', 1.909), ('bookTicker', 369.251), ('aggTrade', 9.144)]
+service total,apply,lifecycle ms 395.181952 270.828761 122.312625
+study wall/cpu/wait ms [1011.970263  155.352844  103.368078]
+trader-learning wall/cpu/wait ms [1011.929006  917.420905   94.531176]
+trader-observe wall/cpu/wait ms [1011.953424  900.708462  110.635125]
+public-cuts wall/cpu/wait ms [1011.942029    4.848498  129.096005]
+1798011002 273 Counter({'bookTicker': 259, 'depthUpdate': 10, 'aggTrade': 3, 'markPriceUpdate': 1})
+ms by event [('depthUpdate', 25.925), ('markPriceUpdate', 0.177), ('bookTicker', 226.021), ('aggTrade', 0.28)]
+service total,apply,lifecycle ms 252.402834 223.574426 28.270579
+study wall/cpu/wait ms [1002.199147  116.513126   15.642314]
+trader-learning wall/cpu/wait ms [1002.273413  886.494287  114.340444]
+trader-observe wall/cpu/wait ms [1002.300456  949.356218   41.881879]
+public-cuts wall/cpu/wait ms [1002.323258   10.625589   89.466812]
+installs near spike
+install records checked 0

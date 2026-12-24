@@ -1,0 +1,19 @@
+exact shared fps counts 173
+frames 52309 mean of within-count means apply/total ms [ 0.35214669 41.26668499]
+frames 51899 mean of within-count means apply/total ms [0.31906591 4.38191235]
+backtrack_likelihood 625 0.3917 626.691 9.457
+core_commit 333974 40.6356 121.673 28.096
+core_copy 333974 11.6575 34.905 23.055
+core_derive 333973 0.2785 0.834 2.237
+core_fair 172398 8.3811 48.615 21.559
+core_reduce 333973 6.8195 20.419 27.991
+cross_in_update 346356 58.499 168.898 25.733
+fisher_direction 60 221.5851 3693085.199 193973.753
+fisher_pass 62 2.1904 35328.679 589.934
+fit 5 226.0598 45211954.705 194963.611
+projection_sweep 7740 562.8153 72715.158 1110.322
+shape_covariance 5 0.7703 154063.097 603.521
+update 346356 116.1135 335.243 32.217
+parameter_installs 3 225.805868246 369.38546843700004
+model_installs 12 255.872790695 339.31854598800004
+unfinished {'channels': 18, 'completed_at_cut': None, 'cut': 154354, 'elapsed_ns': None, 'first_publication_cut': None, 'records': 1879, 'rejection': None, 'solver': None, 'window_ns': 4285876083}

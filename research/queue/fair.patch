@@ -1,0 +1,101 @@
+diff --git a/crates/mm-core/src/control/fair.rs b/crates/mm-core/src/control/fair.rs
+index 0c4a6e1..7f5557f 100644
+--- a/crates/mm-core/src/control/fair.rs
++++ b/crates/mm-core/src/control/fair.rs
+@@ -136,6 +136,21 @@ pub struct Fair {
+     pub ordinary_fraction: [Option<f64>; 2],
+ }
+ 
++// Entry can consume public volume until the inventory support ends.
++// A shorter quote or funding horizon limits price exposure only.
++fn release_cut(delay_ns: u64, through_ns: u64) -> u64 {
++    delay_ns.min(through_ns)
++}
++
++#[test]
++fn unavailable_service_includes_delays_beyond_the_quote_cut() {
++    // One unit/ns, quote ends at 3, inventory support at 10.
++    // Capping both atoms at 3 would incorrectly report 7.5 units.
++    let available = [2, 12].map(|lag| 10 - release_cut(lag, 10));
++    assert_eq!(available, [8, 0]);
++    assert_eq!(available.iter().sum::<u64>() / 2, 4);
++}
++
+ impl LevelForecast {
+     pub(crate) fn exit_volume(&self, s: usize, planned: bool) -> Option<f64> {
+         let cost = if planned { self.entry_cost[s]? } else { 0. };
+@@ -155,14 +170,12 @@ impl LevelForecast {
+             return Some(0.);
+         }
+         let release = self.release[s].as_ref()?;
+-        let (j, per_event, mut hi, volume) = (
++        let (j, per_event, mut hi) = (
+             release.channel,
+             release.lots_per_mark,
+             release.through_ns,
+-            release.lots,
+         );
+-        let goal = lots + if planned { self.entry_cost[s]? } else { 0. };
+-        if goal > volume || per_event <= 0. {
++        if lots > self.exit_volume(s, planned)? || per_event <= 0. {
+             return None;
+         }
+         let delays = if planned {
+@@ -174,7 +187,7 @@ impl LevelForecast {
+             atoms
+                 .iter()
+                 .map(|&(seconds, w)| {
+-                    Some((clock.count(j, ((seconds * 1e9).ceil() as u64).min(release.through_ns))?, w / mass))
++                    Some((clock.count(j, release_cut((seconds * 1e9).ceil() as u64, release.through_ns))?, w / mass))
+                 })
+                 .collect::<Option<Vec<_>>>()?
+         } else {
+@@ -495,6 +508,7 @@ impl<'a> Projection<'a> {
+         let mut timing = Vec::new();
+         let mut side_lag_ns = [0; 2];
+         let mut early = vec![0.; base.len()];
++        let mut before_entry = vec![0.; base.len()];
+         let mut lag_qv = 0_f64;
+ 
+         let inventory_horizon_ns = support_ns(response.maximum_seconds)?;
+@@ -559,6 +573,7 @@ impl<'a> Projection<'a> {
+                 let mut atom_mass = 0.;
+                 let mut impact_variance = [0_f64; 2];
+                 let mut integrated = vec![0.; base.len()];
++                let mut beyond_cut = vec![0.; base.len()];
+                 for &(seconds, w) in atoms {
+                     let ns = (seconds * 1e9).ceil() as u64;
+                     // Beyond support the event cannot contribute service.
+@@ -566,6 +581,15 @@ impl<'a> Projection<'a> {
+                     let probability = w / mass;
+                     let supported = ns.min(upper);
+                     let counts = integrate(supported)?;
++                    // Preserve the quote cut for depth projection and latency QV.
++                    // Only exit service loses additional volume after that cut.
++                    let entry_end = release_cut(ns, inventory_horizon_ns);
++                    if operation != 1 && entry_end > supported {
++                        let at_entry = integrate(entry_end)?;
++                        for (j, extra) in beyond_cut.iter_mut().enumerate() {
++                            *extra += probability * (at_entry[j] - counts[j]);
++                        }
++                    }
+                     mean_ns += probability * ns as f64;
+                     second_ns += probability * (supported as f64).powi(2);
+                     last_ns = last_ns.max(ns);
+@@ -672,6 +696,7 @@ impl<'a> Projection<'a> {
+                         if resting == side {
+                             active[j] = flow[j];
+                             early[j] = integrated[j];
++                            before_entry[j] = integrated[j] + beyond_cut[j];
+                         }
+                     }
+                 }
+@@ -751,7 +776,7 @@ impl<'a> Projection<'a> {
+                             lots: volume,
+                         });
+                         if entry_clock_supported[s] {
+-                            row.entry_cost[s] = Some(early[j] * per_event);
++                            row.entry_cost[s] = Some(before_entry[j] * per_event);
+                             row.service[s] = Some(active[j] * per_event);
+                         }
+                         row.public_service[s] = Some(total[j] * per_event);

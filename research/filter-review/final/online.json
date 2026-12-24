@@ -1,0 +1,132 @@
+[
+  {
+    "i": "1024",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": true,
+    "edge": -0.5
+  },
+  {
+    "i": "1174",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": true,
+    "edge": -0.5
+  },
+  {
+    "i": "10073",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": true,
+    "edge": 1.0
+  },
+  {
+    "i": "20698",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": false,
+    "edge": 1.0
+  },
+  {
+    "i": "20856",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": false,
+    "edge": 1.0
+  },
+  {
+    "i": "26482",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": true,
+    "edge": 0.0
+  },
+  {
+    "i": "33324",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": true,
+    "edge": -0.5
+  },
+  {
+    "i": "34008",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": false,
+    "edge": 1.5
+  },
+  {
+    "i": "38457",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": true,
+    "edge": -0.5
+  },
+  {
+    "i": "41461",
+    "side": 1,
+    "obsolete": true,
+    "stale": true,
+    "censored": false,
+    "cross": false,
+    "touch": false,
+    "edge": 0.0
+  },
+  {
+    "i": "43828",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": false,
+    "edge": 1.5
+  },
+  {
+    "i": "46449",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": false,
+    "edge": 1.5
+  },
+  {
+    "i": "49453",
+    "side": 1,
+    "obsolete": false,
+    "stale": false,
+    "censored": false,
+    "cross": false,
+    "touch": false,
+    "edge": 1.5
+  }
+]

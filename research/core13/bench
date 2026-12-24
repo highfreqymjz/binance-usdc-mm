@@ -1,0 +1,160 @@
+pre-test
+
+running 1 test
+coupled solve 34.415125ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 177 filtered out; finished in 0.04s
+
+post-test
+
+running 1 test
+coupled solve 19.019833ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.02s
+
+pre-test
+
+running 1 test
+coupled solve 33.5285ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 177 filtered out; finished in 0.03s
+
+post-test
+
+running 1 test
+coupled solve 18.147875ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.02s
+
+pre-test
+
+running 1 test
+coupled solve 33.715375ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 177 filtered out; finished in 0.03s
+
+post-test
+
+running 1 test
+coupled solve 17.870083ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.02s
+
+pre-test
+
+running 1 test
+coupled solve 33.48725ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 177 filtered out; finished in 0.03s
+
+post-test
+
+running 1 test
+coupled solve 18.397ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.02s
+
+pre-test
+
+running 1 test
+coupled solve 33.760333ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 177 filtered out; finished in 0.03s
+
+post-test
+
+running 1 test
+coupled solve 18.170292ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.02s
+
+pre-test
+
+running 1 test
+coupled solve 33.239833ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 177 filtered out; finished in 0.03s
+
+post-test
+
+running 1 test
+coupled solve 18.660083ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.02s
+
+pre-test
+
+running 1 test
+coupled solve 35.074916ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 177 filtered out; finished in 0.04s
+
+post-test
+
+running 1 test
+coupled solve 18.662333ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.02s
+
+pre-test
+
+running 1 test
+coupled solve 34.386792ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 177 filtered out; finished in 0.04s
+
+post-test
+
+running 1 test
+coupled solve 18.490958ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.02s
+
+pre-test
+
+running 1 test
+coupled solve 33.786541ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 177 filtered out; finished in 0.03s
+
+post-test
+
+running 1 test
+coupled solve 17.834334ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.02s
+
+pre-test
+
+running 1 test
+coupled solve 34.345458ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 177 filtered out; finished in 0.04s
+
+post-test
+
+running 1 test
+coupled solve 18.411ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.02s
+

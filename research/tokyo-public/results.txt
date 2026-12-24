@@ -1,0 +1,51 @@
+reports 65 installed 55 first s 50.216650451
+wire events Counter({'bookTicker': 13895, 'depthUpdate': 2135, 'markPriceUpdate': 300, 'aggTrade': 230})
+{'model_installs': 200, 'parameter_installs': 11, 'last_error': None, 'resynchronizations': 0, 'last_resync_error': None}
+{'backlog_maximum_lag_ns': 446889244, 'backlog_maximum_records': 106, 'queue_overflows': 0}
+paired [(137, -1.3877564886546576), (210, 0.01412472587047416), (86, -0.09251729265875167), (228, -2.5766545940876093), (196, -1.3882303191263154), (292, -1.8080456289914058), (174, -1.3671187823812994), (67, -2.300377271815223)]
+last {'fits_started': 12, 'fits_refused': 0, 'last_refusal': None, 'trainer_qualified': True, 'selected_frozen': True}
+last fit {'cut': 29816, 'window_ns': 17875691353, 'channels': 6, 'records': 1077, 'elapsed_ns': None, 'completed_at_cut': None, 'first_publication_cut': None, 'solver': None, 'rejection': None}
+selected labels 121 moves 23 inc n 119 inc moves 23 skills {'M0': 0.0, 'M1': -11.5709, 'M2': -1.505, 'M1_residual': -11.6782} delta {'n': 119, 'skill': -0.0009616251293480538, 'gain_ticks2': -0.06330076230811699} disjoint {'n': 107, 'skill': 0.09574293980035842, 'gain_ticks2': 4.7257110239823135}
+decomp {'n': 121, 'mse': 0.49494237548450026, 'count': 0.28101280676030993, 'identified_n': 116, 'signed_mse': {'count': 0.13836040782662748, 'state': 0.064326153203857, 'stationary': -0.015285298758221471, 'remainder': 0.16389491546716536}, 'terms': {'count': 0.27083784192482796, 'state': 0.27625560004455574, 'stationary': 0.2209087422543758, 'remainder': 0.30799148910306096, 'count__state': 0.043076880617247036, 'count__stationary': -0.3434534140847304, 'count__remainder': 0.035421665271082294, 'state__stationary': -0.1361278148481176, 'state__remainder': -0.3308079594505269, 'stationary__remainder': 0.007193146907653437}, 'identified_mse': 0.3512961777394283, 'identity_max_abs_error': 4.440892098500626e-16} gross {'n': 121, 'skill': -0.5422986763765745, 'gain_ticks2': -32.477198008058565}
+adverse {'selected': 121, 'matched': 109, 'overlap': 12}
+bid {'n': 109, 'consuming': 17, 'effective_volume_windows': 4.947557179929928, 'public_weighted_edge_ticks': -0.5466631523458091, 'signed_selection_ticks': -0.9732686569329653, 'largest_loss_share': 0.6413418026321253}
+M1 13 5 20 10 0.9946957615737768
+M1_residual 21 11 12 4 0.7124731719117552
+M2 11 4 22 11 1.0618005290866015
+ask {'n': 109, 'consuming': 15, 'effective_volume_windows': 3.076411646233566, 'public_weighted_edge_ticks': -0.6311949604679565, 'signed_selection_ticks': -1.2045894558808004, 'largest_loss_share': 0.5534862385321101}
+M1 15 2 24 5 1.2414470212397177
+M1_residual 15 3 24 4 0.9539545705561792
+M2 18 2 21 5 1.1577378702302294
+50 labels 2507 moves 88 inc n 2488 inc moves 87 skills {'M0': 0.0, 'M1': 3.5337, 'M2': 0.0443, 'M1_residual': 3.3981} delta {'n': 2488, 'skill': -0.0014061835899485953, 'gain_ticks2': -0.12615381332663844} disjoint {'n': 2488, 'skill': -0.0014061835899485953, 'gain_ticks2': -0.12615381332663844}
+decomp {'n': 2507, 'mse': 0.037478567461845115, 'count': 0.007609958509375603, 'identified_n': 2086, 'signed_mse': {'count': 0.003126180672320487, 'state': 1.9742864185716595e-06, 'stationary': 5.401342362997847e-05, 'remainder': 0.035628615664429174}, 'terms': {'count': 0.00914550556417697, 'state': 0.0014457007495508021, 'stationary': 0.00013071128601126078, 'remainder': 0.04313956004766214, 'count__state': 9.387837004814584e-05, 'count__stationary': -0.00010320333438855666, 'count__remainder': -0.012029324819372559, 'state__stationary': -1.9479869796617236e-05, 'state__remainder': -0.0029618514265159898, 'stationary__remainder': -3.0712520577390765e-05}, 'identified_mse': 0.038810784046798205, 'identity_max_abs_error': 1.3877787807814457e-16} gross {'n': 2507, 'skill': -0.0007730916708124091, 'gain_ticks2': -0.07263874142519455}
+adverse {'selected': 2507, 'matched': 2507, 'censored': 1}
+bid {'n': 2507, 'consuming': 23, 'effective_volume_windows': 5.582252709566341, 'public_weighted_edge_ticks': 0.1304779768244027, 'signed_selection_ticks': -0.36912314004835356, 'largest_loss_share': 0.7181141652686368}
+M1 37 16 14 3 0.3931306616335431
+M1_residual 38 17 13 2 0.3915871232172455
+M2 24 8 27 11 0.37072342049225515
+ask {'n': 2507, 'consuming': 38, 'effective_volume_windows': 6.83074239764699, 'public_weighted_edge_ticks': -0.4656284760845383, 'signed_selection_ticks': -0.9660273592117821, 'largest_loss_share': 0.5489557906156768}
+M1 60 17 19 3 0.9308950678319986
+M1_residual 61 17 18 3 0.9230854448581719
+M2 38 8 41 12 0.9664624309220202
+100 labels 1707 moves 89 inc n 1693 inc moves 87 skills {'M0': 0.0, 'M1': 2.7305, 'M2': 0.0217, 'M1_residual': 2.5476} delta {'n': 1693, 'skill': -0.001879943147138352, 'gain_ticks2': -0.19429000576826638} disjoint {'n': 1693, 'skill': -0.001879943147138352, 'gain_ticks2': -0.19429000576826638}
+decomp {'n': 1707, 'mse': 0.0634018562521785, 'count': 0.014184110487407954, 'identified_n': 1417, 'signed_mse': {'count': 0.006911105496848001, 'state': -2.051632259332273e-06, 'stationary': 0.00020447827184599847, 'remainder': 0.057267746284619614}, 'terms': {'count': 0.017085154578809113, 'state': 0.0014123792057955215, 'stationary': 0.0005303112324321389, 'remainder': 0.06878564422884062, 'count__state': -7.175401379321632e-06, 'count__stationary': -0.00035339514285801887, 'count__remainder': -0.01998752761968488, 'state__stationary': -3.584439214377017e-05, 'state__remainder': -0.002785841882586616, 'stationary__remainder': -0.0002624263861704917}, 'identified_mse': 0.06438127842105429, 'identity_max_abs_error': 1.1102230246251565e-16} gross {'n': 1707, 'skill': -0.002068953994373679, 'gain_ticks2': -0.22391661903041893}
+adverse {'selected': 1707, 'matched': 1707, 'censored': 1}
+bid {'n': 1707, 'consuming': 28, 'effective_volume_windows': 6.629084742099184, 'public_weighted_edge_ticks': 0.03552088792142003, 'signed_selection_ticks': -0.4692922861857335, 'largest_loss_share': 0.48294616252495154}
+M1 49 21 15 3 0.4990969282444624
+M1_residual 50 22 14 2 0.497771285689552
+M2 30 10 34 14 0.4703422969649468
+ask {'n': 1707, 'consuming': 51, 'effective_volume_windows': 6.709286669223688, 'public_weighted_edge_ticks': -0.2642800656974269, 'signed_selection_ticks': -0.7645729772381417, 'largest_loss_share': 0.7552614557938206}
+M1 54 17 24 4 0.7298540425882344
+M1_residual 55 17 23 4 0.7187837887839035
+M2 38 9 40 12 0.7675413542298696
+250 labels 760 moves 80 inc n 753 inc moves 78 skills {'M0': 0.0, 'M1': 5.4788, 'M2': -0.0972, 'M1_residual': 5.0589} delta {'n': 753, 'skill': -0.0044416712599957275, 'gain_ticks2': -0.4586667635758488} disjoint {'n': 753, 'skill': -0.0044416712599957275, 'gain_ticks2': -0.4586667635758488}
+decomp {'n': 760, 'mse': 0.14652149756247315, 'count': 0.028573534191055946, 'identified_n': 627, 'signed_mse': {'count': 0.03230899489419645, 'state': 0.002388901748050208, 'stationary': 0.0008905341519031584, 'remainder': 0.11650253014888791}, 'terms': {'count': 0.034606706944679565, 'state': 0.007209873764874278, 'stationary': 0.0032751822506444164, 'remainder': 0.12254352103046998, 'count__state': 0.0006700167985291816, 'count__stationary': -0.0036517092786268308, 'count__remainder': -0.001613731620868585, 'state__stationary': -0.0004806488043687278, 'state__remainder': -0.009831312027808594, 'stationary__remainder': -0.0006369381144869582}, 'identified_mse': 0.15209096094303773, 'identity_max_abs_error': 1.1102230246251565e-16} gross {'n': 760, 'skill': -0.009677539374584931, 'gain_ticks2': -1.077655347031822}
+adverse {'selected': 760, 'matched': 760, 'censored': 1}
+bid {'n': 760, 'consuming': 45, 'effective_volume_windows': 10.430085464344277, 'public_weighted_edge_ticks': -0.34053508865059984, 'signed_selection_ticks': -0.8332982465453366, 'largest_loss_share': 0.461244476292846}
+M1 48 21 20 5 0.8248067663407397
+M1_residual 50 22 18 4 0.8251156535822428
+M2 28 9 40 17 0.8391426635311278
+ask {'n': 760, 'consuming': 61, 'effective_volume_windows': 9.047484523144556, 'public_weighted_edge_ticks': -0.3562429696287965, 'signed_selection_ticks': -0.8634798117340596, 'largest_loss_share': 0.49718328311279975}
+M1 56 14 31 8 0.8071365996842527
+M1_residual 56 14 31 8 0.8128874801241377
+M2 41 8 46 14 0.8587937302585444

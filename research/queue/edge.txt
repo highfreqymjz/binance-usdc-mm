@@ -1,0 +1,16 @@
+250 0 qty True 35 -0.083
+250 0 qty False 38 -0.5387
+250 0 fresh_qty True 13 -0.2488
+250 0 fresh_qty False 19 -0.9677
+250 1 qty True 37 -0.1234
+250 1 qty False 39 -0.3894
+250 1 fresh_qty True 28 -0.2595
+250 1 fresh_qty False 23 -0.4705
+1000 0 qty True 22 0.0892
+1000 0 qty False 31 -0.9417
+1000 0 fresh_qty True 16 0.0186
+1000 0 fresh_qty False 27 -1.0893
+1000 1 qty True 30 -0.414
+1000 1 qty False 29 -0.4087
+1000 1 fresh_qty True 27 -0.4362
+1000 1 fresh_qty False 28 -0.4145

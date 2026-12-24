@@ -1,0 +1,13 @@
+{
+  "origins": 245,
+  "usable": 240,
+  "usable_sides": 480,
+  "missing": {
+    "unstable": 2,
+    "missing_matched_side": 6
+  },
+  "beta": [
+    0.0012367268186134052,
+    0.3829075999782762
+  ]
+}

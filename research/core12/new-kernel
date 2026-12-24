@@ -1,0 +1,10 @@
+    Blocking waiting for file lock on build directory
+    Finished `release` profile [optimized + debuginfo] target(s) in 17.69s
+     Running unittests src/lib.rs (target/release/build/mm-core/2a2e24a12e2e05b3/out/mm_core-2a2e24a12e2e05b3)
+
+running 1 test
+front diagnostic atoms=859 size=14 elapsed=1.229042ms Settlement { fill: [1.4760104493409905, 1.226010136727202], squared: [20.401437087893054, 17.133971765605445], fill_price: [-0.02947939136800258, -0.024486298628750396], cross: 3.3618307369383618, price: -0.01997234598248579, price_squared: 10.40659087417422, probability: 1.0000000000000004, states: 140 }
+test joint::service_moments::public_packet_audit ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 175 filtered out; finished in 0.00s
+

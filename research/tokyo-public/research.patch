@@ -1,0 +1,387 @@
+diff --git a/docs/FINAL_SYSTEM_DESIGN.md b/docs/FINAL_SYSTEM_DESIGN.md
+index f1e7651..41ff034 100644
+--- a/docs/FINAL_SYSTEM_DESIGN.md
++++ b/docs/FINAL_SYSTEM_DESIGN.md
+@@ -55,9 +55,9 @@
+ 
+ 研究可见性文件 visibility.tsv 记录逐帧读入、应用和墙钟时间及最优档增减事件。跨流按可见顺序递推，交易所原生毫秒用于成交归因，不用事后重排模拟提前可见。无真实订单的研究没有可观测的订单生效时钟。selected_labels 保存起止及标签可用时间、中价、原始及选中预测、盘口、计数误差 e_n、平稳项 stationary_ticks 和沿途标记和 dynamic_ticks。四项分解只在同一批可识别起点计算。全量误差评价不要求 M3、动态响应或成交量可用。
+ 
+-残差研究按可见时间推进。用已成熟样本作无截距投影 z=x−IΣIx/ΣI²；每个 z 在起点冻结，成熟后更新 Σz(Y−M1)/Σz²。分母无支持时报告缺测。该检验跨期限汇总，仅检验当前 M2 标量的线性增量。全步 Fisher 同时计算似然和信息，缩短步先算似然，通过后才重建信息。记录批次起止水位、训练跨度、候选首次发布水位、拟合维数和秩、回溯次数、CPU 及经过时间。活跃面耗时属于方向求解，不能相加。研究对照只在公开研究模式创建。
++残差研究和 M1 共用按期限重叠加权的同一组充分统计。令 A=ΣwI²，B=ΣwIY，C=ΣwIx。A>0 时 m=IB/(A+I²)，z=(Ax−IC)/(A+I²)，其中 x 为当前已知的 M2 输出。后者把当前可见的 I、x 同时纳入投影，保持严格共线时的零创新。冻结 m、z，标签成熟后才进入 D=Σwz² 和 E=Σwz(Y−m)。D>0 时组合预测为 m+zE/(D+z²)，无历史信息时相应预测缺测。当前已知特征平方进入分母，不加入当前未知价格。每步修正的绝对值至多为历史加权目标平方和平方根的一半，不能保证统计识别或方向增益。以相同预测起点评价相对 M1 的增量和分侧公开消耗，禁止将公开量当作私人排队成交。全步 Fisher 同时计算似然和信息，缩短步先算似然，通过后才重建信息。记录批次起止水位、训练跨度、候选首次发布水位、拟合维数和秩、回溯次数、CPU 及经过时间。活跃面耗时属于方向求解，不能相加。研究对照只在公开研究模式创建。
+ 
+-M0 为中价。M1 在期限 H 对已结算期限 h 的盘口失衡回归使用 min(h,H)/max(h,H) 权重，即归一化区间指示函数内积的平方。斜率为 ΣwIY/ΣwI²，分母为零时缺测。仅在已有观测上共享信息，不按纳秒分桶。以 available_ns ≤ 当前起点判定标签可见，end_ns 仅定义目标期限。跨期限合并结果与盘口加权价格各自单列。M2 为中心化 Hawkes。M3 仅作离线逐起点评价，以最优档四种数量变化、两种主动方向和中价涨跌形成八通道，按同一可见切面及真实到期标签配对。冻结首次已安装报告中全部实测衰减 βₖ，只评价该报告之后的预测起点，输入限单段连续记录，证据不可识别的区间报告缺失。模型满足 λ=μ+ΣₖAₖzₖ，dzₖ=βₖ(dN−zₖdt)。连续时间非负最小二乘保留核对 (k,l) 的衰减积分 (1−exp(−(βₖ+βₗ)Δ))/(βₖ+βₗ)。每个起点只拟合一次。以该起点可见的累计事件数除以完整观测时长得到 r，施加平稳一阶矩约束 μ+ΣₖAₖr=r。非负系数按行在尺度平衡后的带等式约束二次规划上求解，活跃集保留零边，约束残差按浮点误差复验。该平稳矩条件是研究假设，不保证局部市场平稳。闭合无移民分支仍可能临界，要求总分支矩阵 ΣₖAₖ 的谱半径在数值分辨率内严格小于 1。报告缺测原因，不缩放失稳系数。联合增广矩阵指数积分各通道期望计数，涨跌计数乘以前瞻起点已知的各向平均幅度给出预测位移。无稳定解时不删核重试。M3 同时保留首次可识别拟合的系数及涨跌幅作为冻结对照，状态照常推进。将平均位移分为基准、基准衍生事件和起点历史激励。M3 不参与生产和安装，不以盘口加权价格冒充独立拟合的无激励模型。所有实际选中且已结算的 M2 起点均保留，另列有响应证据子集。静默帧之间按实际经过时间衰减核状态。模型两两比较只取该对共同有效起点，另列一 tick 价差样本。M3 预测复用于同事件预警，分侧成交量加权残差为 −sΣV(Y−x)/ΣV，x 为起点预测位移。公开量与收益按本地可见时钟同一 (start,end] 计算，零成交窗口保留，普通量缺测不补值。持续性预警另用原生成交时间，要求成交时间严格晚于起点本地墙钟及当时已见的最大原生成交时间，排除同毫秒混向事件，报告 50ms、1s、5s 同事件结果及全部事件中持续不利占比，未观测时钟偏差仍限制解释。公开成交量 V 可用于计算 E[VY]−E[V]E[Y]，按成交量加权的位移为 E[VY]/E[V]，分母须为正。该统计无法识别真实 FIFO 可达量、自己的成交概率或净收益，不能给每手虚构成交价值。
++M0 为中价。M1 在期限 H 对已结算期限 h 的盘口失衡回归使用 min(h,H)/max(h,H) 权重，即归一化区间指示函数内积的平方。使用上述起点特征归一化。仅在已有观测上共享信息，不按纳秒分桶。以 available_ns ≤ 当前起点判定标签可见，end_ns 仅定义目标期限。盘口加权价格单列。M2 为中心化 Hawkes。M3 仅作离线逐起点评价，以最优档四种数量变化、两种主动方向和中价涨跌形成八通道，按同一可见切面及真实到期标签配对。冻结首次已安装报告中全部实测衰减 βₖ，只评价该报告之后的预测起点，输入限单段连续记录，证据不可识别的区间报告缺失。模型满足 λ=μ+ΣₖAₖzₖ，dzₖ=βₖ(dN−zₖdt)。连续时间非负最小二乘保留核对 (k,l) 的衰减积分 (1−exp(−(βₖ+βₗ)Δ))/(βₖ+βₗ)。每个起点只拟合一次。以该起点可见的累计事件数除以完整观测时长得到 r，施加平稳一阶矩约束 μ+ΣₖAₖr=r。非负系数按行在尺度平衡后的带等式约束二次规划上求解，活跃集保留零边，约束残差按浮点误差复验。该平稳矩条件是研究假设，不保证局部市场平稳。闭合无移民分支仍可能临界，要求总分支矩阵 ΣₖAₖ 的谱半径在数值分辨率内严格小于 1。报告缺测原因，不缩放失稳系数。联合增广矩阵指数积分各通道期望计数，涨跌计数乘以前瞻起点已知的各向平均幅度给出预测位移。无稳定解时不删核重试。M3 同时保留首次可识别拟合的系数及涨跌幅作为冻结对照，状态照常推进。将平均位移分为基准、基准衍生事件和起点历史激励。M3 不参与生产和安装，不以盘口加权价格冒充独立拟合的无激励模型。所有实际选中且已结算的 M2 起点均保留，另列有响应证据子集。静默帧之间按实际经过时间衰减核状态。模型两两比较只取该对共同有效起点，另列一 tick 价差样本。M3 预测复用于同事件预警，分侧成交量加权残差为 −sΣV(Y−x)/ΣV，x 为起点预测位移。公开量与收益按本地可见时钟同一 (start,end] 计算，零成交窗口保留，普通量缺测不补值。持续性预警另用原生成交时间，要求成交时间严格晚于起点本地墙钟及当时已见的最大原生成交时间，排除同毫秒混向事件，报告 50ms、1s、5s 同事件结果及全部事件中持续不利占比，未观测时钟偏差仍限制解释。公开成交量 V 可用于计算 E[VY]−E[V]E[Y]，按成交量加权的位移为 E[VY]/E[V]，分母须为正。该统计无法识别真实 FIFO 可达量、自己的成交概率或净收益，不能给每手虚构成交价值。
+ 
+ ### 后台吞吐与方向信号验收
+ 
+diff --git a/verification/study_adverse.py b/verification/study_adverse.py
+index 9c76dfb..670aced 100644
+--- a/verification/study_adverse.py
++++ b/verification/study_adverse.py
+@@ -107,6 +107,7 @@ def study(labels, origins, books, trades):
+     stats = Counter(selected=len(labels))
+     volumes, moves = defaultdict(list), defaultdict(list)
+     challengers = ("M1","M2","M3","M3_frozen")
++    incremental = ("M1","M1_residual","M2")
+     last_end = last_native = -1
+     for r in labels:
+         start, end = r['start_ns'], r['end_ns']
+@@ -158,6 +159,9 @@ def study(labels, origins, books, trades):
+             if all(r.get(model) is not None for model in challengers):
+                 for model in challengers:
+                     moves[side, "common_"+model, -side*r[model]>0].append(outcome)
++            if all(r.get(model) is not None for model in incremental):
++                for model in incremental:
++                    moves[side,"increment_"+model,-side*r[model]>0].append(outcome)
+         for side,v in qty.items():
+             if v is None:
+                 stats['unknown_ordinary'] += 1
+@@ -165,6 +169,9 @@ def study(labels, origins, books, trades):
+             value = side*(r['mid']+r['y']-top[int(side<0)])
+             observation = (float(v), r['y'], r['mid'], value, side, r['x'])
+             volumes[side,'all'].append(observation)
++            if all(r.get(model) is not None for model in incremental):
++                for model in incremental:
++                    volumes[side,model].append((*observation[:-1], r[model]))
+             if top[1]-top[0] == 1:
+                 volumes[side,'one_tick'].append(observation)
+     def panel(side, model):
+@@ -178,6 +185,8 @@ def study(labels, origins, books, trades):
+     return dict(coverage=stats, **{
+         name:dict(origin_price=volume(volumes[side,'all']),
+                   one_tick=volume(volumes[side,'one_tick']),
++                  incremental={m:dict(warnings=panel(side,"increment_"+m),
++                                      volume=volume(volumes[side,m])) for m in incremental},
+                   paired_warnings={m:panel(side,m) for m in ('M2','M3')},
+                   common_warnings={m:panel(side,"common_"+m) for m in challengers},
+                   **panel(side,'all'))
+diff --git a/verification/study_comparison.py b/verification/study_comparison.py
+index 190bd6e..67e7915 100644
+--- a/verification/study_comparison.py
++++ b/verification/study_comparison.py
+@@ -50,43 +50,58 @@ def packets(wire, visibility):
+         yield now, event, jump
+ 
+ 
+-def imbalance_forecasts(labels, pool=False):
+-    """Causal OLS. The squared normalized overlap of [0,H] and [0,h]
+-    weights a settled row by min(H,h)/max(H,h). No bandwidth or buckets.
+-    Two Fenwick trees store the h-weighted prefix and 1/h-weighted suffix.
+-    Offline coordinate compression uses no labels or future weight mass.
++def causal_prices(labels):
++    """One overlap-weighted information clock for M1 and Hawkes innovations.
++
++    With current feature q, past information A and score B, predict
++    q B/(A+q²). No current outcome enters B. Innovation z is the residual
++    of x projected on imbalance including the *visible* current (i,x).
++    Only settled, origin-frozen innovations train the second regression.
+     """
+-    horizons = [1 if pool else r["end_ns"]-r["start_ns"] for r in labels]
++    horizons = [r["end_ns"]-r["start_ns"] for r in labels]
++    if any(h <= 0 or r["available_ns"] < r["end_ns"] for h,r in zip(horizons,labels)):
++        raise ValueError("invalid horizon or pre-maturity observation")
+     knots = sorted(set(horizons))
+     n = len(knots)
+-    left, right = np.zeros((2, n+1, 2))
++    left, right = np.zeros((2,n+1,5))
+     waiting = []
+ 
+-    def add(tree, pos, xx, xy):
+-        while pos <= n:
+-            tree[pos,0] += xx
+-            tree[pos,1] += xy
+-            pos += pos & -pos
++    def add(tree, k, values):
++        while k <= n:
++            tree[k] += values
++            k += k & -k
+ 
+-    def total(tree, pos):
+-        out = np.zeros(2)
+-        while pos:
+-            out += tree[pos]
+-            pos -= pos & -pos
++    def prefix(tree, k):
++        out = np.zeros(5)
++        while k:
++            out += tree[k]
++            k -= k & -k
+         return out
+ 
+-    for i, row in enumerate(labels):
+-        while waiting and waiting[0][0] <= row["start_ns"]:
+-            _, j = heappop(waiting)
+-            x, y, h = labels[j]["imbalance"], labels[j]["y"], horizons[j]
+-            k = bisect_right(knots, h)
+-            add(left, k, x*x*h, x*y*h)
+-            add(right, n+1-k, x*x/h, x*y/h)
+-        H = horizons[i]
+-        k = bisect_right(knots, H)
+-        xx, xy = total(left,k)/H + total(right,n-k)*H
+-        yield row["imbalance"]*xy/xx if xx > 0 else None
+-        heappush(waiting, (row["available_ns"],i))
++    for j,r in enumerate(labels):
++        if j and labels[j-1]["start_ns"] > r["start_ns"]:
++            raise ValueError("origins out of order")
++        while waiting and waiting[0][0] <= r["start_ns"]:
++            _, index, m, z = heappop(waiting)
++            past, h = labels[index], horizons[index]
++            i, x, y = past["imbalance"], past["x"], past["y"]
++            values = np.array([i*i, i*y, i*x, z*z if z is not None else 0.,
++                               z*(y-m) if z is not None else 0.])
++            k = bisect_right(knots,h)
++            add(left,k,values*h)
++            add(right,n+1-k,values/h)
++        H = horizons[j]
++        k = bisect_right(knots,H)
++        ii,iy,ix,zz,zr = map(float,prefix(left,k)/H + prefix(right,n-k)*H)
++        i,x = r["imbalance"],r["x"]
++        m = z = joint = None
++        if ii > 0:
++            m = i*iy/(ii+i*i)
++            z = (ii*x-i*ix)/(ii+i*i)
++            if zz > 0:
++                joint = m + z*zr/(zz+z*z)
++        yield m, joint
++        heappush(waiting,(r["available_ns"],j,m,z))
+ 
+ 
+ def load_capture(root, probe_ms=None, diagnostics=None):
+@@ -118,16 +133,13 @@ def load_capture(root, probe_ms=None, diagnostics=None):
+         offsets = [(None,None)]*j + forecasts(stream, origins, details=True, diagnostics=diagnostics)
+         for _ in stream:  # validate the unscored tail and the packet count
+             pass
+-    for r, m1, pooled, m3 in zip(labels, imbalance_forecasts(labels), imbalance_forecasts(labels, pool=True), offsets, strict=True):
++    for r, (m1, combined), m3 in zip(labels, causal_prices(labels), offsets, strict=True):
+         current, fixed = m3
+-        r.update(M0=0., M1=m1, M1_pooled=pooled, M2=r["x"],
++        r.update(M0=0., M1=m1, M1_residual=combined, M2=r["x"],
+                  M3=current["total"] if current else None,
+                  M3_frozen=fixed["total"] if fixed else None,
+                  joint=current, joint_frozen=fixed)
+-    for row, prediction in zip(labels, residual_forecasts(labels), strict=True):
+-        row["M1_residual"] = prediction
+-        row["gross"] = (row["x"] + row["stationary_ticks"]
+-                        if row.get("stationary_ticks") is not None else None)
++        r["gross"] = r["x"] + r["stationary_ticks"] if r.get("stationary_ticks") is not None else None
+     return first, published, beta, labels
+ 
+ 
+@@ -157,29 +169,15 @@ def attribution(rows):
+     for i, a in enumerate(names):
+         for j in range(i+1, len(names)):
+             terms[a+"__"+names[j]] = 2*fsum(row[i]*row[j] for row in parts)/len(parts)
++    # Allocate half of each signed pair interaction to each component.
++    # This is an accounting identity on complete rows, not causal attribution.
++    result["signed_mse"] = {name:fsum(row[i]*row[4] for row in parts)/len(parts)
++                            for i,name in enumerate(names)}
+     result.update(terms=terms, identified_mse=fsum(row[4]**2 for row in parts)/len(parts),
+                   identity_max_abs_error=max(abs(fsum(row[:4])-row[4]) for row in parts))
+     return result
+ 
+ 
+-def residual_forecasts(rows):
+-    """Two sequential projections. Freeze each innovation before its label matures."""
+-    pending = []
+-    ii = ix = zz = zr = 0.
+-    for n, r in enumerate(rows):
+-        while pending and pending[0][0] <= r["start_ns"]:
+-            _, _, i, x, z, residual = heappop(pending)
+-            ii += i*i
+-            ix += i*x
+-            if z is not None and residual is not None:
+-                zz += z*z
+-                zr += z*residual
+-        i, x, m = r["imbalance"], r["M2"], r["M1"]
+-        z = x - i*(ix/ii) if ii else None
+-        yield m + z*(zr/zz) if m is not None and z is not None and zz else None
+-        heappush(pending, (r["available_ns"], n, i, x, z, r["y"]-m if m is not None else None))
+-
+-
+ def movement_panel(rows, model):
+     # Ex-post magnitude strata only. Keep all observed tick magnitudes.
+     groups = defaultdict(list)
+@@ -209,7 +207,8 @@ def calibration(rows, model):
+                 slope=xy/xx if xx else None, gain_ticks2=2*xy-xx)
+ 
+ 
+-def paired(rows, m1="M1"):
++def paired(rows):
++    m1 = "M1"
+     models = ("M0",m1,"M2","M3")
+     common = [r for r in rows if all(r[k] is not None for k in models)]
+     out = dict(selected=len(rows), m1=sum(r[m1] is not None for r in rows),
+@@ -225,24 +224,22 @@ def paired(rows, m1="M1"):
+     # Missing M1 cannot suppress the independent joint vs mid panel.
+     out["direct"] = {}
+     for predictor, reference in ((m1,"M0"),("M3","M0"),("M3",m1),("M3","M2"),
+-                                 ("M3_frozen","M0"),("M3","M3_frozen"),("M2","M3_frozen")):
++                                 ("M3_frozen","M0"),("M3","M3_frozen"),("M2","M3_frozen"),
++                                 ("M1_residual","M1"),("gross","M2"),("published","M0")):
+         subset = [r for r in rows if r.get(predictor) is not None and r.get(reference) is not None]
+         actual = fsum((r["y"]-r[predictor])**2 for r in subset)
+         base = fsum((r["y"]-r[reference])**2 for r in subset)
+         out["direct"][f"{predictor}_vs_{reference}"] = dict(n=len(subset),
+             skill=skill(actual,base), gain_ticks2=base-actual if subset else None)
++    inc = [r for r in rows if r.get("M1_residual") is not None]
++    out["incremental"] = dict(n=len(inc), moves=sum(r["y"] != 0 for r in inc),
++        losses={k:fsum((r["y"]-r[k])**2 for r in inc) for k in ("M0","M1","M2","M1_residual")},
++        largest_delta=max((abs(r["M1_residual"]-r["M1"]) for r in inc),default=None))
+     out["calibration"] = {k:calibration(rows,k) for k in (m1,"M2","M3","M3_frozen")}
+     for key in ("joint","joint_frozen"):
+         parts = [r[key] for r in rows if r.get(key)]
+         if parts:
+             out[key] = {k:fsum(p[k] for p in parts)/len(parts) for k in parts[0]}
+-    if m1 == "M1":
+-        for key, base in [("M1_residual", "M1"), ("gross", "M2"), ("published", "M0")]:
+-            sample = [r for r in rows if r.get(key) is not None and r.get(base) is not None]
+-            loss = fsum((r["y"]-r[key])**2 for r in sample)
+-            reference = fsum((r["y"]-r[base])**2 for r in sample)
+-            out["direct"][key+"_vs_"+base] = dict(n=len(sample), skill=skill(loss, reference),
+-                                                   gain_ticks2=reference-loss if sample else None)
+     if not common:
+         return out
+     losses = {k:fsum((r["y"]-r[k])**2 for r in common) for k in models}
+@@ -274,7 +271,7 @@ def summary(root, probe_ms=None):
+     return dict(m3_missing=missing, probe_ms=probe_ms, price_moves=sum(r["y"] != 0 for r in rows), adverse=study(rows,*other), first_report_ns=first, beta_known_ns=published, beta_per_second=beta,
+                 paired_movement={k:movement_panel(shared,k) for k in ("M1","M2")},
+                 selected_attribution=attribution(rows), total=paired(rows), nonoverlap=paired(independent),
+-                identified=paired([r for r in rows if r["identified"]]), pooled_horizons=paired(rows, "M1_pooled"),
++                identified=paired([r for r in rows if r["identified"]]),
+                 blocks=[dict(start_min=5*k, **paired(grouped[k])) for k in sorted(grouped)])
+ 
+ 
+diff --git a/verification/test_study_adverse.py b/verification/test_study_adverse.py
+index f6786db..5d09d75 100644
+--- a/verification/test_study_adverse.py
++++ b/verification/test_study_adverse.py
+@@ -54,3 +54,15 @@ class QuantityLoss(unittest.TestCase):
+         self.assertEqual(r['effective_volume_windows'], 1.6)
+         empty=volume([(0.,-2.,3.,-1.,1,0.)])
+         self.assertIsNone(empty['public_weighted_downside_ticks'])
++
++    def test_incremental_comparisons_use_same_touch_volume(self):
++        labels = [dict(start_ns=t*MS,end_ns=(t+10)*MS,x=-1.,y=-1.,mid=10.,
++                       M1=0.,M2=-1.,M1_residual=(-.5 if t==10 else None)) for t in (10,20)]
++        origins = {t*MS:(t*MS,(9,11),t) for t in (10,20)}
++        trades = {t:[(t*MS,t*MS,1,9,Decimal(2))] for t in (11,21)}
++        b = study(labels,origins,{10:10,11:9,6000:9},trades)['bid']
++        self.assertEqual(b['origin_price']['consuming'],2)
++        for k,v in b['incremental'].items():
++            self.assertEqual(v['volume']['consuming'],1)
++            self.assertEqual(v['volume']['adverse_residual_ticks'],
++                             {'M1':1.,'M2':0.,'M1_residual':.5}[k])
+diff --git a/verification/test_study_comparison.py b/verification/test_study_comparison.py
+index 715695f..802fe5e 100644
+--- a/verification/test_study_comparison.py
++++ b/verification/test_study_comparison.py
+@@ -1,23 +1,22 @@
+ import unittest
+ 
+ if __package__:
+-    from .study_comparison import imbalance_forecasts
++    from .study_comparison import causal_prices
+ else:
+-    from study_comparison import imbalance_forecasts
++    from study_comparison import causal_prices
+ 
+ 
+ class ComparisonClock(unittest.TestCase):
+     def test_delayed_label_and_horizon_overlap(self):
+         def label(start, end, seen, y):
+-            return dict(start_ns=start, end_ns=end, available_ns=seen, imbalance=1., y=y)
++            return dict(start_ns=start, end_ns=end, available_ns=seen, imbalance=1., x=0., y=y)
+ 
+         rows = [label(0, 10, 30, 2.), label(11, 21, 22, 4.),
+                 label(23, 33, 33, 6.), label(30, 40, 40, 8.),
+                 label(31, 36, 36, 10.)]
+-        pred = list(imbalance_forecasts(rows))
+-        self.assertEqual(pred[:4], [None, None, 4., 3.])
+-        self.assertAlmostEqual(pred[4], 3.)
+-        self.assertEqual(list(imbalance_forecasts(rows, pool=True)), [None, None, 4., 3., 3.])
++        pred = [m for m,_ in causal_prices(rows)]
++        self.assertEqual(pred[:4], [None, None, 2., 2.])
++        self.assertAlmostEqual(pred[4], 1.5)
+ 
+     def test_installed_skill_without_challenger(self):
+         if __package__:
+@@ -48,10 +47,10 @@ class ComparisonClock(unittest.TestCase):
+         self.assertEqual(out['direct']['M3_vs_M1']['n'],0)
+ 
+     def test_overlap_weights_and_late_settlement(self):
+-        rows = [dict(start_ns=i,end_ns=i+h,available_ns=i+h+lag,imbalance=x,y=y)
++        rows = [dict(start_ns=i,end_ns=i+h,available_ns=i+h+lag,imbalance=x,x=0.,y=y)
+                 for i,h,lag,x,y in [(0,4,1,.5,2),(6,8,0,1.,-3),(16,6,9,1.,1),
+                                     (23,7,0,1.,-1),(35,5,0,-1.,0)]]
+-        for r, prediction in zip(rows,imbalance_forecasts(rows)):
++        for r, (prediction,_) in zip(rows,causal_prices(rows)):
+             h = r['end_ns']-r['start_ns']
+             xx = xy = 0.
+             for l in rows:
+@@ -61,7 +60,7 @@ class ComparisonClock(unittest.TestCase):
+                     xx += w*l['imbalance']**2
+                     xy += w*l['imbalance']*l['y']
+             if xx:
+-                self.assertAlmostEqual(prediction,r['imbalance']*xy/xx)
++                self.assertAlmostEqual(prediction,r['imbalance']*xy/(xx+r['imbalance']**2))
+             else:
+                 self.assertIsNone(prediction)
+ 
+@@ -87,16 +86,51 @@ class Counterfactuals(unittest.TestCase):
+         out = attribution([row,dict(row,dynamic_ticks=None)])
+         self.assertEqual(out['identified_n'],1)
+         self.assertEqual(len(out['terms']),10)
++        self.assertEqual(sum(out['signed_mse'].values()),out['identified_mse'])
+         self.assertEqual(out['terms']['count__state'],-18.)
+         self.assertEqual(sum(out['terms'].values()),out['identified_mse'])
+         self.assertNotIn('terms',attribution([dict(y=1.,x=2.,e_n=3.)]))
+ 
+     def test_delayed_residual_cannot_train_earlier_predictions(self):
+-        if __package__:
+-            from .study_comparison import residual_forecasts
+-        else:
+-            from study_comparison import residual_forecasts
+         def row(t, seen, x, y):
+-            return dict(start_ns=t,available_ns=seen,M1=0.,M2=x,imbalance=1.,y=y)
++            return dict(start_ns=t,end_ns=t+1,available_ns=seen,x=x,imbalance=1.,y=y)
+         data=[row(0,1,0.,0.),row(1,4,1.,2.),row(2,6,2.,100.),row(4,5,2.,3.)]
+-        self.assertEqual(list(residual_forecasts(data)),[None,None,None,3.])
++        actual=list(causal_prices(data))
++        self.assertEqual(actual[:3],[(None,None),(0.,None),(0.,None)])
++        self.assertAlmostEqual(actual[3][1],2/3+1/1.25)
++        data[2]["y"]=-1e9
++        self.assertEqual(actual,list(causal_prices(data)))
++
++    def test_high_leverage_and_zero_support(self):
++        rows=[dict(start_ns=t,end_ns=t+1,available_ns=t+1,imbalance=i,x=x,y=y)
++              for t,(i,x,y) in enumerate([(1e-9,0.,1.),(1.,1e-4,.1),(1.,1.,0.)])]
++        out=list(causal_prices(rows))
++        self.assertLess(abs(out[1][0]),1e-8)
++        self.assertLess(abs(out[2][1]-out[2][0]),1e-8)
++        for r in rows:
++            r["x"]=0.
++        self.assertTrue(all(j is None for _,j in causal_prices(rows)))
++
++    def test_frozen_cross_horizon_innovation(self):
++        rows=[dict(start_ns=t,end_ns=t+h,available_ns=t+h,imbalance=1.,x=x,y=y)
++              for t,h,x,y in [(0,2,0.,0.),(2,4,3.,2.),(6,8,2.,0.)]]
++        # z1 = 1. At H=8, weights 1/4 and 1/2, z2 = 0.
++        self.assertEqual(list(causal_prices(rows))[-1],(1/1.75,1/1.75))
++        rows[2]["x"]=13/3
++        m,j=list(causal_prices(rows))[-1]
++        self.assertAlmostEqual(j-m,1/1.5)
++
++    def test_scale_invariance_and_no_label_leak(self):
++        data=[dict(start_ns=2*t, end_ns=2*t+1, available_ns=2*t+1,
++                   imbalance=i, x=x, y=y)
++              for t,(i,x,y) in enumerate([(1.,1.,2.),(.5,2.,-1.),(-1.,3.,.5),(.25,4.,0.)])]
++        ref=list(causal_prices(data))
++        for row in data:
++            row["x"] *= 1e-9
++        data[-1]["y"]=1e10
++        for (m,j),(a,b) in zip(ref,causal_prices(data),strict=True):
++            self.assertEqual(m,a)
++            if j is None:
++                self.assertIsNone(b)
++            else:
++                self.assertAlmostEqual(j,b)

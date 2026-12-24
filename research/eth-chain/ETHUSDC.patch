@@ -1,0 +1,1162 @@
+--- a/crates/mm-core/src/control/execution.rs
++++ b/crates/mm-core/src/control/execution.rs
+@@ -171,13 +171,6 @@
+     /// Exchange-time span covered by one uninterrupted native trade sequence.
+     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+     pub continuous_prints: Option<(u64, u64)>,
+-    /// (exchange ms of a depth update, best bid and ask in ticks after it)
+-    /// of the depth updates a later print may still precede: the resting
+-    /// best a print's allocation condition reads is that of the last depth
+-    /// update strictly before the print (`observe_trade`), not a book that
+-    /// already holds updates after it. Bounded by the published budget's
+-    /// live entries; the oldest leaves first.
+-    best_by_depth: imbl::Vector<(u64, [Option<i64>; 2])>,
+     /// Work units (`QueueFilterBudget::work`'s unit) the filter has formed
+     /// since this belief was built. Excluded from persisted state.
+     #[serde(skip)]
+@@ -362,26 +355,6 @@
+         let mut work = FilterWork::of(budget);
+         if tick <= 0 || lot <= 0 {
+             return Err("invalid units".into());
+-        }
+-        // Never carry a pre-bridge best across an observation gap.
+-        if self.depth_rebased || self.depth_ms.is_some_and(|ms|
+-            self.best_by_depth.back().is_some_and(|entry| entry.0 > ms))
+-        {
+-            self.best_by_depth = Default::default();
+-        }
+-        // The best of this depth update, for prints that precede later ones.
+-        if let Some(ms) = self.depth_ms
+-            && self.best_by_depth.back().is_none_or(|entry| entry.0 < ms)
+-        {
+-            let ticks = |price: Option<&i64>| price.filter(|price| *price % tick == 0).map(|price| price / tick);
+-            let best = [ticks(book.bids.last_key_value().map(|entry| entry.0)), ticks(book.asks.first_key_value().map(|entry| entry.0))];
+-            while !self.best_by_depth.is_empty() && !work.has_room(self.best_by_depth.len()) {
+-                self.best_by_depth.pop_front();
+-            }
+-            // One retained entry, charged to the event that records it.
+-            if work.has_room(self.best_by_depth.len()) && work.admit(1).is_some() {
+-                self.best_by_depth.push_back((ms, best));
+-            }
+         }
+         if removal_ahead_odds.is_some_and(|v| !v.is_finite() || v <= 0.) {
+             return Err("invalid queue removal odds".into());
+@@ -542,7 +515,7 @@
+                     let state = Arc::make_mut(&mut job);
+                     if state.retain_cut(now, depth, removal_ahead_odds, &mut work) {
+                         if state.step(&mut work,participants)? {
+-                            match state.finish(&mut work,None)? {
++                            match state.finish(&mut work, self.continuous_prints.map(|(_, last)| last))? {
+                                 ReductionEnd::Settled(track) => {
+                                     queue_ahead = Some(track.settled.clone());
+                                     queue_track = Some(*track);
+@@ -583,10 +556,12 @@
+                 track.depth_ms = self.depth_ms;
+                 track.settled = held;
+                 track.pending_prints.clear();
++                track.open_cuts.clear();
+             } else if self.depth_rebased || level.is_none() {
+                 queue_track = None;
+                 queue_ahead = None;
+             } else if let Some(track) = queue_track.as_mut() {
++                track.seal_before(self.continuous_prints.map(|(_, last)| last));
+                 if track.first_depth_after_effect.is_none() && after_entry {
+                     track.first_depth_after_effect = self.depth_ms.zip(level);
+                 }
+@@ -595,34 +570,34 @@
+                     // cut. The print handler already advanced the posterior.
+                     (Some(before), Some(now), Some(from), Some(to))
+                         if from == to && before == now && queue_ahead.is_some() => {}
++                    (Some(before), Some(now), Some(from), Some(to)) if from == to && before != now => {
++                        entry_loss = Some("same_ms_depth_change");
++                        expansion_refused = true;
++                    }
+                     (Some(before), Some(now), Some(from), Some(to)) if !self.depth_rebased && to >= from => {
+                         if to > from {
+                             // One depth update: its window's prints, then
+                             // the rest of the fall as removals.
+                             let fall = (before - now).max(0);
+-                            track.pending_prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+-                            let mut printed = 0_i64;
+-                            let mut prints = Vec::new();
+-                            track.pending_prints.retain(|&(ms, lots, allocation)| {
+-                                // A print at the update's own time belongs to
+-                                // it as far as the fall accounts for its lots.
+-                                let inside = ms < to || (ms == to && printed.saturating_add(lots) <= fall);
+-                                if inside {
+-                                    printed = printed.saturating_add(lots);
+-                                    prints.push((ms, lots, allocation));
+-                                }
+-                                !inside
+-                            });
++                            // The continuous tape is already in native order.
++                            // A tied print has no proven placement relative to
++                            // this depth cut, regardless of publication order.
++                            let split = track.pending_prints.partition_point(|p| p.0 < to);
++                            if track.pending_prints.get(split).is_some_and(|p| p.0 == to) {
++                                entry_loss = Some("depth_print_tie");
++                                expansion_refused = true;
++                            }
++                            let prints = track.pending_prints.drain(..split).collect();
+                             let window = QueueWindow {
+                                 frozen_odds: removal_ahead_odds,
+                                 before: track.settled.clone(), removals_before: track.ahead_removals,
+                                 level_before_lots: before, fall_lots: fall, from_ms: from, to_ms: to, prints,
+                             };
+-                            match window.settle(removal_ahead_odds, &mut work)? {
++                            match if expansion_refused { None } else { window.settle(removal_ahead_odds, &mut work)? } {
+                                 Some((settled, removals)) => {
+                                     track.settled = settled;
+                                     track.ahead_removals = window.removals_before.plus(removals);
+-                                    if !track.history_has_room(&work) {
++                                    if !track.remember(window, now, self.continuous_prints.map(|(_, last)| last), &work) {
+                                         expansion_refused = true;
+                                     }
+                                     track.depth_ms = Some(to);
+@@ -654,6 +629,7 @@
+                         // is identified across the gap.
+                         track.others_level_lots = Some(now);
+                         track.depth_ms = Some(to);
++                        track.open_cuts.clear();
+                         track.pending_prints.retain(|&(ms, ..)| ms > to);
+                         track.settled.cap(now);
+                         queue_ahead = track.view(Some(now), &mut work);
+@@ -701,7 +677,7 @@
+                         if fact.effect_confirmed {
+                             queue_entry = None;
+                             if job.step(&mut work, participants)? {
+-                                match job.finish(&mut work,None)? {
++                                match job.finish(&mut work, self.continuous_prints.map(|(_, last)| last))? {
+                                     ReductionEnd::Settled(track) => {
+                                         queue_ahead = Some(track.settled.clone());
+                                         queue_track = Some(*track);
+@@ -757,7 +733,7 @@
+                     else if prior.is_some_and(OrderBelief::removal_pending) {
+                         if refused { "resume_budget" } else { "resume_evidence_or_progress" }
+                     } else if expansion_refused || prior.is_some_and(|p| p.queue_track.is_some()) {
+-                        if refused { "depth_budget" } else { "depth_evidence" }
++                        if refused { "depth_budget" } else { entry_loss.unwrap_or("depth_evidence") }
+                     } else if refused { "entry_budget" } else { entry_loss.unwrap_or("entry_history_missing") });
+             }
+             Arc::make_mut(&mut self.orders).insert(
+@@ -827,8 +803,8 @@
+     /// same-price queue of an own resting order on the passive side from the
+     /// front, A' = max(A − S, 0), in the window its exchange time
+     /// (`print_ms`) puts it in. `service` is the allocation law of the model
+-    /// installed when the print is observed and `resting_best_ticks` the
+-    /// resting side's best price then: the print records p_c
++    /// installed when the print is observed and `distance_ticks` from the
++    /// same strictly preceding external BBO used by the public tape: the print records p_c
+     /// (`PublicServiceLaw::public_print` of its condition) for
+     /// every own order it reaches, so a later model never re-weighs it.
+     /// Without an installed law, ordinary quantity, exchange time or resting best the
+@@ -838,18 +814,17 @@
+     /// and sets A = 0 there; a print never fills an order here.
+     pub fn observe_trade(
+         &mut self, aggressor: i8, price_ticks: i64, ordinary_lots: Option<i64>, native_ids: Option<(u64, u64)>,
+-        service: Option<&super::model::PublicServiceLaw>, resting_best_ticks: Option<i64>,
++        service: Option<&super::model::PublicServiceLaw>, distance_ticks: Option<u64>,
+         budget: Option<super::model::QueueFilterBudget>,
+     ) -> Result<()> {
+         let mut work = FilterWork::of(budget);
+         // RPI-only prints still excite public flow but supply no ordinary
+         // queue service and require no allocation law or historical best.
+         if ordinary_lots == Some(0) { return Ok(()); }
+-        let resting_best_ticks = self.resting_best_before_print(aggressor, resting_best_ticks);
+         let allocation = |order: &OrderBelief, lots: i64| -> Option<f64> {
+-            let best = resting_best_ticks?;
++            let distance = i64::try_from(distance_ticks?).ok()?;
+             let side = if order.side > 0 { 0 } else { 1 };
+-            service?.public_print(side, if side == 0 { best - price_ticks } else { price_ticks - best },
++            service?.public_print(side, distance,
+                 u64::try_from(lots).ok()?)
+         };
+         let touched = |order: &OrderBelief| order.resting && order.side == -aggressor
+@@ -891,26 +866,13 @@
+             let refusals_before = work.refusals;
+             'order: {
+                 if let Some(mut job) = order.deferred.take() {
+-                    let Some((ms, lots, p)) = print_ms.zip(ordinary_lots)
+-                        .and_then(|(ms,n)| allocation(order,n).map(|p| (ms,n,p)))
+-                        .filter(|&(_,n,p)| n > 0 && (0.0..=1.0).contains(&p))
+-                        else { break 'order };
+-                    let end = job.latest_ms();
+-                    // The newest boundary owns a tie only if its fall
+-                    // covers the print. Otherwise normal pending service
+-                    // applies after this cut, exactly as on a settled track.
+-                    let inside = ms < end || (ms == end && lots <= job.latest_fall());
+                     if !job.can_resume(&mut work) { break 'order; }
+                     let pending = Arc::make_mut(&mut job);
+-                    let corrected = inside.then_some((ms,lots,p));
+-                    if !(inside && ms <= pending.window.to_ms) && !pending.step(&mut work,1)? {
+-                        break 'order;
+-                    }
+-                    let ReductionEnd::Settled(track) = pending.finish(&mut work,corrected)?
++                    if !pending.step(&mut work, 1)? { break 'order; }
++                    let ReductionEnd::Settled(track) = pending.finish(&mut work, print_ms)?
+                         else { break 'order };
+                     order.queue_ahead = Some(track.settled.clone());
+                     order.queue_track = Some(*track);
+-                    if inside { break 'order; }
+                 }
+                 if order.queue_track.as_ref().is_some_and(|track| track.reached) {
+                     // Reached orders remain at risk up to the remaining size.
+@@ -951,6 +913,11 @@
+                     // Service only moves rank toward zero, so the settled
+                     // depth cap remains valid. Keep the full evidence for
+                     // the next depth settlement or out-of-order correction.
++                    if track.pending_prints.last().is_some_and(|p| p.0 > ms) {
++                        order.queue_ahead = None;
++                        order.queue_track = None;
++                        break 'order;
++                    }
+                     track.pending_prints.push((ms, lots, p));
+                     track.printed_lots = track.printed_lots.saturating_add(lots);
+                     if let Some(mut belief) = order.queue_ahead.take() {
+@@ -960,10 +927,14 @@
+                         break 'order;
+                     }
+                 } else {
+-                    // Closed depth cannot establish ordering for a late or tied print.
+-                    order.queue_ahead = None;
+-                    order.queue_track = None;
+-                    break 'order;
++                    if !track.correct_print((ms, lots, p), &mut work)? {
++                        if track.open_cuts.front().is_some_and(|c| c.0.to_ms == ms) {
++                            order.filter_loss.0.get_or_insert("depth_print_tie");
++                        }
++                        order.queue_ahead = None;
++                        order.queue_track = None;
++                        break 'order;
++                    }
+                 }
+                 order.queue_ahead = track.view(track.others_level_lots, &mut work);
+             }
+@@ -1048,25 +1019,6 @@
+             }
+         }
+         Ok((work.charged, work.refusals == 0))
+-    }
+-
+-    /// Last strictly preceding observation. The closing depth in the
+-    /// same exchange millisecond may already include this aggregate.
+-    /// Keep the predecessor for other prints sharing the timestamp.
+-    fn resting_best_before_print(&mut self, aggressor: i8, current: Option<i64>) -> Option<i64> {
+-        let resting = usize::from(aggressor > 0);
+-        let best = match (self.depth_ms, self.print_ms) {
+-            (Some(depth), Some(print)) if depth < print => current,
+-            (Some(_), Some(print)) => self.best_by_depth.iter().rev()
+-                .find(|entry| entry.0 < print).and_then(|entry| entry.1[resting]),
+-            _ => None,
+-        };
+-        if let Some(print) = self.print_ms {
+-            while self.best_by_depth.len() > 1 && self.best_by_depth.get(1).is_some_and(|entry| entry.0 < print) {
+-                self.best_by_depth.pop_front();
+-            }
+-        }
+-        best
+     }
+ 
+     /// The throughput probe of the published budget (the host times it on the
+@@ -1124,6 +1076,9 @@
+     pub settled: QueueBelief,
+     /// (exchange ms, ordinary lots) of the prints after `depth_ms`.
+     pub pending_prints: Vec<Print>,
++    // Only cuts not yet passed by the continuous aggregate-trade stream.
++    // The posterior before each cut is shared across state transactions.
++    open_cuts: imbl::Vector<Arc<(QueueWindow, i64)>>,
+ 
+ }
+ 
+@@ -1146,7 +1101,70 @@
+ 
+ 
+     fn history_has_room(&self, work: &FilterWork) -> bool {
+-        work.has_room(self.pending_prints.len())
++        let slots = self.open_cuts.iter().fold(self.pending_prints.len(), |n, cut| {
++            n.saturating_add(1).saturating_add(cut.0.before.joint_len())
++                .saturating_add(cut.0.prints.len())
++        });
++        work.has_room(slots)
++    }
++
++    fn seal_before(&mut self, frontier: Option<u64>) {
++        if let Some(ms) = frontier {
++            while self.open_cuts.front().is_some_and(|cut| cut.0.to_ms < ms) {
++                self.open_cuts.pop_front();
++            }
++        }
++    }
++
++    fn remember(&mut self, window: QueueWindow, depth: i64, frontier: Option<u64>, work: &FilterWork) -> bool {
++        self.seal_before(frontier);
++        if frontier.is_none_or(|ms| ms <= window.to_ms) {
++            self.open_cuts.push_back(Arc::new((window, depth)));
++        }
++        self.history_has_room(work)
++    }
++
++    // Recondition from the pre-fall distribution. Serving the current
++    // posterior directly would count a delayed execution again as a cancel.
++    // A failed correction invalidates the whole track at the caller.
++    fn correct_print(&mut self, print: Print, work: &mut FilterWork) -> Result<bool> {
++        let ms = print.0;
++        self.seal_before(Some(ms));
++        let Some(first) = self.open_cuts.front() else { return Ok(false) };
++        if ms <= first.0.from_ms || ms >= first.0.to_ms || self.reached {
++            return Ok(false);
++        }
++        let mut at = first.0.from_ms;
++        let mut level = first.0.level_before_lots;
++        let mut belief = first.0.before.clone();
++        let mut removals = first.0.removals_before;
++        for (i, cut) in self.open_cuts.iter_mut().enumerate() {
++            if work.admit_cost(1, cut.0.prints.len().saturating_add(1)).is_none() {
++                return Ok(false);
++            }
++            let (window, after) = Arc::make_mut(cut);
++            if window.from_ms != at || window.level_before_lots != level { return Ok(false); }
++            if i == 0 {
++                if window.prints.try_reserve(1).is_err() { return Ok(false); }
++                window.prints.push(print);
++            }
++            window.before = belief;
++            window.removals_before = removals;
++            let Some((mut next, added)) = window.settle(window.frozen_odds, work)? else {
++                return Ok(false);
++            };
++            next.cap(*after);
++            belief = next;
++            removals = removals.plus(added);
++            level = *after;
++            at = window.to_ms;
++        }
++        if self.depth_ms != Some(at) || self.others_level_lots != Some(level)
++            || !self.history_has_room(work) { return Ok(false); }
++        self.settled = belief;
++        self.ahead_removals = removals;
++        self.printed_lots = self.printed_lots.checked_add(print.1).ok_or("FIFO service overflow")?;
++        Ok(true)
+     }
+ 
+     pub fn entry_covered(&self, span: Option<(u64, u64)>) -> bool {
+@@ -1159,7 +1177,7 @@
+         Self {
+             entry_window_start_ms: None, effective_ms: None, others_level_lots: None, depth_ms, ahead_at_rest_lots: 0.0, first_depth_after_effect: None,
+             printed_lots: 0, ahead_removals: AheadRemovals::default(),
+-            entry_belief: None, entry_fall: None, reached: true, settled: QueueBelief::point(0), pending_prints: Vec::new(),
++            entry_belief: None, entry_fall: None, reached: true, settled: QueueBelief::point(0), pending_prints: Vec::new(), open_cuts: Default::default(),
+         }
+     }
+ 
+@@ -1485,8 +1503,13 @@
+             *sealed = false;
+         }
+         let after_level = others(&self.updates[index]);
+-        let mut prints: Vec<Print> = self.prints.iter().copied().collect();
+-        prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
++        let prints: Vec<Print> = self.prints.iter().copied().collect();
++        if prints.windows(2).any(|w| w[0].0 > w[1].0) {
++            return Ok(QueueRest::Missing("entry_print_regression"));
++        }
++        if prints.iter().any(|p| p.0 >= from && self.updates.binary_search_by_key(&p.0, |x| x.0).is_ok()) {
++            return Ok(QueueRest::Missing("entry_depth_print_tie"));
++        }
+         // No current model parameter can stand in for a missing historical cut.
+         let Some((_, &entry_odds)) = self.odds_by_cut.range(..=to).next_back() else {
+             return Ok(QueueRest::Missing("entry_odds_cut_absent"));
+@@ -1704,7 +1727,7 @@
+             others_level_lots: Some(after_level), depth_ms: Some(to), ahead_at_rest_lots,
+             entry_belief, entry_fall,
+             printed_lots: self.prints.iter().filter(|print| print.0 > effective_ms).map(|print| print.1).sum(),
+-            ahead_removals: removals, reached: false, settled, pending_prints: Vec::new(),
++            ahead_removals: removals, reached: false, settled, pending_prints: Vec::new(), open_cuts: Default::default(),
+         };
+         for (i, (before, after)) in self.updates.iter().skip(index).zip(self.updates.iter().skip(index + 1)).enumerate() {
+             let (level_before, level_now) = (others(before), others(after));
+@@ -1743,10 +1766,11 @@
+             track.ahead_removals = window.removals_before.plus(added);
+             track.others_level_lots = Some(level_now);
+             track.depth_ms = Some(after.0);
+-            if !track.history_has_room(work) { return Ok(QueueRest::Unknown); }
++            if !track.remember(window, level_now, Some(last), work) { return Ok(QueueRest::Unknown); }
+         }
+         let last = track.depth_ms.unwrap_or(to);
+         track.pending_prints = self.prints.iter().copied().filter(|print| print.0 > last).collect();
++        if !track.history_has_room(work) { return Ok(QueueRest::Unknown); }
+         Ok(QueueRest::Placed(Box::new(track)))
+     }
+ }
+@@ -1861,12 +1885,6 @@
+         self.cuts.last().map_or_else(|| self.closing_depth(), |cut| cut.1)
+     }
+ 
+-    fn latest_fall(&self) -> i64 {
+-        let Some(&(_, depth, _)) = self.cuts.last() else { return self.window.fall_lots };
+-        let previous = self.cuts.iter().rev().nth(1).map_or_else(|| self.closing_depth(), |cut| cut.1);
+-        (previous-depth).max(0)
+-    }
+-
+     fn closing_depth(&self) -> i64 {
+         self.window.level_before_lots - self.window.fall_lots
+     }
+@@ -1926,17 +1944,14 @@
+     }
+ 
+     fn finish(&mut self, work: &mut FilterWork,
+-        mut correction: Option<Print>) -> Result<ReductionEnd> {
++        frontier: Option<u64>) -> Result<ReductionEnd> {
+         let mut track = self.track.clone();
+         track.others_level_lots = Some(self.closing_depth());
+         track.depth_ms = Some(self.window.to_ms);
+-        let correcting = correction.is_some();
+-        if let Some(print) = correction {
+-            track.printed_lots = track.printed_lots.saturating_add(print.1);
+-        }
+-        if correction.is_some_and(|p| p.0 <= self.window.to_ms) {
++        if !track.remember(self.window.clone(), self.closing_depth(), frontier, work) {
+             return Ok(ReductionEnd::Lost);
+-        } else {
++        }
++        {
+             if self.cursor != self.window.before.atoms.len() { return Ok(ReductionEnd::Lost); }
+             let Some(atoms) = self.mass.atoms() else { return Ok(ReductionEnd::Lost) };
+             track.settled = QueueBelief { atoms, beyond: Default::default() };
+@@ -1950,26 +1965,19 @@
+             let Some((from_ms, level)) = track.depth_ms.zip(track.others_level_lots)
+                 else { return Ok(ReductionEnd::Lost) };
+             if to_ms <= from_ms || depth < 0 { return Ok(ReductionEnd::Lost); }
+-            let mut window = QueueWindow {
++            let window = QueueWindow {
+                 frozen_odds: odds, before: track.settled.clone(),
+                 removals_before: track.ahead_removals, level_before_lots: level,
+                 fall_lots: (level - depth).max(0), from_ms, to_ms, prints: Vec::new(),
+             };
+-            if let Some(print) = correction.filter(|p| p.0 <= to_ms) {
+-                if print.0 <= from_ms || (print.0 == to_ms && !window.covers(print.1)) {
+-                    return Ok(ReductionEnd::Lost);
+-                }
+-                window.prints.push(print);
+-                correction = None;
+-            }
+-            if depth < level || !window.prints.is_empty() {
++            if depth < level {
+                 let refusals = work.refusals;
+                 if let Some((law, added)) = window.settle(odds, work)? {
+                     track.settled = law;
+                     track.settled.cap(depth);
+                     track.ahead_removals = track.ahead_removals.plus(added);
+                 } else {
+-                    if correcting || work.refusals == refusals { return Ok(ReductionEnd::Lost); }
++                    if work.refusals == refusals { return Ok(ReductionEnd::Lost); }
+                     let Some(mut next) = Self::start(&track, window, work)
+                         else { return Ok(ReductionEnd::Lost) };
+                     // Never recurse or retain a second accumulator. Each
+@@ -1983,10 +1991,11 @@
+                     return Ok(ReductionEnd::Pending);
+                 }
+             }
++            if !track.remember(window, depth, frontier, work) { return Ok(ReductionEnd::Lost); }
+             track.others_level_lots = Some(depth);
+             track.depth_ms = Some(to_ms);
+         }
+-        Ok(if correction.is_none() && track.history_has_room(work) { ReductionEnd::Settled(Box::new(track)) }
++        Ok(if track.history_has_room(work) { ReductionEnd::Settled(Box::new(track)) }
+             else { ReductionEnd::Lost })
+     }
+ }
+@@ -3153,25 +3162,6 @@
+     (level >= 0 && level % lot == 0).then_some(level / lot)
+ }
+ 
+-#[cfg(test)]
+-#[test]
+-fn equal_time_and_delayed_prints_never_borrow_the_closing_book() {
+-    let mut belief = ExecutionBelief::default();
+-    belief.depth_ms = Some(30);
+-    for ms in [10, 20, 30] {
+-        belief.best_by_depth.push_back((ms, [Some(ms as i64), Some(ms as i64 + 1)]));
+-    }
+-    belief.print_ms = Some(10);
+-    assert_eq!(belief.resting_best_before_print(1, Some(31)), None);
+-    belief.print_ms = Some(20);
+-    assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(11));
+-    assert_eq!(belief.resting_best_before_print(-1, Some(30)), Some(10));
+-    belief.print_ms = Some(30);
+-    assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(21));
+-    belief.print_ms = Some(31);
+-    assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(31));
+-}
+-
+ #[test]
+ fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
+     let mut work = FilterWork::of(Some(super::model::QueueFilterBudget { states: 1024, work: 4096 }));
+@@ -3259,3 +3249,116 @@
+     assert_eq!(track.entry_window_start_ms, Some(13));
+     assert_eq!(track.settled.mean(), 4.);
+ }
++
++#[cfg(test)]
++mod delayed_depth {
++    use super::*;
++
++    fn fixture() -> (QueueTrack, FilterWork<'static>) {
++        let mut work = FilterWork::of(Some(super::super::model::QueueFilterBudget {
++            states: 4096, work: 65536,
++        }));
++        let mut track = QueueTrack::reached(Some(100));
++        track.reached = false;
++        track.settled = QueueBelief::point(6);
++        track.others_level_lots = Some(10);
++        for (end, after) in [(200,6),(300,9)] {
++            let before = track.others_level_lots.unwrap();
++            let w = QueueWindow {
++                before: track.settled.clone(), removals_before: track.ahead_removals,
++                level_before_lots: before, fall_lots: (before-after).max(0),
++                frozen_odds: Some(1.), from_ms: track.depth_ms.unwrap(), to_ms: end,
++                prints: Vec::new(),
++            };
++            let (mut next, removed) = w.settle(w.frozen_odds, &mut work).unwrap().unwrap();
++            next.cap(after);
++            track.settled = next;
++            track.ahead_removals = track.ahead_removals.plus(removed);
++            track.others_level_lots = Some(after);
++            track.depth_ms = Some(end);
++            assert!(track.remember(w, after, Some(99), &work));
++        }
++        (track, work)
++    }
++
++    #[test]
++    fn late_print_replaces_cancellation_and_preserves_later_depth() {
++        let (mut track, mut work) = fixture();
++        let old = track.clone();
++        assert!(track.correct_print((150, 4, 1.), &mut work).unwrap());
++        assert_eq!(track.settled.atoms(), &[(2,1.)]);
++        assert_eq!(track.printed_lots, 4);
++        assert_eq!(track.ahead_removals.expected_lots, 0.);
++        assert_eq!(track.others_level_lots, Some(9));
++        assert!(old.open_cuts[0].0.prints.is_empty());
++        assert_eq!(old.printed_lots, 0);
++        let wire = serde_json::to_vec(&track).unwrap();
++        assert_eq!(track, serde_json::from_slice(&wire).unwrap());
++    }
++
++    #[test]
++    fn multiple_delayed_prints_rebuild_only_unsealed_suffix() {
++        let (mut track, mut work) = fixture();
++        for ms in [150,150] {
++            assert!(track.correct_print((ms, 2, 1.), &mut work).unwrap());
++        }
++        assert_eq!(track.settled.atoms(), &[(2,1.)]);
++        assert!(track.correct_print((250, 1, 1.), &mut work).unwrap());
++        assert_eq!(track.open_cuts.len(), 1);
++        assert_eq!(track.settled.atoms(), &[(1,1.)]);
++        assert_eq!(track.printed_lots, 5);
++        track.seal_before(Some(301));
++        assert!(track.open_cuts.is_empty());
++        assert!(!track.correct_print((250,1,1.), &mut work).unwrap());
++    }
++
++    #[test]
++    fn tied_missing_and_unbudgeted_service_are_not_inferred() {
++        let (track, mut work) = fixture();
++        for ms in [99,100,200,300] {
++            assert!(!track.clone().correct_print((ms,1,1.), &mut work).unwrap());
++        }
++        assert!(!track.clone().correct_print((150,1,1.), &mut FilterWork::of(None)).unwrap());
++    }
++    #[test]
++    fn ordinary_late_service_conditions_only_the_matching_resting_order() {
++        use super::super::model::{PublicServiceCell, PublicServiceLaw, QueueFilterBudget};
++        let (track, _) = fixture();
++        let mut e = ExecutionBelief::default();
++        let mut book = Book::new(crate::Units { price_decimals: 2, quantity_decimals: 3, tick: 1, lot: 1 }).unwrap();
++        let level = |price,quantity| crate::facts::Level { price, quantity };
++        book.snapshot(&crate::facts::Snapshot {
++            epoch: 1, sequence: 123, receive_ns: 1,
++            bids: vec![level(300000,10)], asks: vec![level(300001,20)],
++            coverage: crate::facts::Coverage { bid_floor: 300000, ask_ceiling: 300001 },
++        }).unwrap();
++        let budget = Some(QueueFilterBudget { states: 4096, work: 65536 });
++        let key = OrderKey { id: 7, generation: 1 };
++        let fact = || OrderFact {
++            unsent_post: false, post_anchor: None, service_through_ms: None, order_id: key.id,
++            generation: key.generation, side: 1, price_atoms: 300000, remaining_atoms: 1,
++            filled_atoms: 0, resting: true, command_pending: false, reduce_only: false,
++            effective_ms: Some(80), effect_confirmed: true, pending_amend: None,
++        };
++        e.depth_ms = Some(300);
++        e.condition([fact()], &book, 1, 1, Some(1.), budget, true).unwrap();
++        let order = Arc::make_mut(&mut e.orders).get_mut(&key).unwrap();
++        order.queue_ahead = Some(track.settled.clone());
++        order.queue_track = Some(track);
++        let law = PublicServiceLaw { paths: Vec::new(), cells: vec![PublicServiceCell {
++            distance_ticks: 0, side: 0, ordinary_lots: 4, served: 4., ordinary: 4., effective_blocks: 1.,
++        }] };
++        e.print_ms = Some(150);
++        e.continuous_prints = Some((1,150));
++        let original = e.orders.clone();
++        e.observe_trade(1,300000,Some(4),None,Some(&law),Some(0),budget).unwrap();
++        e.observe_trade(-1,300000,Some(0),None,Some(&law),Some(0),budget).unwrap();
++        assert!(Arc::ptr_eq(&original,&e.orders));
++        e.observe_trade(-1,300000,Some(4),None,Some(&law),Some(0),budget).unwrap();
++        e.condition([fact()], &book, 1, 1, Some(1.), budget, true).unwrap();
++        assert_eq!(e.orders[&key].queue_ahead.as_ref().unwrap().atoms(), &[(2,1.)]);
++        assert_eq!(e.orders[&key].filled_lots,0);
++        assert_eq!(book.bids.last_key_value(),Some((&300000,&10)));
++    }
++
++}
+--- a/crates/mm-core/src/engine.rs
++++ b/crates/mm-core/src/engine.rs
+@@ -47,7 +47,7 @@
+ /// Halt latched when the core journal passes its soft byte watermark.
+ pub const WAL_BUDGET_HALT: &str = "wal_budget";
+ /// Trading contract identity.
+-pub const STATE_VERSION: u32 = 280;
++pub const STATE_VERSION: u32 = 281;
+ mod diagnostics;
+ mod market_evidence;
+ pub use market_evidence::DepthEvidence;
+@@ -765,11 +765,23 @@
+         self.trade_distance = None;
+         self.touch_history.clear();
+     }
+-    fn note_touch(&mut self,ms:u64,id:u64,top:[Option<i64>;2]){
+-        if let Some((old,_))=self.touch_history.get(&ms) && *old>id{return}
+-        self.touch_history.insert(ms,(id,top));
+-        if self.touch_history.len()>Self::CAPACITY{
+-            self.touch_history=self.touch_history.without_min().1;
++    fn note_touch(&mut self, ms: u64, id: u64, mut top: [Option<i64>; 2]) {
++        if let Some(&(old, prior)) = self.touch_history.get(&ms) {
++            if old > id { return; }
++            if old == id {
++                // Same native update on L1 and L2: neither is entitled to
++                // override contradictory or ambiguous external liquidity.
++                for side in 0..2 {
++                    if top[side] != prior[side] { top[side] = None; }
++                }
++                if top == prior { return; }
++            }
++        }
++        self.touch_history.insert(ms, (id, top));
++        if self.touch_history.len() > Self::CAPACITY
++            && let Some(&(oldest, _)) = self.touch_history.get_min()
++        {
++            self.touch_history.remove(&oldest);
+         }
+     }
+     fn distance_before(&self,ms:u64,side:i8,price:i64)->Option<u64>{
+@@ -1670,7 +1682,7 @@
+     pub service_identity: Option<ServiceIdentity>,
+     /// Source continuity only. Never authorizes a running session.
+     previous_source_commit: Option<String>,
+-    pub source_epochs: BTreeMap<String, u64>,
++    pub source_epochs: Arc<BTreeMap<String, u64>>,
+     pub public_sources: imbl::OrdMap<String, crate::input::PublicCursor>,
+     pub funding_forecast: Option<crate::facts::FundingForecast>,
+     pub funding_history: Option<crate::facts::FundingHistory>,
+@@ -3023,8 +3035,8 @@
+         lap(3);
+         let (sequence, hash) = self.journal.propose_embedded(&pieces, digests)?;
+         // The event's tag: the first key of its record.
+-        let head: Vec<&str> = shell_text.split('"').nth(1).into_iter().collect();
+-        self.committed(event, next, sequence, hash, class, started, phases, mark, &head)
++        let head = shell_text.split('"').nth(1);
++        self.committed(event, next, sequence, hash, class, started, phases, mark, head.as_slice())
+     }
+     /// The record joined the chain at `sequence`: the state it produced
+     /// becomes current and the observer sees the commit.
+@@ -3972,6 +3984,15 @@
+     assert_eq!(p.distance_before(11, -1, 98), Some(1));
+     assert_eq!(p.distance_before(12, -1, 98), None);
+     assert_eq!(p.distance_before(12, 1, 102), None);
++    // The later L2 delivery cannot displace an already known newer
++    // ticker. A conflict at the very same id affects only that side.
++    assert_eq!(p.distance_before(12, 1, 103), Some(0));
++    p.note_touch(11, 3, [Some(99), Some(104)]);
++    assert_eq!(p.distance_before(12, 1, 104), None);
++    assert_eq!(p.distance_before(12, -1, 99), None);
++    p.note_touch(12, 4, [Some(100), Some(102)]);
++    assert_eq!(p.distance_before(12, 1, 102), None);
++    assert_eq!(p.distance_before(13, 1, 102), Some(0));
+     p.restart(2);
+     assert_eq!(p.distance_before(13, 1, 103), None);
+ }
+--- a/crates/mm-core/src/engine/account.rs
++++ b/crates/mm-core/src/engine/account.rs
+@@ -346,7 +346,7 @@
+     state.previous_service_stop = a.previous_service_stop;
+     state.service_identity = a.service_identity;
+     state.previous_source_commit = a.previous_source_commit;
+-    state.source_epochs = a.source_epochs;
++    state.source_epochs = a.source_epochs.into();
+     state.source_sequences = a.private_cursors;
+     state.funding_history = a.funding_history;
+     state.last_service_id = a.last_service_id;
+--- a/crates/mm-core/src/engine/initialization.rs
++++ b/crates/mm-core/src/engine/initialization.rs
+@@ -37,7 +37,7 @@
+             previous_service_stop: None,
+             service_identity: None,
+             previous_source_commit: None,
+-            source_epochs: BTreeMap::new(),
++            source_epochs: Default::default(),
+             public_sources: imbl::OrdMap::new(),
+             funding_forecast: None,
+             funding_history: None,
+--- a/crates/mm-core/src/engine/event_commit.rs
++++ b/crates/mm-core/src/engine/event_commit.rs
+@@ -200,11 +200,8 @@
+     /// instrument and not yet seen (`public_seen`): one entry for
+     /// `EvidenceFrame` and `EvidenceApplied`, so each frame is validated once.
+     pub(super) fn apply_frame(&mut self, frame: &crate::input::Frame, joint_frame: bool) -> Result<()> {
+-        if self
+-            .source_epochs
+-            .get(&frame.source)
+-            .is_some_and(|epoch| *epoch > frame.epoch)
+-        {
++        let epoch = self.source_epochs.get(&frame.source).copied();
++        if epoch.is_some_and(|held| held > frame.epoch) {
+             return Err("canonical source epoch regression".into());
+         }
+         if let Some((sequence, hash)) = self.source_sequences.get(&frame.source) {
+@@ -215,7 +212,9 @@
+                 return Err("duplicate/conflicting or backward input source".into());
+             }
+         }
+-        self.source_epochs.insert(frame.source.clone(), frame.epoch);
++        if epoch != Some(frame.epoch) {
++            Arc::make_mut(&mut self.source_epochs).insert(frame.source.clone(), frame.epoch);
++        }
+         self.clock(frame.receive_ns)?;
+         // Payload and source watermark belong to the same atomic frame.
+         // The connector may append the watermark after its trade/depth.
+@@ -317,7 +316,10 @@
+                     Event::Ticker(ticker.clone())
+                 }
+                 Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
+-                Fact::BookDelta(d) => Event::BookDelta(d.clone()),
++                Fact::BookDelta(d) => {
++                    self.apply_depth_fact(d)?;
++                    continue;
++                }
+                 Fact::BookInvalid(reason) => Event::BookInvalid {
+                     reason: reason.clone(),
+                 },
+--- a/crates/mm-core/src/engine/event_reducer.rs
++++ b/crates/mm-core/src/engine/event_reducer.rs
+@@ -226,11 +226,83 @@
+         self.reduce_event(event, joint_frame, &mut None)
+     }
+ 
++    // The journal owns the frame. Borrow its levels through the same
++    // reducer as standalone deltas instead of cloning both sides.
++    pub(super) fn apply_depth_fact(&mut self, delta: &crate::facts::Delta) -> Result<()> {
++        self.begin_reduction(false);
++        self.reduce_depth(delta)?;
++        self.advance_sequence()
++    }
++
++    fn reduce_depth(&mut self, delta: &crate::facts::Delta) -> Result<()> {
++        self.clock(delta.receive_ns)?;
++        let old = self.book.clone();
++        let prior = self.external_touch().ok();
++        if self.book.delta(delta).is_err() {
++            self.public_prints.reset_depth(self.sequence.saturating_add(1));
++            self.interrupt_observation("canonical depth discontinuity")?;
++            self.invalidate_account_basis();
++            if let Some(h) = &mut self.system_health {
++                h.book = crate::health::FeedHealth::invalid(
++                    "canonical depth discontinuity".to_string(),
++                );
++            }
++        } else {
++            let mut marks = Vec::new();
++            let next=self.external_touch_bounds().ok();
++            if let Some(ms)=self.execution.depth_ms{
++                let top=next.as_ref().map(|(a,b)|[
++                    b.as_ref().is_none_or(|v|v.bid_ticks==a.bid_ticks).then_some(a.bid_ticks),
++                    b.as_ref().is_none_or(|v|v.ask_ticks==a.ask_ticks).then_some(a.ask_ticks)
++                ]).unwrap_or([None,None]);
++                self.public_prints.note_touch(ms,delta.sequence,top);
++            }
++            if let (Some(prior), Some((next,_))) = (prior, next) {
++                let own = self.own_displayed_bounds()?;
++                let certain = self.own_displayed_certain()?;
++                let units = self.book.units;
++                for (bid, changes) in [(true, &delta.bids), (false, &delta.asks)] {
++                    let sign = if bid { 1 } else { -1 };
++                    // Book::delta has validated tick alignment and per-side
++                    // uniqueness for this exact slice, including off-book prices.
++                    for level in changes {
++                        let px = level.price;
++                        let key = (i64::from(sign), px);
++                        if own.contains_key(&key) || certain.contains_key(&key) { continue; }
++                        let at = |book| crate::control::execution::covered_depth_lots(book, sign, px, units.lot);
++                        let (Some(left), Some(right)) = (at(&old), at(&self.book)) else { continue };
++                        if left == right { continue; }
++                        // A rise is located on the arriving ladder, a fall on
++                        // the departing one. A fall can include executions.
++                        let increase = right > left;
++                        let anchor = if increase { &next } else { &prior };
++                        let d = if bid { anchor.bid_ticks - px / units.tick } else { px / units.tick - anchor.ask_ticks };
++                        let Ok(ticks) = u64::try_from(d) else { continue };
++                        marks.push((crate::joint::hawkes::EventKind::NetDepth { bid, ticks, increase }, (right-left).abs()));
++                    }
++                }
++            }
++            let marks = Arc::new(marks);
++            if !marks.is_empty() {
++                if let (Some(model), Some(market)) = (self.model.as_ref(), self.market.as_mut())
++                    && self.model_unavailable.is_none()
++                {
++                    Arc::make_mut(market).observe_depth_marks(&model.market, delta.receive_ns, &marks)?;
++                }
++                self.public_prints.replay.push(self.sequence, Excitation::Depth(delta.receive_ns, Arc::clone(&marks)));
++            }
++            self.public_prints.depth_packet = Some((self.sequence, delta.sequence, marks));
++        }
++        Ok(())
++    }
++
++    fn begin_reduction(&mut self, session_transition: bool) {
++        self.invalidate_decision_inputs();
++        if !session_transition { self.service_stop = None; }
++    }
++
+     pub(super) fn reduce_event(&mut self, event: &Event, joint_frame: bool, withdraw: &mut Option<u64>) -> Result<()> {
+-        self.invalidate_decision_inputs();
+-        if !matches!(event, Event::BeginSession | Event::AuthorizeHandback { .. }) {
+-            self.service_stop = None;
+-        }
++        self.begin_reduction(matches!(event, Event::BeginSession | Event::AuthorizeHandback { .. }));
+         match event {
+             Event::StreamRoundTrip { ns, .. } => {
+                 if *ns == 0 { return Err("zero stream round trip".into()); }
+@@ -835,33 +907,11 @@
+                 // quantity is never taken for them.
+                 {
+                     if let Some(px) = price_ticks && ordinary != Some(0) {
+-                        // The allocation law in force at the print and the
+-                        // resting side's best then (`ExecutionBelief::observe_trade`).
+                         let installed = self.model.as_ref().filter(|_| self.model_unavailable.is_none());
+-                        let service = installed.and_then(|model| model.execution.service.as_ref());
+-                        // A newer native touch can precede this print even
+-                        // when the corresponding depth has not arrived.
+-                        // Never infer within-millisecond matching order.
+-                        let precedes_print = self.public_sources.get(crate::input::PublicStream::BookTicker.source())
+-                            .filter(|top| top.native_sequence.is_some_and(|id| id > self.book.sequence))
+-                            .and_then(|top| top.last.as_ref()?.transaction_ms)
+-                            .filter(|&ms| self.execution.print_ms.is_some_and(|print| ms < print)
+-                                && self.execution.depth_ms.is_some_and(|depth| depth <= ms))
+-                            .is_some();
+-                        let prior_top = if precedes_print {
+-                            self.economic_bbo_at(trade.receive_ns)?
+-                        } else { None };
+-                        let resting_best = if let Some(top) = prior_top {
+-                            Some(if trade.side > 0 { top.ask } else { top.bid })
+-                        } else if trade.side > 0 {
+-                            self.book.asks.first_key_value().map(|(price, _)| *price)
+-                        } else {
+-                            self.book.bids.last_key_value().map(|(price, _)| *price)
+-                        }.filter(|price| price % units.tick == 0).map(|price| price / units.tick);
+                         self.execution.observe_trade(
+                             trade.side, px,
+                             ordinary, trade.trade_ids,
+-                            service, resting_best,
++                            installed.and_then(|model| model.execution.service.as_ref()), self.public_prints.trade_distance,
+                             installed.and_then(|model| model.queue_filter_budget),
+                         )?;
+                     }
+@@ -918,66 +968,7 @@
+                 self.public_prints.reset_depth(self.sequence.saturating_add(1));
+                 self.invalidate_account_basis();
+             }
+-            Event::BookDelta(delta) => {
+-                self.clock(delta.receive_ns)?;
+-                let old = self.book.clone();
+-                let prior = self.external_touch().ok();
+-                if self.book.delta(delta).is_err() {
+-                    self.public_prints.reset_depth(self.sequence.saturating_add(1));
+-                    self.interrupt_observation("canonical depth discontinuity")?;
+-                    self.invalidate_account_basis();
+-                    if let Some(h) = &mut self.system_health {
+-                        h.book = crate::health::FeedHealth::invalid(
+-                            "canonical depth discontinuity".to_string(),
+-                        );
+-                    }
+-                } else {
+-                    let mut marks = Vec::new();
+-                    let next=self.external_touch_bounds().ok();
+-                    if let Some(ms)=self.execution.depth_ms{
+-                        let top=next.as_ref().map(|(a,b)|[
+-                            b.as_ref().is_none_or(|v|v.bid_ticks==a.bid_ticks).then_some(a.bid_ticks),
+-                            b.as_ref().is_none_or(|v|v.ask_ticks==a.ask_ticks).then_some(a.ask_ticks)
+-                        ]).unwrap_or([None,None]);
+-                        self.public_prints.note_touch(ms,delta.sequence,top);
+-                    }
+-                    if let (Some(prior), Some((next,_))) = (prior, next) {
+-                        let own = self.own_displayed_bounds()?;
+-                        let certain = self.own_displayed_certain()?;
+-                        let units = self.book.units;
+-                        for (bid, changes) in [(true, &delta.bids), (false, &delta.asks)] {
+-                            let sign = if bid { 1 } else { -1 };
+-                            // Book::delta has validated tick alignment and per-side
+-                            // uniqueness for this exact slice, including off-book prices.
+-                            for level in changes {
+-                                let px = level.price;
+-                                let key = (i64::from(sign), px);
+-                                if own.contains_key(&key) || certain.contains_key(&key) { continue; }
+-                                let at = |book| crate::control::execution::covered_depth_lots(book, sign, px, units.lot);
+-                                let (Some(left), Some(right)) = (at(&old), at(&self.book)) else { continue };
+-                                if left == right { continue; }
+-                                // A rise is located on the arriving ladder, a fall on
+-                                // the departing one. A fall can include executions.
+-                                let increase = right > left;
+-                                let anchor = if increase { &next } else { &prior };
+-                                let d = if bid { anchor.bid_ticks - px / units.tick } else { px / units.tick - anchor.ask_ticks };
+-                                let Ok(ticks) = u64::try_from(d) else { continue };
+-                                marks.push((crate::joint::hawkes::EventKind::NetDepth { bid, ticks, increase }, (right-left).abs()));
+-                            }
+-                        }
+-                    }
+-                    let marks = Arc::new(marks);
+-                    if !marks.is_empty() {
+-                        if let (Some(model), Some(market)) = (self.model.as_ref(), self.market.as_mut())
+-                            && self.model_unavailable.is_none()
+-                        {
+-                            Arc::make_mut(market).observe_depth_marks(&model.market, delta.receive_ns, &marks)?;
+-                        }
+-                        self.public_prints.replay.push(self.sequence, Excitation::Depth(delta.receive_ns, Arc::clone(&marks)));
+-                    }
+-                    self.public_prints.depth_packet = Some((self.sequence, delta.sequence, marks));
+-                }
+-            }
++            Event::BookDelta(delta) => self.reduce_depth(delta)?,
+             Event::BookInvalid { reason } => {
+                 if reason.is_empty() {
+                     return Err("empty book invalidation".into());
+--- a/crates/mm-core/src/engine/market_evidence.rs
++++ b/crates/mm-core/src/engine/market_evidence.rs
+@@ -131,9 +131,15 @@
+         let cursor = |stream: PublicStream| self.public_sources.get(stream.source()).map(|c| {
+             (c.epoch, c.native_sequence, c.last.as_ref().and_then(|o| o.transaction_ms), c.last_receive_ns)
+         });
++        let depth = cursor(PublicStream::DepthDelta);
++        let ticker = cursor(PublicStream::BookTicker);
++        let lead = ticker.zip(depth).filter(|(a,b)| a.0 == b.0)
++            .and_then(|(a,b)| Some((a.1? > b.1?, i128::from(a.2?) - i128::from(b.2?))));
+         serde_json::json!({
++            "ticker_ahead": lead.map(|p| p.0),
++            "ticker_minus_depth_ms": lead.map(|p| p.1),
+             "cursor_fields": ["epoch", "native_id", "transaction_ms", "receive_ns"],
+-            "ticker": cursor(PublicStream::BookTicker), "depth": cursor(PublicStream::DepthDelta),
++            "ticker": ticker, "depth": depth,
+             "trade": cursor(PublicStream::AggregateTrade), "live_trade_ms": self.execution.print_ms,
+             "service_ms_bid_ask": self.service_through_ms, "queue_bid_ask": evidence.touch(),
+             "inside": evidence.usable(), "full": evidence.full(), "reason": evidence.reason()
+--- a/crates/mm-core/src/facts.rs
++++ b/crates/mm-core/src/facts.rs
+@@ -505,10 +505,8 @@
+         self.map.get(price)
+     }
+     pub fn insert(&mut self, price: i64, quantity: i64) -> Option<i64> {
+-        if self.get(&price) == Some(&quantity) {
+-            return Some(quantity);
+-        }
+         let old = self.map.insert(price, quantity);
++        if old == Some(quantity) { return old; }
+         if let Some(old) = old {
+             self.account(price, old, false);
+         }
+--- a/crates/mm-core/src/facts/depth.rs
++++ b/crates/mm-core/src/facts/depth.rs
+@@ -112,21 +112,37 @@
+         }
+         return None;
+     };
+-    let n = Arc::make_mut(arc);
+-    let old = match price.cmp(&n.price) {
+-        Ordering::Less => update(&mut n.left, price, size),
+-        Ordering::Greater => update(&mut n.right, price, size),
++    // Descend once. Shared ancestors are copied only on the way back
++    // from a real edit. A redundant absolute update keeps both roots.
++    let old = match price.cmp(&arc.price) {
+         Ordering::Equal => {
+-            let old = n.size;
++            let old = arc.size;
++            if size == Some(old) { return Some(old); }
+             if let Some(value) = size {
+-                n.size = value;
+-            } else if n.left.is_none() || n.right.is_none() {
+-                *root = n.left.take().or_else(|| n.right.take());
++                Arc::make_mut(arc).size = value;
++            } else if arc.left.is_none() || arc.right.is_none() {
++                *root = arc.left.as_ref().or(arc.right.as_ref()).cloned();
+                 return Some(old);
+             } else {
++                let n = Arc::make_mut(arc);
+                 (n.price, n.size) = pop_min(&mut n.right);
+             }
+             Some(old)
++        }
++        direction => {
++            let right = direction == Ordering::Greater;
++            let old = if let Some(n) = Arc::get_mut(arc) {
++                update(if right { &mut n.right } else { &mut n.left }, price, size)
++            } else {
++                let mut branch = arc.children(right).0.clone();
++                let prior = update(&mut branch, price, size);
++                if prior == size { return prior; }
++                let n = Arc::make_mut(arc);
++                if right { n.right = branch; } else { n.left = branch; }
++                prior
++            };
++            if old == size { return old; }
++            old
+         }
+     };
+     balance(root);
+@@ -167,8 +183,6 @@
+         update(&mut self.0, price, Some(size))
+     }
+     pub(super) fn remove(&mut self, price: &i64) -> Option<i64> {
+-        // Absent deletes are common outside a partial snapshot.
+-        self.get(price)?;
+         update(&mut self.0, *price, None)
+     }
+     pub(super) fn edge(&self, descending: bool) -> Option<(&i64, &i64)> {
+--- a/crates/exchange-connectors/src/market.rs
++++ b/crates/exchange-connectors/src/market.rs
+@@ -415,4 +415,33 @@
+             Err(Reject::Book(_))
+         ));
+     }
++    #[test]
++    fn eth_burst_preserves_snapshots_and_absolute_quantities() {
++        let (scope, mut adapter, mut book) = snapshot();
++        let initial = book.clone();
++        let mut previous = 100;
++        // Repeated absolute updates, quantity changes and absent deletes.
++        for n in 0..10_000u64 {
++            let id = previous + 1;
++            let first = if n == 0 { previous } else { id };
++            let qty = 1 + (n / 2) % 999;
++            let raw = format!(r#"{{"stream":"ethusdc@depth@100ms","data":{{"e":"depthUpdate","s":"ETHUSDC","E":{id},"T":{id},"U":{first},"u":{id},"pu":{previous},"b":[["3000.00","0.{qty:03}"]],"a":[["3000.01","0"]]}}}}"#);
++            let event = scope.frame(&raw, id).unwrap().event.unwrap();
++            let (facts, waiting) = adapter.facts(&book, event, id).unwrap();
++            assert!(!waiting);
++            adapter.set_awaiting_bridge(waiting);
++            let [Fact::BookDelta(delta)] = &facts[..] else { panic!() };
++            let before = book.clone();
++            book.delta(delta).unwrap();
++            assert_eq!(book.sequence, id);
++            assert_eq!(book.shares_queue_depth(&before), n % 2 == 1);
++            assert_eq!(book.bids.last_key_value(), Some((&300000, &(qty as i64))));
++            assert_eq!(book.asks.first_key_value(), Some((&300002, &2000)));
++            previous = id;
++        }
++        assert_eq!(initial.bids.last_key_value(), Some((&300000, &1000)));
++        assert_eq!(initial.asks.first_key_value(), Some((&300001, &200)));
++        assert!(matches!(adapter.facts(&book, depth(&scope,previous+2,previous+2,previous+1),previous+2), Err(Reject::Book(_))));
++    }
++
+ }
+--- a/crates/exchange-connectors/src/stream.rs
++++ b/crates/exchange-connectors/src/stream.rs
+@@ -336,6 +336,23 @@
+     pending_since: Option<Instant>,
+     messages: crate::broker::MessageWindow,
+ }
++fn reader_order<T>(links: &mut [T], first: usize) -> impl Iterator<Item = &mut T> {
++    let (left, right) = links.split_at_mut(first);
++    right.iter_mut().chain(left.iter_mut())
++}
++
++#[test]
++fn saturated_reader_rotation_keeps_every_registration_once() {
++    let mut links = ["depth", "trades"];
++    let mut first = 0;
++    for expected in [["depth", "trades"], ["trades", "depth"], ["depth", "trades"]] {
++        assert!(reader_order(&mut links, first).map(|s| *s).eq(expected));
++        first = (first + 1) % links.len();
++    }
++    assert_eq!(links, ["depth", "trades"]);
++    assert!(reader_order(&mut ["private"], 0).map(|s| *s).eq(["private"]));
++}
++
+ /// The production session: the venue's REST client (depth snapshots and
+ /// Binance listen keys), the account credentials from the environment for
+ /// a private session, and the direct WebSocket dialer. The only place a
+@@ -536,6 +553,7 @@
+             // The handshake may already have buffered frames that no readiness
+             // event will announce: the first pass must not wait.
+             let mut backlog = true;
++            let mut first_link = 0usize;
+             let connections = u32::try_from(links.len()).map_err(|_| "too many stream links")?;
+             if connections == 0 { return Err("stream has no links".into()); }
+             let registered = links.len() + usize::from(options.ping_now.is_some());
+@@ -548,12 +566,17 @@
+                         .min(link.last_ping + tuning.ping_interval)
+                         .min(link.last_message + tuning.silence_timeout);
+                 }
+-                let read_timeout = if backlog {
+-                    Duration::ZERO
+-                } else {
+-                    wake.saturating_duration_since(now)
+-                };
+-                network::wait_ready(&mut poll, &mut events, Some(read_timeout))?;
++                // A yielded socket can still have frames inside TLS or the
++                // websocket decoder. Drain it without a zero-time poll. Every
++                // pass still checks rotation, restart, keepalive and pings.
++                if !backlog {
++                    network::wait_ready(&mut poll, &mut events, Some(wake.saturating_duration_since(now)))?;
++                    if let Some(index) = events.iter().filter(|e| e.is_readable())
++                        .filter_map(|e| e.token().0.checked_sub(1)).find(|&i| i < links.len())
++                    {
++                        first_link = index;
++                    }
++                }
+                 if options.restart.requested(attempt) {
+                     return Err("protocol recovery requested; fresh subscription required".into());
+                 }
+@@ -574,7 +597,9 @@
+                 backlog = false;
+                 let share = wake.saturating_duration_since(Instant::now())
+                     .min(tuning.control_interval) / connections;
+-                for link in &mut links {
++                // Rotate the first reader after a saturated round. Preserve
++                // socket registration tokens, per-link FIFO and probe state.
++                for link in reader_order(&mut links, first_link) {
+                     let feed = &mut link.feed;
+                     let started = Instant::now();
+                     let mut read = 0usize;
+@@ -653,6 +678,7 @@
+                         }
+                     }
+                 }
++                first_link = if backlog { (first_link + 1) % links.len() } else { 0 };
+                 let now = Instant::now();
+                 for link in &mut links {
+                     if now.saturating_duration_since(link.last_message) >= tuning.silence_timeout {
+--- a/docs/FINAL_SYSTEM_DESIGN.md
++++ b/docs/FINAL_SYSTEM_DESIGN.md
+@@ -333,6 +333,16 @@
+ 
+ 以 J 和 Jθ 更新现有信息学习器，与有信息量的代际区间标签共享遗忘学习。均匀赔率仅作为评分对照。自然流量可能一直缺少一组，净减可能被补量遮盖，样本还受不同市场状态影响。此时不承诺可识别性，不生成虚拟订单或默认赔率。
+ 
++### 行情入口、序号与迟到成交
++
++公开连接按可读事件唤醒。上一轮因预算用尽退出时，下一轮直接轮换起始连接并检查全部套接字，仍执行心跳、重连和保护检查。各连接保持原线序。不同连接的到达顺序不能证明撮合先后。
++
++深度增量直接借用已校验的帧，由唯一合簿函数原子提交。价格树一次下降定位更新，只有发生实际变化时才复制共享祖先。相同数量和空档删除保留原树根，消息序号与接收时钟仍推进。公共来源代际表在代际变化时写时复制。核心状态版本 281。
++
++最优价先行时，按侧识别价格和可见量。不得把新的最优价覆盖到较旧的深档树上。成交与排位共享同一份外部最优价历史。按撮合毫秒取严格前驱，每毫秒取最高更新编号。同一编号的冲突侧保持未知。诊断 ticker_ahead 与 ticker_minus_depth_ms 在同代可比较时给出领先状态和交易所时间差。
++
++已挂队列只保留连续成交水位还未严格越过的深度区间，受现有排位工作和状态容量约束。迟到的同价普通成交从所属区间的原始分布重新计算，按当时的撤单赔率和逐笔冻结的服务概率更新后续区间。不回写已发布的决策、深度或私人账务。同毫秒无法分清深度边界、断流、缺档或计算不获支持时不推断排位。没有固定的成交等待时间。
++
+ 盘口按当前收到的有效事件更新。历史归因只释放交易和最优价流均严格越过的撮合毫秒，未闭合成交限制推进。相同毫秒的最优价只保留最终状态。断流和观测缺口切断未完路径。两次相邻变价间按侧、档距累积普通成交量，在下一次不同最佳报价到达后才拥有完整的两段价格变化。跳过无成交的价格段不改变下面以成交笔数归一化的强度比。
+ 
+ 原单先通过价格和全责风险复验。对时延或排位分支 b 与历史价格段 m，V 是进入后同档累计普通成交量。先算严格早于终点的量，再算含模糊端点的量。原单另检查已证实的队前量区间。首次变价为 J，后续不同变价为 K。库存只对实际穿透的订单前缀 z 计价。

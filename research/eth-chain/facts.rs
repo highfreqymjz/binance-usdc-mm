@@ -1,0 +1,811 @@
+//! Protocol-independent canonical market facts. Adapter validation supplies
+//! venue-specific sequence/checksum evidence; it cannot silently change epochs.
+use crate::{Result, Units};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+/// Public market funding forecast, never a settled account cash flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingForecast {
+    pub rate_atoms: i128,
+    pub rate_scale: u8,
+    pub next_funding_ms: u64,
+    pub event_ms: u64,
+    pub receive_ns: u64,
+}
+
+/// A Learner prediction of one regular settlement under the observed
+/// calendar: the venue's next settlement or one of the regular ones after
+/// it (`target_ms`). Never booked.
+pub struct LocalFundingPrediction {
+    pub target_ms: u64,
+    /// Support: the prediction interval hulled with the point.
+    pub rate: crate::control::interval::Interval,
+    /// Conditional mean of the settled rate (the point law).
+    pub point_rate: f64,
+    /// Estimated settlement cash in money per long lot. Conditional entries
+    /// use matched observations of position, settlement Mark and rate.
+    pub cash: std::sync::Arc<SettlementCash>,
+    /// Weight of the matched settlements in `point_rate`; 0 is the venue's
+    /// forecast alone (the prior).
+    pub point_data_weight: f64,
+    pub evidence_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettlementCash {
+    pub per_long_lot: f64,
+    pub conditional_per_long_lot: BTreeMap<i64, f64>,
+}
+
+impl SettlementCash {
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.per_long_lot.is_finite() || self.conditional_per_long_lot.iter()
+            .any(|(&lots, value)| !value.is_finite() || !self.at(lots).is_finite())
+        {
+            return Err("invalid conditional Funding cash".into());
+        }
+        Ok(())
+    }
+
+    pub fn at(&self, lots: i64) -> f64 {
+        lots as f64 * self.conditional_per_long_lot.get(&lots).copied().unwrap_or(self.per_long_lot)
+    }
+}
+
+impl FundingForecast {
+    /// The forecast rate rounded to binary64.
+    pub fn rate(&self) -> f64 {
+        self.rate_atoms as f64 / 10_f64.powi(i32::from(self.rate_scale))
+    }
+
+    /// Time from the forecast's event to its settlement, ms.
+    pub fn lead_ms(&self) -> Option<u64> {
+        self.next_funding_ms.checked_sub(self.event_ms)
+    }
+
+    pub fn rate_interval(&self) -> Result<crate::control::interval::Interval> {
+        use crate::control::interval::Interval;
+        let denominator = 10_i128.checked_pow(u32::from(self.rate_scale))
+            .ok_or("Funding rate scale overflow")?;
+        Interval::from_integer(self.rate_atoms).div_positive(Interval::from_integer(denominator))
+    }
+}
+/// Descriptive evidence from one bounded venue funding history read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingHistory {
+    /// Symbol-specific adjustment published by fundingInfo at this recovery cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjusted_interval_ms: Option<u64>,
+    /// The symbol's Funding rate floor and cap in `SETTLED_FUNDING_RATE_SCALE`
+    /// atoms, as fundingInfo published them at this recovery cut
+    /// (adjustedFundingRateFloor, adjustedFundingRateCap). None when the
+    /// venue published no adjustment for the symbol: the standard bounds of
+    /// the venue's rules apply (`standard_funding_rate_bounds`), confirmed
+    /// against the settled and forecast rates before use.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub adjusted_rate_bounds: Option<(i128, i128)>,
+    pub since_ms: u64,
+    pub requested_end_ms: u64,
+    pub complete: bool,
+    pub regular: Option<FundingRateRange>,
+    pub special: Option<FundingRateRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_regular: Option<FundingSettlementObservation>,
+}
+
+impl FundingHistory {
+    /// The support of a settled rate the venue's rules allow: the adjusted
+    /// floor and cap fundingInfo published for the symbol, or else the
+    /// standard bounds (`standard_funding_rate_bounds`).
+    pub fn rate_bounds(&self, contract: &crate::contracts::Contract) -> Option<crate::control::interval::Interval> {
+        use crate::control::interval::Interval;
+        match self.adjusted_rate_bounds {
+            Some((floor, cap)) => {
+                let scale = Interval::from_integer(10_i128.checked_pow(u32::from(SETTLED_FUNDING_RATE_SCALE))?);
+                Some(Interval::from_integer(floor).div_positive(scale).ok()?
+                    .hull(Interval::from_integer(cap).div_positive(scale).ok()?))
+            }
+            None => standard_funding_rate_bounds(contract),
+        }
+    }
+
+    /// The published interval is a schedule, not a difference between
+    /// an actual ledger timestamp and a scheduled boundary. A delayed
+    /// fundingTime must not shorten every subsequent period.
+    pub fn following_regular_settlement_ms(&self, next_ms: u64) -> Option<u64> {
+        if !self.complete || next_ms == 0 { return None; }
+        let interval = match self.adjusted_interval_ms {
+            Some(period) => period,
+            None => next_ms.checked_sub(self.latest_regular?.settlement_ms)?,
+        };
+        if interval == 0 { return None; }
+        next_ms.checked_add(interval)
+    }
+
+    /// Map only the latest regular event in the preceding schedule
+    /// interval. An old history page must never label a newer forecast.
+    pub fn previous_regular_target_ms(&self, next_ms: u64) -> Option<u64> {
+        let cadence = self.following_regular_settlement_ms(next_ms)?.checked_sub(next_ms)?;
+        let target = next_ms.checked_sub(cadence)?;
+        let actual = self.latest_regular?.settlement_ms;
+        (self.since_ms <= target && target <= actual && actual < next_ms
+            && actual <= self.requested_end_ms).then_some(target)
+    }
+}
+
+/// The venue's standard Funding rate floor and cap for a contract without
+/// an adjustment published by fundingInfo, as Binance's USDⓈ-M rules state
+/// them ("Introduction to Binance Futures Funding Rates", §7 Step 5,
+/// https://www.binance.com/en/support/faq/introduction-to-binance-futures-funding-rates-360033525031,
+/// updated 2026-03-06): for the listed major symbols the cap is
+/// 0.75 × the maintenance margin ratio at the maximum leverage level and the
+/// floor its negative; for every other USDⓈ-M perpetual the cap and floor
+/// are ±2%. Which list a symbol is on is not a fact this system reads, so
+/// the support is the wider of the two rules, ±max(0.75·MMR, 2%), which
+/// holds the settled rate under either. MMR at the maximum leverage level
+/// is the ratio of the first leverage bracket (notional from zero: the
+/// venue's brackets lower the leverage as the notional grows). Adjusted
+/// bounds, when published, replace these (`FundingHistory::adjusted_rate_bounds`).
+pub fn standard_funding_rate_bounds(contract: &crate::contracts::Contract) -> Option<crate::control::interval::Interval> {
+    use crate::control::interval::Interval;
+    let first = contract.maintenance.first().filter(|bracket| bracket.floor == 0 && bracket.rate_denominator > 0)?;
+    let listed = Interval::from_integer(first.rate_numerator)
+        .div_positive(Interval::from_integer(first.rate_denominator)).ok()?
+        .mul(Interval::from_integer(3)).ok()?.div_positive(Interval::from_integer(4)).ok()?;
+    let other = Interval::from_integer(2).div_positive(Interval::from_integer(100)).ok()?;
+    let bound = listed.upper.max(other.upper);
+    Interval::new(-bound, bound).ok()
+}
+
+/// Decimal places of `FundingSettlementObservation::rate_atoms`.
+pub const SETTLED_FUNDING_RATE_SCALE: u8 = 18;
+
+pub(crate) fn settled_funding_rate(rate_atoms: i128) -> Result<crate::control::interval::Interval> {
+    use crate::control::interval::Interval;
+    Interval::from_integer(rate_atoms)
+        .div_positive(Interval::from_integer(10_i128.pow(u32::from(SETTLED_FUNDING_RATE_SCALE))))
+}
+
+/// A public settled rate in 10^-18 units. This does not book private cash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingSettlementObservation {
+    pub settlement_ms: u64,
+    pub rate_atoms: i128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_price_18: Option<i128>,
+}
+
+impl FundingSettlementObservation {
+    /// The settled rate: an enclosure of the exact decimal.
+    pub fn rate_interval(&self) -> Result<crate::control::interval::Interval> {
+        settled_funding_rate(self.rate_atoms)
+    }
+
+    /// The settled rate rounded to binary64.
+    pub fn rate(&self) -> f64 {
+        self.rate_atoms as f64 / 10_f64.powi(i32::from(SETTLED_FUNDING_RATE_SCALE))
+    }
+}
+
+/// Exact rates in 10^-18 units. Historical extrema do not bound future rates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingRateRange {
+    pub settlements: u64,
+    pub minimum_rate_atoms: i128,
+    pub maximum_rate_atoms: i128,
+}
+
+/// Decimal places of `OfficialMark::exact_atoms`: the finest venue decimal
+/// the protocol parser accepts (`protocol::market::Exact`), so every venue
+/// price is exact at this scale.
+pub const MARK_EXACT_SCALE: u8 = 18;
+/// Binance USDⓈ-M `<symbol>@markPrice@1s`: the exchange publishes one
+/// Official Mark per second (protocol, not a tuning value).
+pub const MARK_PUBLICATION_NS: u64 = 1_000_000_000;
+/// The Mark stream's continuity bound: the publication due one period after
+/// a Mark's event time must be received within the next period, or the
+/// stream is at least a full publication behind. A Mark is current until
+/// its event time plus this bound; receipts this far apart leave at least
+/// one publication unreceived.
+pub const MARK_CONTINUITY_NS: u64 = 2 * MARK_PUBLICATION_NS;
+
+/// The venue's precision below one instrument price atom:
+/// `numerator / 10^scale` atoms, in [−½, ½) atom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubAtoms {
+    pub numerator: i64,
+    pub scale: u8,
+}
+
+/// The venue price `price_atoms + residual` in units of
+/// 10^-`MARK_EXACT_SCALE` price atoms. Without a residual the price is
+/// known only to the atom and `price_atoms` is taken as it.
+pub fn exact_atoms(price_atoms: i64, residual: Option<SubAtoms>) -> Result<i128> {
+    let whole = i128::from(price_atoms)
+        .checked_mul(10_i128.pow(u32::from(MARK_EXACT_SCALE)))
+        .ok_or("mark price overflow")?;
+    let Some(residual) = residual else {
+        return Ok(whole);
+    };
+    let shift = MARK_EXACT_SCALE.checked_sub(residual.scale).ok_or("mark residual scale exceeds the exact scale")?;
+    i128::from(residual.numerator)
+        .checked_mul(10_i128.pow(u32::from(shift)))
+        .and_then(|fraction| whole.checked_add(fraction))
+        .ok_or_else(|| "mark price overflow".into())
+}
+
+/// A venue mark or index price. `price_atoms` is the integer price that
+/// ledger accounting, account health and risk budgets read; `residual`
+/// keeps the venue's own precision for valuation. Both come from
+/// `from_venue`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfficialMark {
+    /// The venue price rounded to the nearest instrument price atom, a half
+    /// atom rounding up.
+    pub price_atoms: i64,
+    pub receive_ns: u64,
+    /// Venue precision below the atom: the exact venue price is
+    /// `price_atoms + residual`. Absent in marks taken from account evidence
+    /// and in the index price: no finer precision is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual: Option<SubAtoms>,
+}
+impl OfficialMark {
+    /// The one derivation of the integer price from the venue decimal
+    /// `venue_atoms / 10^venue_scale`: the nearest atom at `price_decimals`
+    /// (a half atom rounds up), with the remainder kept as the residual.
+    pub fn from_venue(venue_atoms: i128, venue_scale: u8, price_decimals: u8, receive_ns: u64) -> Result<Self> {
+        if venue_atoms <= 0 {
+            return Err("non-positive venue price".into());
+        }
+        if venue_scale > MARK_EXACT_SCALE || price_decimals > MARK_EXACT_SCALE {
+            return Err("venue price exceeds the exact mark scale".into());
+        }
+        let (price_atoms, residual) = match venue_scale.checked_sub(price_decimals) {
+            None | Some(0) => {
+                let price = venue_atoms
+                    .checked_mul(10_i128.pow(u32::from(price_decimals - venue_scale)))
+                    .ok_or("venue price overflow")?;
+                (price, SubAtoms { numerator: 0, scale: 0 })
+            }
+            Some(mut scale) => {
+                let unit = 10_i128.pow(u32::from(scale));
+                let price = venue_atoms.checked_add(unit / 2).ok_or("venue price overflow")? / unit;
+                let mut numerator = venue_atoms - price * unit;
+                while scale > 0 && numerator % 10 == 0 {
+                    numerator /= 10;
+                    scale -= 1;
+                }
+                let numerator = i64::try_from(numerator).map_err(|_| "venue price residual overflow")?;
+                (price, SubAtoms { numerator, scale })
+            }
+        };
+        let mark = Self {
+            price_atoms: i64::try_from(price_atoms).map_err(|_| "venue price overflow")?,
+            receive_ns,
+            residual: Some(residual),
+        };
+        if !mark.valid() {
+            return Err("invalid venue price".into());
+        }
+        Ok(mark)
+    }
+    /// A positive price whose residual lies in [−½, ½) atom.
+    pub fn valid(&self) -> bool {
+        self.price_atoms > 0
+            && self.residual.is_none_or(|residual| {
+                if residual.scale > MARK_EXACT_SCALE {
+                    return false;
+                }
+                let unit = 10_i128.pow(u32::from(residual.scale));
+                let twice = 2 * i128::from(residual.numerator);
+                -unit <= twice && twice < unit
+            })
+    }
+    /// The exact venue price in 10^-`MARK_EXACT_SCALE` price atoms.
+    pub fn exact_atoms(&self) -> Result<i128> {
+        exact_atoms(self.price_atoms, self.residual)
+    }
+    /// The exact venue price in ticks of `tick` atoms, as a numerator over
+    /// a positive denominator.
+    pub fn exact_ticks(&self, tick: i64) -> Result<(i128, i128)> {
+        if tick <= 0 {
+            return Err("invalid tick".into());
+        }
+        let denominator = i128::from(tick)
+            .checked_mul(10_i128.pow(u32::from(MARK_EXACT_SCALE)))
+            .ok_or("mark tick overflow")?;
+        Ok((self.exact_atoms()?, denominator))
+    }
+    /// The exact price rounded down to a tick: the market-support coordinate.
+    pub fn floor_ticks(&self, tick: i64) -> Result<i64> {
+        let (numerator, denominator) = self.exact_ticks(tick)?;
+        i64::try_from(numerator.div_euclid(denominator)).map_err(|_| "mark tick overflow".into())
+    }
+    /// The exact price rounded up to a price atom: the integer price margin
+    /// is bounded at. Margin never decreases in price, so this never
+    /// understates the margin at the venue's own mark.
+    pub fn margin_atoms(&self) -> Result<i64> {
+        let up = self.residual.is_some_and(|residual| residual.numerator > 0);
+        self.price_atoms.checked_add(i64::from(up)).ok_or_else(|| "mark price overflow".into())
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicTrade {
+    pub trade_id: u64,
+    pub side: i8,
+    pub price: i64,
+    pub quantity: i64,
+    /// Exchange-reported aggregate quantity excluding RPI executions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_quantity: Option<i64>,
+    pub receive_ns: u64,
+    /// The venue's individual trade ids the aggregate covers (Binance
+    /// aggTrade `f`, `l`). Endpoints identify executions; an interior ID
+    /// alone is not positive evidence of membership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_ids: Option<(u64, u64)>,
+}
+impl PublicTrade {
+    pub(crate) fn valid_amount(&self) -> bool {
+        self.price > 0
+            && self.quantity > 0
+            && self.normal_quantity.is_none_or(|quantity| (0..=self.quantity).contains(&quantity))
+    }
+
+    pub(crate) fn validate_native_range(&self) -> Result<()> {
+        self.trade_ids
+            .filter(|(first, last)| {
+                first <= last
+                    && self.valid_amount()
+                    && matches!(self.side, -1 | 1)
+            })
+            .map(|_| ())
+            .ok_or_else(|| "invalid canonical aggregate trade payload".into())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ticker {
+    pub bid: i64,
+    pub bid_quantity: i64,
+    pub ask: i64,
+    pub ask_quantity: i64,
+    pub receive_ns: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Level {
+    pub price: i64,
+    pub quantity: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Coverage {
+    pub bid_floor: i64,
+    pub ask_ceiling: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub receive_ns: u64,
+    pub bids: Vec<Level>,
+    pub asks: Vec<Level>,
+    pub coverage: Coverage,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Delta {
+    pub epoch: u64,
+    pub parent_sequence: u64,
+    pub sequence: u64,
+    pub receive_ns: u64,
+    pub bids: Vec<Level>,
+    pub asks: Vec<Level>,
+}
+mod depth;
+pub use depth::Iter as LevelIter;
+
+/// Price -> quantity of one side of a book, ascending by price: the subset
+/// of the `BTreeMap` API the kernel uses, over a persistent map. Serialized
+/// exactly as a `BTreeMap<i64, i64>` (a JSON object in price order).
+///
+/// `digest` names the content without walking it: the sum, modulo 2^256 by
+/// 64-bit limbs without carry, of SHA-256(price, quantity) over the levels.
+/// It is maintained on every change and is a function of the content alone
+/// (two sides with the same levels have the same digest, whatever their
+/// history); it is derived, never serialized.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Levels {
+    map: depth::Tree,
+    digest: [u64; 4],
+}
+impl Serialize for Levels {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter())
+    }
+}
+impl<'de> Deserialize<'de> for Levels {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct ReadLevels;
+        impl<'de> serde::de::Visitor<'de> for ReadLevels {
+            type Value = Levels;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of distinct prices to positive displayed quantities")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self, mut entries: A,
+            ) -> std::result::Result<Levels, A::Error> {
+                let mut out = Levels::new();
+                while let Some((price, size)) = entries.next_entry::<i64, i64>()? {
+                    if price <= 0 || size <= 0 || out.insert(price, size).is_some() {
+                        return Err(serde::de::Error::custom("invalid or duplicate persisted depth"));
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(ReadLevels)
+    }
+}
+fn level_digest(price: i64, quantity: i64) -> [u64; 4] {
+    use sha2::{Digest, Sha256};
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&price.to_le_bytes());
+    bytes[8..].copy_from_slice(&quantity.to_le_bytes());
+    let hash = Sha256::digest(bytes);
+    std::array::from_fn(|limb| {
+        u64::from_le_bytes(
+            hash[limb * 8..limb * 8 + 8]
+                .try_into()
+                .expect("eight bytes"),
+        )
+    })
+}
+impl Levels {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    fn account(&mut self, price: i64, quantity: i64, present: bool) {
+        let level = level_digest(price, quantity);
+        for (sum, limb) in self.digest.iter_mut().zip(level) {
+            *sum = if present {
+                sum.wrapping_add(limb)
+            } else {
+                sum.wrapping_sub(limb)
+            };
+        }
+    }
+    /// Content identity of this side (see the type).
+    pub fn digest(&self) -> String {
+        self.digest
+            .iter()
+            .map(|limb| format!("{limb:016x}"))
+            .collect()
+    }
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.map.len() == 0
+    }
+    pub fn get(&self, price: &i64) -> Option<&i64> {
+        self.map.get(price)
+    }
+    pub fn insert(&mut self, price: i64, quantity: i64) -> Option<i64> {
+        if self.get(&price) == Some(&quantity) {
+            return Some(quantity);
+        }
+        let old = self.map.insert(price, quantity);
+        if let Some(old) = old {
+            self.account(price, old, false);
+        }
+        self.account(price, quantity, true);
+        old
+    }
+    pub fn remove(&mut self, price: &i64) -> Option<i64> {
+        let old = self.map.remove(price);
+        if let Some(old) = old {
+            self.account(*price, old, false);
+        }
+        old
+    }
+    pub fn clear(&mut self) {
+        self.map = depth::Tree::default();
+        self.digest = [0; 4];
+    }
+    pub fn first_key_value(&self) -> Option<(&i64, &i64)> {
+        self.map.edge(false)
+    }
+    pub fn last_key_value(&self) -> Option<(&i64, &i64)> {
+        self.map.edge(true)
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&i64, &i64)> {
+        self.map.iter()
+    }
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &i64> {
+        self.map.iter().map(|(k, _)| k)
+    }
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &i64> {
+        self.map.iter().map(|(_, v)| v)
+    }
+}
+impl<'a> IntoIterator for &'a Levels {
+    type Item = (&'a i64, &'a i64);
+    type IntoIter = LevelIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+impl std::ops::Index<&i64> for Levels {
+    type Output = i64;
+    fn index(&self, price: &i64) -> &i64 {
+        self.map.get(price).expect("no book level at this price")
+    }
+}
+impl FromIterator<(i64, i64)> for Levels {
+    fn from_iter<I: IntoIterator<Item = (i64, i64)>>(iter: I) -> Self {
+        let mut levels = Self::default();
+        for (price, quantity) in iter {
+            levels.insert(price, quantity);
+        }
+        levels
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Book {
+    pub units: Units,
+    pub epoch: u64,
+    pub sequence: u64,
+    pub receive_ns: u64,
+    /// Persistent maps: a book (and the kernel state holding it) is copied
+    /// in O(1) and shares structure with the copy, so rolling back a refused
+    /// record never copies thousands of levels. Same order and serialized
+    /// form as a `BTreeMap`.
+    pub bids: Levels,
+    pub asks: Levels,
+    pub coverage: Option<Coverage>,
+    pub invalid: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SweepPrefix {
+    maximum_quantity: i64,
+    levels: Vec<SweepLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SweepLevel {
+    price: i64,
+    cumulative_quantity: i64,
+    cumulative_product: i128,
+}
+
+impl SweepPrefix {
+    pub(crate) fn covered_quantity(&self) -> i64 {
+        self.levels.last().map_or(0, |level| level.cumulative_quantity)
+    }
+
+    /// Only adverse levels contribute to the sweep loss.
+    pub(crate) fn adverse_product(&self, side: i8, reference: i64, quantity: i64) -> Result<i128> {
+        // A positive sub-atom Mark can have a zero lower endpoint.
+        // For a buy to cover, this charges the entire sweep as loss.
+        if reference < 0 || (reference == 0 && side != 1)
+            || ![-1, 1].contains(&side) || quantity <= 0 || quantity > self.maximum_quantity
+        {
+            return Err("invalid sweep reference or quantity".into());
+        }
+        let index = self.levels.partition_point(|level| level.cumulative_quantity < quantity);
+        let last = self.levels.get(index).ok_or("Unknown: the covered book does not absorb the whole sweep")?;
+        let favourable = self.levels[..=index].partition_point(|level| {
+            if side < 0 { level.price >= reference } else { level.price <= reference }
+        });
+        if favourable > index { return Ok(0); }
+        let (before, product) = favourable.checked_sub(1).map_or((0, 0), |i| {
+            (self.levels[i].cumulative_quantity, self.levels[i].cumulative_product)
+        });
+        let at_reference = i128::from(reference) * i128::from(quantity - before);
+        let unused = i128::from(last.price) * i128::from(last.cumulative_quantity - quantity);
+        let actual = last.cumulative_product - unused - product;
+        Ok(if side < 0 { at_reference - actual } else { actual - at_reference })
+    }
+}
+
+impl Book {
+    /// The depth and coverage consumed by the execution queue projection.
+    pub fn shares_queue_depth(&self, other: &Self) -> bool {
+        let limits = |book: &Self| {
+            book.coverage.as_ref().map(|c| (c.bid_floor, c.ask_ceiling))
+        };
+        self.bids.map.ptr_eq(&other.bids.map)
+            && self.asks.map.ptr_eq(&other.asks.map)
+            && self.invalid.is_some() == other.invalid.is_some()
+            && limits(self) == limits(other)
+    }
+
+    pub fn new(units: Units) -> Result<Self> {
+        units.validate()?;
+        Ok(Self {
+            units,
+            epoch: 0,
+            sequence: 0,
+            receive_ns: 0,
+            bids: Levels::new(),
+            asks: Levels::new(),
+            coverage: None,
+            invalid: Some("bootstrap_required".into()),
+        })
+    }
+    fn apply_levels(
+        units: &Units, book: &mut Levels, levels: &[Level], covered: impl Fn(i64) -> bool,
+    ) -> Result<()> {
+        // Strict order proves uniqueness without allocating a set. Mixed
+        // wire order is legal too, and must still reject distant duplicates.
+        let ordered = levels.windows(2).all(|w| w[0].price < w[1].price)
+            || levels.windows(2).all(|w| w[0].price > w[1].price);
+        let mut seen = BTreeSet::new();
+        for l in levels {
+            if l.price <= 0
+                || l.price % units.tick != 0
+                || l.quantity < 0
+                || l.quantity % units.lot != 0
+                || (!ordered && !seen.insert(l.price))
+            {
+                return Err("invalid/duplicate canonical depth level".into());
+            }
+            if !covered(l.price) { continue; }
+            if l.quantity == 0 {
+                book.remove(&l.price);
+            } else {
+                book.insert(l.price, l.quantity);
+            }
+        }
+        Ok(())
+    }
+    fn validate_state(&self) -> Result<()> {
+        let bid = self.bids.last_key_value().ok_or("empty bid coverage")?.0;
+        let ask = self.asks.first_key_value().ok_or("empty ask coverage")?.0;
+        if bid >= ask {
+            return Err("crossed canonical book".into());
+        }
+        let c = self
+            .coverage
+            .as_ref()
+            .ok_or("missing continuous book coverage")?;
+        if c.bid_floor <= 0
+            || c.ask_ceiling <= c.bid_floor
+            || c.bid_floor % self.units.tick != 0 || c.ask_ceiling % self.units.tick != 0
+            || self.bids.first_key_value().is_none_or(|(price, _)| *price < c.bid_floor)
+            || self.asks.last_key_value().is_none_or(|(price, _)| *price > c.ask_ceiling)
+        {
+            return Err("best prices outside known coverage".into());
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(&mut self, snapshot: &Snapshot) -> Result<()> {
+        if snapshot.epoch <= self.epoch
+            || snapshot.sequence == 0
+            || snapshot.receive_ns < self.receive_ns
+        {
+            return Err("stale canonical snapshot".into());
+        }
+        let mut next = Self::new(self.units)?;
+        next.epoch = snapshot.epoch;
+        next.sequence = snapshot.sequence;
+        next.receive_ns = snapshot.receive_ns;
+        next.coverage = Some(snapshot.coverage.clone());
+        next.invalid = None;
+        Self::apply_levels(&self.units, &mut next.bids, &snapshot.bids, |_| true)?;
+        Self::apply_levels(&self.units, &mut next.asks, &snapshot.asks, |_| true)?;
+        next.validate_state()?;
+        *self = next;
+        Ok(())
+    }
+    pub fn delta(&mut self, delta: &Delta) -> Result<()> {
+        if self.invalid.is_some()
+            || delta.epoch != self.epoch
+            || delta.parent_sequence != self.sequence
+            || delta.sequence <= self.sequence
+            || delta.receive_ns < self.receive_ns
+        {
+            self.invalid = Some("canonical_depth_discontinuity".into());
+            return Err("canonical depth continuity lost".into());
+        }
+        // Retain both immutable roots until every update and coverage
+        // check succeeds. A rejected frame cannot leak a changed digest,
+        // subtree sum, rank, sequence or partially updated side.
+        let mut next = self.clone();
+        if let Err(error) = next.apply_delta(delta) {
+            self.invalid = Some(error.clone());
+            return Err(error);
+        }
+        *self = next;
+        Ok(())
+    }
+    fn apply_delta(&mut self, delta: &Delta) -> Result<()> {
+        let coverage = self.coverage.as_ref().ok_or("missing continuous book coverage")?;
+        let (floor, ceiling) = (coverage.bid_floor, coverage.ask_ceiling);
+        Self::apply_levels(&self.units, &mut self.bids, &delta.bids, |p| p >= floor)?;
+        Self::apply_levels(&self.units, &mut self.asks, &delta.asks, |p| p <= ceiling)?;
+        self.validate_state()?;
+        // The snapshot certifies an interval of prices, not a quota
+        // of occupied levels. Deleting its edge proves an empty price.
+        // Keep that price covered so it can reappear on a later delta.
+        self.sequence = delta.sequence;
+        self.receive_ns = delta.receive_ns;
+        Ok(())
+    }
+    /// Frozen displayed depth after removing the maximum possibly visible
+    /// own quantity at every old/new price. The result retains any unfilled
+    /// quantity and only describes this book cut.
+    pub(crate) fn sweep_prefix(
+        &self, side: i8, quantity: i64, own: &BTreeMap<(i64, i64), i128>,
+    ) -> Result<SweepPrefix> {
+        if self.invalid.is_some() || ![-1, 1].contains(&side) || quantity <= 0
+        {
+            return Err("invalid sweep request/book".into());
+        }
+        let c = self.coverage.as_ref().ok_or("missing sweep coverage")?;
+        if side > 0 {
+            Self::sweep_prefix_levels(side, quantity,
+                self.asks.iter().take_while(|(price, _)| **price <= c.ask_ceiling), own)
+        } else {
+            Self::sweep_prefix_levels(side, quantity,
+                self.bids.iter().rev().take_while(|(price, _)| **price >= c.bid_floor), own)
+        }
+    }
+
+    fn sweep_prefix_levels<'a>(
+        side: i8, quantity: i64, levels: impl Iterator<Item = (&'a i64, &'a i64)>,
+        own: &BTreeMap<(i64, i64), i128>,
+    ) -> Result<SweepPrefix> {
+        let mut remaining = quantity;
+        let mut notional = 0i128;
+        let mut prefix = Vec::new();
+        for (&price, &volume) in levels {
+            let excluded = own.get(&(-i64::from(side), price)).copied().unwrap_or(0);
+            if excluded < 0 || volume < 0 || price <= 0 {
+                return Err("invalid displayed sweep quantity/price".into());
+            }
+            let external = i128::from(volume).saturating_sub(excluded).max(0);
+            let take = i64::try_from(i128::from(remaining).min(external))
+                .map_err(|_| "sweep quantity overflow")?;
+            if take == 0 {
+                continue;
+            }
+            notional = notional.checked_add(i128::from(price) * i128::from(take))
+                .ok_or("sweep overflow")?;
+            remaining -= take;
+            prefix.push(SweepLevel {
+                price,
+                cumulative_quantity: quantity - remaining,
+                cumulative_product: notional,
+            });
+            if remaining == 0 {
+                break;
+            }
+        }
+        Ok(SweepPrefix { maximum_quantity: quantity, levels: prefix })
+    }
+}
+
+#[test]
+fn unordered_depth_still_rejects_nonadjacent_duplicates() {
+    let u = Units { price_decimals: 2, quantity_decimals: 2, tick: 1, lot: 1 };
+    for (prices, valid) in [([1,2,3],true),([3,2,1],true),([2,1,3],true),([2,1,2],false)] {
+        let levels = prices.map(|price| Level { price, quantity: 1 });
+        assert_eq!(Book::apply_levels(&u, &mut Levels::default(), &levels, |_| true).is_ok(), valid);
+    }
+}

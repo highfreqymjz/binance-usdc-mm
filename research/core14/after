@@ -1,0 +1,10 @@
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 47s
+     Running unittests src/lib.rs (target/release/build/mm-core/2a2e24a12e2e05b3/out/mm_core-2a2e24a12e2e05b3)
+
+running 1 test
+coupled solve 28.048666ms
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 181 filtered out; finished in 0.03s
+

@@ -1,0 +1,51 @@
+refusals Counter({None: 195})
+timings {'consume_calls': 234549, 'consume_last_ns': 5830, 'consume_maximum_ns': 25908140, 'consume_total_ns': 4549942643, 'control_encoded_last_bytes': None, 'control_encoded_maximum_bytes': 0, 'finish_total_ns': 162143522, 'host_tick_last_ns': 845, 'host_tick_maximum_ns': 19009721, 'host_total_ns': 1568171737, 'market_recovery_last_ns': None, 'market_recovery_maximum_ns': 0}
+installs 499 31
+fit {'channels': 18, 'completed_at_cut': None, 'cut': 223757, 'elapsed_ns': None, 'first_publication_cut': None, 'records': 6026, 'rejection': None, 'solver': None, 'window_ns': 33917934878}
+cost {'backlog_lag_ns': 7262183, 'backlog_maximum_lag_ns': 2434511204, 'backlog_maximum_records': 1869, 'backlog_records': 13, 'candidate_track_ns': 279003460, 'control_observe_ns': 11088681284, 'discarded_gap_prefix': 0, 'fit_prepare_ns': 384555314, 'last_snapshot_ns': 23122015, 'maximum_snapshot_ns': 51293328, 'observe_maximum_ns': 82102218, 'observe_total_ns': 229864838029, 'observed_records': 236331, 'public_observe_ns': 217941633003, 'queue_capacity': 9039, 'queue_overflows': 0, 'snapshot_total_ns': 4043428568, 'snapshots': 544, 'status_encode_maximum_ns': 554891, 'status_encode_total_ns': 23050415, 'status_encodings': 179}
+last_error None
+resynchronizations 0
+n/strict/complete 12112 162 156 observed 0.013375 mass Book/Flow 0.021244 0.016257
+paired delta from stop -18.290465 loss share 0.660256
+book eligible/hit/done 822 23 21 stop,paired sum -38.5 -479.34945185408714
+flow eligible/hit/done 179 3 2 stop,paired sum -3.0 -27.587473002159825
+side 0
+n/strict/complete 6056 92 90 observed 0.015192 mass Book/Flow 0.023182 0.019219
+paired delta from stop -17.468829 loss share 0.633333
+book eligible/hit/done 298 12 12 stop,paired sum -28.0 -509.46859934276256
+flow eligible/hit/done 8 0 0 stop,paired sum 0 0
+side 1
+n/strict/complete 6056 70 66 observed 0.011559 mass Book/Flow 0.019307 0.013294
+paired delta from stop -19.410877 loss share 0.69697
+book eligible/hit/done 524 11 9 stop,paired sum -10.5 30.119147488675395
+flow eligible/hit/done 171 3 2 stop,paired sum -3.0 -27.587473002159825
+exit panel {'ask': {'n': 6056, 'strict': 92, 'complete': 90, 'multigeneration': 43, 'mean_exit_ticks': -18.313273709147463, 'median_ms': 17571.404712, 'book': {'conditional_n': 85, 'conditional_mse': 11.928837207504097, 'positive_completed': 20, 'positive_unresolved': 0, 'completed_sum': -112.78090063577285, 'paired_n': 83, 'exit_mae': 49.69140489609035, 'duration_mae_ms': 44422.685997710694, 'area_mae': 8323744069.638701}, 'flow': {'conditional_n': 92, 'conditional_mse': 10.35554794471111, 'positive_completed': 3, 'positive_unresolved': 0, 'completed_sum': -66.28912466843501, 'paired_n': 90, 'exit_mae': 46.67913260275557, 'duration_mae_ms': 41041.68185327443, 'area_mae': 7771437073.828861}}, 'bid': {'n': 6056, 'strict': 70, 'complete': 66, 'multigeneration': 30, 'mean_exit_ticks': -20.009361767056415, 'median_ms': 11042.132352, 'book': {'conditional_n': 66, 'conditional_mse': 6.665253505698794, 'positive_completed': 19, 'positive_unresolved': 0, 'completed_sum': -461.23571129233926, 'paired_n': 62, 'exit_mae': 41.75427509643127, 'duration_mae_ms': 16333.098212819195, 'area_mae': 525843434.39081585}, 'flow': {'conditional_n': 70, 'conditional_mse': 9.71120151936473, 'positive_completed': 10, 'positive_unresolved': 0, 'completed_sum': -239.20176589252335, 'paired_n': 66, 'exit_mae': 33.537496101634765, 'duration_mae_ms': 14031.9199533461, 'area_mae': 489956142.36937255}}}
+minute 0 strict 9 book/flow Brier 0.017025 0.012293
+minute 1 strict 8 book/flow Brier 0.015624 0.011192
+minute 2 strict 19 book/flow Brier 0.027988 0.02421
+minute 3 strict 14 book/flow Brier 0.017445 0.010504
+minute 4 strict 13 book/flow Brier 0.021323 0.011632
+minute 5 strict 15 book/flow Brier 0.024001 0.018008
+minute 6 strict 15 book/flow Brier 0.039759 0.035358
+minute 7 strict 17 book/flow Brier 0.021111 0.013001
+minute 8 strict 9 book/flow Brier 0.015243 0.008398
+minute 9 strict 10 book/flow Brier 0.022958 0.017573
+minute 10 strict 3 book/flow Brier 0.010347 0.005673
+minute 11 strict 6 book/flow Brier 0.013357 0.008833
+minute 12 strict 5 book/flow Brier 0.00718 0.005804
+minute 13 strict 10 book/flow Brier 0.02068 0.016169
+minute 14 strict 9 book/flow Brier 0.016331 0.012127
+book unresolved 2 paired subtotal -479.34945185408714
+flow unresolved 1 paired subtotal -27.587473002159825
+0 paired quantiles [-252.02647807 -139.07283769  -17.           84.83571894  167.32511845] mean risk exposure 7397629275.204217
+1 paired quantiles [-208.48709353  -87.25        -11.5          38.02542079   99.19594858] mean risk exposure 480669892.117965
+population,frequency,prev frequency 12112 0.013375 0.014935
+frozen constant brier 0.013199
+book positive, Brier, J MSE 822 0.018769 0.210194
+flow positive, Brier, J MSE 179 0.013086 0.134968
+population,frequency,prev frequency 2606 0.062164 0.014935
+frozen constant brier 0.06053
+book positive, Brier, J MSE 364 0.069745 0.783844
+flow positive, Brier, J MSE 84 0.059728 0.625952
+common hit conditional mse 0 85 11.928837 8.229794
+common hit conditional mse 1 66 6.665254 5.539279

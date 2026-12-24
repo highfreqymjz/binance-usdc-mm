@@ -1,0 +1,12 @@
+    Blocking waiting for file lock on build directory
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `release` profile [optimized + debuginfo] target(s) in 2m 43s
+     Running unittests src/lib.rs (target/release/build/mm-core/2a2e24a12e2e05b3/out/mm_core-2a2e24a12e2e05b3)
+
+running 1 test
+records installs decisions health=[5999, 32, 0, 1] last=6002
+records installs decisions health=[5999, 32, 0, 1] last=6002
+test engine::replay_public_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 163 filtered out; finished in 0.54s
+

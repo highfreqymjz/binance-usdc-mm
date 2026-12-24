@@ -1,0 +1,10 @@
+../core7 commit per applied 1.9312768919260948
+rejections sampled Counter({'None': 154})
+. commit per applied 1.0015001686580147
+rejections sampled Counter({'None': 202})
+common joint completion energy 0 228 0.3972809235732993 0.3285345701237377
+0 book positive,hit,full,stop sum,completed sum 489 20 19 -27.0 -613.9305771514136
+0 flow positive,hit,full,stop sum,completed sum 30 2 2 1.5 -16.0
+common joint completion energy 1 115 0.43415743710835736 0.36064677837147746
+1 book positive,hit,full,stop sum,completed sum 856 15 15 -10.5 -261.78290875045815
+1 flow positive,hit,full,stop sum,completed sum 378 10 10 -12.5 -332.08277284490197

@@ -1,0 +1,261 @@
+   Compiling exchange-connectors v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/exchange-connectors)
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.84s
+     Running unittests src/lib.rs (target/debug/build/exchange-connectors/25917ca7f54e5ada/out/exchange_connectors-25917ca7f54e5ada)
+
+running 67 tests
+test binance_request_load::full_load_covers_terminal_retry_sweep_and_reduce_in_one_window ... ok
+test clock_check::refresh_reserves_a_failed_read_and_retry_without_renewing_authority ... ok
+test daemon::backlog_reviews_each_committed_cut_without_claiming_silence ... ok
+test auto_recovery::startup_tests::rule_refresh_preserves_opening_query_indices ... ok
+test daemon::flat_stop_accounts_for_sweeps_and_recovery_spacing ... ok
+test broker::probe_reserves_pong_and_capacity_recovers_at_window_boundary ... ok
+test driver::cycles::abandoned_full_read_does_not_claim_a_terminal_attempt ... ok
+test auto_recovery::startup_tests::retired_rate_timer_is_not_a_configuration_option ... ok
+test driver::cycles::shutdown_after_reduce_fill_keeps_burst_budget_until_reconciled ... ok
+test driver::cycles::account_trip_can_spend_only_an_available_ordinary_start ... ok
+test daemon::ingress::adjacent_fee_requires_same_execution_and_explicit_commission ... ok
+test auth::sorted_payloads_preserve_transport_encoding ... ok
+test daemon::ingress::ingress_preserves_ties_inflight_order_and_final_drain ... ok
+test binance_history::public_funding_anchor_survives_a_short_private_reconciliation ... ok
+test command_link::bad_usage_cannot_erase_a_correlated_answer ... ok
+test market::eth_book::crossed_ask_cannot_commit_a_partial_bid_change ... ok
+test market::eth_book::bridge_requires_overlap_then_exact_parent ... ok
+test market::eth_book::replay_eth_native_capture ... ignored, requires an ETHUSDC native capture and paired stage records
+test model_lifecycle::host::partial_record_allocations_share_unused_budget ... ok
+test market::eth_book::delayed_trade_does_not_reapply_absolute_depth ... ok
+test model_lifecycle::learner::local_refusals_never_enter_the_venue_law ... ok
+test market::eth_book::eth_ticker_is_independent_of_depth_and_rejects_foreign_payload ... ok
+test model_lifecycle::learner::private_calibration::channel_is_distinct_from_operation_measurements ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::exchange_mark_is_invariant_to_receipt_order ... ok
+test binance_request_load::ws_usage_is_independent_for_each_valid_window ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::external_prices_require_one_residual_lot_on_each_side ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::missing_ordinary_size_does_not_discard_identified_sweep_sibling ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::changed_coordinates_preserve_only_continuous_mark_pairs ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::silent_trade_stream_does_not_settle_later_book_moves ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::quantity_break_does_not_erase_price_or_create_service ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::pending_quantity_moves_to_one_touch_partition_and_survives_discount ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::ticker_between_siblings_preserves_one_node_displacement ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::ticker_leading_first_print_preserves_strict_predecessor ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::sweep_only_owns_observed_displacement_and_scores_before_node ... ok
+test model_lifecycle::public_learner::official_mark::receipt_tests::zero_update_and_missing_endpoint_are_distinct ... ok
+test model_lifecycle::public_review_does_not_wait_for_account_control ... ok
+test model_lifecycle::public_learner::shape_repair_ignores_only_roundoff ... ok
+test network::command::late_invalid_answer_does_not_repeat_unknown ... ok
+test model_lifecycle::public_learner::rare_channel_extends_repair_exposure ... ok
+test network::command::command_frame_preserves_signed_types ... ok
+test operating_metrics::dual_time_partitions_authorized_intervals_once ... ok
+test operating_metrics::continuous_coverage_and_economics_use_matching_units ... ok
+test operating_metrics::empty_time_has_an_explicit_class_for_each_recorded_cause ... ok
+test operating_metrics::reverse_compute_gaps_follow_primary_cause_and_preserve_missing_time ... ok
+test operating_report::continuity::exchange_overlap_partitions_at_fill_and_excludes_unmatched_orders ... ok
+test operating_report::release::reversal_changes_direction_without_fabricating_flat ... ok
+test network::command::typed_reply_keeps_order_and_restrictions_independent_of_limits ... ok
+test private::account_tests::account_controls_require_positive_evidence ... ok
+test private::account_tests::lite_and_full_share_identity_and_only_full_supplies_fee ... ok
+test private::account_tests::tls_reconnect_shares_configuration ... ok
+test private::execution_excludes_only_incompatible_replacement_prices ... ok
+test private::account_tests::active_snapshot_rejects_duplicates_terminal_foreign_and_missing_rows ... ok
+test protocol::market::wire_decimal_matches_exact_parser ... ok
+test research::native::one_public_snapshot_only_after_routes ... ok
+test rest::response_encoding_tests::reconciliation_cache_is_shared_and_never_journaled ... ok
+test rest::response_encoding_tests::reject_noncanonical_text_bytes_and_preserve_binary_evidence ... ok
+test rest::response_encoding_tests::repeated_retry_after_never_shortens_the_upgrade_or_rest_cooldown ... ok
+test runlog::shared_quantiles_match_independent_bucket_scans ... ok
+test stream::rest_reconnect_respects_bans_and_cooldowns ... ok
+test stream::saturated_reader_rotation_keeps_every_registration_once ... ok
+test evidence_encoding_matches_lower_hex ... ok
+test watchdog::heartbeat_must_fit_the_window_after_reading ... ok
+test protocol::market::depth_batches_preserve_every_level_and_identity_bytes ... ok
+test watchdog::publication_race_requires_live_replacement ... ok
+test private::account_tests::failed_page_leaves_no_partial_history_and_overlap_is_booked_once ... ok
+test private::account_tests::history_cursors_are_scoped_and_missing_overlap_cannot_finish_funding ... ok
+test market::eth_book::eth_burst_preserves_snapshots_and_absolute_quantities ... ok
+
+test result: ok. 66 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running unittests src/lib.rs (target/debug/build/mm-core/82ba14079a5a50b5/out/mm_core-82ba14079a5a50b5)
+
+running 164 tests
+test control::execution::generation_rank_never_counts_itself_or_credits_unknown_removals ... ok
+test contracts::passive_close_exempts_notional_only ... ok
+test control::execution::identical_displayed_fall_can_leave_different_fifo_positions ... ok
+test control::execution::delayed_depth::tied_missing_and_unbudgeted_service_are_not_inferred ... ok
+test control::execution::queue_support_validation_distinguishes_empty_conditional_service ... ok
+test control::execution::queue_evidence_tracks_only_the_observed_tape ... ok
+test control::execution::delayed_depth::deferred_fall_reconditions_late_and_keeps_future_marks_once ... ok
+test control::execution::hidden_service_caps_at_generation_then_conditions_on_partial_report ... ok
+test control::execution::resting_entry_waits_for_both_feeds_but_not_after_loss ... ok
+test control::execution::pre_send_anchor_must_cover_missing_service_without_an_effect_tie ... ok
+test control::execution::tied_depth_needs_strict_brackets_and_preserves_rank_mass ... ok
+test control::fair::calibration::consumption_uses_frozen_direction_even_when_realized_sign_reverses ... ok
+test control::execution::delayed_depth::multiple_delayed_prints_rebuild_only_unsealed_suffix ... ok
+test control::fair::calibration::committed_cut_keeps_its_own_probe_labels_after_drain ... ok
+test control::fair::calibration::horizon_energy_tracks_published_displacement_after_forgetting ... ok
+test control::fair::calibration::dynamic_audit_conditions_on_features_but_never_imputes_unknown_rows ... ok
+test control::fair::calibration::negative_skill_remains_visible_in_diagnostics ... ok
+test control::fair::calibration::masked_quantity_is_separate_and_later_quotes_cannot_backfill ... ok
+test control::fair::calibration::price_clock_counts_completed_plateaus_not_depth_churn_or_gaps ... ok
+test control::fair::calibration::model_change_carries_only_completed_public_durations ... ok
+test control::fair::calibration::price_clock_discounts_by_elapsed_time_not_packet_count ... ok
+test control::fair::calibration::signed_mapping_error_can_cancel_count_error ... ok
+test control::execution::delayed_depth::ordinary_late_service_conditions_only_the_matching_resting_order ... ok
+test control::fair::calibration::price_horizon_matures_before_switch_and_support_is_not_a_competing_clock ... ok
+test control::fair::calibration::unbiased_mid_can_lose_on_every_consumed_bid ... ok
+test control::fair::calibration::zero_displacement_beats_harmful_displacement ... ok
+test control::fair::calibration::study::joint_counts_price_only_moves_and_cross_excitation_once ... ok
+test control::fair::calibration::study::same_time_price_event_cannot_learn_excitation_from_its_sibling ... ok
+test control::market::depth_interval_encloses_each_identified_imbalance ... ok
+test control::fair::restart_counts_each_withdrawal_once ... ok
+test control::interval::signed_log_and_division_cover_their_exact_domains ... ok
+test control::model::operation_samples_only_identify_the_measured_operation ... ok
+test control::passage::exit::cached_index_separates_publications_commands_and_order_limits ... ok
+test control::passage::delayed_entry_is_conditioned_before_inversion ... ok
+test control::passage::paired::joint_cash_keeps_both_leg_quantities_consistent_with_inventory ... ok
+test control::execution::delayed_depth::late_print_replaces_cancellation_and_preserves_later_depth ... ok
+test control::passage::paired::tests::delayed_entry_never_borrows_pre_entry_or_censored_service ... ok
+test control::passage::paired::tests::cumulative_marks_can_clear_a_large_queue_once ... ok
+test control::passage::paired::tests::amend_cannot_double_spend_a_tied_print ... ok
+test control::fair::calibration::common_origins_do_not_impute_missing_prices_or_double_count_consumption ... ok
+test control::passage::paired::tests::interior_service_knot_beats_both_size_endpoints ... ok
+test control::passage::paired::tests::no_print_spells_contribute_time_without_invented_service ... ok
+test control::passage::paired::tests::only_same_spell_can_offset_and_replenishment_is_not_assumed ... ok
+test control::passage::paired::tests::own_price_survives_peer_moves_and_restarts_only_once ... ok
+test control::passage::paired::tests::partial_exit_charges_only_residual_change_against_same_initial_inventory ... ok
+test control::passage::paired::tests::posterior_is_integrated_before_truncation_and_cancellation_keeps_live_prefix ... ok
+test control::passage::paired::tests::terminal_gap_does_not_transfer_a_replacement_queue ... ok
+test control::quote::installed_service_to_joint_action ... ignored, requires frozen public service from a completed ETHUSDC run
+test control::passage::paired::tests::tied_prints_charge_intramillisecond_risk_and_terminal_print_is_ambiguous ... ok
+test control::passage::paired::tests::multigeneration_net_minimum_matches_all_integer_inventories ... ok
+test control::passage::paired::tests::unsealed_depth_does_not_certify_profitable_fifo_service ... ok
+test control::passage::posterior_rank_and_partial_service_are_not_a_mean_queue ... ok
+test control::quote::joint_admission_preserves_liquidation_and_independent_leg_safety ... ok
+test control::quote::mixed_capital_preserves_release_without_funding_a_flip ... ok
+test control::quote::recorded_service_to_joint_action ... ignored, requires audited ETHUSDC wire10.tsv
+test control::quote::positive_edge_inside_the_spread_stays_passive ... ok
+test control::quote::replacement_requires_identified_positive_increment_and_funding ... ok
+test control::quote::revalidation_never_reprices_or_enlarges_the_signed_order ... ok
+test control::quote::same_price_replacement_after_failed_retention_strictly_reduces ... ok
+test control::quote::unpriced_passive_bound_does_not_veto_a_live_peer ... ok
+test control::quote::unwind_price_survives_renewal_before_quantity_projection ... ok
+test control::quote::shared_capital_preserves_minimums_and_prioritizes_release ... ok
+test control::risk::capacity_prices_one_rms_displacement_without_a_utilization_multiplier ... ok
+test control::risk::censoring_does_not_claim_a_completed_exit_or_remove_exposure ... ok
+test control::passage::paired::tests::accelerated_multigeneration_matches_direct_integration_on_all_suffixes ... ok
+test control::risk::exposure_matches_marginal_across_release_segments ... ok
+test control::risk::integer_projection_compares_block_with_zero_and_respects_capacity ... ok
+test control::risk::inventory_and_quote_clocks_are_compared_in_ticks_squared_per_second ... ok
+test control::risk::inventory_charge_is_additive_across_queue_saturation ... ok
+test control::risk::linear_release_prices_integrated_squared_inventory ... ok
+test control::risk::liquidation_information_changes_cost_without_setting_a_volume_quota ... ok
+test control::risk::mirrored_finite_blocks_are_monotone ... ok
+test control::risk::one_sided_forecast_cannot_spend_the_missing_sides_tilt ... ok
+test control::risk::frozen_bid_has_no_first_block_exception ... ok
+test control::risk::capacity_depends_on_current_exposure_only ... ok
+test control::risk::opening_does_not_scale_on_tilt_inside_estimator_uncertainty ... ok
+test control::risk::ordinary_order_never_rounds_a_close_through_flat ... ok
+test control::risk::inventory_projection_matches_exhaustive_legal_blocks ... ok
+test control::risk::passive_rounding_cannot_multiply_opening_size ... ok
+test control::risk::unresolved_parameter_risk_is_local_to_exposed_actions ... ok
+test control::risk::short_cover_keeps_estimator_risk_without_recharging_the_future_return ... ok
+test engine::counterquote_reserve_covers_either_fill_without_double_counting ... ok
+test engine::fill_attribution::fill_loss_is_frozen_edge_less_same_window_markout ... ok
+test engine::event_reducer::original_full_fill_excludes_smaller_amendment ... ok
+test engine::event_reducer::unchanged_amend_requires_both_generations_exhausted ... ok
+test engine::maker_lease_respects_both_authority_and_market_evidence ... ok
+test engine::margin::retired_leg_requires_exact_unfilled_generation ... ok
+test engine::market_evidence::liquidation_capacity_is_side_specific_and_does_not_prove_rank ... ok
+test engine::market_evidence::rank_requires_matching_side_and_unserved_cut ... ok
+test engine::own_depth::local_reservation_preserves_venue_generation_and_fill_balance ... ok
+test engine::realized::markout_requires_exact_endpoint_coverage_only ... ok
+test engine::realized::reversal_is_not_a_completed_flat_excursion ... ok
+test engine::realized::signed_fair_decomposition_uses_only_paired_quantity_on_each_side ... ok
+test engine::realized::unassigned_execution_does_not_dilute_fair_edge ... ok
+test engine::replay_public_cuts ... ignored, requires public study cuts
+test engine::print_distance_requires_strictly_prior_external_side ... ok
+test engine::realized::unmatched_receipt_records_only_observed_mid_displacement ... ok
+test engine::sweep_refresh_preserves_send_identity_but_changes_in_obligations_do_not ... ok
+test engine::decision_inputs::direct_principal_matches_rounded_tier_boundaries ... ok
+test engine::working_cut::sibling_ack_only_normalizes_the_exact_effect ... ok
+test facts::unordered_depth_still_rejects_nonadjacent_duplicates ... ok
+test health::fast_quotes_cannot_renew_a_silent_depth_route ... ok
+test engine::unwind_loss_matches_every_reachable_prefix ... ok
+test input::fill_clock_uses_venue_delta_and_elapsed_slew ... ok
+test input::unknown_prehistory_does_not_break_the_live_print_suffix ... ok
+test joint::hawkes::batch::empty_batches_preserve_hazard_memory_and_predictable_features ... ok
+test joint::hawkes::batch::packet_multiplicity_matches_exact_small_counts_and_skewed_packets ... ok
+test facts::depth::tests::depth_rank_prefix_and_history_survive_rotations ... ok
+test joint::hawkes::batch::scoring::cap_boundary_projects_correlated_weight_in_fisher_metric ... ok
+test joint::hawkes::batch::scoring::all_packet_derivatives_match_central_differences_across_windows ... ok
+test joint::hawkes::batch::scoring::coupled_projection_solves_free_curvature_and_bound_kkt ... ok
+test joint::fitting::separated_directions_do_not_send_the_opposite_baseline_to_zero ... ok
+test joint::fitting::iterative_fisher_preserves_the_best_certified_point_on_interruption ... ok
+test joint::hawkes::batch::scoring::fisher_projection_respects_cap_and_excitation_boundary ... ok
+test joint::hawkes::batch::scoring::feasible_small_decay_step_survives_distant_upper_bound ... ok
+test joint::hawkes::batch::scoring::shape_pullback_separates_unobserved_caps_from_observed_decay ... ok
+test joint::hawkes::candidate_must_price_both_imbalance_endpoints ... ok
+test joint::hawkes::batch::scoring::direct_history_sum_checks_packet_law_gradient_and_information ... ok
+test joint::hawkes::equal_refresh_rates_need_not_have_equal_information_decay ... ok
+test joint::hawkes::packet::mono_likelihood_preserves_large_packet_and_near_unit_probabilities ... ok
+test joint::hawkes::packet::near_certain_shared_packet_preserves_independent_score ... ok
+test joint::hawkes::support_counters_follow_the_canonical_ladder ... ok
+test joint::numeric::sigmoid_preserves_both_tails_and_curvature_sign ... ok
+test joint::online::constrained_columns_handle_extreme_units_and_zero_information ... ok
+test joint::online::constrained_singular_projection_moves_the_free_intercept ... ok
+test joint::online::correlated_held_block_needs_simultaneous_release ... ok
+test joint::online::covered_silence_supplies_information_and_raw_forward_score ... ok
+test joint::online::frozen_packets_move_memory_and_information_without_reestimating_the_seed ... ok
+test joint::online::interleaved_independent_rows_preserve_joint_column_support ... ok
+test joint::online::packet_growth_keeps_a_feasible_search_origin ... ok
+test joint::online::sandwich_discounts_diagonal_and_cross_scores_twice ... ok
+test joint::online::saturated_endpoint_retains_slope_and_incumbent_score ... ok
+test joint::online::silent_channel_retains_the_conditional_law_after_survival_underflows ... ok
+test joint::online::singular_score_preserves_unobserved_coordinates ... ok
+test joint::online::target_groups_keep_shared_pressure_and_zero_information_unknown ... ok
+test joint::online::weak_packet_step_is_equivariant_and_bounded ... ok
+test joint::online::tiny_positive_rate_scores_before_inverting_it ... ok
+test joint::online::zero_score_rows_still_discount_paired_covariance ... ok
+test joint::online::weak_shared_mode_returns_feasible_joint_ascent ... ok
+test joint::response::aligned_mass_cannot_borrow_from_another_size_or_unchanged_touch ... ok
+test joint::response::paired_scores_preserve_reinforcement_and_cancellation ... ok
+test joint::response::signed_stationary_adjoint_matches_asymmetric_finite_difference ... ok
+test joint::response::many_exact_prints_preserve_a_point_share ... ok
+test joint::online::fisher_block_kkt_for_mixed_sign_couplings ... ok
+test joint::response::stationary_price_adjoint_tracks_asymmetric_excitation ... ok
+test joint::service_base::boundary_display_is_not_an_entry_but_terminal_volume_is_recorded ... ok
+test joint::service_base::price_spell_requires_following_move_and_never_bridges_a_gap ... ok
+test joint::response::unaligned_volume_is_not_a_zero_jump_or_a_veto ... ok
+test joint::response::stationary_turnover_has_variation_but_no_direction ... ok
+test joint::service_base::same_ms_sizes_survive_publication_and_never_leak_across_breaks ... ok
+test journal::delta_budget_includes_every_frame_and_payload ... ok
+test fencing::renewal_invalidates_stale_takeover_and_only_the_new_term_can_write ... ok
+test control::model::qualification_advances_evidence_without_retraining_or_rebasing ... ok
+test journal::local_cut_is_not_a_send_and_attempt_is_a_recovery_boundary ... ok
+test ledger::ledger_sections_match_wire_and_reuse_unchanged_archive ... ok
+test request_budget::paired_debits_survive_restart_and_never_spend_missing_capacity ... ok
+test request_budget::reserve_release_is_componentwise_not_a_total ... ok
+test control::passage::paired::tests::dense_joint_book_keeps_all_nine_actions_finite ... ok
+test journal::single_frame_budget_survives_rotation_and_reopen ... ok
+test journal::watchdog_copy_survives_publication_and_staging_inode_reuse ... ok
+test journal::inactive_blocks_are_reused_and_stable_corruption_is_fatal ... ok
+test journal::compose_interleaved_edits_matches_sequential_splices ... ok
+test ledger::cold::cached_archive_matches_canonical_rows_after_edits ... ok
+test journal::multiple_resized_fields_do_not_rewrite_unchanged_archive ... ok
+
+test result: ok. 161 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.63s
+
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.70s
+     Running tests/order_races.rs (target/debug/build/mm-core/61eb1a1acf716a27/out/order_races-61eb1a1acf716a27)
+
+running 2 tests
+test unknown_amend_keeps_larger_reachable_quantity ... ok
+test either_fill_order_preserves_unconfirmed_cancel_liability ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+...............................................................................
+----------------------------------------------------------------------
+Ran 79 tests in 0.728s
+
+OK

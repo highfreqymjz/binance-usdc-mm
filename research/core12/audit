@@ -1,0 +1,8 @@
+../core11 opportunities 18912
+ask strict,complete,multi,edge,exit,ms 148 146 63 -0.6418918918918919 -16.472479831520218 10505.216780499999
+bid strict,complete,multi,edge,exit,ms 176 172 92 -1.0823863636363635 -1.7549725832944654 12986.7957595
+mean strict/inclusive {'n': 324, 'width': 0.5, 'adverse': 1.3811728395061729, 'edge': -0.8811728395061729} {'n': 1026, 'width': 0.5, 'adverse': 1.9551656920077973, 'edge': -1.4551656920077973}
+. opportunities 20396
+ask strict,complete,multi,edge,exit,ms 167 163 63 -0.40119760479041916 -9.385378683405612 11751.768294
+bid strict,complete,multi,edge,exit,ms 200 198 113 -0.4025 -7.469286575523323 16222.2765875
+mean strict/inclusive {'n': 367, 'width': 0.5, 'adverse': 0.9019073569482289, 'edge': -0.4019073569482289} {'n': 1084, 'width': 0.5, 'adverse': 1.9257380073800738, 'edge': -1.4257380073800738}

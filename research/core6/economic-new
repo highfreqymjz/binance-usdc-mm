@@ -1,0 +1,14 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.09s
+     Running unittests src/lib.rs (target/release/build/mm-core/2a2e24a12e2e05b3/out/mm_core-2a2e24a12e2e05b3)
+
+running 1 test
+paths=3588 q=-1 selected=[1, 0] elapsed=638.041µs
+paths=3588 q=0 selected=[0, 0] elapsed=361.25µs
+paths=3588 q=1 selected=[0, 1] elapsed=369.542µs
+paths=3588 q=-1 selected=[1, 0] elapsed=420.25µs
+paths=3588 q=0 selected=[0, 0] elapsed=355.583µs
+paths=3588 q=1 selected=[0, 1] elapsed=365µs
+test control::quote::recorded_service_to_joint_action ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 160 filtered out; finished in 0.13s
+

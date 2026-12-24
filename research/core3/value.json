@@ -1,0 +1,258 @@
+{
+  "n": 5784,
+  "hidden": 2971.0,
+  "scores": {
+    "book": {
+      "hidden_brier": 0.17799707501163187,
+      "touch_brier": 0.07462491103380134,
+      "strict_brier": 0.015922001917118865,
+      "inclusive_brier": 0.04707973033150968,
+      "pending_crps": 3.452111445009735,
+      "excess_crps": 0.11945705117658557,
+      "touch": {
+        "mse": 0.41281632921318373,
+        "independent_mse": 0.36216591187033986,
+        "zero_mse": 0.3035961272475795,
+        "positive": 209,
+        "positive_events": 44,
+        "signed_sum": -32.0,
+        "all_sum": -338.0
+      },
+      "strict": {
+        "mse": 0.06920989717033386,
+        "independent_mse": 0.060675615943194726,
+        "zero_mse": 0.049144190871369293,
+        "positive": 634,
+        "positive_events": 26,
+        "signed_sum": 0.5,
+        "all_sum": -4.5
+      },
+      "inclusive": {
+        "mse": 0.23802507338703782,
+        "independent_mse": 0.20211457297124846,
+        "zero_mse": 0.17492219917012447,
+        "positive": 110,
+        "positive_events": 28,
+        "signed_sum": -22.5,
+        "all_sum": -223.5
+      }
+    },
+    "flow": {
+      "hidden_brier": 0.194140719111827,
+      "touch_brier": 0.06433869985811276,
+      "strict_brier": 0.013734342138938241,
+      "inclusive_brier": 0.0405804658768836,
+      "pending_crps": 2.997596176763389,
+      "excess_crps": 0.09490108901632936,
+      "touch": {
+        "mse": 0.29843106474493475,
+        "independent_mse": 0.3310965391110033,
+        "zero_mse": 0.3035961272475795,
+        "positive": 6,
+        "positive_events": 1,
+        "signed_sum": -1.5,
+        "all_sum": -338.0
+      },
+      "strict": {
+        "mse": 0.049434609851963365,
+        "independent_mse": 0.04969323878402385,
+        "zero_mse": 0.049144190871369293,
+        "positive": 742,
+        "positive_events": 31,
+        "signed_sum": -16.0,
+        "all_sum": -4.5
+      },
+      "inclusive": {
+        "mse": 0.17296199660050204,
+        "independent_mse": 0.18517783096701668,
+        "zero_mse": 0.17492219917012447,
+        "positive": 4,
+        "positive_events": 1,
+        "signed_sum": -1.5,
+        "all_sum": -223.5
+      }
+    },
+    "tail": {
+      "hidden_brier": 0.1958211472782049,
+      "touch_brier": 0.06554253897175834,
+      "strict_brier": 0.013712193602769379,
+      "inclusive_brier": 0.04082239471901544,
+      "pending_crps": 3.012896228310562,
+      "excess_crps": 0.09471659108517524,
+      "touch": {
+        "mse": 0.29830310640930785,
+        "independent_mse": 0.33071335656407946,
+        "zero_mse": 0.3035961272475795,
+        "positive": 0,
+        "positive_events": 0,
+        "signed_sum": 0.0,
+        "all_sum": -338.0
+      },
+      "strict": {
+        "mse": 0.04929331657311429,
+        "independent_mse": 0.04973670383602265,
+        "zero_mse": 0.049144190871369293,
+        "positive": 821,
+        "positive_events": 28,
+        "signed_sum": -10.5,
+        "all_sum": -4.5
+      },
+      "inclusive": {
+        "mse": 0.17255545227591385,
+        "independent_mse": 0.18546166301394162,
+        "zero_mse": 0.17492219917012447,
+        "positive": 2,
+        "positive_events": 0,
+        "signed_sum": 0.0,
+        "all_sum": -223.5
+      }
+    },
+    "visible": {
+      "hidden_brier": 0.20579095952857837,
+      "touch_brier": 0.0656365493161157,
+      "strict_brier": 0.013739255653918281,
+      "inclusive_brier": 0.04089919358235329,
+      "pending_crps": 3.0356373465320576,
+      "excess_crps": 0.09472522352761592,
+      "touch": {
+        "mse": 0.29790095534209754,
+        "independent_mse": 0.33135443715745916,
+        "zero_mse": 0.3035961272475795,
+        "positive": 5,
+        "positive_events": 0,
+        "signed_sum": 0.0,
+        "all_sum": -338.0
+      },
+      "strict": {
+        "mse": 0.04940410813491997,
+        "independent_mse": 0.049792414917317424,
+        "zero_mse": 0.049144190871369293,
+        "positive": 534,
+        "positive_events": 21,
+        "signed_sum": -8.0,
+        "all_sum": -4.5
+      },
+      "inclusive": {
+        "mse": 0.1725714942465474,
+        "independent_mse": 0.18589808945812106,
+        "zero_mse": 0.17492219917012447,
+        "positive": 3,
+        "positive_events": 0,
+        "signed_sum": 0.0,
+        "all_sum": -223.5
+      }
+    },
+    "joint": {
+      "hidden_brier": 0.20653091162456405,
+      "touch_brier": 0.0667533524788481,
+      "strict_brier": 0.013791603679836393,
+      "inclusive_brier": 0.04150557735187453,
+      "pending_crps": 3.0294446737879124,
+      "excess_crps": 0.09483358432661847,
+      "touch": {
+        "mse": 0.29863583753935735,
+        "independent_mse": 0.3326642609941857,
+        "zero_mse": 0.3035961272475795,
+        "positive": 0,
+        "positive_events": 0,
+        "signed_sum": 0.0,
+        "all_sum": -338.0
+      },
+      "strict": {
+        "mse": 0.04929574634901032,
+        "independent_mse": 0.049831308509850625,
+        "zero_mse": 0.049144190871369293,
+        "positive": 659,
+        "positive_events": 22,
+        "signed_sum": -15.5,
+        "all_sum": -4.5
+      },
+      "inclusive": {
+        "mse": 0.1727514000115282,
+        "independent_mse": 0.18642198622912537,
+        "zero_mse": 0.17492219917012447,
+        "positive": 1,
+        "positive_events": 0,
+        "signed_sum": 0.0,
+        "all_sum": -223.5
+      }
+    }
+  },
+  "timing": {
+    "offset_ns": [
+      -1265076,
+      10131013
+    ],
+    "trade_count": 2547,
+    "aggregate_id_gaps": [],
+    "ms": {
+      "bookTicker": {
+        "publish": {
+          "0": 0.0,
+          "50": 0.0,
+          "95": 1.0,
+          "100": 7.0
+        },
+        "transport": {
+          "0": 0.501689,
+          "50": 1.8500245,
+          "95": 4.816435400000001,
+          "100": 68.066641
+        },
+        "ingest": {
+          "0": 0.005914,
+          "50": 16.6960645,
+          "95": 309.6402340000001,
+          "100": 1112.753037
+        },
+        "clock_check": {
+          "0": 0.0,
+          "50": 0.0,
+          "95": 0.0,
+          "100": 19.830619
+        },
+        "total": {
+          "0": 0.561761,
+          "50": 19.3590765,
+          "95": 314.84073255,
+          "100": 1114.407442
+        }
+      },
+      "aggTrade": {
+        "publish": {
+          "0": 0.0,
+          "50": 2.0,
+          "95": 150.0,
+          "100": 151.0
+        },
+        "transport": {
+          "0": 0.521221,
+          "50": 1.670033,
+          "95": 4.544104699999997,
+          "100": 15.481132
+        },
+        "ingest": {
+          "0": 0.01546,
+          "50": 23.979258,
+          "95": 347.1125081999999,
+          "100": 1079.367402
+        },
+        "clock_check": {
+          "0": 0.0,
+          "50": 0.0,
+          "95": 0.0,
+          "100": 0.0
+        },
+        "total": {
+          "0": 0.986427,
+          "50": 131.592503,
+          "95": 429.41663259999996,
+          "100": 1157.218559
+        }
+      }
+    }
+  },
+  "reverse_n": 263,
+  "reverse_done": 43,
+  "reverse_missing": 0
+}

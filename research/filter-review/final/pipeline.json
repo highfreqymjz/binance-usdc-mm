@@ -1,0 +1,16 @@
+{
+  "first_s": 22.01551429,
+  "levels": 2,
+  "fault_records": 0,
+  "max_backlog_ms": 950.467079,
+  "fit": {
+    "calls": 21,
+    "max_ns": 311567014096,
+    "total_ns": 710718701311
+  },
+  "resynchronizations": 0,
+  "model_installs": 390,
+  "parameter_installs": 21,
+  "control_installs": 0,
+  "last_error": null
+}

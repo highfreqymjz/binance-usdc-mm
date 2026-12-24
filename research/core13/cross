@@ -1,0 +1,37 @@
+    Blocking waiting for file lock on build directory
+   Compiling proc-macro2 v1.0.106
+   Compiling typenum v1.20.0
+   Compiling quote v1.0.45
+   Compiling bytemuck v1.25.2
+   Compiling cfg-if v1.0.4
+   Compiling serde_core v1.0.228
+   Compiling rand_core v0.9.5
+   Compiling simd-adler32 v0.3.10
+   Compiling adler2 v2.0.1
+   Compiling rand_xoshiro v0.7.0
+   Compiling safe_arch v0.7.4
+   Compiling miniz_oxide v0.9.1
+   Compiling crc32fast v1.5.5
+   Compiling generic-array v0.14.7
+   Compiling zmij v1.0.21
+   Compiling imbl-sized-chunks v0.2.0
+   Compiling wide v0.7.33
+   Compiling equivalent v1.0.2
+   Compiling archery v1.2.3
+   Compiling cpufeatures v0.2.17
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling memchr v2.8.0
+   Compiling digest v0.10.7
+   Compiling itoa v1.0.18
+   Compiling syn v2.0.117
+   Compiling sha2 v0.10.9
+   Compiling flate2 v1.1.11
+   Compiling libc v0.2.186
+   Compiling base64 v0.22.1
+   Compiling serde_json v1.0.149
+   Compiling imbl v7.0.2
+   Compiling serde_derive v1.0.228
+   Compiling serde v1.0.228
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `release` profile [optimized + debuginfo] target(s) in 4m 03s

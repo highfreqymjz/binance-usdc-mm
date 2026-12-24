@@ -1,0 +1,209 @@
+minutes 213.99528333333333
+Counter({'inside_ticks': 229762, 'generations': 127265, 'native': 120353, 'late': 86850, 'late_at_receipt': 78700, 'wide': 69423, 'late_during_local': 3195, 'censored': 37})
+minimum common 14
+ask_display {'n': 63419, 'filled': 1880, 'lots': 25086, 'spread': 28221.0, 'gross': -26240.5, 'low': -155997.5, 'high': -26164.0, 'perfect': 22259.5, 'perfect_high': 22336.0, 'winners': 444, 'losers': 1328, 'ideal': -35939.5, 'extra': -1849.0, 'notional': 3734215886, 'receipt_delta': -1229.0}
+ (-26240.5, 14)
+_upper (-26164.0, 14)
+ask_front {'n': 63419, 'filled': 3690, 'lots': 51356, 'spread': 53322.5, 'gross': -31465.0, 'low': -245440.0, 'high': -31332.0, 'perfect': 58805.5, 'perfect_high': 58938.5, 'winners': 1068, 'losers': 2445, 'ideal': -41179.0, 'extra': -2168.0, 'notional': 7656574796, 'receipt_delta': -1456.0}
+ (-31465.0, 14)
+_upper (-31332.0, 14)
+bid_display {'n': 63809, 'filled': 1595, 'lots': 21313, 'spread': 23531.5, 'gross': -26098.5, 'low': -149339.0, 'high': -26000.5, 'perfect': 17210.0, 'perfect_high': 17308.0, 'winners': 349, 'losers': 1155, 'ideal': -33817.5, 'extra': -1845.5, 'notional': 3184341512, 'receipt_delta': -187.0}
+ (-26098.5, 14)
+_upper (-26000.5, 14)
+bid_front {'n': 63809, 'filled': 3252, 'lots': 44564, 'spread': 44773.5, 'gross': -29980.5, 'low': -249341.0, 'high': -29807.0, 'perfect': 51481.5, 'perfect_high': 51655.0, 'winners': 989, 'losers': 2112, 'ideal': -41019.5, 'extra': -2191.5, 'notional': 6657849695, 'receipt_delta': -1194.0}
+ (-29980.5, 14)
+_upper (-29807.0, 14)
+deep_boundary {'n': 18702, 'lots': 261304, 'gross': -409255.5}
+deep_strict {'n': 579, 'lots': 8106, 'gross': -41104.0}
+display_one {'n': 57805, 'filled': 1784, 'lots': 24472, 'spread': 12236.0, 'gross': -32460.0, 'low': -159854.0, 'high': -32362.0, 'perfect': 20436.5, 'perfect_high': 20534.5, 'winners': 430, 'losers': 1271, 'ideal': -37426.0, 'extra': -2285.0, 'notional': 3645029821, 'receipt_delta': -357.0}
+ (-32460.0, 14)
+_upper (-32362.0, 14)
+display_thick {'n': 59885, 'filled': 948, 'lots': 13026, 'spread': 7534.5, 'gross': -16830.0, 'low': -80483.5, 'high': -16781.0, 'perfect': 10500.0, 'perfect_high': 10549.0, 'winners': 205, 'losers': 685, 'ideal': -20458.5, 'extra': -1196.5, 'notional': 1938614168, 'receipt_delta': 221.5}
+ (-16830.0, 14)
+_upper (-16781.0, 14)
+display_thin {'n': 67343, 'filled': 2527, 'lots': 33373, 'spread': 44218.0, 'gross': -35509.0, 'low': -224853.0, 'high': -35383.5, 'perfect': 28969.5, 'perfect_high': 29095.0, 'winners': 588, 'losers': 1798, 'ideal': -49298.5, 'extra': -2498.0, 'notional': 4979943230, 'receipt_delta': -1637.5}
+ (-35509.0, 14)
+_upper (-35383.5, 14)
+display_wide {'n': 69423, 'filled': 1691, 'lots': 21927, 'spread': 39516.5, 'gross': -19879.0, 'low': -145482.5, 'high': -19802.5, 'perfect': 19033.0, 'perfect_high': 19109.5, 'winners': 363, 'losers': 1212, 'ideal': -32331.0, 'extra': -1409.5, 'notional': 3273527577, 'receipt_delta': -1059.0}
+ (-19879.0, 14)
+_upper (-19802.5, 14)
+front_one {'n': 57805, 'filled': 4211, 'lots': 58160, 'spread': 29080.0, 'gross': -40181.0, 'low': -261336.5, 'high': -40023.5, 'perfect': 68604.0, 'perfect_high': 68761.5, 'winners': 1372, 'losers': 2685, 'ideal': -42717.0, 'extra': -2937.0, 'notional': 8677751647, 'receipt_delta': 82.0}
+ (-40181.0, 14)
+_upper (-40023.5, 14)
+front_thick {'n': 59885, 'filled': 2748, 'lots': 37976, 'spread': 22958.0, 'gross': -20297.0, 'low': -151142.5, 'high': -20181.5, 'perfect': 47718.5, 'perfect_high': 47834.0, 'winners': 896, 'losers': 1738, 'ideal': -18072.5, 'extra': -1522.0, 'notional': 5662195917, 'receipt_delta': 696.0}
+ (-20297.0, 14)
+_upper (-20181.5, 14)
+front_thin {'n': 67343, 'filled': 4194, 'lots': 57944, 'spread': 75138.0, 'gross': -41148.5, 'low': -343638.5, 'high': -40957.5, 'perfect': 62568.5, 'perfect_high': 62759.5, 'winners': 1161, 'losers': 2819, 'ideal': -64126.0, 'extra': -2837.5, 'notional': 8652228574, 'receipt_delta': -3346.0}
+ (-41148.5, 14)
+_upper (-40957.5, 14)
+front_wide {'n': 69423, 'filled': 2731, 'lots': 37760, 'spread': 69016.0, 'gross': -21264.5, 'low': -233444.5, 'high': -21115.5, 'perfect': 41683.0, 'perfect_high': 41832.0, 'winners': 685, 'losers': 1872, 'ideal': -39481.5, 'extra': -1422.5, 'notional': 5636672844, 'receipt_delta': -2732.0}
+ (-21264.5, 14)
+_upper (-21115.5, 14)
+inside_1 {'n': 69423, 'filled': 2731, 'lots': 37760, 'gross': -59024.5}
+inside_10 {'n': 3896, 'filled': 45, 'lots': 608, 'gross': -6150.0}
+inside_100 {'n': 3, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_101 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_102 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_103 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_104 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_105 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_106 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_107 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_108 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_109 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_11 {'n': 3299, 'filled': 25, 'lots': 332, 'gross': -3794.0}
+inside_110 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_111 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_112 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_113 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_114 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_115 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_116 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_117 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_118 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_119 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_12 {'n': 2823, 'filled': 17, 'lots': 220, 'gross': -2628.0}
+inside_120 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_121 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_122 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_123 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_124 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_125 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_126 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_127 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_128 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_129 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_13 {'n': 2414, 'filled': 16, 'lots': 206, 'gross': -2631.0}
+inside_130 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_131 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_132 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_133 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_134 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_135 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_136 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_137 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_138 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_139 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_14 {'n': 2133, 'filled': 11, 'lots': 136, 'gross': -1948.0}
+inside_140 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_141 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_142 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_143 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_144 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_145 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_146 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_147 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_148 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_149 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_15 {'n': 1884, 'filled': 8, 'lots': 94, 'gross': -1335.0}
+inside_150 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_151 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_152 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_153 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_154 {'n': 2, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_16 {'n': 1650, 'filled': 7, 'lots': 80, 'gross': -1184.0}
+inside_17 {'n': 1458, 'filled': 6, 'lots': 66, 'gross': -998.0}
+inside_18 {'n': 1291, 'filled': 6, 'lots': 66, 'gross': -1064.0}
+inside_19 {'n': 1140, 'filled': 5, 'lots': 58, 'gross': -1002.0}
+inside_2 {'n': 44663, 'filled': 1814, 'lots': 25138, 'gross': -62544.0}
+inside_20 {'n': 1019, 'filled': 3, 'lots': 42, 'gross': -882.0}
+inside_21 {'n': 922, 'filled': 1, 'lots': 14, 'gross': -329.0}
+inside_22 {'n': 830, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_23 {'n': 750, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_24 {'n': 672, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_25 {'n': 605, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_26 {'n': 535, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_27 {'n': 482, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_28 {'n': 426, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_29 {'n': 386, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_3 {'n': 28827, 'filled': 1182, 'lots': 16383, 'gross': -58574.5}
+inside_30 {'n': 342, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_31 {'n': 305, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_32 {'n': 275, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_33 {'n': 239, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_34 {'n': 209, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_35 {'n': 187, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_36 {'n': 162, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_37 {'n': 142, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_38 {'n': 128, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_39 {'n': 117, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_4 {'n': 17967, 'filled': 720, 'lots': 9963, 'gross': -43992.5}
+inside_40 {'n': 104, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_41 {'n': 91, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_42 {'n': 84, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_43 {'n': 78, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_44 {'n': 70, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_45 {'n': 64, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_46 {'n': 58, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_47 {'n': 56, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_48 {'n': 55, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_49 {'n': 44, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_5 {'n': 10982, 'filled': 241, 'lots': 3342, 'gross': -17150.0}
+inside_50 {'n': 40, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_51 {'n': 39, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_52 {'n': 38, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_53 {'n': 37, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_54 {'n': 36, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_55 {'n': 34, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_56 {'n': 33, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_57 {'n': 30, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_58 {'n': 30, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_59 {'n': 27, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_6 {'n': 8492, 'filled': 163, 'lots': 2260, 'gross': -14673.0}
+inside_60 {'n': 26, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_61 {'n': 24, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_62 {'n': 22, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_63 {'n': 22, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_64 {'n': 20, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_65 {'n': 20, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_66 {'n': 19, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_67 {'n': 18, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_68 {'n': 18, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_69 {'n': 17, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_7 {'n': 6811, 'filled': 116, 'lots': 1602, 'gross': -11739.0}
+inside_70 {'n': 16, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_71 {'n': 16, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_72 {'n': 14, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_73 {'n': 14, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_74 {'n': 14, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_75 {'n': 14, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_76 {'n': 12, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_77 {'n': 12, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_78 {'n': 11, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_79 {'n': 11, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_8 {'n': 5584, 'filled': 78, 'lots': 1070, 'gross': -8665.0}
+inside_80 {'n': 11, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_81 {'n': 10, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_82 {'n': 8, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_83 {'n': 8, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_84 {'n': 8, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_85 {'n': 7, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_86 {'n': 6, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_87 {'n': 6, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_88 {'n': 6, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_89 {'n': 6, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_9 {'n': 4676, 'filled': 61, 'lots': 832, 'gross': -7572.0}
+inside_90 {'n': 5, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_91 {'n': 4, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_92 {'n': 4, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_93 {'n': 4, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_94 {'n': 4, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_95 {'n': 4, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_96 {'n': 4, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_97 {'n': 4, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_98 {'n': 4, 'filled': 0, 'lots': 0, 'gross': 0.0}
+inside_99 {'n': 4, 'filled': 0, 'lots': 0, 'gross': 0.0}
+seven -2145.5 -2145.5 -2277.0 -2277.0
+second -438.5 -431.5 -848.5 -841.5
+native -1300.0 -1300.0 -2009.5 -2009.5
+core3 -289.5 -289.5 -255.0 -255.0
+core5 -4120.0 -4085.0 -2952.0 -2938.0
+core6 -2277.0 -2270.0 -2767.0 -2763.5
+core7 -1968.0 -1968.0 -1686.0 -1686.0
+core8 -6696.0 -6675.0 -6841.0 -6820.0
+core9 -4505.0 -4456.0 -4078.0 -4043.0
+core10 -3708.0 -3687.0 -4387.0 -4380.0
+core11 -7792.5 -7755.5 -6419.0 -6391.0
+core12 -2231.0 -2192.5 -3109.0 -3102.0
+core13 -11110.0 -11082.0 -8309.0 -8288.0
+core14 -12864.5 -12801.5 -6401.0 -6370.0

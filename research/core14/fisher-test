@@ -1,0 +1,28 @@
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.48s
+     Running unittests src/lib.rs (target/debug/build/mm-core/518e693540a7e982/out/mm_core-518e693540a7e982)
+
+running 20 tests
+test joint::online::constrained_singular_projection_moves_the_free_intercept ... ok
+test joint::online::correlated_held_block_needs_simultaneous_release ... ok
+test joint::online::disjoint_runs_in_one_fisher_row_still_share_curvature ... ok
+test joint::online::constrained_columns_handle_extreme_units_and_zero_information ... ok
+test joint::online::interleaved_independent_fisher_components_share_no_rows ... ok
+test joint::online::interleaved_independent_rows_preserve_joint_column_support ... ok
+test joint::online::covered_silence_supplies_information_and_raw_forward_score ... ok
+test joint::online::saturated_endpoint_retains_slope_and_incumbent_score ... ok
+test joint::online::sandwich_discounts_diagonal_and_cross_scores_twice ... ok
+test joint::online::silent_channel_retains_the_conditional_law_after_survival_underflows ... ok
+test joint::online::singular_score_preserves_unobserved_coordinates ... ok
+test joint::online::target_groups_keep_shared_pressure_and_zero_information_unknown ... ok
+test joint::online::tiny_positive_rate_scores_before_inverting_it ... ok
+test joint::online::weak_shared_mode_returns_feasible_joint_ascent ... ok
+test joint::online::packet_growth_keeps_a_feasible_search_origin ... ok
+test joint::online::zero_score_rows_still_discount_paired_covariance ... ok
+test joint::online::weak_packet_step_is_equivariant_and_bounded ... ok
+test joint::online::frozen_packets_move_memory_and_information_without_reestimating_the_seed ... ok
+test joint::online::fisher_block_kkt_for_mixed_sign_couplings ... ok
+test joint::online::coupled_fisher_known_solution ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 162 filtered out; finished in 0.40s
+

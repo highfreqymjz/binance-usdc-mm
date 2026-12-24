@@ -1,0 +1,1968 @@
+--- a/docs/FINAL_SYSTEM_DESIGN.md
++++ b/docs/FINAL_SYSTEM_DESIGN.md
+@@ -185,7 +185,7 @@
+ 
+ 在当前记忆及盘口条件下，用增广矩阵指数的 Fréchet 导数传播参数风险。在线权重和激励使用逐目标信息因子，数量激励方差使用经验离散度除以折扣事件总量，包大小使用经验均值方差，数量尺度、强度上限与衰减使用已接受批量拟合的联合信息矩阵投影。各分块采用一阶估计。跨分块相关系数未完全识别，在给定各块方差的条件下取所有半正定相关矩阵中的最大合成标准差。estimator_sigma_ticks 按公式顺序记录五项标准差贡献，variance_bounds 记录给定边际的合成方差上下界。dependence_upper 记录相对只计对角项的额外方差。该上界不包含模型设定误差。
+ 
+-定价、交付、库存分别使用 T_F、T_E 和 H_R。模型格式 105、候选格式 47。对每个已闭合包，fᵢ 是目标通道 i 的区间得分，gᵢ 是价格对相应参数的梯度，⁺ 表示 Moore–Penrose 逆。
++定价、交付、库存分别使用 T_F、T_E 和 H_R。模型格式 106、候选格式 47。对每个已闭合包，fᵢ 是目标通道 i 的区间得分，gᵢ 是价格对相应参数的梯度，⁺ 表示 Moore–Penrose 逆。
+ 
+     Gᵢ′ = ρ Gᵢ + fᵢ fᵢᵀ，Jᵢⱼ′ = ρ² Jᵢⱼ + fᵢ fⱼᵀ
+     uᵢ = Gᵢ⁺ gᵢ
+@@ -333,12 +333,17 @@
+ 
+ 以 J 和 Jθ 更新现有信息学习器，与有信息量的代际区间标签共享遗忘学习。均匀赔率仅作为评分对照。自然流量可能一直缺少一组，净减可能被补量遮盖，样本还受不同市场状态影响。此时不承诺可识别性，不生成虚拟订单或默认赔率。
+ 
+-原单先独立通过价格和全责风险复验。U_keep 只给出可行余量，不能证明不同大小的订单具有相同的成交条件价值。新开仓、稀缺资本排序和丢失优先权的改价使用以下同一公开标记分数。对每个排位或时延分支 b，用当前模型支持内可用事件数除以支持时长得到分支速率 r_b。对齐标记 m 包含同一笔普通成交量 v_m 和中价变化 j_m。权重 w_m 来自原有类别概率与实测频数，未对齐质量不摊入已知标记。
+-
+-    z_bm = min(n, max(0, v_m − A_b))
+-    G = Σ_b p_b r_b Σ_m w_m z_bm [s(mid − price + j_m) − required_width − ΔC(n)/n]
+-
+-单位为 tick·手/秒。两次排位前缀查询计算截断量。成交量与跳价不可拆成边际均值乘积。这里的中价变化替代方向预测项，保留风险宽度与整块平均库存成本。只度量孤立公开成交超过初始队前量时的机会，不能相加解释为本单多次成交。未建模质量不产生私人收益估计。对可验证上界内的原单，每个标记分别用队首、队尾中更有利和更不利的值求包络。包络不涵盖未观测标记或新挂深度预测误差。
++盘口按当前收到的有效事件更新。历史归因只释放交易和最优价流均严格越过的撮合毫秒，未闭合成交限制推进。相同毫秒的最优价只保留最终状态。断流和观测缺口切断未完路径。两次相邻变价间按侧、档距累积普通成交量，在下一次不同最佳报价到达后才拥有完整的两段价格变化。跳过无成交的价格段不改变下面以成交笔数归一化的强度比。
++
++原单先通过价格和全责风险复验。对时延或排位分支 b 与历史价格段 m，V 是进入后同档累计普通成交量。先算严格早于终点的量，再算含模糊端点的量。原单另检查已证实的队前量区间。首次变价为 J，后续不同变价为 K。库存只对实际穿透的订单前缀 z 计价。
++
++    z = min(n, max(0, V − A))
++    g(z) = z [s(mid − price + J + K) − required_width] − ΔC(z)
++    G = λ Σ_b p_b Σ_m w_m g(z_bm) / Σ_m w_m N_m
++
++λ 为支持区间内的平均 Hawkes 成交笔速，N 为路径的普通成交记录数。G 的单位为 tick·手/秒。离散凹函数的下界由两端给出，上界检查内部最优整数。延迟到达支持终点的分支不获得后续路径信用。评分不能覆盖未观察的事件、未识别撤单位置或新挂深度预测误差。后续跳价是一段公开延续收益，不能代表最优撤改策略或完整库存退出现金流。
++
++verification/latent_study.py 在历史公开成交序列上按上笔方向与未收到新成交的静默时间递推条件样本。对侧每次最优价变动后按最新展示量重新排队，已经消化的数量不再重复扣减。右删失保留在生存曲线。verification/stage_audit.py 独立统计公开观察器覆盖率及分帧流水耗时。这些观测不构成私人订单证据。
+ 
+ 新增敞口须有可识别正分数。原挂开仓单若已识别上界非正则撤退。独立合格的原单只在新行动的分支评分为正且超过原单包络上界时放弃排位。缺证不能证明改价改善。纯减仓无原单时不受新增敞口打分约束。延迟复验和发送前复验都把候选量限制到已签实际余量，比较价格和数量全等。即使较大订单的评分为正，较小量仍可能为负。库存和资金约束仍独立生效。
+ 
+--- a/crates/mm-core/src/facts.rs
++++ b/crates/mm-core/src/facts.rs
+@@ -650,13 +650,17 @@
+     fn apply_levels(
+         units: &Units, book: &mut Levels, levels: &[Level], covered: impl Fn(i64) -> bool,
+     ) -> Result<()> {
++        // Strict order proves uniqueness without allocating a set. Mixed
++        // wire order is legal too, and must still reject distant duplicates.
++        let ordered = levels.windows(2).all(|w| w[0].price < w[1].price)
++            || levels.windows(2).all(|w| w[0].price > w[1].price);
+         let mut seen = BTreeSet::new();
+         for l in levels {
+             if l.price <= 0
+                 || l.price % units.tick != 0
+                 || l.quantity < 0
+                 || l.quantity % units.lot != 0
+-                || !seen.insert(l.price)
++                || (!ordered && !seen.insert(l.price))
+             {
+                 return Err("invalid/duplicate canonical depth level".into());
+             }
+@@ -796,3 +800,12 @@
+         Ok(SweepPrefix { maximum_quantity: quantity, levels: prefix })
+     }
+ }
++
++#[test]
++fn unordered_depth_still_rejects_nonadjacent_duplicates() {
++    let u = Units { price_decimals: 2, quantity_decimals: 2, tick: 1, lot: 1 };
++    for (prices, valid) in [([1,2,3],true),([3,2,1],true),([2,1,3],true),([2,1,2],false)] {
++        let levels = prices.map(|price| Level { price, quantity: 1 });
++        assert_eq!(Book::apply_levels(&u, &mut Levels::default(), &levels, |_| true).is_ok(), valid);
++    }
++}
+--- a/crates/mm-core/src/control/fair.rs
++++ b/crates/mm-core/src/control/fair.rs
+@@ -143,15 +143,14 @@
+     levels: Vec<[EventLaw; 2]>,
+ }
+ 
+-/// Native marks are retained only for the current decision. Missing mass
+-/// stays missing and is not assigned a price change or a volume.
++/// Signed depth counts, evaluated separately at each effective delay.
+ #[derive(Default)]
+-pub(super) struct EventLaw {
+-    pub marks: Vec<(f64, f64, f64)>, // ordinary lots, mid jump, cut weight
++struct EventLaw {
+     depth_channels: Vec<(usize, f64)>,
+ }
+ 
+ pub(crate) struct ServiceClock<'a> {
++    pub(super) paths: Option<&'a [super::model::ServicePath]>,
+     levels: Vec<[EventLaw; 2]>,
+     operator: std::sync::Arc<crate::joint::response::ResponseOperator>,
+     memory: &'a [Vec<f64>],
+@@ -185,7 +184,7 @@
+ 
+ impl<'a> ServiceClock<'a> {
+ 
+-    pub(super) fn event_law(&self, r: &Release, s: usize) -> Option<&EventLaw> {
++    fn event_law(&self, r: &Release, s: usize) -> Option<&EventLaw> {
+         self.levels.get(r.channel / 6)?.get(s)
+     }
+ 
+@@ -235,6 +234,7 @@
+         Ok(Self {
+             operator,
+             levels,
++            paths:model.execution.service.as_ref().map(|s|s.paths.as_slice()),
+             memory: &i.memory,
+             base,
+             delays,
+@@ -260,7 +260,6 @@
+ // Per-cut sufficient statistics for observed service.
+ #[derive(Default)]
+ struct ServiceClass {
+-    marks: Vec<(f64, f64, f64)>,
+     exposure: f64,
+     volume: f64,
+     ordinary: f64,
+@@ -313,8 +312,6 @@
+                     return Err("misaligned service price level".into());
+                 }
+                 let Some(n) = mark.ordinary_lots else { return Ok(None) };
+-                let jump = (mark.bid_change_ticks as f64 + mark.ask_change_ticks as f64) * 0.5;
+-                totals.marks.push((n as f64, jump, *w));
+                 totals.volume += *w * mark.total_lots as f64;
+                 totals.ordinary += *w * n as f64;
+                 if n == 0 {
+@@ -332,7 +329,6 @@
+ 
+     fn level_service(
+         &mut self,
+-        events: &mut EventLaw,
+         cut: &crate::joint::response::ImpactCut,
+         d: usize,
+         s: usize,
+@@ -348,7 +344,6 @@
+         for (class, &p) in evidence.classes.iter().zip(probabilities) {
+             if class.exposure <= 0. { continue; }
+             let weight = evidence.classified * p / class.exposure;
+-            events.marks.extend(class.marks.iter().map(|&(n,j,w)| (n,j,w*weight)));
+             total += weight * class.volume;
+             ordinary += weight * class.ordinary;
+             served += weight * class.allocated;
+@@ -687,7 +682,7 @@
+             }
+             if amend.is_some() {
+                 for s in 0..2 {
+-                    let (fractions, coverage) = self.level_service(&mut events[s], &cut, level, s)?;
++                    let (fractions, coverage) = self.level_service(&cut, level, s)?;
+                     row.service_coverage[s] = coverage;
+ 
+                     if let Some((per_event, ordinary, total_lots)) = fractions {
+--- a/crates/mm-core/src/control/model.rs
++++ b/crates/mm-core/src/control/model.rs
+@@ -6,13 +6,12 @@
+ use crate::joint::hawkes::{EventKind, Memory, Parameters};
+ use serde::{Deserialize, Serialize};
+ mod service;
+-pub use service::{PublicServiceCell, PublicServiceLaw};
++pub use service::{PublicServiceCell, PublicServiceLaw, ServicePath};
+ 
+ 
+ /// Format of [`Model`].
+-/// Version 105 measures exchange-node jumps from the strict predecessor.
+-/// Receipt residuals have different first and second moments.
+-pub const MODEL_SCHEMA_VERSION: u32 = 105;
++/// Version 106 carries watermark-closed public volume and continuation paths.
++pub const MODEL_SCHEMA_VERSION: u32 = 106;
+ 
+ /// A committed Core WAL cut: the sequence and the chain hash at it.
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+@@ -1399,11 +1398,7 @@
+         }
+     }
+     pub fn supported_schema(&self) -> bool {
+-        // The first normalized publications still carried version 102.
+-        // PriceResponse requires normalized_cluster_products and rejects
+-        // the legacy raw field. Keep the original bytes and identity on replay.
+         self.schema_version == MODEL_SCHEMA_VERSION
+-            || (self.schema_version == 102 && self.public_response.is_ok())
+     }
+ 
+     pub fn validate(&self) -> Result<()> {
+--- a/crates/exchange-connectors/src/model_lifecycle/public_learner/official_mark.rs
++++ b/crates/exchange-connectors/src/model_lifecycle/public_learner/official_mark.rs
+@@ -756,17 +756,9 @@
+     /// each event admitted only if its allocation succeeds.
+     #[serde(skip)]
+     identified_events: Vec<IdentifiedEvent>,
+-    /// Best moves `(ms, resting side, new best ticks)` not yet placed: a
+-    /// move is placed once every node before its millisecond is settled,
+-    /// and after the nodes of its own millisecond (the quote reports the
+-    /// state after them).
++    /// Distinct native milliseconds, closed only by the trade watermark.
+     #[serde(skip)]
+-    pending_moves: std::collections::VecDeque<(u64, usize, i64)>,
+-    /// The latest millisecond whose best moves were placed while no node
+-    /// was open (a quiet stretch). A node settled at or before it would
+-    /// follow a move it preceded: the stream breaks there instead.
+-    #[serde(skip)]
+-    moves_placed_through_ms: Option<u64>,
++    pending_moves: std::collections::VecDeque<(u64, [i64;2])>,
+     /// The (bid, ask) ticks of the latest accepted quote, for best moves.
+     #[serde(skip)]
+     last_best: Option<(i64, i64)>,
+@@ -844,8 +836,9 @@
+     /// change, a refused observation, an overflow, a refused allocation):
+     /// no block may span it.
+     Break,
+-    /// The resting best of `resting_side` moved to `price_ticks`.
+-    BestMoved { resting_side: usize, price_ticks: i64 },
++    BestMoved { ms:u64, best:[i64;2] },
++    Print { ms:u64, side:usize, price:i64, lots:i64 },
++    IncompletePath,
+ }
+ 
+ /// One distinct price in a same-direction node. Before/after quantities
+@@ -1155,42 +1148,17 @@
+     /// run, and no block may span the break.
+     fn break_identification(&mut self) {
+         self.pending_moves.clear();
+-        self.moves_placed_through_ms = None;
+         self.last_best = None;
+         self.push_event(IdentifiedEvent::Break);
+     }
+ 
+-    /// No node is open: nothing known waits for the held moves, so they are
+-    /// placed now rather than held through a stretch without trades. Held
+-    /// moves are therefore bounded by the open attribution window (at most
+-    /// two per retained quote, which `settle` bounds and clears with a
+-    /// Break), not by a separate cap.
+-    fn place_moves_when_quiet(&mut self) {
+-        if self.open.is_empty()
+-            && let Some(&(latest, _, _)) = self.pending_moves.back()
+-        {
+-            self.place_moves_before(latest.saturating_add(1));
+-            self.moves_placed_through_ms = self.moves_placed_through_ms.max(Some(latest));
+-        }
+-    }
+-
+-    /// A node at or before a millisecond whose best moves were placed while
+-    /// quiet would follow a move it preceded: the stream breaks first.
+-    fn guard_node_order(&mut self, ms: u64) {
+-        if self.moves_placed_through_ms.is_some_and(|placed| ms <= placed) {
+-            self.push_event(IdentifiedEvent::Break);
+-            self.moves_placed_through_ms = None;
+-        }
+-    }
+-
+-    /// Place the best moves of milliseconds before `ms`.
++    // Absence of a visible print does not certify a quiet matching engine.
++    // Pending moves are bounded by the same retention/pressure check as quotes.
+     fn place_moves_before(&mut self, ms: u64) {
+-        while let Some(&(move_ms, resting_side, price_ticks)) = self.pending_moves.front() {
+-            if move_ms >= ms {
+-                break;
+-            }
++        while let Some(&(stamp, best)) = self.pending_moves.front() {
++            if stamp >= ms { break; }
+             self.pending_moves.pop_front();
+-            self.push_event(IdentifiedEvent::BestMoved { resting_side, price_ticks });
++            self.push_event(IdentifiedEvent::BestMoved { ms:stamp, best });
+         }
+     }
+ 
+@@ -1367,19 +1335,15 @@
+         let quantities = (!price_only && ticker.bid_quantity > 0 && ticker.ask_quantity > 0)
+             .then_some([ticker.bid_quantity, ticker.ask_quantity]);
+         self.quote_ms = Some(ms);
+-        if let Some((last_bid, last_ask)) = self.last_best {
+-            for (resting_side, before, after) in [(0, last_bid, bid), (1, last_ask, ask)] {
+-                if before != after {
+-                    if self.pending_moves.try_reserve(1).is_err() {
+-                        // The move is lost: the stream owes a Break, and the
+-                        // moves held before it no longer have a complete order.
+-                        self.pending_moves.clear();
+-                        self.pending_break = true;
+-                        self.identified_services_refused = self.identified_services_refused.saturating_add(1);
+-                        break;
+-                    }
+-                    self.pending_moves.push_back((ms, resting_side, after));
+-                }
++        if self.last_best.is_some_and(|b| b!=(bid,ask)) {
++            if let Some(last)=self.pending_moves.back_mut().filter(|m|m.0==ms) {
++                last.1=[bid,ask];
++            } else if self.pending_moves.try_reserve(1).is_ok() {
++                self.pending_moves.push_back((ms,[bid,ask]));
++            } else {
++                self.pending_moves.clear();
++                self.pending_break=true;
++                self.identified_services_refused=self.identified_services_refused.saturating_add(1);
+             }
+         }
+         self.last_best = Some((bid, ask));
+@@ -1392,7 +1356,6 @@
+             _ => self.quotes.push_back(TouchQuote(ms, bid, ask, quantities, false)),
+         }
+         self.settle();
+-        self.place_moves_when_quiet();
+     }
+ 
+     fn observe_trade(
+@@ -1571,7 +1534,6 @@
+             self.quote_ms.is_some_and(|quote| quote > *ms)
+                 && self.trade_ms.is_some_and(|trade| trade > *ms)
+         }) {
+-            self.guard_node_order(ms);
+             self.place_moves_before(ms);
+             let count = self.open.iter().take_while(|trade| trade.ms == ms).count();
+             let node: Vec<OpenTrade> = self.open.drain(..count).collect();
+@@ -1582,12 +1544,25 @@
+                 _ => quotes.find(|quote| quote.0 < ms),
+             };
+             let (Some(mut before), Some(at)) = (before, at) else {
++                self.push_event(IdentifiedEvent::IncompletePath);
+                 for trade in node { self.settle_quantity(trade); }
+                 self.attribution.nodes_without_quote += 1;
+                 continue;
+             };
+             if self.service_cut_ms.is_some_and(|cut| before.0 <= cut) {
+                 before.3 = None;
++            }
++            // Count ordinary volume once even when no ticker was emitted
++            // for that print. Do not infer a net reduction on such a node.
++            if before.3.is_some() {
++                for trade in &node {
++                    match trade.aligned_quantities {
++                        Some((_,Some(lots),price)) if lots>0 =>
++                            self.push_event(IdentifiedEvent::Print {ms,side:trade.side,price,lots}),
++                        Some((_,Some(0),_))=>{},
++                        _=>self.push_event(IdentifiedEvent::IncompletePath),
++                    }
++                }
+             }
+             let side = node[0].side;
+             let alignable = node.iter().all(|trade| trade.side == side && trade.aligned_quantities
+@@ -1767,16 +1742,8 @@
+                 }
+             }
+         }
+-        // The trade stream is ordered in exchange time: no later trade is
+-        // earlier than the oldest open one, or than the last one seen.
+-        let needed = self.open.front().map(|trade| trade.ms).or(self.trade_ms);
+-        // Every node before `needed` is settled, and no later node is
+-        // earlier: the moves before it have their place.
+-        if let Some(frontier) = needed {
+-            self.place_moves_before(frontier);
+-        }
+-        self.trim_quotes(needed);
+-        if (!self.open.is_empty() || self.quotes.len() > 1) && memory_short() {
++        self.advance_watermark();
++        if (!self.open.is_empty() || !self.pending_moves.is_empty() || self.quotes.len() > 1) && memory_short() {
+             // The trades already contributed to their frequencies. Drop the
+             // incomplete association window without assigning it an outcome.
+             self.attribution.discarded_open += self.open.len() as u64;
+@@ -1788,6 +1755,21 @@
+             self.quotes.clear();
+             self.quotes.extend(latest.filter(|quote| self.trade_ms.is_none_or(|trade| quote.0 > trade)));
+         }
++    }
++
++    fn advance_watermark(&mut self) {
++        // The trade stream is ordered in exchange time: no later trade is
++        // earlier than the oldest open one, or than the last one seen.
++        let needed = self.open.front().map(|trade| trade.ms).or(self.trade_ms);
++        // Every node before `needed` is settled, and no later node is
++        // earlier: the moves before it have their place.
++        // Even when trades lead, a second quote can revise the current
++        // millisecond. Only a strictly later quote closes that bucket.
++        let closed = needed.zip(self.quote_ms).map(|(trade, quote)| trade.min(quote));
++        if let Some(frontier) = closed {
++            self.place_moves_before(frontier);
++        }
++        self.trim_quotes(closed);
+     }
+ 
+     fn trim_quotes(&mut self, frontier: Option<u64>) {
+@@ -2793,6 +2775,26 @@
+         assert!(!TradeImpacts::external_prices(&ticker, 2, &upper));
+     }
+ 
++    #[test]
++    fn silent_trade_stream_does_not_settle_later_book_moves() {
++        let mut x = TradeImpacts::default();
++        x.quote_ms = Some(103);
++        x.trade_ms = Some(99);
++        x.pending_moves.extend([(100,[10,11]),(101,[9,11])]);
++        x.advance_watermark();
++        assert_eq!(x.pending_moves.len(), 2);
++        x.trade_ms = Some(101);
++        x.advance_watermark();
++        assert_eq!(x.pending_moves.pop_front(), Some((101,[9,11])));
++        x.trade_ms = Some(105);
++        x.pending_moves.push_back((103, [9, 10]));
++        x.advance_watermark();
++        assert_eq!(x.pending_moves.len(), 1);
++        x.quote_ms = Some(104);
++        x.advance_watermark();
++        assert!(x.pending_moves.is_empty());
++    }
++
+     fn pending_node() -> TradeImpacts {
+         let mut x = TradeImpacts::default();
+         x.sums.resize_with(2, Vec::new);
+--- a/crates/mm-core/src/control/passage.rs
++++ b/crates/mm-core/src/control/passage.rs
+@@ -138,96 +138,104 @@
+         })
+     }
+ 
+-    /// Exposure to isolated public prints that pass the initial queue.
+-    /// This is a local flow score, not a private fill or a cumulative order P&L.
+-    /// The same mark carries both its volume and mid jump. No multiplication
+-    /// of a marginal crossing estimate by an unconditional price prediction.
+-    pub(super) fn marked_flow(
++    /// One cumulative public path per price spell. No independent-mark
++    /// reset of queue ahead and no trade allocated twice. Before-entry
++    /// prints are excluded using native millisecond intervals. A delayed
++    /// branch ending after the move has no remaining opportunity.
++    pub(super) fn path_value<'a>(
+         &self,
+-        marks: &[(f64, f64, f64)],
++        paths: impl Iterator<Item = &'a super::model::ServicePath>,
+         per_mark: f64,
+         lots: i64,
+         sign: f64,
+-        net_width: f64,
+-        current_bound: Option<f64>,
+-    ) -> Option<MarkedFlow> {
++        width: f64,
++        bound: Option<f64>,
++        mut cost: impl FnMut(i64) -> f64,
++    ) -> Option<PathValue> {
+         if lots <= 0
+             || self.remaining.is_some_and(|n| n < lots)
+-            || !(per_mark > 0. && per_mark.is_finite() && net_width.is_finite())
++            || !per_mark.is_finite()
++            || per_mark <= 0.
++            || !width.is_finite()
+         {
+             return None;
+         }
+         let &(end, volume) = self.knots.last()?;
+-        let mut flow = MarkedFlow::default();
+-        // Two prefix sums give integral min((v-a)+,n) dR(a) with two
+-        // rank searches per mark instead of expanding the rank/mark product.
+-        let mut ranks = Vec::new();
+-        ranks.try_reserve_exact(self.branches.len()).ok()?;
+-        for b in self.branches.iter() {
+-            let rate = b.probability * (volume - b.consumed) / per_mark / (end as f64 * 1e-9);
+-            if !rate.is_finite()
+-                || rate < 0.
+-                || current_bound.is_some_and(|u| !u.is_finite() || u < b.ahead)
+-            {
++        let mut value = PathValue::default();
++        let mut denominator = 0.;
++        let mut costs = std::collections::BTreeMap::new();
++        costs.insert(0, 0.);
++        for p in paths {
++            denominator += p.weight * p.prints.len() as f64;
++            let first = sign * p.jump_twice as f64 / 2.;
++            let future = sign * p.continuation_twice as f64 / 2.;
++            let mut charge = |z| *costs.entry(z).or_insert_with(|| cost(z));
++            for b in self.branches.iter() {
++                // A censored latency atom has no identified opportunity.
++                if b.delay_ns >= end {
++                    continue;
++                }
++                let rank = b.ahead.ceil() as i64;
++                let (front, back) = match bound {
++                    Some(a) if a >= b.ahead && a.is_finite() => (0, a.ceil() as i64),
++                    Some(_) => return None,
++                    None => (rank, rank),
++                };
++                let mut early = 0i64;
++                let mut possible = 0i64;
++                for &(ms, v) in &p.prints {
++                    let t = ms.checked_mul(1_000_000)?;
++                    if t > b.delay_ns && ms < p.duration_ms {
++                        early = early.checked_add(v)?;
++                    }
++                    if t.checked_add(1_000_000)? > b.delay_ns {
++                        possible = possible.checked_add(v)?;
++                    }
++                }
++                let fill = |v: i64, a: i64| v.saturating_sub(a).clamp(0, lots);
++                let (lo, hi) = (fill(early, back), fill(possible, front));
++                if hi == 0 {
++                    continue;
++                }
++                let mass = b.probability * p.weight;
++                let z = fill(early, rank);
++                value.strict_lots += mass * z as f64;
++                value.possible_lots += mass * fill(possible, rank) as f64;
++                value.immediate += mass * z as f64 * (width + first);
++                value.continuation += mass * z as f64 * future;
++                value.inventory += mass * charge(z);
++                // Net value is concave in the executed prefix, so the
++                // minimum is at an endpoint. A maximum can be interior.
++                let mut net = |n: i64| n as f64 * (width + first + future) - charge(n);
++                let (l, h) = (net(lo), net(hi));
++                if !l.is_finite() || !h.is_finite() {
++                    return None;
++                }
++                value.lower_rate += mass * l.min(h);
++                value.upper_rate += mass * super::risk::peak(lo, hi, net)?.1;
++            }
++        }
++        // Convert expected mark intensity to price-spell intensity using
++        // the weighted print count, not the number of price spells.
++        if denominator <= 0. || !denominator.is_finite() || value.possible_lots <= 0. {
++            return None;
++        }
++        let scale = volume / per_mark / (end as f64 * 1e-9) / denominator;
++        for x in [
++            &mut value.strict_lots,
++            &mut value.possible_lots,
++            &mut value.immediate,
++            &mut value.continuation,
++            &mut value.inventory,
++            &mut value.lower_rate,
++            &mut value.upper_rate,
++        ] {
++            *x *= scale;
++            if !x.is_finite() {
+                 return None;
+             }
+-            ranks.push((b.ahead, rate, rate * b.ahead));
+-        }
+-        ranks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+-        for i in 1..ranks.len() {
+-            ranks[i].1 += ranks[i - 1].1;
+-            ranks[i].2 += ranks[i - 1].2;
+-        }
+-        let prefix = |x: f64| {
+-            let k = ranks.partition_point(|r| r.0 < x);
+-            if k == 0 {
+-                (0., 0.)
+-            } else {
+-                (ranks[k - 1].1, ranks[k - 1].2)
+-            }
+-        };
+-        let total = ranks.last()?.1;
+-        if !total.is_finite() || !ranks.last()?.2.is_finite() {
+-            return None;
+-        }
+-        let cap = lots as f64;
+-        for &(ordinary, jump, weight) in marks {
+-            if !ordinary.is_finite()
+-                || ordinary < 0.
+-                || !weight.is_finite()
+-                || weight < 0.
+-                || !jump.is_finite()
+-            {
+-                return None;
+-            }
+-            let (full, base) = prefix(ordinary - cap);
+-            let (cross, first) = prefix(ordinary);
+-            let partial = (cross - full)
+-                .mul_add(ordinary, base - first)
+-                .clamp(0., cap * (cross - full));
+-            let reach = full * cap + partial;
+-            let payoff = weight * (net_width + sign * jump);
+-            let (lo, hi) = match current_bound {
+-                Some(bound) => (
+-                    total * (ordinary - bound).clamp(0., cap),
+-                    total * ordinary.min(cap),
+-                ),
+-                None => (reach, reach),
+-            };
+-            flow.upper_rate += (payoff * lo).max(payoff * hi);
+-            flow.lower_rate += (payoff * lo).min(payoff * hi);
+-            flow.observed_rate += total * weight;
+-            flow.lot_rate += weight * reach;
+-            flow.adverse_rate -= weight * reach * sign * jump;
+-        }
+-        flow.net_rate = flow.lot_rate * net_width - flow.adverse_rate;
+-        (flow.observed_rate.is_finite()
+-            && flow.observed_rate > 0.
+-            && flow.lot_rate > 0.
+-            && flow.lower_rate.is_finite()
+-            && flow.upper_rate.is_finite()
+-            && flow.net_rate.is_finite())
+-        .then_some(flow)
++        }
++        Some(value)
+     }
+ 
+     pub(super) fn capped(mut self, lots: i64) -> Option<Self> {
+@@ -385,111 +393,83 @@
+ }
+ 
+ #[derive(Default, Copy, Clone, Debug, Serialize, Deserialize, PartialEq)]
+-pub struct MarkedFlow {
+-    pub observed_rate: f64,
+-    pub lot_rate: f64,
+-    pub adverse_rate: f64,
+-    pub net_rate: f64,
++pub struct PathValue {
++    pub strict_lots: f64,
++    pub possible_lots: f64,
++    pub immediate: f64,
++    pub continuation: f64,
++    pub inventory: f64,
+     pub lower_rate: f64,
+     pub upper_rate: f64,
+ }
+ 
+-#[test]
+-fn same_marginals_opposite_queue_selection() {
+-    let q = Passage::linear(1., 1., 0, 1_000_000_000);
+-    let law = [(1., 1., 0.5), (2., -1., 0.5)];
+-    let x = q.marked_flow(&law, 1., 1, 1., 0.5, None).unwrap();
+-    let y = q
+-        .marked_flow(&[(1., -1., 0.5), (2., 1., 0.5)], 1., 1, 1., 0.5, None)
+-        .unwrap();
+-    assert_eq!(x.lot_rate, y.lot_rate);
+-    assert_eq!((x.net_rate, y.net_rate), (-0.25, 0.75));
+-    assert_eq!(q.marked_flow(&law, 1., 1, -1., 0.5, None), Some(y));
+-    assert!(
+-        q.marked_flow(&[(1., 1., 1.)], 1., 1, 1., 0.5, None)
+-            .is_none()
+-    );
+-}
+-
+-#[test]
+-fn tail_is_capped_before_weighting_and_missing_mass_stays_missing() {
+-    let q = Passage::linear(4., 1., 0, 1_000_000_000);
+-    let x = q
+-        .marked_flow(&[(10., -1., 0.25)], 1., 2, 1., 0.5, None)
+-        .unwrap();
+-    assert_eq!(
+-        (x.observed_rate, x.lot_rate, x.net_rate),
+-        (0.25, 0.5, -0.25)
+-    );
+-}
+-
+-#[test]
+-fn rank_uncertainty_can_reverse_sign() {
+-    let law = [(1., 1., 0.5), (2., -1., 0.5)];
+-    let q = Passage::linear(1., 10., 0, 10_000_000_000);
+-    let x = q.marked_flow(&law, 1., 1, 1., 0.5, Some(1.)).unwrap();
+-    assert_eq!(
+-        (x.lower_rate, x.net_rate, x.upper_rate),
+-        (-0.25, -0.25, 0.5)
+-    );
+-    let limited = q.capped(2).unwrap();
+-    assert_eq!(limited.time(3.), None);
+-    assert!(limited.integral(2., 3.) >= 5.);
+-}
+-
+-#[test]
+-fn marked_flow_matches_joint_atoms_for_delayed_orders() {
+-    let branches = vec![
+-        Branch {
+-            probability: 0.25,
+-            delay_ns: 0,
+-            ahead: 4.,
+-            consumed: 0.,
+-        },
+-        Branch {
+-            probability: 0.5,
+-            delay_ns: 500_000_000,
+-            ahead: 1.,
+-            consumed: 2.,
+-        },
+-        Branch {
+-            probability: 0.25,
+-            delay_ns: 1_000_000_000,
+-            ahead: 0.,
+-            consumed: 4.,
+-        },
+-    ];
+-    let law = Passage::new(
+-        vec![(0, 0.), (500_000_000, 2.), (1_000_000_000, 4.)],
+-        branches,
+-        None,
+-    )
+-    .unwrap();
+-    let marks = [(2., -1., 0.5), (5., 1., 0.25), (9., -2., 0.25)];
+-    for n in 1..=10 {
+-        let mut exact = 0.;
+-        for b in law.branches.iter() {
+-            for &(v, j, w) in &marks {
+-                exact += b.probability
+-                    * (4. - b.consumed)
+-                    * w
+-                    * (v - b.ahead).clamp(0., n as f64)
+-                    * (0.5 + j);
+-            }
+-        }
++#[cfg(test)]
++mod cumulative {
++    use super::*;
++    use crate::control::model::ServicePath;
++    fn path(v: &[i64], jump: i64, next: i64) -> ServicePath {
++        ServicePath {
++            side: 0,
++            distance: 0,
++            prints: v
++                .iter()
++                .enumerate()
++                .map(|(i, &n)| (i as u64 + 1, n))
++                .collect(),
++            duration_ms: v.len() as u64 + 1,
++            jump_twice: jump,
++            continuation_twice: next,
++            weight: 1.,
++        }
++    }
++    #[test]
++    fn four_prints_cross_and_charge_only_reached_prefix() {
++        let q = Passage::linear(100., 4., 0, 1_000_000_000);
++        let p = path(&[30, 30, 30, 30], -2, 2);
++        let v = q
++            .path_value([&p].into_iter(), 1., 100, 1., 0.5, None, |x| (x * x) as f64)
++            .unwrap();
+         assert_eq!(
+-            law.marked_flow(&marks, 1., n, 1., 0.5, None)
+-                .unwrap()
+-                .net_rate,
+-            exact
++            (v.strict_lots, v.immediate, v.continuation, v.inventory),
++            (20., -10., 20., 400.)
+         );
+-    }
+-}
+-
+-#[test]
+-fn larger_block_cannot_certify_smaller_order() {
+-    let q = Passage::linear(0., 1., 0, 1_000_000_000);
+-    let marks = [(1., -2., 0.5), (5., 1., 0.5)];
+-    let score = |n| q.marked_flow(&marks, 1., n, 1., 0., None).unwrap().net_rate;
+-    assert!(score(5) > 0. && score(1) < 0.);
+-}
++        assert_eq!((v.lower_rate, v.upper_rate), (-390., -390.));
++    }
++    #[test]
++    fn same_ms_has_no_preferred_order_and_rank_maximum_can_be_interior() {
++        let q = Passage::linear(0., 1., 0, 1_000_000_000);
++        let mut p = path(&[10], 0, 0);
++        p.duration_ms = 1;
++        let v = q
++            .path_value([&p].into_iter(), 1., 10, 1., 6., Some(10.), |n| {
++                (n * n) as f64
++            })
++            .unwrap();
++        assert_eq!(
++            (v.strict_lots, v.possible_lots, v.lower_rate, v.upper_rate),
++            (0., 10., -40., 9.)
++        );
++    }
++    #[test]
++    fn unsupported_delay_cannot_borrow_a_longer_spell() {
++        let q = Passage::new(vec![(0,0.),(1_000_000,1.)], vec![Branch { probability:1., delay_ns:1_000_000, ahead:0., consumed:1. }], None).unwrap();
++        let p = path(&[1, 1, 1], 0, 0);
++        assert!(q.path_value([&p].into_iter(), 1., 1, 1., 1., None, |_| 0.).is_none());
++    }
++
++    #[test]
++    fn delay_excludes_early_service() {
++        let q = Passage::linear(2., 3., 2_000_000, 1_000_000_000);
++        let p = path(&[30, 4, 3], -1, 1);
++        let v = q
++            .path_value([&p].into_iter(), 1., 9, 1., 1., None, |_| 0.)
++            .unwrap();
++        assert_eq!((v.strict_lots, v.possible_lots), (1., 5.));
++        assert_eq!((v.lower_rate, v.upper_rate), (1., 5.));
++        let late = Passage::linear(0., 3., 5_000_000, 1_000_000_000);
++        assert!(
++            late.path_value([&p].into_iter(), 1., 9, 1., 1., None, |_| 0.)
++                .is_none()
++        );
++    }
++}
+--- a/crates/exchange-connectors/src/model_lifecycle/public_learner.rs
++++ b/crates/exchange-connectors/src/model_lifecycle/public_learner.rs
+@@ -756,9 +756,11 @@
+                         self.public_service.observe(observation)?;
+                     }
+                 }
+-                official_mark::IdentifiedEvent::BestMoved { resting_side, price_ticks } => {
+-                    self.public_service.best_moved(resting_side, price_ticks, receive_ns)?;
+-                }
++                official_mark::IdentifiedEvent::BestMoved {ms,best} =>
++                    self.public_service.move_book(ms,best,receive_ns)?,
++                official_mark::IdentifiedEvent::Print {ms,side,price,lots} =>
++                    self.public_service.print(ms,side,price,lots)?,
++                official_mark::IdentifiedEvent::IncompletePath => self.public_service.break_path(),
+                 official_mark::IdentifiedEvent::Break => self.public_service.interrupt(),
+             }
+         }
+--- a/crates/mm-core/src/control/quote.rs
++++ b/crates/mm-core/src/control/quote.rs
+@@ -71,32 +71,31 @@
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+ pub struct Priority {
+-    pub keep: Option<super::passage::MarkedFlow>,
+-    pub replace: Option<super::passage::MarkedFlow>,
+-}
+-
+-// Both choices have already passed independent risk and funding constraints.
+-// Compare the public opportunity carried by aligned (volume, jump) marks.
+-// The full block's average inventory cost is conservative for partial fills
+-// by convexity. Do not add the same unconditional price move a second time.
++    pub keep: Option<super::passage::PathValue>,
++    pub replace: Option<super::passage::PathValue>,
++}
++
++// The native pressure path stops at a BBO move. Its next move marks
++// inventory continuation. These increments already contain the price move.
+ fn opportunity(
+     clock: &super::fair::ServiceClock<'_>, i: &ControlInputs<'_>, f: &Fair,
+     risk: &[super::risk::SideRisk;2], s: usize, before: i64,
+     price: i64, lots: i64, entry: super::passage::Entry<'_>,
+-) -> Option<super::passage::MarkedFlow> {
++) -> Option<super::passage::PathValue> {
+     if lots<=0 || !i.depth.ladder(s) || f.partial_depth { return None; }
+-    let row=f.ladder.get(super::risk::distance(i,s,price)?)?;
++    let distance=super::risk::distance(i,s,price)?;
++    let row=f.ladder.get(distance)?;
+     let release=row.release[s].as_ref()?;
+-    let law=clock.event_law(release,s)?;
+     let bound=match &entry {
+         super::passage::Entry::Resting(o)=>Some(o.queue_ahead_lots?.upper),
+         _=>None,
+     };
+     let queue=super::passage::Passage::at(clock,row,s,entry)?;
+     let sign=[1.,-1.][s];
+-    let width=sign*(f.mid-price as f64) - risk[s].required_width()
+-        - super::risk::reservation_cost(risk,s,before,lots,f);
+-    queue.marked_flow(&law.marks,release.lots_per_mark,lots,sign,width,bound)
++    let width=sign*(f.mid-price as f64) - risk[s].required_width();
++    let paths=clock.paths?.iter().filter(|p| p.side==s && p.distance==distance as i64);
++    queue.path_value(paths,release.lots_per_mark,lots,sign,width,bound,
++        |z|super::risk::block_cost(risk,s,before,z,f))
+ }
+ 
+ impl Priority {
+@@ -278,7 +277,7 @@
+ 
+ #[test]
+ fn replacement_requires_identified_positive_increment_and_funding() {
+-    let flow=|net_rate| Some(super::passage::MarkedFlow {net_rate,lower_rate:net_rate,upper_rate:net_rate,..Default::default()});
++    let flow=|net_rate| Some(super::passage::PathValue {lower_rate:net_rate,upper_rate:net_rate,..Default::default()});
+     let better=|keep,replace| Priority {keep,replace}.improves();
+     assert!(!better(None,flow(2.)));
+     assert!(!better(flow(2.),None));
+@@ -611,7 +610,7 @@
+         let value = [0,1].map(|s| {
+             if add[s]==0 {return None}
+             opportunity(&clock,i,&fair,&risk,s,before[s],prices[s],
+-                minimum[s]+held[s],Entry::Planned).map(|v|v.net_rate).filter(|v| *v>0.)
++                minimum[s]+held[s],Entry::Planned).map(|v|v.lower_rate).filter(|v| *v>0.)
+         });
+         usize::from(value[1]>value[0])
+     };
+@@ -771,7 +770,7 @@
+                     size[s]=held[s];
+                     eligibility[s]=Eligibility::RetainPriority;
+                 }
+-            } else if !check.replace.is_some_and(|v| v.net_rate>0.) {
++            } else if !check.replace.is_some_and(|v| v.lower_rate>0.) {
+                 // No fresh exposure on an unidentified or nonpositive
+                 // aligned opportunity. Do not obstruct pure liquidation.
+                 eligibility[s]=if check.replace.is_none() { Eligibility::ResponseUnavailable }
+--- a/crates/exchange-connectors/src/research.rs
++++ b/crates/exchange-connectors/src/research.rs
+@@ -105,6 +105,8 @@
+     // local visibility by sorting exchange timestamps across streams.
+     let mut tape = std::io::BufWriter::new(std::fs::File::create_new(output.join("visibility.tsv"))
+         .map_err(|e| e.to_string())?);
++    let mut stage = std::io::BufWriter::new(std::fs::File::create_new(output.join("stages.tsv"))
++        .map_err(|e| e.to_string())?);
+     let mut depth_seq = None;
+     // Optional typed trace in the fresh public study directory. Never
+     // enabled by the trader. Times refer to this process's stdin receipt.
+@@ -200,6 +202,7 @@
+                 writeln!(w, "{v}").map_err(|e|e.to_string())?;
+             }
+         }
++        let decoded = elapsed()?;
+         session.public_decoded_at(
+             &mut engine,
+             frame,
+@@ -216,6 +219,7 @@
+                 "invalid study book, fresh bridge required: {reason}"
+             ));
+         }
++        let applied = elapsed()?;
+         let mut events = [0u64;4];
+         if let Some((seq, _, marks)) = &engine.state().public_prints.depth_packet
+             && depth_seq != Some(*seq)
+@@ -229,9 +233,16 @@
+             .map_err(|e|e.to_string())?;
+         snapshot_due = false;
+         engine.commit_pending()?;
++        let committed = elapsed()?;
+         let previous = lifecycle.study_status().hawkes_parameter_installs;
+         lifecycle.tick(&mut engine, &mut session, now)?;
+         engine.commit_pending()?;
++        let done = elapsed()?;
++        let state = engine.state();
++        writeln!(stage, "{now} {decoded} {applied} {committed} {done} {} {} {} {}",
++            state.book.sequence, state.book.bids.last_key_value().ok_or("empty bid")?.0,
++            state.book.asks.first_key_value().ok_or("empty ask")?.0,
++            u8::from(state.has_current_depth_coverage())).map_err(|e|e.to_string())?;
+         if previous != lifecycle.study_status().hawkes_parameter_installs
+             || last_report.elapsed() >= crate::model_lifecycle::STUDY_REPORT_INTERVAL
+         {
+@@ -240,6 +251,7 @@
+             last_report = Instant::now();
+         }
+     }
++    stage.flush().map_err(|e|e.to_string())?;
+     tape.flush().map_err(|e|e.to_string())?;
+     if let Some(w) = &mut trace { w.flush().map_err(|e|e.to_string())?; }
+     lifecycle.publish_status();
+--- a/crates/mm-core/src/control/risk.rs
++++ b/crates/mm-core/src/control/risk.rs
+@@ -308,7 +308,7 @@
+     assert_eq!(rate(0.5, 1.), 2.);
+ }
+ 
+-fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair) -> f64 {
++pub(super) fn block_cost(risk: &[SideRisk; 2], s: usize, x: i64, n: i64, f: &Fair) -> f64 {
+     let cost = |j: usize, lo: i64, hi: i64| {
+         if lo == hi { return 0.; }
+         let row = &risk[j];
+@@ -423,17 +423,21 @@
+     assert_eq!(unwind_capacity(0, 150), 150);
+ }
+ 
+-fn integer_block(mut lo: i64, mut hi: i64, value: impl Fn(i64) -> f64) -> i64 {
++pub(super) fn peak(mut lo:i64, mut hi:i64, mut value: impl FnMut(i64)->f64) -> Option<(i64,f64)> {
+     // Discrete concavity gives a monotone marginal. Prefer less exposure
+     // on a tie and compare the winning legal block against no order.
+     while lo < hi {
+         let mid = lo + (hi - lo) / 2;
+         let (a, b) = (value(mid), value(mid+1));
+-        if !a.is_finite() || !b.is_finite() { return 0; }
++        if !a.is_finite() || !b.is_finite() { return None; }
+         if b > a { lo = mid+1; } else { hi = mid; }
+     }
+     let best = value(lo);
+-    if best.is_finite() && best > 0. { lo } else { 0 }
++    best.is_finite().then_some((lo,best))
++}
++
++fn integer_block(lo:i64,hi:i64,value:impl Fn(i64)->f64) -> i64 {
++    peak(lo,hi,value).filter(|&(_,v)|v>0.).map_or(0,|(n,_)|n)
+ }
+ 
+ fn reachable_room(limit: i64, before: i64, reducing: bool) -> i64 {
+--- a/crates/mm-core/src/control/model/service.rs
++++ b/crates/mm-core/src/control/model/service.rs
+@@ -7,6 +7,7 @@
+ #[serde(deny_unknown_fields)]
+ pub struct PublicServiceLaw {
+     pub cells: Vec<PublicServiceCell>,
++    pub paths: Vec<ServicePath>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+@@ -22,8 +23,40 @@
+     pub effective_blocks: f64,
+ }
+ 
++/// One completed public price spell, followed to the next distinct move.
++/// The last millisecond is ambiguous. Its prints provide a volume interval.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ServicePath {
++    pub side: usize,
++    pub distance: i64,
++    pub duration_ms: u64,
++    pub prints: Vec<(u64, i64)>,
++    pub jump_twice: i64,
++    pub continuation_twice: i64,
++    pub weight: f64,
++}
++
+ impl PublicServiceLaw {
+     pub fn validate(&self) -> Result<()> {
++        if self.paths.iter().any(|p| {
++            p.side > 1
++                || p.distance < 0
++                || p.duration_ms == 0
++                || !p.weight.is_finite()
++                || p.weight <= 0.
++                || p.prints.is_empty()
++                || p.prints
++                    .iter()
++                    .any(|&(t, v)| t == 0 || t > p.duration_ms || v <= 0)
++                || p.prints.windows(2).any(|w| w[0].0 > w[1].0)
++                || p.prints
++                    .iter()
++                    .try_fold(0i64, |a, x| a.checked_add(x.1))
++                    .is_none()
++        }) {
++            return Err("invalid cumulative service path".into());
++        }
+         if self.cells.windows(2).any(|pair| {
+             (pair[0].side, pair[0].distance_ticks, pair[0].ordinary_lots)
+                 >= (pair[1].side, pair[1].distance_ticks, pair[1].ordinary_lots)
+@@ -43,7 +76,8 @@
+     pub fn refuted_by(&self, later: &Self) -> Result<bool> {
+         self.validate()?;
+         later.validate()?;
+-        Ok(self.cells.len() != later.cells.len()
++        Ok(self.paths != later.paths
++            || self.cells.len() != later.cells.len()
+             || self.cells.iter().zip(&later.cells).any(|(a, b)| {
+                 a.side != b.side
+                     || a.distance_ticks != b.distance_ticks
+--- a/crates/mm-core/src/joint/service_base.rs
++++ b/crates/mm-core/src/joint/service_base.rs
+@@ -1,7 +1,7 @@
+ //! Observed service by side and ordinary size. Score each completed stay
+ //! against earlier observations, then update its discounted sufficient statistics.
+ use crate::Result;
+-use crate::control::model::{PublicServiceCell, PublicServiceLaw};
++use crate::control::model::{PublicServiceCell, PublicServiceLaw, ServicePath};
+ use crate::learning::{CandidateLabel, Discounted, ForgettingRate, SHARED};
+ use serde::{Deserialize, Serialize};
+ 
+@@ -26,13 +26,26 @@
+     /// From the raw touch quantities (atoms) of the node; None for a print
+     /// without ordinary lots.
+     pub fn from_touch(
+-        receive_ns: u64, resting_side: usize, price_ticks: i64, distance_ticks: i64, ordinary_lots: i64,
+-        touch_before_atoms: i64, touch_after_atoms: i64, lot_atoms: i64,
++        receive_ns: u64,
++        resting_side: usize,
++        price_ticks: i64,
++        distance_ticks: i64,
++        ordinary_lots: i64,
++        touch_before_atoms: i64,
++        touch_after_atoms: i64,
++        lot_atoms: i64,
+     ) -> Result<Option<Self>> {
+-        if resting_side > 1 || distance_ticks < 0 || lot_atoms <= 0 || touch_before_atoms < 0 || touch_after_atoms < 0 {
++        if resting_side > 1
++            || distance_ticks < 0
++            || lot_atoms <= 0
++            || touch_before_atoms < 0
++            || touch_after_atoms < 0
++        {
+             return Err("invalid identified service".into());
+         }
+-        let Ok(ordinary) = u64::try_from(ordinary_lots) else { return Err("negative ordinary lots".into()) };
++        let Ok(ordinary) = u64::try_from(ordinary_lots) else {
++            return Err("negative ordinary lots".into());
++        };
+         if ordinary == 0 {
+             return Ok(None);
+         }
+@@ -40,7 +53,14 @@
+             return Err("nonintegral observed service".into());
+         }
+         let fall = ((touch_before_atoms - touch_after_atoms).max(0) / lot_atoms) as u64;
+-        Ok(Some(Self { receive_ns, resting_side, price_ticks, distance_ticks, ordinary_lots: ordinary, served_lots: fall.min(ordinary) }))
++        Ok(Some(Self {
++            receive_ns,
++            resting_side,
++            price_ticks,
++            distance_ticks,
++            ordinary_lots: ordinary,
++            served_lots: fall.min(ordinary),
++        }))
+     }
+ }
+ 
+@@ -71,6 +91,14 @@
+ #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct PublicServiceLearner {
++    // No half-observed spell crosses a checkpoint or a source break.
++    #[serde(skip)]
++    start: Option<(u64, [i64; 2])>,
++    #[serde(skip)]
++    volume: std::collections::BTreeMap<(usize, i64), Vec<(u64, i64)>>,
++    #[serde(skip)]
++    waiting: Vec<ServicePath>,
++    paths: Vec<ServicePath>,
+     open: [Option<OpenBlock>; 2],
+     cells: Vec<Cell>,
+     forgetting: ForgettingRate,
+@@ -103,18 +131,38 @@
+     /// One identified print, in node order.
+     pub fn observe(&mut self, observation: ServiceObservation) -> Result<()> {
+         let side = observation.resting_side;
+-        if side > 1 || observation.distance_ticks < 0 || observation.ordinary_lots == 0 || observation.served_lots > observation.ordinary_lots {
++        if side > 1
++            || observation.distance_ticks < 0
++            || observation.ordinary_lots == 0
++            || observation.served_lots > observation.ordinary_lots
++        {
+             return Err("invalid resting side".into());
+         }
+-        if self.open[side].as_ref().is_some_and(|block| block.price_ticks != observation.price_ticks || block.distance_ticks != observation.distance_ticks) {
++        if self.open[side].as_ref().is_some_and(|block| {
++            block.price_ticks != observation.price_ticks
++                || block.distance_ticks != observation.distance_ticks
++        }) {
+             self.close(side, observation.receive_ns)?;
+         }
+-        let block = self.open[side].get_or_insert_with(|| OpenBlock { distance_ticks: observation.distance_ticks, price_ticks: observation.price_ticks, sizes: Vec::new() });
+-        match block.sizes.binary_search_by_key(&observation.ordinary_lots, |entry| entry.0) {
++        let block = self.open[side].get_or_insert_with(|| OpenBlock {
++            distance_ticks: observation.distance_ticks,
++            price_ticks: observation.price_ticks,
++            sizes: Vec::new(),
++        });
++        match block
++            .sizes
++            .binary_search_by_key(&observation.ordinary_lots, |entry| entry.0)
++        {
+             Ok(index) => {
+                 let entry = &mut block.sizes[index];
+-                entry.1 = entry.1.checked_add(observation.served_lots).ok_or("service count overflow")?;
+-                entry.2 = entry.2.checked_add(observation.ordinary_lots).ok_or("service count overflow")?;
++                entry.1 = entry
++                    .1
++                    .checked_add(observation.served_lots)
++                    .ok_or("service count overflow")?;
++                entry.2 = entry
++                    .2
++                    .checked_add(observation.ordinary_lots)
++                    .ok_or("service count overflow")?;
+             }
+             Err(index) => {
+                 if block.sizes.try_reserve(1).is_err() {
+@@ -122,7 +170,14 @@
+                     self.refused_blocks += 1;
+                     return Ok(());
+                 }
+-                block.sizes.insert(index, (observation.ordinary_lots, observation.served_lots, observation.ordinary_lots));
++                block.sizes.insert(
++                    index,
++                    (
++                        observation.ordinary_lots,
++                        observation.served_lots,
++                        observation.ordinary_lots,
++                    ),
++                );
+             }
+         }
+         Ok(())
+@@ -135,7 +190,10 @@
+         if side > 1 {
+             return Err("invalid resting side".into());
+         }
+-        if self.open[side].as_ref().is_some_and(|block| block.price_ticks == price_ticks) {
++        if self.open[side]
++            .as_ref()
++            .is_some_and(|block| block.price_ticks == price_ticks)
++        {
+             return Ok(());
+         }
+         self.close(side, now_ns)
+@@ -143,7 +201,96 @@
+ 
+     /// A break of the trade or quote stream: the open blocks may have missed
+     /// prints and are dropped unscored, never closed.
++    pub fn break_path(&mut self) {
++        self.start = None;
++        self.volume.clear();
++        self.waiting.clear();
++    }
++
++    pub fn print(&mut self, ms: u64, side: usize, price: i64, lots: i64) -> Result<()> {
++        let Some((start, best)) = self.start else {
++            return Ok(());
++        };
++        if side > 1 || price <= 0 || lots <= 0 || ms <= start {
++            self.break_path();
++            return Ok(());
++        }
++        let distance = if side == 0 {
++            best[0] - price
++        } else {
++            price - best[1]
++        };
++        if distance < 0 {
++            // A better print cannot be attributed to the old queue.
++            self.break_path();
++            return Ok(());
++        }
++        let v = self.volume.entry((side, distance)).or_default();
++        if v.last().is_some_and(|x| x.0 > ms - start) || v.try_reserve(1).is_err() {
++            self.refused_blocks += 1;
++            self.break_path();
++        } else {
++            v.push((ms - start, lots));
++        }
++        Ok(())
++    }
++
++    pub fn move_book(&mut self, ms: u64, best: [i64; 2], now_ns: u64) -> Result<()> {
++        if best[0] <= 0 || best[1] <= best[0] {
++            return Err("invalid price spell".into());
++        }
++        let old = self.start;
++        if old.is_some_and(|(t, _)| t >= ms) {
++            self.interrupt();
++            return Ok(());
++        }
++        if old.is_some_and(|(_, b)| b == best) {
++            return Ok(());
++        }
++        for s in 0..2 {
++            if old.is_none_or(|(_, b)| b[s] != best[s]) {
++                self.best_moved(s, best[s], now_ns)?;
++            }
++        }
++        self.start = Some((ms, best));
++        let Some((start, prior)) = old else {
++            return Ok(());
++        };
++        let jump = (best[0] - prior[0])
++            .checked_add(best[1] - prior[1])
++            .ok_or("price jump overflow")?;
++        self.discount_to(now_ns);
++        if self.paths.try_reserve(self.waiting.len()).is_err()
++            || self.waiting.try_reserve(self.volume.len()).is_err()
++        {
++            self.refused_blocks += 1;
++            self.break_path();
++            return Ok(());
++        }
++        for mut path in self.waiting.drain(..) {
++            path.continuation_twice = jump;
++            self.paths.push(path);
++        }
++        for ((side, distance), prints) in std::mem::take(&mut self.volume) {
++            if prints.last().is_some_and(|x| x.0 > ms - start) {
++                self.break_path();
++                return Err("service beyond price spell".into());
++            }
++            self.waiting.push(ServicePath {
++                side,
++                distance,
++                duration_ms: ms - start,
++                prints,
++                jump_twice: jump,
++                continuation_twice: 0,
++                weight: 1.,
++            });
++        }
++        Ok(())
++    }
++
+     pub fn interrupt(&mut self) {
++        self.break_path();
+         for block in &mut self.open {
+             if block.take().is_some() {
+                 self.dropped_blocks += 1;
+@@ -179,6 +326,10 @@
+         self.forgetting.project(SHARED, MEMBER, now_ns);
+         let rho = self.forgetting.rho(SHARED, seconds);
+         if rho.is_finite() {
++            self.paths.retain_mut(|p| {
++                p.weight *= rho;
++                p.weight > 0.
++            });
+             for cell in &mut self.cells {
+                 cell.served.discount(rho, seconds);
+                 cell.ordinary.discount(rho, seconds);
+@@ -188,14 +339,24 @@
+         self.clock_ns = Some(now_ns);
+     }
+ 
+-    fn cell_index(&self, side: usize, distance: i64, lots: u64) -> std::result::Result<usize, usize> {
+-        self.cells.binary_search_by_key(&(side, distance, lots), |cell| (cell.side, cell.distance_ticks, cell.ordinary_lots))
++    fn cell_index(
++        &self,
++        side: usize,
++        distance: i64,
++        lots: u64,
++    ) -> std::result::Result<usize, usize> {
++        self.cells
++            .binary_search_by_key(&(side, distance, lots), |cell| {
++                (cell.side, cell.distance_ticks, cell.ordinary_lots)
++            })
+     }
+ 
+     /// Close the open block of `side` at `now_ns`: score it once, learn the discount rate,
+     /// then add its data and remove expired cells.
+     fn close(&mut self, side: usize, now_ns: u64) -> Result<()> {
+-        let Some(block) = self.open[side].take() else { return Ok(()) };
++        let Some(block) = self.open[side].take() else {
++            return Ok(());
++        };
+         self.discount_to(now_ns);
+         // (S_k, N_k, S, N, ∂S, ∂N) of the block's sizes at their cells.
+         let mut terms = Vec::new();
+@@ -207,7 +368,12 @@
+             let (big_s, big_n, d_s, d_n) = match self.cell_index(side, block.distance_ticks, lots) {
+                 Ok(index) => {
+                     let cell = &self.cells[index];
+-                    (cell.served.value, cell.ordinary.value, cell.served.d_value, cell.ordinary.d_value)
++                    (
++                        cell.served.value,
++                        cell.ordinary.value,
++                        cell.served.d_value,
++                        cell.ordinary.d_value,
++                    )
+                 }
+                 Err(_) => (0.0, 0.0, 0.0, 0.0),
+             };
+@@ -223,10 +389,17 @@
+                         self.refused_blocks += 1;
+                         continue;
+                     }
+-                    self.cells.insert(index, Cell {
+-                        side, distance_ticks: block.distance_ticks, ordinary_lots: lots, served: Discounted::default(),
+-                        ordinary: Discounted::default(), squared: 0.0,
+-                    });
++                    self.cells.insert(
++                        index,
++                        Cell {
++                            side,
++                            distance_ticks: block.distance_ticks,
++                            ordinary_lots: lots,
++                            served: Discounted::default(),
++                            ordinary: Discounted::default(),
++                            squared: 0.0,
++                        },
++                    );
+                     index
+                 }
+             };
+@@ -238,14 +411,17 @@
+         let before = self.cells.len();
+         let mut retained = Discounted::default();
+         self.cells.retain(|cell| {
+-            if cell.ordinary.value <= 0. || cell.squared <= 0. { return false; }
++            if cell.ordinary.value <= 0. || cell.squared <= 0. {
++                return false;
++            }
+             retained.value += cell.ordinary.value;
+             retained.d_value += cell.ordinary.d_value;
+             true
+         });
+         self.evicted_cells += (before - self.cells.len()) as u64;
+         if retained.value > 0. {
+-            self.forgetting.register(SHARED, MEMBER, now_ns, retained, retained.value);
++            self.forgetting
++                .register(SHARED, MEMBER, now_ns, retained, retained.value);
+         }
+         Ok(())
+     }
+@@ -257,23 +433,32 @@
+         let mut information_eta = 0.;
+         for &(s_k, n_k, big_s, big_n, d_s, d_n) in terms {
+             lots += n_k;
+-            if big_n <= 0. { self.unscorable_blocks += 1; return; }
++            if big_n <= 0. {
++                self.unscorable_blocks += 1;
++                return;
++            }
+             let p = big_s / big_n;
+             let q = 1. - p;
+             if (n_k > s_k && !(q > 0.0)) || (s_k > 0.0 && !(p > 0.0)) {
+                 self.unscorable_blocks += 1;
+                 return;
+             }
+-            score += if s_k > 0.0 { s_k * p.ln() } else { 0.0 } + if n_k > s_k { (n_k - s_k) * q.ln() } else { 0.0 };
++            score += if s_k > 0.0 { s_k * p.ln() } else { 0.0 }
++                + if n_k > s_k { (n_k - s_k) * q.ln() } else { 0.0 };
+             let dp_deta = (d_s - p * d_n) / big_n;
+-            let dl_dp = if s_k > 0.0 { s_k / p } else { 0.0 } - if n_k > s_k { (n_k - s_k) / q } else { 0.0 };
++            let dl_dp = if s_k > 0.0 { s_k / p } else { 0.0 }
++                - if n_k > s_k { (n_k - s_k) / q } else { 0.0 };
+             gradient_eta -= dl_dp * dp_deta;
+             if p > 0.0 && q > 0.0 {
+                 information_eta += n_k * dp_deta * dp_deta / (p * q);
+             }
+         }
+-        let (score, gradient_eta, information_eta) = (score / lots, gradient_eta / lots, information_eta / lots);
+-        if ![score, gradient_eta, information_eta].iter().all(|v| v.is_finite()) {
++        let (score, gradient_eta, information_eta) =
++            (score / lots, gradient_eta / lots, information_eta / lots);
++        if ![score, gradient_eta, information_eta]
++            .iter()
++            .all(|v| v.is_finite())
++        {
+             self.unscorable_blocks += 1;
+             return;
+         }
+@@ -284,35 +469,78 @@
+             for &(s_k, n_k, big_s, big_n, d_s, d_n) in terms {
+                 let n = big_n + shift * d_n;
+                 let p = (big_s + shift * d_s) / n;
+-                if n <= 0. || !(0.0..=1.0).contains(&p) { return f64::INFINITY; }
++                if n <= 0. || !(0.0..=1.0).contains(&p) {
++                    return f64::INFINITY;
++                }
+                 let q = 1. - p;
+                 let served = if s_k > 0.0 { s_k * p.ln() } else { 0.0 };
+                 let short = if n_k > s_k { (n_k - s_k) * q.ln() } else { 0.0 };
+                 total -= served + short;
+             }
+             let loss = total / lots;
+-            if loss.is_finite() { loss } else { f64::INFINITY }
++            if loss.is_finite() {
++                loss
++            } else {
++                f64::INFINITY
++            }
+         };
+         let loss = |delta: f64| if delta == 0.0 { -score } else { loss_at(delta) };
+-        self.forgetting.learn(MEMBER, now_ns, [
+-            Some(CandidateLabel { gradient: gradient_eta, information: information_eta, loss: &loss }),
+-            None,
+-            None,
+-        ]);
++        self.forgetting.learn(
++            MEMBER,
++            now_ns,
++            [
++                Some(CandidateLabel {
++                    gradient: gradient_eta,
++                    information: information_eta,
++                    loss: &loss,
++                }),
++                None,
++                None,
++            ],
++        );
+     }
+ 
+     pub fn law(&self) -> PublicServiceLaw {
+         PublicServiceLaw {
+-            cells: self.cells.iter().filter(|cell| cell.ordinary.value > 0.0 && cell.squared > 0.0)
++            paths: self.paths.clone(),
++            cells: self
++                .cells
++                .iter()
++                .filter(|cell| cell.ordinary.value > 0.0 && cell.squared > 0.0)
+                 .map(|cell| PublicServiceCell {
+                     side: cell.side,
+                     distance_ticks: cell.distance_ticks,
+                     ordinary_lots: cell.ordinary_lots,
+                     served: cell.served.value.min(cell.ordinary.value),
+                     ordinary: cell.ordinary.value,
+-                    effective_blocks: super::statistics::kish_size(cell.ordinary.value, cell.squared),
++                    effective_blocks: super::statistics::kish_size(
++                        cell.ordinary.value,
++                        cell.squared,
++                    ),
+                 })
+                 .collect(),
+         }
+     }
+ }
++
++#[test]
++fn price_spell_requires_following_move_and_never_bridges_a_gap() {
++    let mut x = PublicServiceLearner::default();
++    x.move_book(10, [100, 101], 1).unwrap();
++    for ms in 11..=14 {
++        x.print(ms, 0, 100, 30).unwrap();
++    }
++    x.move_book(14, [99, 100], 2).unwrap();
++    assert!(x.law().paths.is_empty());
++    x.move_book(15, [100, 101], 3).unwrap();
++    let model = x.law();
++    model.validate().unwrap();
++    let p = &model.paths[0];
++    assert_eq!(p.prints, [(1, 30), (2, 30), (3, 30), (4, 30)]);
++    assert_eq!((p.jump_twice, p.continuation_twice), (-2, 2));
++    x.print(16, 0, 100, 50).unwrap();
++    x.move_book(17, [99, 100], 4).unwrap();
++    x.interrupt();
++    x.move_book(20, [98, 99], 5).unwrap();
++    assert_eq!(x.law().paths.len(), 1);
++}
+diff --git a/verification/event_condition.py b/verification/event_condition.py
+new file mode 100644
+--- /dev/null
++++ b/verification/event_condition.py
+@@ -0,0 +1,52 @@
++"""Post-study diagnostic. Match publication silence at observed BBO changes."""
++from bisect import bisect_right
++from pathlib import Path
++import json
++import sys
++import numpy as np
++if __package__:
++    from .latent_study import data, calibration, MS, forecast, read
++else:
++    from latent_study import data, calibration, MS, forecast, read
++
++
++def sample(root,origins=None):
++    trades,book=data(root)
++    low,high=calibration(root)
++    seen=[x[0] for x in trades]
++    tx=[x[1] for x in trades]
++    for prev,(t,stamp,p,q) in zip(book,book[1:]):
++        if origins is not None and t not in origins:
++            continue
++        j=bisect_right(seen,t)
++        if not j or t+high>=tx[-1]:
++            continue
++        for s in (0,1):
++            y=sum(v for _,_,side,_,v in trades[j:bisect_right(tx,t+low-MS)] if side==s)
++            sign=2*s-1
++            yield dict(origin=t,side=s,hidden=int(y>0),pending=float(y),shift=sign*(sum(p)-sum(prev[2])),
++                       last=int(trades[j-1][2]==s),silence=t-seen[j-1],age=t-stamp,
++                       depth=q[s],opposite=q[1-s])
++
++
++def diagnose(prior,current,test):
++    origins={(r['origin'],int(r['side'])):r for r in read(test)}
++    train=list(sample(prior))
++    rows=list(sample(current,{t for t,_ in origins}))
++    if max(x['origin'] for x in train)>=min(x['origin'] for x in rows):
++        raise ValueError('overlap')
++    if len(rows)!=len(origins) or any(x['hidden']!=origins[x['origin'],x['side']]['hidden'] for x in rows):
++        raise ValueError('different labels')
++    result={}
++    for cols in [('silence','last'),('silence','last','shift'),('silence','last','shift','age','depth','opposite')]:
++        pairs=[]
++        for s in (0,1):
++            a,b=([x for x in seq if x['side']==s] for seq in (train,rows))
++            pairs.extend(zip(b,forecast(a,b,cols,('hidden','pending')),strict=True))
++        y,p,v,m=np.array([(r['hidden'],x['hidden'],r['pending'],x['pending']) for r,x in pairs]).T
++        result['+'.join(cols)]=dict(n=len(y),actual=y.mean(),estimate=p.mean(),brier=np.mean((p-y)**2),mae=np.mean(abs(v-m)))
++    return result
++
++
++if __name__=='__main__':
++    print(json.dumps(diagnose(*map(Path,sys.argv[1:])),indent=2))
+diff --git a/verification/latent_study.py b/verification/latent_study.py
+new file mode 100644
+--- /dev/null
++++ b/verification/latent_study.py
+@@ -0,0 +1,240 @@
++"""Delayed publication and stopped volume. All ranks are public benchmarks."""
++from bisect import bisect_right
++from decimal import Decimal
++from itertools import islice
++import json
++from pathlib import Path
++import sys
++import numpy as np
++if __package__:
++    from .queue_law import forecast
++    from .stopped_value import PANELS
++    from .matching import calibration, MS
++    from .stopped_value import read
++    from .stopped_attribution import survival
++    from .study_adverse import ticks
++else:
++    from queue_law import forecast
++    from stopped_value import PANELS
++    from matching import calibration, MS
++    from stopped_value import read
++    from stopped_attribution import survival
++    from study_adverse import ticks
++
++
++def data(root):
++    trades=[]
++    changes=[]
++    book=None
++    with (root/'wire10.tsv').open() as w,(root/'data10/visibility.tsv').open() as v:
++        for line,tape in zip(w,islice(v,2,None),strict=True):
++            _,_,tx,k,b,a,B,A,m,p,_,q=line.split()
++            t=int(tape.split()[1])
++            if k=='aggTrade':
++                trades.append((t,int(tx)*MS,int(m),ticks(p),Decimal(q)))
++            elif k=='bookTicker' and (a,b)!=book:
++                book=a,b
++                changes.append((t,int(tx)*MS,(ticks(a),ticks(b)),(Decimal(A),Decimal(B))))
++    for items in trades,changes:
++        if any(y[1]<x[1] or y[0]<x[0] for x,y in zip(items,items[1:])):
++            raise ValueError('regressed stream')
++    return trades,changes
++
++
++class Filter:
++    """Renewal posterior on prior paths. Condition on last side and absence
++    of a publication. Within each surviving path, count every still unseen
++    print whose native upper timestamp precedes the decision. No time grid.
++    """
++    def __init__(self,trades,low):
++        self.tx=np.array([x[1] for x in trades])
++        self.visible=np.array([x[0] for x in trades])
++        self.labels=np.array([x[2] for x in trades])
++        self.prefix=np.cumsum([[float(x[4])*(x[2]==s) for s in (0,1)] for x in trades],axis=0)
++        self.low=low
++        self.index=None
++
++    def release(self,t,s):
++        self.last=t
++        self.index=np.flatnonzero(self.labels[:-1]==s)
++
++    def posterior(self,now):
++        age=now-self.last
++        if age<0:
++            raise ValueError('future observation')
++        i=self.index
++        self.index=i=i[self.visible[i+1]-self.visible[i]>age]
++        cut=self.visible[i]+age+self.low-MS
++        observed=cut<self.tx[-1]
++        i=i[observed]
++        if not len(i):
++            return None
++        j=np.maximum(i,self.tx.searchsorted(cut[observed],side='right')-1)
++        v=self.prefix[j]-self.prefix[i]
++        return v
++
++
++def release_time(changes,service,s,start,target,hi,include):
++    """At each change restart behind displayed depth, carrying unserved
++    volume. Only service strictly after local observation gets credited."""
++    origin=max(changes[start][0]+hi,changes[start][1])
++    if origin>=service[-1][1]:
++        return None
++    initial=target
++    last=origin
++    cash=area=Decimal(0)
++    def outcome(stamp,done):
++        exposure=area+target*target*(stamp-last)
++        return dict(reverse_ms=(stamp-origin)/MS,reverse_observed=done,
++                    exposure=float(exposure)/1e9,initial=float(initial),
++                    residual=float(target),cash=float(cash))
++    for i in range(start,len(changes)):
++        t,u,p,d=changes[i]
++        cut=max(t+hi,u)
++        final=service[-1][1]
++        stop=changes[i+1][1] if i+1<len(changes) else final
++        if stop<=cut:
++            continue
++        ahead=d[s]
++        j=bisect_right(service,cut,key=lambda x:x[1])
++        while j<len(service):
++            _,stamp,side,price,v=service[j]
++            if stamp>stop or (stamp==stop and not include and i+1<len(changes)):
++                break
++            if side==s and price==p[s]:
++                used=min(ahead,v)
++                ahead-=used
++                delta=min(target,v-used)
++                area+=target*target*(stamp-last)
++                last=stamp
++                cash+=delta*price
++                target-=delta
++                if target==0:
++                    return outcome(stamp,True)
++            j+=1
++    return outcome(service[-1][1],False)
++
++
++def evaluate(prior,root,rows):
++    train,_=data(prior)
++    trades,changes=data(root)
++    if train[-1][0]>=trades[0][0]:
++        raise ValueError('captures overlap')
++    filt=Filter(train,calibration(prior)[0])
++    hi=calibration(root)[1]
++    lookup={x[0]:i for i,x in enumerate(changes)}
++    native=[x[1] for x in changes]
++    stamps=[x[1] for x in trades]
++    j=0
++    latent=[]
++    records=[]
++    exits=[[],[]]
++    for r in rows:
++        t=r['origin']
++        s=int(r['side'])
++        while j<len(trades) and trades[j][0]<=t:
++            filt.release(trades[j][0],trades[j][2])
++            j+=1
++        v=filt.posterior(t)
++        if v is not None:
++            p=v[:,s]
++            r.update(silent_probability=float(np.mean(p>0)),silent_size=float(p.mean()),
++                     silent_tail=float(np.mean(p>r['depth'])),opposing=float(v[:,1-s].mean()))
++            latent.append([r['hidden'],np.mean(p>0),r['pending'],p.mean(),len(p)])
++        i=lookup[t]
++        _,_,prices,depth=changes[i]
++        end,u,new,_=changes[i+1]
++        if end!=r['stop']:
++            raise ValueError('misaligned stop')
++        volumes=[(stamp,q) for stamp_seen,stamp,side,price,q in
++                 trades[bisect_right(stamps,t+hi):bisect_right(stamps,u)]
++                 if side==s and price==prices[s] and stamp_seen>t]
++        n=bisect_right(native,u)
++        # Do not assign any recovery inside the terminal millisecond.
++        while n<len(changes) and changes[n][2]==new:
++            n=bisect_right(native,native[n])
++        recovery=(2*s-1)*(sum(changes[n][2])-sum(new))/2 if n<len(changes) else None
++        for inclusive,key in enumerate(('strict','inclusive')):
++            lots=[q for stamp,q in volumes if inclusive or stamp<u]
++            amount=max(Decimal(0),sum(lots,Decimal(0))-depth[s])
++            if bool(amount)!=bool(r[key]):
++                raise ValueError('inconsistent crossing')
++            if recovery is not None:
++                r[key+'_extended']=float(bool(amount))*(r['edge']+recovery)
++                r[key+'_volume']=float(amount)*(r['edge']+recovery)
++            if amount:
++                records.append((key,s,max(lots)>depth[s],float(amount),r['width'],r['edge'],recovery))
++            if inclusive and amount:
++                for inc in (0,1):
++                    x=release_time(changes,trades,1-s,i+1,amount,hi,inc)
++                    if x is not None:
++                        if x['reverse_observed']:
++                            x['gross']=(2*s-1)*(x['cash']-x['initial']*prices[s])
++                        exits[inc].append(x)
++    result=dict(n=len(rows),hidden_supported=len(latent))
++    if latent:
++        y,p,q,m,k=np.array(latent).T
++        result.update(hidden_rate=y.mean(),predicted=p.mean(),support=np.percentile(k,[0,50,100]).tolist(),
++                      brier=((y-p)**2).mean(),pending_mae=abs(q-m).mean(),zero_mae=q.mean())
++    for key in ('strict','inclusive'):
++        chosen=[r for r in records if r[0]==key]
++        out=dict(cross=len(chosen),single=sum(r[2] for r in chosen))
++        for label,subset in [('all',chosen),('ask',[r for r in chosen if r[1]==0]),
++                             ('bid',[r for r in chosen if r[1]==1]),('multi',[r for r in chosen if not r[2]])]:
++            x=[r[3:] for r in subset if r[-1] is not None]
++            if x:
++                v,w,e,c=np.array(x).T
++                out[label]=dict(n=len(x),lots=v.sum(),width=w.mean(),selection=(e-w).mean(),
++                                edge=e.mean(),continuation=c.mean(),extended=(e+c).mean(),
++                                weighted=float(v@(e+c)/v.sum()))
++        result[key]=out
++    result['exit']=[]
++    for sample in exits:
++        curve=survival(sample)
++        if curve:
++            closed=[r for r in sample if r['reverse_observed']]
++            curve.update(residual=sum(r['residual'] for r in sample),
++                         squared_sol_seconds=sum(r['exposure'] for r in sample),
++                         gross_ticks=sum(r['gross'] for r in closed)/sum(r['initial'] for r in closed) if closed else None)
++        result['exit'].append(curve)
++    return result
++
++
++def paired(train,test):
++    columns=('silent_probability','silent_size','silent_tail','opposing')
++    keys=('hidden','strict','inclusive','strict_extended','inclusive_extended',
++          'strict_volume','inclusive_volume','strict_value','inclusive_value')
++    train,test=([r for r in seq if 'silent_probability' in r and 'strict_extended' in r] for seq in (train,test))
++    if max(r['stop'] for r in train)>=min(r['origin'] for r in test):
++        raise ValueError('overlapping windows')
++    result=dict(train=len(train),test=len(test))
++    for name,features in [('visible',PANELS['visible']),('joint',PANELS['joint']),
++                          ('filter',PANELS['visible']+columns),('combined',PANELS['joint']+columns)]:
++        pairs=[]
++        for side in (0,1):
++            a,b=([r for r in seq if r['side']==side] for seq in (train,test))
++            pairs.extend(zip(b,forecast(a,b,features,keys),strict=True))
++        scores={}
++        for k in keys:
++            y,x=np.array([(r[k],p[k]) for r,p in pairs]).T
++            scores[k]=dict(mse=np.mean((x-y)**2),zero=np.mean(y*y))
++        for k in ('strict','inclusive'):
++            y,x,b=np.array([(r[k+'_extended'],p[k+'_extended'],p[k+'_value']) for r,p in pairs]).T
++            scores[k+'_extended'].update(no_continuation=np.mean((b-y)**2),
++                positive=int(sum(x>0)),selected=float(y[x>0].sum()),all=float(y.sum()),
++                selected_hits=sum(int(r[k]) for r,p in pairs if p[k+'_extended']>0))
++        keep=[r for r,p in pairs if min(p['strict_extended'],p['inclusive_extended'])>0]
++        scores['both_positive']=dict(n=len(keep),**{k:dict(count=sum(r[k] for r in keep),
++            edge=sum(r[k+'_extended'] for r in keep),volume=sum(r[k+'_volume'] for r in keep))
++            for k in ('strict','inclusive')})
++        result[name]=scores
++    return result
++
++
++if __name__=='__main__':
++    prior,train_dir,test_dir,train_file,test_file=map(Path,sys.argv[1:])
++    train,test=(list(read(p)) for p in (train_file,test_file))
++    evaluate(prior,train_dir,train)
++    result=evaluate(prior,test_dir,test)
++    result['paired']=paired(train,test)
++    print(json.dumps(result,indent=2,allow_nan=False))
+diff --git a/verification/stage_audit.py b/verification/stage_audit.py
+new file mode 100644
+--- /dev/null
++++ b/verification/stage_audit.py
+@@ -0,0 +1,87 @@
++"""Receipt-time decisions and matched frame timing. No trading dependencies."""
++import json, sys
++from collections import defaultdict
++from pathlib import Path
++from itertools import islice
++import numpy as np
++if __package__:
++    from .matching import latency, MS
++else:
++    from matching import latency, MS
++
++
++def quant(x):
++    return np.percentile(x,[50,95,99,100]).tolist() if len(x) else None
++
++
++def audit(root):
++    report=latency(root)
++    if report['aggregate_id_gaps']:
++        raise ValueError('missing aggregates')
++    stages=defaultdict(list)
++    moves=[]
++    multi=leads=0
++    last_trade=last_quote=None
++    prior=None
++    gaps=miss=mixed=levels=0
++    with (root/'wire10.tsv').open() as wire,(root/'data10/visibility.tsv').open() as vis, (root/'data10/stages.tsv').open() as trace,(root/'stream.jsonl').open() as raw:
++        next(trace)
++        prev=int(next(trace).split()[5])
++        for i,(r,v,t,j) in enumerate(zip(wire,islice(vis,2,None),trace,raw,strict=True)):
++            m,w,tx,k,b,a,*_=r.split()
++            now,d,u,c,z,seq,bid,ask,ok=map(int,t.split())
++            _,seen,wall,*_=map(int,v.split())
++            if seen!=now or bid>=ask or not now<=d<=u<=c<=z:
++                raise ValueError('invalid stage')
++            miss+=1-ok
++            obj=json.loads(j)['data']
++            if k=='depthUpdate':
++                gaps+=int(obj['pu']!=prev or seq!=obj['u'])
++                prev=obj['u']
++                for side in 'ba':
++                    p=[float(l[0]) for l in obj[side]]
++                    levels+=len(p)
++                    mixed+=int(p!=sorted(p) and p!=sorted(p,reverse=True))
++            if k=='aggTrade':
++                multi+=int(last_trade==int(tx))
++                last_trade=int(tx)
++            if k=='bookTicker':
++                leads+=int(last_trade is not None and last_trade>int(tx) and last_quote==int(tx) and prior!=(b,a))
++                last_quote=int(tx)
++            stages[k].append([(obj['E']-int(tx))*1000,(int(w)-obj['E']*MS)/1000,
++                              (wall-int(w))/1000,(d-now)/1000,(u-d)/1000,(c-u)/1000,
++                              (z-c)/1000,(z-now)/1000,(z-now+wall-int(w))/1000])
++            if k=='bookTicker' and prior!=(b,a):
++                moves.append((i,int(m),int(w),int(tx)*MS))
++                prior=b,a
++    report.update(sequence_errors=gaps,uncovered=miss,mixed_sides=mixed,changed=levels,
++                  stages_us={k:dict(n=len(x),**dict(zip('publish transit ingress decode apply commit lifecycle total receipt_done'.split(),
++                              map(quant,zip(*x)),strict=True))) for k,x in stages.items()})
++    # For markPrice T is the next funding time. No matching delay exists.
++    if 'markPriceUpdate' in stages:
++        del report['stages_us']['markPriceUpdate']['publish']
++    report.update(adjacent_equal_trade_ms=multi,trade_leading_quote_revisions=leads)
++    with (root/'decisions.tsv').open() as f:
++        decisions={int(i):(int(m),int(start),int(end),np.array(list(map(float,p))).reshape(2,5))
++                   for i,m,start,end,*p in map(str.split,f)}
++    out=[]
++    for (i,m,w,_),(_,n,_,stop) in zip(moves,moves[1:]):
++        if i not in decisions:
++            continue
++        origin,start,end,p=decisions[i]
++        if origin!=m or not m<=start<=end:
++            raise ValueError('decision receipt mismatch')
++        out.append((n-m,max(0,n-end),end-start,end-m,stop<=w+end-m+report['offset_ns'][1],p))
++    durations,alive,calc,lag,stale,probs=map(np.array,zip(*out))
++    strict,inc=probs[:,:,3]>0,probs[:,:,4]>0
++    report['online']=dict(recorded=len(decisions),closed=len(out),moves=len(moves),obsolete=int(sum(alive==0)),
++                          native_stale=int(stale.sum()),calc_us=quant(calc/1000),lag_us=quant(lag/1000),
++                          **{k:dict(sides=v.sum(axis=0).tolist(),either=int(v.any(axis=1).sum()),
++                                    both=int(v.all(axis=1).sum()),either_time=float(alive@v.any(axis=1)/durations.sum()),
++                                    both_time=float(alive@v.all(axis=1)/durations.sum()))
++                             for k,v in [('strict',strict),('inclusive',inc),('both_rules',strict&inc)]})
++    return report
++
++
++if __name__=='__main__':
++    print(json.dumps(audit(Path(sys.argv[1])),indent=2,allow_nan=False))
+diff --git a/verification/public_opportunity.py b/verification/public_opportunity.py
+new file mode 100644
+--- /dev/null
++++ b/verification/public_opportunity.py
+@@ -0,0 +1,57 @@
++"""No trading dependencies. Log both endpoint conventions before settlement."""
++from bisect import bisect_left,bisect_right
++import csv,sys,time
++from math import fsum
++from pathlib import Path
++
++
++def train(path):
++    by_side=[[],[]]
++    with path.open() as f:
++        for r in csv.DictReader(f):
++            s=int(r['side'])
++            edge=float(r['edge'])
++            strict=int(r['strict']=='True')
++            inclusive=int(r['inclusive']=='True')
++            by_side[s].append(((float(r['depth']),float(r['opposite']),float(r['age_ms']),float(r['silence_ms'])),
++                               (float(r['hidden']),strict,inclusive,edge*strict,edge*inclusive)))
++    return [Panel(rows) for rows in by_side]
++
++
++class Panel:
++    def __init__(self,rows):
++        self.columns=[sorted(c) for c in zip(*(x for x,_ in rows))]
++        self.rows=[(self.rank(x),y) for x,y in rows]
++
++    def rank(self,x):
++        return tuple(bisect_left(c,v)+bisect_right(c,v) for c,v in zip(self.columns,x,strict=True))
++
++    def predict(self,x):
++        a,b,c,d=self.rank(x)
++        dist=[(a-i)**2+(b-j)**2+(c-k)**2+(d-l)**2 for (i,j,k,l),_ in self.rows]
++        exact=min(dist)==0
++        weights=[float(v==0) if exact else 1/v for v in dist]
++        mass=fsum(weights)
++        return [fsum(w*r[1][j] for w,r in zip(weights,self.rows))/mass for j in range(5)]
++
++
++def observe(stream,output,models):
++    last=book=None
++    for i,line in enumerate(stream):
++        mono,wall,tx,event,bid,ask,bq,aq,*_=line.split()
++        if event=='aggTrade':
++            last=int(mono)
++        if event!='bookTicker' or book==(bid,ask):
++            continue
++        book=bid,ask
++        if last is None:
++            continue
++        clock=time.monotonic_ns()
++        depth=float(aq),float(bq)
++        result=[m.predict((depth[s],depth[1-s],(int(wall)-int(tx)*10**6)/1e6,
++                           (int(mono)-last)/1e6)) for s,m in enumerate(models)]
++        print(i,mono,clock,time.monotonic_ns(),*result[0],*result[1],file=output,flush=True)
++
++
++if __name__=='__main__':
++    observe(sys.stdin,sys.stdout,train(Path('train.csv')))
+diff --git a/verification/test_latent_study.py b/verification/test_latent_study.py
+new file mode 100644
+--- /dev/null
++++ b/verification/test_latent_study.py
+@@ -0,0 +1,30 @@
++import unittest
++from decimal import Decimal
++if __package__:
++    from .latent_study import Filter, release_time, MS
++else:
++    from latent_study import Filter, release_time, MS
++
++
++class DelayedStudy(unittest.TestCase):
++    def test_release_and_silence(self):
++        tape=[(a*MS,b*MS,s,1,Decimal(v)) for a,b,s,v in
++              [(10,1,0,2),(20,12,1,3),(20,12,1,4),(30,21,0,5),(35,32,1,8),(50,49,0,4)]]
++        f=Filter(tape,0)
++        f.release(100*MS,0)
++        self.assertEqual(f.posterior(101*MS).tolist(),[[0,0],[0,0]])
++        self.assertEqual(f.posterior(105*MS).tolist(),[[0,7]])
++        self.assertIsNone(f.posterior(110*MS))
++        f.release(110*MS,1)
++        self.assertEqual(f.posterior(110*MS).tolist(),[[0,0],[0,0]])
++
++    def test_rejoin_carries_only_residual(self):
++        changes=[(t,t,(p,p-1),(d,d)) for t,p,d in [(0,10,100),(5,11,10)]]
++        tape=[(t,t,0,p,Decimal(v)) for t,p,v in
++              [(1,10,30),(2,10,30),(3,10,30),(5,10,30),(6,11,20),(7,11,5)]]
++        x=release_time(changes,tape,0,0,35,0,True)
++        self.assertEqual((x['reverse_ms'],x['reverse_observed'],x['cash'],x['residual']),
++                         (7/MS,True,365,0))
++        self.assertEqual(x['exposure'],(35**2*5+15**2+5**2)/1e9)
++        self.assertFalse(release_time(changes,tape,0,0,35,0,False)['reverse_observed'])
++        self.assertFalse(release_time(changes,tape,0,0,36,0,True)['reverse_observed'])

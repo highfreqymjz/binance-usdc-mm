@@ -1,0 +1,15 @@
+    Blocking waiting for file lock on build directory
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 37s
+     Running unittests src/lib.rs (target/release/build/mm-core/2a2e24a12e2e05b3/out/mm_core-2a2e24a12e2e05b3)
+
+running 1 test
+paths=2725 q=-1 selected=[1, 0] elapsed=348.833µs
+paths=2725 q=0 selected=[0, 0] elapsed=309.667µs
+paths=2725 q=1 selected=[0, 1] elapsed=317.791µs
+paths=2725 q=-1 selected=[1, 0] elapsed=332.583µs
+paths=2725 q=0 selected=[0, 0] elapsed=313.417µs
+paths=2725 q=1 selected=[0, 1] elapsed=323.792µs
+test control::quote::recorded_service_to_joint_action ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 163 filtered out; finished in 0.11s
+

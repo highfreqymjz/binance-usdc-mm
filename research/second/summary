@@ -1,0 +1,11 @@
+37 5.263421946
+{'resynchronizations': 0, 'model_installs': 21, 'parameter_installs': 2, 'last_error': None, 'refusal': None, 'solves': 28}
+max levels 2
+{'backlog_lag_ns': 0, 'backlog_maximum_lag_ns': 1191763306, 'backlog_maximum_records': 1593, 'backlog_records': 1, 'candidate_track_ns': 60149489, 'control_observe_ns': 2303514462, 'discarded_gap_prefix': 0, 'fit_prepare_ns': 88723651, 'last_snapshot_ns': 5306524, 'maximum_snapshot_ns': 15275529, 'observe_maximum_ns': 24519468, 'observe_total_ns': 30126065776, 'observed_records': 118666, 'public_observe_ns': 27611900443, 'queue_capacity': 9039, 'queue_overflows': 0, 'snapshot_total_ns': 125260369, 'snapshots': 29, 'status_encode_maximum_ns': 5284434, 'status_encode_total_ns': 38682915, 'status_encodings': 36}
+math {'backtrack_likelihood': {'calls': 30, 'max_ns': 182684, 'total_ns': 3459785}, 'contract_in_propagate': {'calls': 0, 'max_ns': 0, 'total_ns': 0}, 'cross_in_update': {'calls': 119436, 'max_ns': 8042054, 'total_ns': 4724921778}, 'face_in_direction': {'calls': 663, 'max_ns': 2804685223, 'total_ns': 168451982172}, 'fisher_direction': {'calls': 7, 'max_ns': 41817095532, 'total_ns': 43117486611}, 'fisher_pass': {'calls': 8, 'max_ns': 749484000, 'total_ns': 894762963}, 'fit': {'calls': 2, 'max_ns': 42279824522, 'total_ns': 43620323170}, 'propagate': {
+missing ['post', 'cancel', 'amend'] None
+report errors Counter({'None': 37})
+reference 37
+depth_coverage 37
+mark 37
+control None

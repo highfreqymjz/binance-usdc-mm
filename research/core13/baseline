@@ -1,0 +1,25 @@
+    Blocking waiting for file lock on build directory
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `release` profile [optimized + debuginfo] target(s) in 2m 52s
+     Running unittests src/lib.rs (target/release/build/mm-core/2a2e24a12e2e05b3/out/mm_core-2a2e24a12e2e05b3)
+
+running 1 test
+test engine::replay_public_cuts has been running for over 60 seconds
+clone ns count=366245 p50=1583 p99=2667 max=2857125 sum=614486809
+total ns count=366245 p50=7125 p99=82250 max=126894875 sum=43494237625
+install ns count=867 p50=49170667 p99=71658666 max=126894875 sum=39995300400
+public ns count=365292 p50=7125 p99=63709 max=5754958 sum=3498257810
+other ns count=86 p50=5166 p99=214167 max=214167 sum=679415
+identity within total ns count=867 sum=36677379015
+records installs decisions health=[366245, 867, 0, 1] last=366248
+clone ns count=366245 p50=1542 p99=2375 max=3955792 sum=589666669
+total ns count=366245 p50=6875 p99=75958 max=68384542 sum=41988269575
+install ns count=867 p50=47677375 p99=67432500 max=68384542 sum=38649222264
+public ns count=365292 p50=6875 p99=58417 max=8679208 sum=3338589483
+other ns count=86 p50=4792 p99=40667 max=40667 sum=457828
+identity within total ns count=867 sum=35517721567
+records installs decisions health=[366245, 867, 0, 1] last=366248
+test engine::replay_public_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 179 filtered out; finished in 137.24s
+

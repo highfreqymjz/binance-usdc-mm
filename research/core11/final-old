@@ -1,0 +1,24 @@
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 55s
+     Running unittests src/lib.rs (target/release/build/mm-core/2a2e24a12e2e05b3/out/mm_core-2a2e24a12e2e05b3)
+
+running 1 test
+clone ns count=190645 p50=1458 p99=2792 max=444875 sum=292373013
+total ns count=190645 p50=6834 p99=88208 max=67606541 sum=26129514239
+install ns count=630 p50=39134042 p99=60931167 max=67606541 sum=24366689672
+public ns count=189950 p50=6834 p99=62667 max=4168708 sum=1762207692
+other ns count=65 p50=4667 p99=216500 max=216500 sum=616875
+identity within total ns count=630 sum=22227425588
+records installs decisions health=[190645, 630, 0, 1] last=190648
+test engine::replay_public_cuts has been running for over 60 seconds
+clone ns count=190645 p50=1458 p99=2250 max=142542 sum=289537481
+total ns count=190645 p50=6792 p99=85292 max=193030875 sum=26005050319
+install ns count=630 p50=38721916 p99=61631042 max=193030875 sum=24273279918
+public ns count=189950 p50=6792 p99=60250 max=1726375 sum=1731390700
+other ns count=65 p50=4625 p99=42208 max=42208 sum=379701
+identity within total ns count=630 sum=22156861914
+records installs decisions health=[190645, 630, 0, 1] last=190648
+test engine::replay_public_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 173 filtered out; finished in 83.19s
+

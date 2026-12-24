@@ -1,0 +1,112 @@
+    // Constrained Fisher step in physical coordinates. Every target owns its
+    // baseline, cap and excitation row. Decays and mark scales are shared.
+    // Apply the joint metric as R' (R p), never assemble a free-face Gram.
+    pub(super) fn bounded(r:&[f64], score:&[f64], lower:&[f64], groups:&[Vec<usize>])->Result<Vec<f64>> {
+        let n=score.len();
+        if n==0 || n.checked_mul(n)!=Some(r.len()) || lower.len()!=n ||
+            r.iter().chain(score).any(|x|!x.is_finite()) || lower.iter().any(|x|x.is_nan()||*x>0.) {
+            return Err("invalid bounded Fisher problem".into());
+        }
+        let mut scale=vec![0.;n];
+        for &j in groups.iter().flatten() {
+            let norm=(0..=j).fold(0_f64,|s,i|s.hypot(r[i*n+j]));
+            if !norm.is_finite() || (norm==0. && score[j]!=0.) {return Err("unsupported Fisher score".into());}
+            scale[j]=norm;
+        }
+        let mut x=vec![0.;n];
+        let mut p=vec![0.;n];
+        let mut residual=vec![0.;n];
+        let mut tmp=vec![0.;n];
+        let mut face=vec![false;n];
+        let mut prev=0.;
+        let mut initial=0.;
+        let mut age=0;
+        let mut best=0.;
+        let dot=|a:&[f64],b:&[f64]|a.iter().zip(b).map(|(u,v)|u*v).sum::<f64>();
+        loop {
+            let _span=super::timing::SWEEP.start();
+            residual.copy_from_slice(score);
+            for (i,row) in r.chunks_exact(n).enumerate() {
+                let v=dot(&row[i..],&x[i..]);
+                for (a,&b) in residual[i..].iter_mut().zip(&row[i..]) { *a-=b*v; }
+            }
+            let mut changed=false;
+            let mut norm2=0.;
+            for group in groups {
+                let mut local=0.;
+                for &j in group {
+                    let active=x[j]<=lower[j] && (residual[j]<=0. || face[j]);
+                    changed|=face[j]!=active;
+                    face[j]=active;
+                    tmp[j]=if active||scale[j]==0. {0.} else {residual[j]/scale[j]};
+                    local+=tmp[j]*tmp[j];
+                }
+                norm2+=local;
+            }
+            if !norm2.is_finite(){return Err("nonfinite Fisher residual".into());}
+            if initial==0. { initial=norm2; }
+            if norm2<=initial*f64::EPSILON*f64::EPSILON.sqrt(){
+                let mut released=false;
+                for j in 0..n {
+                    if face[j] && residual[j]>initial.sqrt()*scale[j]*f64::EPSILON.powf(0.75) {
+                        face[j]=false;
+                        released=true;
+                    }
+                }
+                if !released {return Ok(x);}
+                prev=0.;
+                continue;
+            }
+            // Restart conjugacy when the tangent space changes. Require
+            // progress over a full ambient Krylov space, with no time cut.
+            if age==n {
+                let improvement=dot(&score,&x)+dot(&residual,&x);
+                if improvement<=best {return Err("unresolved projected Fisher residual".into());}
+                best=improvement;
+                age=0;
+            }
+            let beta=if changed||age==0||prev==0. {0.} else {norm2/prev};
+            for j in 0..n {
+                p[j]=if scale[j]==0. {0.} else {tmp[j]/scale[j]+beta*p[j]};
+            }
+            if dot(&residual,&p)<=0. || (0..n).any(|j|x[j]<=lower[j]&&p[j]<0.) {
+                for j in 0..n { p[j]=if scale[j]==0. {0.} else {tmp[j]/scale[j]}; }
+            }
+            let curvature=r.chunks_exact(n).enumerate().map(|(i,row)|dot(&row[i..],&p[i..]).powi(2)).sum::<f64>();
+            let mut step=dot(&residual,&p)/curvature;
+            let mut hit=None;
+            for j in 0..n {
+                if p[j]<0. {
+                    let bound=(lower[j]-x[j])/p[j];
+                    if bound<=step {step=bound;hit=Some(j);}
+                }
+            }
+            if !step.is_finite()||step<=0. {return Err("invalid Fisher ray".into());}
+            for j in 0..n {
+                let v=x[j]+step*p[j];
+                if !v.is_finite(){return Err("nonfinite Fisher coordinate".into());}
+                x[j]=if hit==Some(j){lower[j]}else{v.max(lower[j])};
+            }
+            prev=if hit.is_some(){0.}else{norm2};
+            age+=1;
+        }
+    }
+
+    #[cfg(test)]
+    fn project(r:&[f64], free:usize,y:&[f64])->Result<Vec<f64>> {
+        let n=y.len();
+        let unit=r.iter().fold(f64::MIN_POSITIVE,|a,x|a.max(x.abs()));
+        let r:Vec<_>=r.iter().map(|x|x/unit).collect();
+        let mut x=y.to_vec();
+        for a in &mut x[free..] {*a=a.max(0.);}
+        let mut g=vec![0.;n];
+        for row in r.chunks_exact(n) {
+            let v=(0..n).map(|i|row[i]*(y[i]-x[i])).sum::<f64>();
+            for i in 0..n {g[i]+=v*row[i];}
+        }
+        let mut lower:Vec<_>=x.iter().map(|a|-a).collect();
+        lower[..free].fill(f64::NEG_INFINITY);
+        let d=Self::bounded(&r,&g,&lower,&[(0..n).collect()])?;
+        for (v,step) in x.iter_mut().zip(d) {*v+=step;}
+        Ok(x)
+    }

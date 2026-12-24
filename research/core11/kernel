@@ -1,0 +1,13 @@
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.79s
+     Running unittests src/lib.rs (target/debug/build/mm-core/518e693540a7e982/out/mm_core-518e693540a7e982)
+
+running 5 tests
+test joint::service_moments::tests::packet_pairs_never_split_a_shared_channel ... ok
+test joint::service_moments::tests::simultaneous_fill_cancels_net_risk ... ok
+test joint::service_moments::tests::equal_first_two_moments_do_not_identify_fifo ... ok
+test joint::service_moments::tests::geometric_service_absorbs_without_a_time_grid ... ok
+test joint::service_moments::projected_hawkes_matches_closed_form_birth_process ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 167 filtered out; finished in 0.00s
+

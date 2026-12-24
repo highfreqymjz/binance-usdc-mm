@@ -1,0 +1,23 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 2.33s
+     Running unittests src/lib.rs (target/release/build/mm-core/2a2e24a12e2e05b3/out/mm_core-2a2e24a12e2e05b3)
+
+running 1 test
+test engine::replay_public_cuts has been running for over 60 seconds
+clone ns count=366245 p50=1417 p99=1792 max=9461459 sum=543064755
+total ns count=366245 p50=6625 p99=71375 max=68388375 sum=40977638848
+install ns count=867 p50=46463416 p99=67049708 max=68388375 sum=37762126798
+public ns count=365292 p50=6625 p99=54209 max=12529292 sum=3201349628
+other ns count=86 p50=4458 p99=13769417 max=13769417 sum=14162422
+identity within total ns count=867 sum=34692774284
+records installs decisions health=[366245, 867, 0, 1] last=366248
+clone ns count=366245 p50=1417 p99=1667 max=86833 sum=535528078
+total ns count=366245 p50=6625 p99=70167 max=71571417 sum=40639345980
+install ns count=867 p50=46264917 p99=66958833 max=71571417 sum=37489303575
+public ns count=365292 p50=6625 p99=53292 max=623625 sum=3149632661
+other ns count=86 p50=4333 p99=30375 max=30375 sum=409744
+identity within total ns count=867 sum=34485786074
+records installs decisions health=[366245, 867, 0, 1] last=366248
+test engine::replay_public_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 175 filtered out; finished in 133.31s
+

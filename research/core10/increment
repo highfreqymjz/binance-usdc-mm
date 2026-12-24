@@ -1,0 +1,10 @@
+../core9 commit per applied 1.0023112513411618
+rejections sampled Counter({'None': 195})
+. commit per applied 1.0036588575941037
+rejections sampled Counter({'None': 223, 'Unknown: projected Fisher solve failed': 4})
+common joint completion energy 0 76 0.38063019234487455 0.33636069243958283
+0 book positive,hit,full,stop sum,completed sum 156 9 9 -7.0 -122.26145700299989
+0 flow positive,hit,full,stop sum,completed sum 11 1 1 1.0 38.698683842061044
+common joint completion energy 1 103 0.4197838152404419 0.34908701254290264
+1 book positive,hit,full,stop sum,completed sum 561 21 20 1.0 -234.20567250558204
+1 flow positive,hit,full,stop sum,completed sum 72 4 3 -1.5 -40.83080260303687

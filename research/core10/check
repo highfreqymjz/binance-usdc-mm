@@ -1,0 +1,67 @@
+    Checking typenum v1.20.0
+    Checking cfg-if v1.0.4
+    Checking serde_core v1.0.228
+    Checking bytemuck v1.25.2
+    Checking libc v0.2.186
+    Checking adler2 v2.0.1
+    Checking rand_core v0.9.5
+    Checking simd-adler32 v0.3.10
+    Checking crc32fast v1.5.5
+    Checking zmij v1.0.21
+    Checking rand_xoshiro v0.7.0
+    Checking miniz_oxide v0.9.1
+    Checking safe_arch v0.7.4
+    Checking wide v0.7.33
+    Checking memchr v2.8.0
+    Checking itoa v1.0.18
+    Checking cpufeatures v0.2.17
+    Checking generic-array v0.14.7
+    Checking imbl-sized-chunks v0.2.0
+    Checking equivalent v1.0.2
+    Checking archery v1.2.3
+    Checking base64 v0.22.1
+    Checking block-buffer v0.10.4
+    Checking crypto-common v0.1.7
+    Checking flate2 v1.1.11
+    Checking digest v0.10.7
+    Checking sha2 v0.10.9
+    Checking serde_json v1.0.149
+    Checking serde v1.0.228
+    Checking imbl v7.0.2
+    Checking mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+warning: variable does not need to be mutable
+    --> crates/mm-core/src/engine/event_reducer.rs:1083:29
+     |
+1083 |                         let mut memory = market.memory.clone();
+     |                             ----^^^^^^
+     |                             |
+     |                             help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+error[E0596]: cannot borrow data in an `Arc` as mutable
+    --> crates/mm-core/src/engine/event_reducer.rs:1086:29
+     |
+1086 | ...                   memory.advance(p, time)?;
+     |                       ^^^^^^ cannot borrow as mutable
+     |
+     = help: trait `DerefMut` is required to modify through a dereference, but it is not implemented for `std::sync::Arc<Memory>`
+
+error[E0507]: cannot move out of an `Arc`
+    --> crates/mm-core/src/engine/event_reducer.rs:1093:32
+     |
+1093 | ...                   h: memory.h,
+     |                          ^^^^^^^^ move occurs because value has type `Vec<Vec<f64>>`, which does not implement the `Copy` trait
+     |
+help: consider cloning the value if the performance cost is acceptable
+     |
+1093 |                             h: memory.h.clone(),
+     |                                        ++++++++
+
+Some errors have detailed explanations: E0507, E0596.
+For more information about an error, try `rustc --explain E0507`.
+warning: `mm-core` (lib) generated 1 warning
+error: could not compile `mm-core` (lib) due to 2 previous errors; 1 warning emitted
+warning: build failed, waiting for other jobs to finish...
+warning: `mm-core` (lib test) generated 1 warning (1 duplicate)
+error: could not compile `mm-core` (lib test) due to 2 previous errors; 1 warning emitted

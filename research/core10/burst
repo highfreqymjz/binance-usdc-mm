@@ -1,0 +1,22 @@
+depthUpdate wait 10020 [2.96000e-02 9.14300e-01 1.18414e+01 8.30203e+01]
+depthUpdate apply 10020 [ 0.5595  2.5489  3.2488 24.2919]
+depthUpdate total 10020 [ 0.7151  3.5714 14.5905 83.3089]
+depthUpdate E_to_done 10020 [ 1.5923  5.066  17.0628 96.2406]
+bookTicker wait 174829 [  2.0411  20.6596  35.3218 129.5387]
+bookTicker apply 174829 [ 0.1187  1.3148  2.2562 43.4132]
+bookTicker total 174829 [  2.3985  20.9402  35.7356 129.7556]
+bookTicker E_to_done 174829 [  4.6144  23.8738  42.6765 131.329 ]
+markPriceUpdate wait 1080 [3.08000e-02 1.08650e+00 9.69860e+00 5.91677e+01]
+markPriceUpdate apply 1080 [ 0.3493  1.9865  2.5928 11.7016]
+markPriceUpdate total 1080 [ 0.5277  3.298  13.8081 59.2665]
+markPriceUpdate E_to_done 1080 [ 62.4842  77.739   84.9644 112.3154]
+aggTrade wait 4020 [  1.1411  22.6586  35.6547 128.0119]
+aggTrade apply 4020 [ 0.1641  1.6181  2.6039 48.0199]
+aggTrade total 4020 [  1.9343  22.9713  36.0737 131.1349]
+aggTrade E_to_done 4020 [  3.4909  25.5073  39.4884 138.1246]
+frames_per_utc_second 1081 [121.  522.  728.4 980. ]
+busy 1798005845 980 max queue,apply,total,consumer [20.290344  4.332233 20.387554  9.203989] sum service 197.88310099999998
+worst 1798005241 261 max queue,apply,total,consumer [129.538742  48.019899 131.134904  48.061868] sum service 254.4053910000002
+resync None error None
+costs [('backtrack_likelihood', 1913, 98.013122), ('contract_in_propagate', 0, 0.0), ('core_commit', 190645, 75.460754), ('core_copy', 190645, 31.797973), ('core_derive', 190644, 16.873947), ('core_fair', 189950, 38.322075), ('core_reduce', 190644, 75.06469), ('cross_in_update', 209482, 39.773362), ('fisher_direction', 201, 9135.518541), ('fisher_pass', 201, 3083.500227), ('fit', 31, 63982.723329), ('projection_sweep', 597164, 94.614487), ('propagate', 0, 0.0), ('shape_covariance', 30, 1306.192101), ('update', 209482, 69.847084)]
+report clock gaps 227

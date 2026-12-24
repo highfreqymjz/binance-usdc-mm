@@ -1,0 +1,69 @@
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires audited ETHUSDC wire10.tsv"]
+fn recorded_service_to_joint_action() {
+    use super::passage::{Passage,exit::Tape,paired};
+    use crate::joint::service_base::PublicServiceLearner;
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+    // Only a closed historical tape. Equal-ms prints at the boundary are
+    // ambiguous in paired::values. No hypothetical fill feeds the next cut.
+    let raw=std::fs::read_to_string(std::env::var("ETH_WIRE").unwrap()).unwrap();
+    let atoms=|s:&str,n:usize| {
+        let (a,b)=s.split_once('.').unwrap_or((s,""));
+        assert!(b.len()<=n);
+        format!("{a}{b:0<n$}").parse::<i64>().unwrap()
+    };
+    let mut events=BTreeMap::<u64,(Vec<_>,Vec<_>)>::new();
+    for line in raw.lines() {
+        let f:Vec<_>=line.split_whitespace().collect();
+        let ms=f[2].parse().unwrap();
+        match f[3] {
+            "bookTicker"=>events.entry(ms).or_default().1.push((
+                [atoms(f[4],2),atoms(f[5],2)],[atoms(f[6],3),atoms(f[7],3)])),
+            "aggTrade"=>{
+                let lots=atoms(f[11],3);
+                if lots>0 { events.entry(ms).or_default().0.push((usize::from(f[8]=="0"),atoms(f[9],2),lots)); }
+            }
+            _=>{}
+        }
+    }
+    let replay=|| {
+        let mut learner=PublicServiceLearner::default();
+        for (&ms,(trades,books)) in &events {
+            for &(s,px,n) in trades {learner.print(ms,s,px,n).unwrap();}
+            for &(best,shown) in books {learner.move_book(ms,best,Some(shown),ms*1_000_000).unwrap();}
+        }
+        let law=learner.law();
+        law.validate().unwrap();
+        let p=&law.paths;
+        assert!(p.iter().any(|a|!a.prints.is_empty()));
+        let cap=p.iter().flat_map(|x|x.prints.iter().map(|v|v.1)).max().unwrap();
+        let span=(p.last().unwrap().start_ms-p[0].start_ms)*1_000_000;
+        let tape=Tape::new(p,[Some(0);2],cap,span).unwrap();
+        let mut result=Vec::new();
+        // Fixed fixtures exercise the actual selector with both old/new legs.
+        // Unit inventory and unit rate are test units only.
+        for q in [-1,0,1] {
+            let sides=[0,1].map(|s| Side::Quote{price:p[0].best[s],lots:1});
+            let (base,allow)=action_set(sides,[1;2],[0;2],[true;2],true);
+            let choices=[0,1].map(|s| {
+                let depth=p[0].shown.unwrap()[s];
+                let mut existing=Passage::linear(0.,1.,0,span);
+                existing.remaining=Some(1);
+                let fresh=Passage::linear(depth as f64,1.,0,span);
+                let edge=(p[0].best[1]-p[0].best[0]) as f64/2.;
+                paired::Choices{old:existing.leg(0,1,edge),new:fresh.leg(0,1,edge),cancel_ns:Some(0)}
+            });
+            let start=Instant::now();
+            let values=paired::values(&tape,choices,q,[1.;2]).unwrap();
+            assert!(values.iter().all(|v|v.is_some_and(f64::is_finite)));
+            let selected=select_actions(values,[1;2],base,allow,usize::from(q>0));
+            println!("paths={} q={q} selected={selected:?} elapsed={:?}",p.len(),start.elapsed());
+            result.push((values.map(|x|x.unwrap().to_bits()),selected));
+        }
+        result
+    };
+    assert_eq!(replay(),replay());
+}

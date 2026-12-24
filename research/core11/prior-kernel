@@ -1,0 +1,10 @@
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 52s
+     Running unittests src/lib.rs (target/release/build/mm-core/2a2e24a12e2e05b3/out/mm_core-2a2e24a12e2e05b3)
+
+running 1 test
+front diagnostic atoms=515 size=14 elapsed=183.417µs Settlement { fill: [1.9615989034537977, 0.9776705871918316], squared: [26.95711077606625, 13.570027416980995], fill_price: [-0.010992770940899241, -0.00547885136035273], cross: 3.5069417764431865, price: -0.005603985056039863, price_squared: 9.004981320049811, probability: 1.0000000000000002, states: 210 }
+test joint::service_moments::public_packet_audit ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 173 filtered out; finished in 0.00s
+

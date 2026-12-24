@@ -1,0 +1,13 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.35s
+     Running unittests src/lib.rs (target/release/build/exchange-connectors/814ff565f48f9c5a/out/exchange_connectors-814ff565f48f9c5a)
+
+running 1 test
+applied=323529 uncommitted_suffix=5
+service 6db5026ba9fd8143d2032eadbd82427bb8c3c9d5e96378d3e110d9f8675302d4 323529 p50/p99/max ns 1000 20708 852750
+virtual_completion 6db5026ba9fd8143d2032eadbd82427bb8c3c9d5e96378d3e110d9f8675302d4 323529 p50/p99/max ns 1000 21042 852750
+service 6db5026ba9fd8143d2032eadbd82427bb8c3c9d5e96378d3e110d9f8675302d4 323529 p50/p99/max ns 1000 20791 829333
+virtual_completion 6db5026ba9fd8143d2032eadbd82427bb8c3c9d5e96378d3e110d9f8675302d4 323529 p50/p99/max ns 1000 21125 829333
+test market::eth_book::replay_eth_native_capture ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 1.55s
+

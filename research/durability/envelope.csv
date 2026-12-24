@@ -1,0 +1,13 @@
+policy,support,tapes,gross_floor,positive_tapes,uniform_fee_capacity_bp
+adaptive,both,11,-2.16724,1,
+adaptive,through,11,-1.99588,3,
+adaptive,same,11,-0.9773,2,
+wide_mean,both,11,-0.4137,0,
+wide_mean,through,11,0.38374,6,0.735029
+wide_mean,same,11,-0.37996,0,
+wide_first,both,11,-0.70547,0,
+wide_first,through,11,1.01678,7,1.181425
+wide_first,same,11,-0.58582,0,
+curve,both,11,-0.23237,1,
+curve,through,11,0.49312,8,0.933758
+curve,same,11,-0.22649,1,

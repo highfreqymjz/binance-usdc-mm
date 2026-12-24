@@ -1,0 +1,147 @@
+diff --git a/crates/mm-core/src/control/execution.rs b/crates/mm-core/src/control/execution.rs
+index 701b0e9..d6b65a8 100644
+--- a/crates/mm-core/src/control/execution.rs
++++ b/crates/mm-core/src/control/execution.rs
+@@ -62,7 +62,7 @@ pub struct OrderBelief {
+     pub queue_ahead_lots: Option<Interval>,
+     /// Upper bound on the external lots ahead of this generation at its own
+     /// price. Later arrivals at the price join behind it under price-time
+-    /// priority, so the bound only falls: the running minimum of the level.
++    /// priority, so the bound only falls: the running minimum of the verified external level bound.
+     #[serde(deserialize_with = "Option::deserialize")]
+     pub same_level_ahead_lots: Option<i64>,
+     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+@@ -275,6 +275,31 @@ pub struct OrderFact {
+     pub pending_amend: Option<(u64, i64)>,
+ }
+ 
++/// Bound on external FIFO priority for one generation. Only this generation's
++/// confirmed displayed remainder is known not to be ahead. Other local orders
++/// at the same price may have arrived earlier. A shorter public level does
++/// not establish a fill (the public and private clocks can disagree).
++fn external_ahead_bound(
++    previous: Option<i64>, reached: bool, verified_level: Option<i64>, remaining: i64,
++) -> Option<i64> {
++    if reached { return Some(0); }
++    let current = verified_level.filter(|&q| q >= remaining).map(|q| q - remaining);
++    match (previous, current) {
++        (Some(a), Some(b)) => Some(a.min(b)),
++        (a, b) => a.or(b),
++    }
++}
++
++#[test]
++fn generation_rank_never_counts_itself_or_credits_unknown_removals() {
++    assert_eq!(external_ahead_bound(None, false, Some(12), 5), Some(7));
++    assert_eq!(external_ahead_bound(Some(7), false, Some(18), 5), Some(7));
++    assert_eq!(external_ahead_bound(None, false, Some(4), 5), None);
++    assert_eq!(external_ahead_bound(None, false, None, 5), None);
++    assert_eq!(external_ahead_bound(Some(7), true, None, 5), Some(0));
++    assert_eq!(external_ahead_bound(None, false, Some(5), 5), Some(0));
++}
++
+ impl ExecutionBelief {
+     // The global tape establishes continuity and closes the right
+     // boundary. Only service on this side can be missing from the left
+@@ -423,14 +448,11 @@ impl ExecutionBelief {
+             let reached = report.is_some();
+             let revised = prior.is_some_and(|p| p.conditioned_effect_ms != fact.effective_ms);
+             let prior_same = prior.filter(|p| p.resting && !revised).and_then(|p| p.same_level_ahead_lots);
+-            let same_level_ahead_lots = if reached {
+-                Some(0)
+-            } else {
+-                match (prior_same, level.filter(|_| after_entry)) {
+-                    (Some(prior), Some(level)) => Some(prior.min(level)),
+-                    (prior, level) => prior.or(level),
+-                }
+-            };
++            let verified = after_entry && fact.effect_confirmed && !fact.command_pending
++                && fact.pending_amend.is_none() && !fact.unsent_post;
++            let same_level_ahead_lots = external_ahead_bound(
++                prior_same, reached, level.filter(|_| verified), remaining_lots,
++            );
+             let ahead = same_level_ahead_lots.map(|same| {
+                 Interval::point(0.0).hull(Interval::from_integer(i128::from(same)))
+             });
+@@ -3163,6 +3185,19 @@ fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
+     assert!(track.is_none());
+ }
+ 
++#[test]
++fn identical_displayed_fall_can_leave_different_fifo_positions() {
++    // One external lot before and one after this order. A one-lot
++    // cancellation does not identify which one left. Both positions survive.
++    let mut q = QueueBelief::point(1);
++    q.remove(1, 2, 1.).unwrap();
++    let states = q.joint_atoms().collect::<Vec<_>>();
++    assert_eq!(states, vec![(0, 0, 0.5), (1, 0, 0.5)]);
++    // The next one-lot trade either reaches us or just clears the queue.
++    assert_eq!(QueueBelief::displace(0, 1), (0, 1));
++    assert_eq!(QueueBelief::displace(1, 1), (0, 0));
++}
++
+ #[test]
+ fn queue_evidence_tracks_only_the_observed_tape() {
+     let mut execution = ExecutionBelief::default();
+diff --git a/crates/mm-core/src/control/risk.rs b/crates/mm-core/src/control/risk.rs
+index c18d54c..fd0fccd 100644
+--- a/crates/mm-core/src/control/risk.rs
++++ b/crates/mm-core/src/control/risk.rs
+@@ -15,8 +15,12 @@ pub struct SideRisk {
+     pub inventory_qv: f64,
+     release_curve: Option<Exit>,
+     pub reverse_lots_per_second: Option<f64>,
++    /// Inverse mean service curve within support. None if the queue
++    /// cannot be cleared there; this is not a private fill-time mean.
+     pub queue_seconds: Option<f64>,
+     pub queue_ahead: Option<f64>,
++    /// Model clearing time only when supported. Inventory cost still
++    /// charges all exposure up to censoring for an unsupported exit.
+     pub release_seconds: Option<f64>,
+     pub risk_limit_lots: i64,
+     pub market_width: f64,
+@@ -52,6 +56,10 @@ impl Exit {
+         (self.delay_ns as f64
+             + (self.through_ns - self.delay_ns) as f64 * (lots / self.available)) * 1e-9
+     }
++    fn supported_time(self, lots: f64) -> Option<f64> {
++        (lots.is_finite() && lots >= 0. && lots <= self.available)
++            .then(|| self.duration(lots))
++    }
+     // C(x)/(γv) = ∫₀ˣ (x-z) τ(z) dz. Integrate the marginal
+     // ∫₀ˣ τ(z) dz over the added block without subtracting two large
+     // potentials. τ rises linearly until the public support is exhausted.
+@@ -588,7 +596,7 @@ pub(crate) fn assess(
+             rate, cash / wealth, capital_lots, f.inventory_horizon_ns as f64 * 1e-9,
+         );
+         let reducing = unwinds[s];
+-        let queue_time = reverse.map(|e| e.duration(e.ahead));
++        let queue_time = reverse.and_then(|e| e.supported_time(e.ahead));
+         let before = (if s == 0 { high } else { low.saturating_neg() }).saturating_sub(held);
+         let opening_stress_ticks = response_stress(
+             [1., -1.][s] * (f.price - f.mid), f.distinct_time_mass[s], reducing,
+@@ -607,7 +615,7 @@ pub(crate) fn assess(
+             reverse_lots_per_second: reverse.map(Exit::rate),
+             queue_seconds: queue_time,
+             queue_ahead: reverse.map(|e| e.ahead),
+-            release_seconds: reverse.map(|e| e.duration(e.ahead + q.unsigned_abs() as f64)),
++            release_seconds: reverse.and_then(|e| e.supported_time(e.ahead + q.unsigned_abs() as f64)),
+             risk_limit_lots,
+             market_width,
+             uncertainty_ticks: uncertainty,
+@@ -647,6 +655,15 @@ fn liquidation_information_changes_cost_without_setting_a_volume_quota() {
+     assert_eq!(exposure_integral(None, 10., 3., 5.), 80.);
+ }
+ 
++#[test]
++fn censoring_does_not_claim_a_completed_exit_or_remove_exposure() {
++    let exit = Exit { ahead: 2., available: 10., delay_ns: 1_000_000_000, through_ns: 11_000_000_000 };
++    assert_eq!(exit.supported_time(10.), Some(11.));
++    assert_eq!(exit.supported_time(11.), None);
++    assert_eq!(exit.duration(11.), 11.);
++    assert_eq!(exit.supported_time(f64::NAN), None);
++}
++
+ #[test]
+ fn inventory_charge_is_additive_across_queue_saturation() {
+     let exit = Exit { ahead: 2., available: 10., delay_ns: 1_000_000_000, through_ns: 11_000_000_000 };

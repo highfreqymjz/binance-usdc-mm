@@ -1,0 +1,46 @@
+refusals Counter({None: 121})
+timings {'consume_calls': 171003, 'consume_last_ns': 8736, 'consume_maximum_ns': 34601702, 'consume_total_ns': 1866747209, 'control_encoded_last_bytes': None, 'control_encoded_maximum_bytes': 0, 'finish_total_ns': 101898089, 'host_tick_last_ns': 1083, 'host_tick_maximum_ns': 12209679, 'host_total_ns': 951537698, 'market_recovery_last_ns': None, 'market_recovery_maximum_ns': 0}
+installs 56 3
+fit {'channels': 18, 'completed_at_cut': None, 'cut': 154354, 'elapsed_ns': None, 'first_publication_cut': None, 'records': 1879, 'rejection': None, 'solver': None, 'window_ns': 4285876083}
+cost {'backlog_lag_ns': 160522477, 'backlog_maximum_lag_ns': 2186359040, 'backlog_maximum_records': 2206, 'backlog_records': 42, 'candidate_track_ns': 244495431, 'control_observe_ns': 7628855196, 'discarded_gap_prefix': 0, 'fit_prepare_ns': 281971347, 'last_snapshot_ns': 2814978, 'maximum_snapshot_ns': 19851118, 'observe_maximum_ns': 41906928, 'observe_total_ns': 256363562997, 'observed_records': 333799, 'public_observe_ns': 248033955255, 'queue_capacity': 9039, 'queue_overflows': 0, 'snapshot_total_ns': 216773013, 'snapshots': 61, 'status_encode_maximum_ns': 6096681, 'status_encode_total_ns': 201816165, 'status_encodings': 119}
+last_error None
+resynchronizations 0
+n/strict/complete 11048 165 158 observed 0.014935 mass Book/Flow 0.015825 0.015328
+paired delta from stop -15.789122 loss share 0.575949
+book eligible/hit/done 4860 56 51 stop,paired sum -44.5 -828.852246921905
+flow eligible/hit/done 5452 67 61 stop,paired sum -28.0 -553.5546462631975
+side 0
+n/strict/complete 5524 96 96 observed 0.017379 mass Book/Flow 0.015429 0.017254
+paired delta from stop -20.105921 loss share 0.59375
+book eligible/hit/done 158 8 8 stop,paired sum -8.5 -360.728216558364
+flow eligible/hit/done 87 1 1 stop,paired sum 1.5 14.365558912386707
+side 1
+n/strict/complete 5524 69 62 observed 0.012491 mass Book/Flow 0.01622 0.013402
+paired delta from stop -9.105047 loss share 0.548387
+book eligible/hit/done 4702 48 43 stop,paired sum -36.0 -468.124030363541
+flow eligible/hit/done 5365 66 60 stop,paired sum -29.5 -567.9202051755842
+exit panel {'ask': {'n': 5524, 'strict': 96, 'complete': 96, 'multigeneration': 58, 'mean_exit_ticks': -21.158003919015144, 'median_ms': 15428.481894, 'book': {'conditional_n': 80, 'conditional_mse': 5.324808674451232, 'positive_completed': 62, 'positive_unresolved': 0, 'completed_sum': -1421.606792278222}, 'flow': {'conditional_n': 96, 'conditional_mse': 5.928174898947577, 'positive_completed': 75, 'positive_unresolved': 0, 'completed_sum': -1506.7839131380865}}, 'bid': {'n': 5524, 'strict': 69, 'complete': 62, 'multigeneration': 22, 'mean_exit_ticks': -9.14536960202527, 'median_ms': 6254.0731735, 'book': {'conditional_n': 60, 'conditional_mse': 13.630715297523647, 'positive_completed': 17, 'positive_unresolved': 1, 'completed_sum': -95.19254716655045}, 'flow': {'conditional_n': 69, 'conditional_mse': 11.31602761307264, 'positive_completed': 6, 'positive_unresolved': 1, 'completed_sum': -132.11354348331588}}}
+minute 0 strict 8 book/flow Brier 0.020788 0.017431
+minute 1 strict 10 book/flow Brier 0.017645 0.014601
+minute 2 strict 13 book/flow Brier 0.01656 0.010733
+minute 3 strict 34 book/flow Brier 0.015869 0.015477
+minute 4 strict 28 book/flow Brier 0.0174 0.015486
+minute 5 strict 13 book/flow Brier 0.021663 0.014788
+minute 6 strict 20 book/flow Brier 0.025827 0.02185
+minute 7 strict 17 book/flow Brier 0.021556 0.014979
+minute 8 strict 10 book/flow Brier 0.011269 0.009477
+minute 9 strict 12 book/flow Brier 0.016085 0.013021
+book unresolved 5 paired subtotal -828.852246921905
+flow unresolved 6 paired subtotal -553.5546462631975
+0 paired quantiles [-258.11517908 -143.19620248  -10.65750253   55.60080119   81.        ] mean risk exposure 614616679.612753
+1 paired quantiles [-147.          -60.77414125   -4.5          46.8          69.90361446] mean risk exposure 47543568.726899
+population,frequency,prev frequency 11048 0.014935 0.014177
+frozen constant brier 0.014712
+book positive, Brier, J MSE 4860 0.017892 0.139034
+flow positive, Brier, J MSE 5452 0.014618 0.121447
+population,frequency,prev frequency 2182 0.075619 0.014177
+frozen constant brier 0.073676
+book positive, Brier, J MSE 829 0.079683 0.655168
+flow positive, Brier, J MSE 1066 0.072885 0.613612
+common hit conditional mse 0 80 5.324809 5.04291
+common hit conditional mse 1 60 13.630715 12.508632

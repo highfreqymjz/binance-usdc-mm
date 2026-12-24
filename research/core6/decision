@@ -1,0 +1,15 @@
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.91s
+     Running unittests src/lib.rs (target/debug/build/mm-core/518e693540a7e982/out/mm_core-518e693540a7e982)
+
+running 1 test
+paths=3758 q=-1 selected=[1, 0] elapsed=4.570042ms
+paths=3758 q=0 selected=[0, 0] elapsed=4.311833ms
+paths=3758 q=1 selected=[0, 1] elapsed=4.435459ms
+paths=3758 q=-1 selected=[1, 0] elapsed=4.372084ms
+paths=3758 q=0 selected=[0, 0] elapsed=4.246625ms
+paths=3758 q=1 selected=[0, 1] elapsed=4.357292ms
+test control::quote::recorded_service_to_joint_action ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 159 filtered out; finished in 1.10s
+

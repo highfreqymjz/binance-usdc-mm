@@ -1,0 +1,16 @@
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 35s
+     Running unittests src/lib.rs (target/release/build/mm-core/2a2e24a12e2e05b3/out/mm_core-2a2e24a12e2e05b3)
+
+running 1 test
+clone then reducer ns p50=1458 p99=1875 max=58500 sum=350620465
+clone then reducer ns p50=7250 p99=63958 max=61867792 sum=20348614804
+records installs decisions health=[236348, 499, 0, 1] last=236351
+test engine::replay_public_cuts has been running for over 60 seconds
+clone then reducer ns p50=1458 p99=1667 max=48833 sum=348721725
+clone then reducer ns p50=7291 p99=64834 max=62514666 sum=20394051078
+records installs decisions health=[236348, 499, 0, 1] last=236351
+test engine::replay_public_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 163 filtered out; finished in 64.28s
+

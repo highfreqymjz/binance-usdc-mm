@@ -1,0 +1,15 @@
+   Compiling mm-core v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/mm-core)
+   Compiling exchange-connectors v1.0.0 (/Users/jackyzhang/Documents/ChatGPT/kraken/binance-usdc-mm/crates/exchange-connectors)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 31s
+     Running unittests src/lib.rs (target/release/build/exchange-connectors/814ff565f48f9c5a/out/exchange_connectors-814ff565f48f9c5a)
+
+running 1 test
+applied=616916 uncommitted_suffix=1
+service 0b9a0a6db98f9f8b25fa690d49bbf03af017df3a9b87fda5671917a3066ef9bf 616916 p50/p99/max ns 1000 19125 20120500
+virtual_completion 0b9a0a6db98f9f8b25fa690d49bbf03af017df3a9b87fda5671917a3066ef9bf 616916 p50/p99/max ns 1000 19250 20120500
+service 0b9a0a6db98f9f8b25fa690d49bbf03af017df3a9b87fda5671917a3066ef9bf 616916 p50/p99/max ns 1000 18958 799792
+virtual_completion 0b9a0a6db98f9f8b25fa690d49bbf03af017df3a9b87fda5671917a3066ef9bf 616916 p50/p99/max ns 1000 19042 799792
+test market::eth_book::replay_eth_native_capture ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 2.76s
+

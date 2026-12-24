@@ -1,0 +1,22 @@
+bookTicker wait 319297 [  1.9338  18.8704  33.2859 211.1595]
+bookTicker apply 319297 [ 0.1184  0.6317  2.2203 44.9089]
+bookTicker total 319297 [  2.2468  19.1332  33.5217 214.9529]
+bookTicker E_to_done 319297 [  4.2741  21.7235  38.1828 238.3701]
+depthUpdate wait 8542 [5.090000e-02 2.061200e+00 1.453350e+01 1.819814e+02]
+depthUpdate apply 8542 [ 0.5902  2.2974  3.2651 24.2829]
+depthUpdate total 8542 [  0.8699   4.1871  16.5366 182.4494]
+depthUpdate E_to_done 8542 [  1.7225   6.0373  19.2023 204.9231]
+aggTrade wait 9222 [  1.4489  20.6925  33.9785 215.2551]
+aggTrade apply 9222 [ 0.1378  0.7905  2.2026 21.152 ]
+aggTrade total 9222 [  1.7638  20.9354  34.2669 215.4324]
+aggTrade E_to_done 9222 [  3.6102  23.2295  36.4416 242.7701]
+markPriceUpdate wait 900 [4.73000e-02 4.01110e+00 2.27144e+01 6.11483e+01]
+markPriceUpdate apply 900 [0.3232 1.8911 2.6078 3.786 ]
+markPriceUpdate total 900 [ 0.5773  5.1564 22.8616 61.2927]
+markPriceUpdate E_to_done 900 [ 65.0457  81.3941  91.3365 119.3027]
+frames_per_utc_second 901 [ 331.  797.  985. 1244.]
+busy 1797960954 1244 max queue,apply,total,consumer [23.357513  3.388157 23.439809  3.418645] sum service 266.72694099999984
+worst 1797961321 450 max queue,apply,total,consumer [215.255128  42.600668 215.43242   42.65713 ] sum service 386.7065500000001
+resync local learner queue overflow after 202085, next 205449 error None
+costs [('backtrack_likelihood', 1368, 77.502465), ('contract_in_propagate', 0, 0.0), ('core_commit', 338469, 44.895681), ('core_copy', 338469, 25.408222), ('core_derive', 338468, 6.852627), ('core_fair', 337962, 44.466018), ('core_reduce', 338468, 27.723027), ('cross_in_update', 670862, 36.480955), ('fisher_direction', 173, 8411.079113), ('fisher_pass', 174, 3522.871109), ('fit', 45, 30677.279514), ('projection_sweep', 462293, 89.480565), ('propagate', 0, 0.0), ('shape_covariance', 45, 1836.108226), ('update', 670862, 49.716866)]
+report clock gaps 202

@@ -1,0 +1,24 @@
+Counter({'depth_ok': 82222, 'bookTicker': 78102, 'ahead': 78033, 'aggTrade': 2220, 'depthUpdate': 1720, 'markPriceUpdate': 180}) bad 0 n 82222
+bookTicker delivery_ms 78102 5.04272 26.58569 445.83545 767.42456
+bookTicker publish_ms 78102 0 1 1 1
+pipe 82222 8.00258 69.59277 241.68165 778.96267
+clock 82222 0.0 0.0 0.0 26.33063
+decode 82222 0.01206 0.04125 0.10344 10.82558
+apply 82222 0.17284 1.88555 4.18285 71.9997
+commit 82222 0.00092 0.00204 0.01141 5.66512
+post 82222 0.0169 0.05112 0.08326 14.44972
+total 82222 8.40941 70.31544 245.47082 779.83683
+depthUpdate delivery_ms 1720 1.27759 6.55908 39.646 749.7041
+depthUpdate publish_ms 1720 3 15 23 29
+aggTrade delivery_ms 2220 3.76978 16.32007 100.0874 232.26294
+aggTrade publish_ms 2220 1 150 151 151
+markPriceUpdate delivery_ms 180 61.92407 76.68945 81.42139 221.61499
+ordinary counts [1097, 1123]
+side 0 stays/peer/through/early 1545 500 75 41
+duration_ms 1545 5 602 1235 2995
+crossed 2 mean terminal ticks -1.7533333333333334 negative 60
+crossed 3 mean terminal ticks -1.7560975609756098 negative 32
+side 1 stays/peer/through/early 1537 526 55 29
+duration_ms 1537 5 608 1235 2993
+crossed 2 mean terminal ticks -2.418181818181818 negative 44
+crossed 3 mean terminal ticks -2.396551724137931 negative 23

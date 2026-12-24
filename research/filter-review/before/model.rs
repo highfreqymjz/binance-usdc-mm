@@ -1,0 +1,1613 @@
+//! The released model: the public market law, the own-execution law and the
+//! market support they were calibrated on. A model is data the Learner
+//! publishes and the Trader installs; it authorizes no send by itself.
+use super::interval::Interval;
+use crate::Result;
+use crate::joint::hawkes::{EventKind, Memory, Parameters};
+use serde::{Deserialize, Serialize};
+mod service;
+pub use service::{PublicServiceCell, PublicServiceLaw};
+
+
+/// Format of [`Model`].
+/// Version 105 measures exchange-node jumps from the strict predecessor.
+/// Receipt residuals have different first and second moments.
+pub const MODEL_SCHEMA_VERSION: u32 = 105;
+
+/// A committed Core WAL cut: the sequence and the chain hash at it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Watermark {
+    pub sequence: u64,
+    pub chain_sha256: String,
+}
+impl Watermark {
+    /// Compare cuts already established to belong to the same WAL.
+    pub fn covers(&self, evidence: &Self) -> bool {
+        self.sequence > evidence.sequence || self == evidence
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.sequence == 0 || crate::journal::parse_hex(&self.chain_sha256).is_none() {
+            return Err("watermark lacks a valid Core WAL sequence or chain hash".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The baseline covariates of the queue-reactive Hawkes law besides the
+/// intercept: the depth imbalance of the traded contract's own book (final
+/// design §2: only its own public streams). The one count the learning
+/// window, the fit and the Official-Mark coordinates are built from.
+pub const MARKET_COVARIATES: usize = 1;
+
+/// A baseline covariate of the queue-reactive Hawkes law, in the order the
+/// fitted `Channel::weights` multiply them. The first is the intercept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketFeature {
+    Intercept,
+    /// Signed imbalance over the first `levels` externally occupied
+    /// prices per side, (bid − ask) / (bid + ask). Own-only prices do
+    /// not consume a rank.
+    DepthImbalance { levels: usize },
+}
+
+impl MarketFeature {
+    /// The market law's features in the order `Channel::weights` multiply
+    /// them: the intercept, then the `MARKET_COVARIATES` covariates. The one
+    /// list the Learner publishes, so its
+    /// length is `MARKET_COVARIATES + 1` by construction.
+    pub fn law(imbalance_levels: usize) -> [MarketFeature; MARKET_COVARIATES + 1] {
+        [MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: imbalance_levels }]
+    }
+
+}
+
+/// Prospective evidence of the market law on real observations after it was
+/// frozen, scored before each online parameter update.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketQualification {
+    pub channel_events: Vec<u64>,
+    pub events: u64,
+    pub exposure_seconds: f64,
+    /// Likelihood of the sequence of predictable online parameters.
+    pub log_likelihood: f64,
+    pub scored_through: Watermark,
+}
+
+/// How the memory of prehistory omitted before a formation cut starts. Its
+/// realization is random and unobserved: only its expectation enters, as an
+/// initial condition (`MarketState::omitted_prehistory_from_ns`), never as a
+/// deterministic bound on the realized memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrehistoryInitialization {
+    /// The stationary conditional mean of the subcritical law at the
+    /// covariates first observed after the cut
+    /// (`Parameters::stationary_mean_memory`), decayed from the cut.
+    StationaryConditionalMean,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrehistoryCut {
+    pub evidence_sha256: String,
+    /// Parameter identity whose stationary conditional mean initializes the
+    /// omitted prehistory. A reused cut keeps its original parameters.
+    pub assumption_parameters_sha256: String,
+    pub through: Watermark,
+    pub formed_from_ns: u64,
+    pub formed_through_ns: u64,
+    pub method: PrehistoryInitialization,
+}
+impl PrehistoryCut {
+    pub fn validate(&self) -> Result<()> {
+        self.through.validate()?;
+        if !is_sha256(&self.evidence_sha256)
+            || !is_sha256(&self.assumption_parameters_sha256)
+            || self.formed_from_ns > self.formed_through_ns
+        {
+            return Err("invalid market prehistory cut evidence".into());
+        }
+        let expected = crate::joint::controller::fingerprint(&(
+            "market-prehistory-cut-v5",
+            self.method,
+            &self.assumption_parameters_sha256,
+            &self.through,
+            self.formed_from_ns,
+            self.formed_through_ns,
+        ))?;
+        if expected != self.evidence_sha256 {
+            return Err("market prehistory cut digest mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+/// Exact analytic memory reconstructed from committed public trades at a
+/// specific Core WAL cut. It contains observed events only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketMemoryInitialization {
+    pub evidence_sha256: String,
+    pub through: Watermark,
+    pub formed_ns: u64,
+    pub last_recovery_ns: Option<u64>,
+    pub memory_h: Vec<Vec<f64>>,
+    pub trades: u64,
+    pub last_trade_receive_ns: Option<u64>,
+}
+impl MarketMemoryInitialization {
+    /// Formation and validation must bind the same live observation and basis.
+    pub fn digest(&self, time_origin_ns: u64, parameters_sha256: &str) -> Result<String> {
+        crate::joint::controller::fingerprint(&(
+            "market-memory-live-v3",
+            &self.through,
+            time_origin_ns,
+            parameters_sha256,
+            self.formed_ns,
+            self.last_recovery_ns,
+            &self.memory_h,
+            self.trades,
+            self.last_trade_receive_ns,
+        ))
+    }
+
+    fn validate(
+        &self,
+        parameters: &Parameters,
+        parameters_sha256: &str,
+        time_origin_ns: u64,
+    ) -> Result<()> {
+        self.through.validate()?;
+        if !is_sha256(&self.evidence_sha256)
+            || self.formed_ns < time_origin_ns
+            || self.last_recovery_ns.is_some_and(|at| at < time_origin_ns || at > self.formed_ns)
+            || (self.trades == 0) != self.last_trade_receive_ns.is_none()
+        {
+            return Err("invalid market memory initialization identity or cut".into());
+        }
+        Memory::validate_coordinates(parameters, &self.memory_h)?;
+        if self.last_trade_receive_ns.is_some_and(|at| at > self.formed_ns) {
+            return Err("market memory initialization trade follows its formation cut".into());
+        }
+        let expected = self.digest(time_origin_ns, parameters_sha256)?;
+        if expected != self.evidence_sha256 {
+            return Err("market memory initialization digest mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+/// The public market law: the traded instrument’s aggressor stream as a marked
+/// queue-reactive Hawkes process (final design §3). Channel order follows
+/// `parameters.channels`; the Trader looks a side up by its kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketLaw {
+    pub time_origin_ns: u64,
+    pub instrument: String,
+    pub parameters: Parameters,
+    pub parameters_sha256: String,
+    /// Conditional stay-time exposure observed under these exact parameters.
+    /// the generator builds rows only from these points and flux reached from them.
+    pub conditional_exposure: ConditionalExposureEvidence,
+    pub features: Vec<MarketFeature>,
+    pub trained_through: Watermark,
+    pub qualification: Option<MarketQualification>,
+    /// Accepted updates from the trainer that actually produced this revision.
+    pub adaptive_updates: u64,
+    pub excitation_changes: Vec<f64>,
+    pub shape_covariance: Vec<Vec<f64>>,
+    /// Shape coordinates of the joint batch score null vectors.
+    pub shape_null: Vec<Vec<f64>>,
+    /// Empirical score roots RᵀR in (w,A) order. Zero pivots are admissible.
+    pub information: Vec<Vec<f64>>,
+    /// Squared-discount score products for i ≥ j, row-major at i(i+1)/2+j.
+    pub online_cross: std::sync::Arc<Vec<Vec<f64>>>,
+    pub memory_initialization: Option<MarketMemoryInitialization>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub prehistory_cut: Option<PrehistoryCut>,
+}
+
+/// One observed market condition and the covered seconds spent there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionExposurePoint {
+    /// Hawkes memory coordinates, channel × decay basis, in 1/s.
+    pub memory: Vec<Vec<f64>>,
+    /// Baseline covariates in `MarketLaw::features` order.
+    pub features: Vec<f64>,
+    pub seconds: f64,
+    /// Events of each channel that ended this stay (the event counts N of
+    /// the condition calibration, §4). Require one count per channel,
+    /// including explicit zeros for a stay without arrivals.
+    pub events: Vec<u64>,
+}
+
+/// Covered condition exposure for one frozen QR-Hawkes parameter set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalExposureEvidence {
+
+    pub parameters_sha256: String,
+    pub through: Watermark,
+    pub covered_seconds: f64,
+    /// False when the learner's resource budget truncated this exposure.
+    /// the generator must leave the affected conditional law unavailable.
+    pub complete: bool,
+    /// Shared by model snapshots and their segmented condition chains.
+    pub points: std::sync::Arc<Vec<ConditionExposurePoint>>,
+}
+
+impl ConditionalExposureEvidence {
+    fn same_support(&self, other: &Self) -> bool {
+        self.parameters_sha256 == other.parameters_sha256
+            && self.complete == other.complete
+            && self.covered_seconds == other.covered_seconds && self.points == other.points
+    }
+
+    pub fn empty(parameters_sha256: String, through: Watermark) -> Self {
+        Self { parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Default::default() }
+    }
+
+    fn validate(&self, law: &MarketLaw) -> Result<()> {
+        self.through.validate()?;
+        if self.parameters_sha256 != law.parameters_sha256
+            || !is_sha256(&self.parameters_sha256)
+            || !self.covered_seconds.is_finite()
+            || self.covered_seconds < 0.0
+        {
+            return Err("conditional exposure identity or watermark differs from its market law".into());
+        }
+        let mut total = 0.0;
+        for point in self.points.iter() {
+            if point.memory.len() != law.parameters.channels.len()
+                || point.memory.iter().any(|channel| channel.len() != law.parameters.beta.len()
+                    || channel.iter().any(|value| !value.is_finite() || *value < 0.0))
+                || point.features.len() != law.features.len()
+                // The merged Hawkes bound ranges over the entire physical
+                // depth domain. Reject evidence outside that same domain.
+                || !matches!(point.features.as_slice(), [bias, imbalance]
+                    if *bias == 1. && (-1.0..=1.0).contains(imbalance))
+                || !(point.seconds.is_finite() && point.seconds > 0.0)
+                || point.events.len() != law.parameters.channels.len()
+            {
+                return Err("invalid conditional market exposure point".into());
+            }
+            law.parameters.baseline(&point.features)?;
+            total += point.seconds;
+        }
+        if !total.is_finite()
+            || (total - self.covered_seconds).abs() > 64.0 * f64::EPSILON * total.max(1.0)
+            || (self.points.is_empty() != (self.covered_seconds == 0.0))
+        {
+            return Err("conditional exposure total differs from its retained points".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementMarket {
+    basis_sha256: String,
+    trained_law_sha256: String,
+    trained_through: Watermark,
+}
+
+impl ReplacementMarket {
+    #[cfg(test)]
+    fn new(market: &MarketLaw) -> Result<Self> {
+        Ok(Self {
+            basis_sha256: market.basis_sha256()?,
+            trained_law_sha256: market.trained_law_sha256()?,
+            trained_through: market.evidence_cut().clone(),
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.trained_through.validate()?;
+        if !is_sha256(&self.basis_sha256) || !is_sha256(&self.trained_law_sha256) {
+            return Err("invalid replacement market identity".into());
+        }
+        Ok(())
+    }
+
+    pub fn covers(&self, market: &MarketLaw) -> Result<bool> {
+        if !market.evidence_cut().covers(&self.trained_through) {
+            return Ok(false);
+        }
+        Ok(market.trained_through.sequence > self.trained_through.sequence
+            || market.trained_law_sha256()? == self.trained_law_sha256
+        )
+    }
+
+    pub(crate) fn changes_basis(&self, market: &MarketLaw) -> Result<bool> {
+        Ok(market.basis_sha256()? != self.basis_sha256)
+    }
+}
+
+impl MarketLaw {
+    pub fn adaptive_joint(&self) -> bool {
+        self.parameters.connected_ladder()
+            && self.excitation_changes.len()==self.parameters.channels.len()
+            && self.excitation_changes.iter().all(|v|v.is_finite() && *v>=0.)
+            && self.parameters.imbalance_memory.rate().is_ok()
+            && self.features.as_slice() == MarketFeature::law(1)
+            && self.qualification.as_ref().is_some_and(|q| q.events > 0
+                && self.parameters.scored_ladder(q.channel_events.iter().copied())
+                && q.channel_events.iter().try_fold(0u64, |n, v| n.checked_add(*v)) == Some(q.events)
+                && q.exposure_seconds.is_finite() && q.exposure_seconds > 0.
+                && q.log_likelihood.is_finite())
+    }
+
+    /// A qualification-only publication advances evidence, not training.
+    pub fn evidence_cut(&self) -> &Watermark {
+        self.qualification.as_ref().map_or(&self.trained_through, |q| &q.scored_through)
+    }
+
+    /// Identity of a trained law across memory initialization and execution updates.
+    fn trained_law_sha256(&self) -> Result<String> {
+        crate::joint::controller::fingerprint(&(
+            "trained-market-law-v4",
+            (self.adaptive_updates,&self.excitation_changes),
+            (&self.information,&self.online_cross,&self.shape_covariance,&self.shape_null),
+            self.basis_sha256()?,
+            &self.parameters_sha256,
+            &self.trained_through,
+        ))
+    }
+
+    pub fn basis_sha256(&self) -> Result<String> {
+        let channels: Vec<_> = self.parameters.channels.iter()
+            .map(|channel| {
+                let bins: Vec<_> = channel.marks.bins.iter()
+                    .map(|bin| (bin.lower, bin.upper, bin.offset))
+                    .collect();
+                (channel.kind, channel.mark_scale, bins, channel.marks.tail_start, channel.marks.tail_offset)
+            })
+            .collect();
+        crate::joint::controller::fingerprint(&(
+            "market-observation-basis-v2",
+            &self.instrument,
+            self.time_origin_ns,
+            &self.features,
+            &self.parameters.beta,
+            channels,
+        ))
+    }
+
+    pub fn shares_memory_basis(&self, previous: &Self) -> bool {
+        self.matches_memory_basis(
+            &previous.instrument, previous.time_origin_ns, &previous.features, &previous.parameters,
+        )
+    }
+
+    /// State coordinates shared by installed laws and unpublished fits.
+    /// The observation fingerprint additionally binds mark bins and tails.
+    pub fn matches_memory_basis(
+        &self, instrument: &str, time_origin_ns: u64, features: &[MarketFeature], parameters: &Parameters,
+    ) -> bool {
+        self.instrument == instrument
+            && self.time_origin_ns == time_origin_ns
+            && self.features.as_slice() == features
+            && self.parameters.beta == parameters.beta
+            && self.parameters.channels.len() == parameters.channels.len()
+            && self.parameters.channels.iter().zip(&parameters.channels)
+                .all(|(new, old)| new.kind == old.kind && new.mark_scale == old.mark_scale)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.instrument.trim().is_empty()
+            || !is_sha256(&self.parameters_sha256)
+            || self.features.as_slice() != MarketFeature::law(1)
+        {
+            return Err("invalid market law identity or covariates".into());
+        }
+        self.parameters.validate(0.0, 10_000)?;
+        if !self.parameters.has_excitation() {
+            return Err("market law has no Hawkes excitation".into());
+        }
+        self.parameters.imbalance_memory.rate().map_err(|_| "market law lacks identifiable imbalance decay")?;
+        if self.parameters.beta.len() < 2 || self.parameters.beta.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("market law requires distinct ordered Hawkes decay scales".into());
+        }
+        self.conditional_exposure.validate(self)?;
+        if let Some(initialization) = &self.memory_initialization {
+            initialization.validate(
+                &self.parameters,
+                &self.parameters_sha256,
+                self.time_origin_ns,
+            )?;
+        }
+        if let Some(cut) = &self.prehistory_cut {
+            cut.validate()?;
+        }
+        if self.parameters.channels[0].weights.len() != self.features.len()
+            || self.features.len() != MARKET_COVARIATES + 1
+        {
+            return Err("market law weights do not match its covariates".into());
+        }
+        let dim = self.features.len() + self.parameters.channels.len() * self.parameters.beta.len();
+        let d=2*self.parameters.channels.len()+self.parameters.beta.len();
+        if self.shape_null.iter().any(|v|v.len()!=d || v.iter().any(|x|!x.is_finite()))
+            || self.shape_covariance.len()!=d || self.shape_covariance.iter().any(|r|r.len()!=d)
+            || self.shape_covariance.iter().enumerate().any(|(i,row)|row[i]<0. || row.iter().enumerate().any(|(j,x)|!x.is_finite() || *x!=self.shape_covariance[j][i])) {
+            return Err("invalid batch shape covariance".into());
+        }
+        if self.information.len() != self.parameters.channels.len() || self.information.iter().any(|r|
+            Some(r.len()) != dim.checked_mul(dim) || r.iter().any(|x| !x.is_finite())
+                || (0..dim).any(|j| r[j * dim + j] < 0. || r[j*dim..j*dim+j].iter().any(|&x| x != 0.))) {
+            return Err("missing or invalid online Hawkes information roots".into());
+        }
+        let n = self.information.len();
+        if self.online_cross.len() != n * (n + 1) / 2
+            || self.online_cross.iter().any(|r| Some(r.len()) != dim.checked_mul(dim)
+                || r.iter().any(|x| !x.is_finite())) {
+            return Err("invalid paired online score blocks".into());
+        }
+        for i in 0..n {
+            let diagonal = &self.online_cross[i*(i+1)/2+i];
+            if (0..dim).any(|j| diagonal[j*dim+j] < 0.
+                || (0..j).any(|k| diagonal[j*dim+k] != diagonal[k*dim+j])) {
+                return Err("invalid online target score covariance".into());
+            }
+        }
+        if !self.adaptive_joint() {
+            return Err("joint market law requires a scored adaptive ladder".into());
+        }
+        self.trained_through.validate()?;
+        if let Some(q) = &self.qualification {
+            q.scored_through.validate()?;
+            if !q.scored_through.covers(&self.trained_through)
+                || !q.exposure_seconds.is_finite()
+                || q.exposure_seconds <= 0.0
+                || !q.log_likelihood.is_finite()
+                || q.events == 0
+            {
+                return Err("invalid market qualification".into());
+            }
+        }
+        Ok(())
+    }
+    /// The channel of an aggregate trade whose aggressor is `side` (+1 a
+    /// buyer lifting the ask, −1 a seller hitting the bid).
+    pub fn channel_for_aggressor(&self, side: i8) -> Result<usize> {
+        let kind = match side {
+            1 => EventKind::ConsumeAsk,
+            -1 => EventKind::ConsumeBid,
+            _ => return Err("invalid aggressor side".into()),
+        };
+        self.parameters
+            .channels
+            .iter()
+            .position(|channel| channel.kind == kind)
+            .ok_or_else(|| "market law lacks the aggressor channel".into())
+    }
+    pub fn model_time(&self, at_ns: u64) -> Result<f64> {
+        model_time(self.time_origin_ns, at_ns)
+    }
+
+    /// Whether the market memory formed at `formed_ns` has its prehistory
+    /// cut evidence and `now_ns` is a valid cut after it: the omitted
+    /// prehistory then starts at its stationary conditional mean
+    /// (`PrehistoryInitialization`).
+    pub fn prehistory_cut_at(&self, formed_ns: Option<u64>, now_ns: u64) -> Result<()> {
+        let formed_ns = formed_ns.ok_or("market memory formation cut is unknown")?;
+        self.prehistory_cut.as_ref()
+            .filter(|cut| (cut.formed_from_ns..=cut.formed_through_ns).contains(&formed_ns))
+            .ok_or("market memory has no prehistory cut at its formation cut")?;
+        if now_ns < formed_ns {
+            return Err("decision precedes market memory formation".into());
+        }
+        self.model_time(now_ns)?;
+        self.model_time(formed_ns)?;
+        Ok(())
+    }
+}
+
+/// Seconds since the model's fixed time origin, exact to f64 over 2^53 ns.
+pub fn model_time(time_origin_ns: u64, at_ns: u64) -> Result<f64> {
+    let offset = at_ns
+        .checked_sub(time_origin_ns)
+        .ok_or("model timestamp precedes fixed time origin")?;
+    if offset > (1u64 << 53) {
+        return Err("model timestamp exceeds fixed-origin precision domain".into());
+    }
+    Ok(offset as f64 / 1e9)
+}
+
+/// Own-order lifecycle evidence the execution law rests on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionEvidence {
+    /// Best-quote changes of the canonical book not explained by an
+    /// aggregate trade, per side, and the covered seconds they were counted on.
+    pub touch_shifts: [u64; 2],
+    pub touch_shift_up: [u64; 2],
+    /// The joint law of a touch shift's marks over the same exposure: per
+    /// (best bid change, best ask change) in price atoms, the shift frames
+    /// with it, sorted; a frame changes at least one side.
+    pub touch_shift_marks: Vec<([i64; 2], u64)>,
+    /// Shift frames whose changes were not retained (earlier evidence).
+    pub touch_shift_unresolved: u64,
+    pub touch_exposure_seconds: f64,
+    pub tracked_orders: u64,
+    pub restricted_residence_seconds: Option<f64>,
+    pub through: Watermark,
+}
+
+/// The law of the external queue ahead of an own resting order leaving
+/// without a trade (final design §6, §12): a public base law and its
+/// private calibration.
+///
+/// Base law (public data only): every ordinary lot displayed at a touch
+/// level is removed without a trade at the same rate, the identifiable
+/// removed lots over the displayed lot-seconds of the best level of that
+/// side. "Identifiable" is the fall of the level that no aggregate trade
+/// at its price accounts for; a removal offset by an addition inside one
+/// depth update is not observable and not counted. It is the continuous
+/// form of the design's uniform (hypergeometric) allocation and a testable
+/// hypothesis, not a fact.
+///
+/// Calibration (own orders only): ω, the rate at which an external lot
+/// ahead of an own order leaves relative to one behind it. This one ω is
+/// the odds of the removal allocation of the queue belief (Fisher's
+/// noncentral hypergeometric law, `QueueBelief::remove`), the rate ratio of
+/// the forward law (a lot of a ahead in a level of L leaves at
+/// ωκL/(ωa + L − a)) and the parameter the labels estimate
+/// (`AheadRemovals`), from the removals ahead of own resting generations
+/// that their fills and the prints identify. Without informative private evidence the allocation is unknown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueRemovalLaw {
+    /// Removals per displayed lot and second at the best bid (0) and the
+    /// best ask (1), 1/s.
+    pub per_lot_second: [f64; 2],
+    /// ω: the removal rate of a lot ahead of an own order over that of a lot
+    /// behind it.
+    pub ahead_odds: f64,
+    pub evidence: QueueRemovalEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueRemovalEvidence {
+    pub pure_pairs: u64,
+    /// Exact-context prospective cohort, accumulated on actual accepted
+    /// generations. Its mixture is the L2 structural prediction; censored
+    /// generations and hidden intra-frame turnover keep separate support.
+    pub entry_cohorts: std::sync::Arc<[EntryCohort]>,
+    /// Identifiable removed lots at the best bid and ask, and the displayed
+    /// lot-seconds they were counted on.
+    pub removed_lots: [f64; 2],
+    pub lot_seconds: [f64; 2],
+    /// External lots added at the best bid and ask net of removals inside
+    /// one depth window (a lower estimate), and the seconds each best level
+    /// was followed: the addition rate of the visible level, lots/s.
+    pub added_lots: [f64; 2],
+    pub level_seconds: [f64; 2],
+    /// Positive-exposure distances in increasing order, per side.
+    /// Missing ticks carry no identified removal law.
+    pub depth: [Vec<DepthLevelEvidence>; 2],
+    /// Own resting generations whose label matured: those a fill reached
+    /// and those that ended unreached (left-censored).
+    pub reached_generations: u64,
+    pub unreached_generations: u64,
+    /// Generations with removal information (a positive expected count and
+    /// slope), and the weighted least-squares sums of θ = ln ω over them,
+    /// undiscounted: Σ h_obs and Σ J, which are Σ s·y/μ and Σ s²/μ where K is
+    /// exact (`QueueRemovalCalibration` in the Learner).
+    pub informative_generations: u64,
+    pub odds_score: f64,
+    pub odds_information: f64,
+    /// The private information behind `ahead_odds` (final design §12,
+    /// I′ = I₀ + ρ(I − I₀) + J): the prior exposure, the discounted exposure
+    /// and removals of the matured labels, and the forgetting rate η (1/s)
+    /// their own forward error gave.
+    pub information: CalibrationInformation,
+}
+
+/// The evolution of one displayed level behind the best (final design §3
+/// FIFO, the queue an order behind the touch waits in): over windows
+/// between two timed depth updates in which the level stayed at this
+/// distance behind the best, the best never reached it and no print was at
+/// its price, the external lots that left (a net fall: a lower estimate,
+/// as at the best) and the external lot-seconds displayed, and the
+/// external lots added (a net rise) over the seconds followed. Own lots
+/// are in neither.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepthLevelEvidence {
+    pub distance: u64,
+    pub removed_lots: f64,
+    pub lot_seconds: f64,
+    pub added_lots: f64,
+    pub level_seconds: f64,
+}
+
+/// Structural entry CDF and censoring at a local decision context.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntryCohort {
+    pub side: i8,
+    pub depth: i64,
+    pub offset_from_touch: i64,
+    pub amend: bool,
+    pub observed: u64,
+    pub accepted: u64,
+    /// Sum of conditional L2 bridge probabilities by ahead lots. Each path
+    /// is paired with its own exchange effect evidence before accumulation.
+    /// Unobserved accepted paths have no structural estimate.
+    pub bridge_mass: std::collections::BTreeMap<i64, f64>,
+    pub reached: u64,
+    pub censored: u64,
+}
+
+/// Discounted removal log odds are vector / information.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationInformation {
+    pub information: f64,
+    pub vector: f64,
+    /// η, 1/s: zero keeps every matured label.
+    pub forgetting_per_second: f64,
+    /// Matured labels consumed (each once).
+    pub labels: u64,
+}
+
+impl CalibrationInformation {
+    pub fn validate(&self) -> Result<()> {
+        if [self.information, self.forgetting_per_second].iter()
+            .any(|value| !(value.is_finite() && *value >= 0.0))
+            || !self.vector.is_finite()
+        {
+            return Err("invalid calibration information".into());
+        }
+        Ok(())
+    }
+}
+
+impl QueueRemovalLaw {
+    pub fn validate(&self) -> Result<()> {
+        let evidence = &self.evidence;
+        let mut previous = None;
+        for cohort in evidence.entry_cohorts.iter() {
+            let key = (cohort.side, cohort.depth, cohort.offset_from_touch, cohort.amend);
+            if previous.is_some_and(|last| last >= key) || !matches!(cohort.side, -1 | 1)
+                || cohort.depth < 0 || cohort.accepted == 0 || cohort.observed > cohort.accepted
+                || cohort.reached.saturating_add(cohort.censored) > cohort.accepted
+                || cohort.bridge_mass.iter().any(|(a, p)| *a < 0 || !p.is_finite() || *p < 0.0)
+                || (cohort.bridge_mass.values().sum::<f64>() - cohort.observed as f64).abs()
+                    > 1e-9 * (cohort.observed as f64).max(1.0) {
+                return Err("invalid FIFO entry cohort".into());
+            }
+            previous = Some(key);
+        }
+        if self.per_lot_second.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
+            || (evidence.informative_generations == 0 && evidence.pure_pairs == 0) || !(evidence.information.information > 0.)
+            || !(self.ahead_odds.is_finite() && self.ahead_odds > 0.0)
+            || evidence.removed_lots.iter().chain(&evidence.lot_seconds)
+                .chain(&evidence.added_lots).chain(&evidence.level_seconds)
+                .chain([&evidence.odds_information])
+                .any(|value| !(value.is_finite() && *value >= 0.0))
+            || !evidence.odds_score.is_finite()
+            || evidence.lot_seconds.iter().any(|exposure| *exposure <= 0.0)
+            || evidence.level_seconds.iter().any(|exposure| *exposure <= 0.0)
+            || evidence.depth.iter().any(|levels| {
+                levels.windows(2).any(|pair| pair[0].distance >= pair[1].distance)
+                    || levels.iter().any(|e| e.distance == 0 || e.lot_seconds <= 0.0 || e.level_seconds <= 0.0
+                        || [e.removed_lots, e.added_lots, e.lot_seconds, e.level_seconds].iter()
+                            .any(|v| !v.is_finite() || *v < 0.0))
+            })
+        {
+            return Err("invalid queue removal law".into());
+        }
+        evidence.information.validate()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOperation {
+    Post,
+    Cancel,
+    Amend,
+}
+
+impl CommandOperation {
+    /// Stable column order shared by request costs, latency laws, measured
+    /// delivery, and calibration. Protective reductions have no such law.
+    pub const fn index(self) -> usize {
+        match self { Self::Post => 0, Self::Cancel => 1, Self::Amend => 2 }
+    }
+
+    pub fn from_action(action: &crate::joint::control::Action) -> Option<Self> {
+        use crate::joint::control::Action;
+        match action {
+            Action::Post { .. } => Some(Self::Post),
+            Action::Cancel { .. } => Some(Self::Cancel),
+            Action::Amend { .. } => Some(Self::Amend),
+            Action::Reduce { .. } => None,
+        }
+    }
+}
+
+/// The own-execution law (final design §5): what the public aggressor
+/// stream does to an own passive order, as far as real own-order
+/// lifecycles identify it. Every unidentified quantity keeps its full
+/// support as an interval; nothing here is a default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionLaw {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub service: Option<PublicServiceLaw>,
+    /// How the queue ahead of an own order leaves without a trade. None
+    /// (Unknown) until the public depth has covered exposure.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub queue_removal: Option<QueueRemovalLaw>,
+    /// The command law (final design §6): for Post, Cancel and Amend, the
+    /// time from a decision cut to the venue's answer that proves the
+    /// effect, and the share of each answer. None only before the Learner
+    /// formed any law; an operation with no base law has no points.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub confirmation_latency: Option<ConfirmationLatencyLaw>,
+    /// The displayed depth an authorized reduction sweeps (final design
+    /// §5.2 terminal disposal). None (Unknown) before the Learner tracked it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub disposal_depth: Option<DisposalDepthLaw>,
+    /// Signed ledger field. New models leave it empty. The kernel observes real L2 paths.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub touch_depth: Option<TouchDepthLaw>,
+    /// Signed ledger field. No report clock can prove a missing execution.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub report_delay: Option<ReportDelayLaw>,
+    pub evidence: ExecutionEvidence,
+}
+
+/// Delays measured from matched public prints and private fill reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ReportDelayLaw {
+    Paired { reports: u64, immediate: u64, delayed_seconds: f64 },
+}
+
+impl ReportDelayLaw {
+    pub fn validate(&self) -> Result<()> {
+        let valid = match *self {
+            Self::Paired { reports, immediate, delayed_seconds } =>
+                reports > 0 && immediate <= reports
+                    && delayed_seconds.is_finite() && delayed_seconds >= 0.0
+                    && ((immediate < reports) == (delayed_seconds > 0.0)),
+        };
+        if !valid || self.rate().is_some_and(|rate| !rate.is_finite() || rate <= 0.0) {
+            return Err("invalid fill report delay law".into());
+        }
+        Ok(())
+    }
+
+    /// Inverse mean positive measured delay, per second.
+    pub fn rate(&self) -> Option<f64> {
+        match *self {
+            Self::Paired { reports, immediate, delayed_seconds } =>
+                (immediate < reports).then(|| (reports - immediate) as f64 / delayed_seconds),
+        }
+    }
+}
+
+/// The public law of the external whole lots displayed at the best level
+/// right after a market move of the best (own-caused moves excluded), per
+/// side (0 bid, 1 ask) and direction (0 improved, 1 worsened): atoms
+/// (lots, probability) with their observation counts. Its additions and
+/// removals between moves are `QueueRemovalEvidence::added_lots /
+/// level_seconds` and `QueueRemovalLaw::per_lot_second`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TouchDepthLaw {
+    pub lot_atoms: i64,
+    pub after_shift: [[Vec<(u64, f64)>; 2]; 2],
+    pub observations: [[u64; 2]; 2],
+}
+
+impl TouchDepthLaw {
+    pub fn validate(&self) -> Result<()> {
+        if self.lot_atoms <= 0 {
+            return Err("invalid touch depth basis".into());
+        }
+        for (laws, counts) in self.after_shift.iter().zip(&self.observations) {
+            for (law, &count) in laws.iter().zip(counts) {
+                let total: f64 = law.iter().map(|(_, probability)| probability).sum();
+                if (count == 0) != law.is_empty()
+                    || law.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+                    || law.iter().any(|(_, probability)| !(probability.is_finite() && *probability > 0.0))
+                    || (!law.is_empty() && (total - 1.0).abs() > 1e-9)
+                {
+                    return Err("invalid touch depth law".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+}
+
+/// The public law of the external displayed depth a reduce-only sweep takes
+/// (final design §5.2, the authorized disposal's executions): per reducing
+/// side (0 sells into the bids, 1 buys from the asks), over d = 0..=K whole
+/// lots (the last cell D ≥ K), with time-weighted fill probabilities and
+/// measured conditional sweep-cost enclosures. A side without evidence is
+/// unavailable; cost bounds are conditional on the model's observed support.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisposalDepthLaw {
+    pub tick_atoms: i64,
+    pub lot_atoms: i64,
+    pub sides: [Option<DisposalDepthSide>; 2],
+    /// κ, 1/s, learned from the prospective error.
+    pub forgetting_per_second: f64,
+}
+
+/// Immutable once published. Only the measured law is serialized.
+/// Rebuild the derived support exactly once on restore, then share it
+/// across simultaneous model snapshots and local valuation attempts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DisposalDepthSide(std::sync::Arc<IndexedDepth>);
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeasuredDepth {
+    probability: Vec<f64>,
+    cost_support: SweepCostSupport,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+struct IndexedDepth {
+    measured: MeasuredDepth,
+    #[serde(skip)]
+    positive: Vec<DepthPoint>,
+
+}
+
+#[derive(Debug, PartialEq)]
+struct DepthPoint {
+    lots: usize,
+    tail: f64,
+    moment_before: f64,
+}
+
+impl PartialEq for IndexedDepth {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.measured == other.measured
+    }
+}
+
+impl<'de> Deserialize<'de> for IndexedDepth {
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> std::result::Result<Self, D::Error> {
+        Self::build(MeasuredDepth::deserialize(reader)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl IndexedDepth {
+    fn build(measured: MeasuredDepth) -> Result<Self> {
+        let mass = &measured.probability;
+        let support = &measured.cost_support;
+        if mass.is_empty() || support.covered.len() != mass.len() || support.partial.len() != mass.len()
+            || support.maximum_request_lots >= mass.len()
+        { return Err("invalid disposal depth cells".into()); }
+        let (mut total, mut count) = (0.0, 0usize);
+        for &p in mass {
+            if !p.is_finite() || p < 0.0 { return Err("invalid disposal depth cells".into()); }
+            total += p;
+            count += usize::from(p > 0.0);
+        }
+        if (total - 1.0).abs() > 1e-9 { return Err("invalid disposal depth cells".into()); }
+
+        for cost in support.covered.iter().chain(&support.partial).flatten() {
+            cost.validate()?;
+            if cost.lower < 0.0 { return Err("negative disposal cost".into()); }
+
+        }
+        let mut positive = Vec::new();
+        positive.try_reserve_exact(count)
+            .map_err(|_| "disposal support allocation failed")?;
+        let mut moment = 0.0;
+        for (lots, &p) in mass.iter().enumerate().filter(|(_, p)| **p > 0.0) {
+            positive.push(DepthPoint { lots, tail: 0.0, moment_before: moment });
+            moment += lots as f64 * p;
+        }
+        // Never form a rare full fill by subtracting a near-one CDF.
+        let mut tail = 0.0;
+        for point in positive.iter_mut().rev() {
+            tail += mass[point.lots];
+            point.tail = tail;
+        }
+        Ok(Self { measured, positive })
+    }
+}
+
+impl DisposalDepthSide {
+    pub fn new(probability: Vec<f64>, cost_support: SweepCostSupport) -> Result<Self> {
+        IndexedDepth::build(MeasuredDepth { probability, cost_support })
+            .map(|index| Self(std::sync::Arc::new(index)))
+    }
+
+
+
+    /// E[min(D, lots)] with the censored last cell counted at K. This
+    /// is a lower bound beyond K, only used to plan calendar coverage.
+    pub(crate) fn capped_mean(&self, lots: u64) -> f64 {
+        let points = &self.0.positive;
+        let split = points.partition_point(|p| (p.lots as u64) < lots);
+        if let Some(p) = points.get(split) {
+            p.moment_before + lots as f64 * p.tail
+        } else {
+            let last = points.last().expect("validated positive depth mass");
+            last.moment_before + last.lots as f64 * last.tail
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepCostSupport {
+    /// Costs for requested m when D >= m, by m.
+    pub covered: Vec<Option<Interval>>,
+    /// Costs for filled d when D = d, by d.
+    pub partial: Vec<Option<Interval>>,
+    /// Largest sweep with measured depth resolution.
+    pub maximum_request_lots: usize,
+}
+
+impl DisposalDepthLaw {
+    pub fn validate(&self) -> Result<()> {
+        if self.tick_atoms <= 0 || self.lot_atoms <= 0
+            || !(self.forgetting_per_second.is_finite() && self.forgetting_per_second >= 0.0)
+        {
+            return Err("invalid disposal depth law basis".into());
+        }
+        // Both construction and deserialization validate each immutable side.
+        Ok(())
+    }
+
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandLawSource {
+    #[default]
+    Missing,
+    PlanningEnvelope { timeout_ns: u64, channel_samples: u64 },
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandLawBasis {
+    pub source: CommandLawSource,
+    pub own_samples: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmationLatencyLaw {
+    pub planning_seconds: [Vec<(f64, f64)>; 3],
+    pub basis: [CommandLawBasis; 3],
+}
+
+/// The accumulated log score gain of one candidate count (depths, mark
+/// bins) over the count in force, across formations, until the count in
+/// force changes. Each sample's difference d enters with the weight
+/// w = exp(−η·age) at the forgetting rate η its block has learned (final
+/// design §6.3), so an old sample counts less than a recent one: the
+/// samples taken, W = Σ w, W₂ = Σ w², S = Σ w d and Q = Σ w d², discounted
+/// to `at_ns`. With η = 0 every weight is one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoreGain {
+    pub samples: u64,
+    pub weight: f64,
+    pub weight_squared: f64,
+    pub sum: f64,
+    pub squares: f64,
+    pub at_ns: u64,
+}
+
+impl ScoreGain {
+    /// One sample's difference at `at_ns`, at forgetting rate `per_second`.
+    pub fn add(&mut self, at_ns: u64, difference: f64, per_second: f64) {
+        self.merge_at(Self {
+            samples: 1, weight: 1., weight_squared: 1., sum: difference,
+            squares: difference * difference, at_ns,
+        }, per_second);
+    }
+
+    /// Combine sufficient statistics discounted to each block's own
+    /// receipt clock. A block can represent one trade or a whole window.
+    pub fn merge_at(&mut self, other: Self, per_second: f64) {
+        let rate = if per_second.is_finite() && per_second > 0. { per_second } else { 0. };
+        let end = self.at_ns.max(other.at_ns);
+        let discount = |at| if at == end { 1. } else { (-rate * ((end - at) as f64 / 1e9)).exp() };
+        let left = discount(self.at_ns);
+        let right = discount(other.at_ns);
+        self.samples = self.samples.saturating_add(other.samples);
+        self.weight = left * self.weight + right * other.weight;
+        self.weight_squared = left * left * self.weight_squared + right * right * other.weight_squared;
+        self.sum = left * self.sum + right * other.sum;
+        self.squares = left * self.squares + right * other.squares;
+        self.at_ns = end;
+    }
+
+    /// The effective number of samples, W²/W₂.
+    pub fn effective_samples(&self) -> f64 {
+        crate::joint::statistics::kish_size(self.weight, self.weight_squared)
+    }
+
+    /// The standard error of the weighted sum S: with the weighted variance
+    /// v = Q/W − (S/W)² and n = W²/W₂, √(W₂ v n/(n − 1)) (for unit weights
+    /// √(n/(n − 1) Σ (d − d̄)²)); None at most one effective sample.
+    pub fn standard_error(&self) -> Option<f64> {
+        let n = self.effective_samples();
+        (n > 1.0 && self.weight > 0.0).then(|| {
+            let mean = self.sum / self.weight;
+            let variance = (self.squares / self.weight - mean * mean).max(0.0);
+            (self.weight_squared * variance * n / (n - 1.0)).sqrt()
+        })
+    }
+
+    /// Whether the gain is positive beyond its standard error.
+    pub fn established(&self) -> bool {
+        self.standard_error().is_some_and(|error| self.sum > 0.0 && self.sum > error)
+    }
+}
+
+impl ConfirmationLatencyLaw {
+    pub(crate) fn clock(&self, op: usize) -> &[(f64, f64)] {
+        match self.basis[op].source {
+            CommandLawSource::PlanningEnvelope { .. } => &self.planning_seconds[op],
+            CommandLawSource::Missing => &[],
+        }
+    }
+    fn same_prediction(&self, other: &Self) -> bool {
+        (0..3).all(|i| {
+            self.clock(i) == other.clock(i) && self.basis[i].source == other.basis[i].source
+        })
+    }
+    pub fn validate(&self) -> Result<()> {
+        for rows in &self.planning_seconds {
+            if rows.windows(2).any(|w| w[0].0 >= w[1].0)
+                || rows
+                    .iter()
+                    .any(|&(t, w)| !t.is_finite() || t <= 0. || !w.is_finite() || w <= 0.)
+            {
+                return Err("invalid measured clock".into());
+            }
+        }
+        for (op, b) in self.basis.iter().enumerate() {
+            let valid = match b.source {
+                CommandLawSource::Missing => self.planning_seconds[op].is_empty(),
+                CommandLawSource::PlanningEnvelope { timeout_ns, channel_samples } => {
+                    timeout_ns > 0 && channel_samples > 0 && !self.planning_seconds[op].is_empty()
+                        && (self.planning_seconds[op].iter().map(|(_,w)| *w).sum::<f64>() - 1.).abs()
+                            <= f64::EPSILON * self.planning_seconds[op].len() as f64
+                }
+            };
+            if !valid {
+                return Err("inconsistent command observations".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionLaw {
+    pub(crate) fn check_depth_units(&self, tick: i64, lot: i64) -> Result<()> {
+        if tick <= 0 || lot <= 0
+            || self.disposal_depth.as_ref().is_some_and(|law| law.tick_atoms != tick || law.lot_atoms != lot)
+            || self.touch_depth.as_ref().is_some_and(|law| law.lot_atoms != lot)
+        {
+            return Err("execution depth measurements disagree with contract units".into());
+        }
+        Ok(())
+    }
+
+    // Compare actual generator rates, not the raw exposure counters.
+    fn same_level_rates(&self, other: &Self) -> bool {
+        let (a,b) = match (&self.queue_removal, &other.queue_removal) {
+            (None,None) => return true,
+            (Some(a),Some(b)) => (a,b),
+            _ => return false,
+        };
+        let (x,y) = (&a.evidence,&b.evidence);
+        a.ahead_odds == b.ahead_odds && a.per_lot_second == b.per_lot_second
+            && (0..2).all(|side| {
+                x.added_lots[side] / x.level_seconds[side] == y.added_lots[side] / y.level_seconds[side]
+                    && x.depth[side].len() == y.depth[side].len()
+                    && x.depth[side].iter().zip(&y.depth[side]).all(|(l,r)| {
+                        l.distance == r.distance
+                            && l.removed_lots / l.lot_seconds == r.removed_lots / r.lot_seconds
+                            && l.added_lots / l.level_seconds == r.added_lots / r.level_seconds
+                    })
+            })
+    }
+
+    /// Keep a validated law installed when fresh evidence leaves its execution
+    /// parameters and applicability unchanged.
+    pub fn same_execution_parameters(&self, other: &Self) -> bool {
+        self.same_public_rates(other) && self.same_command_parameters(other)
+    }
+
+    /// The moving public evidence compared independently of private
+    /// predictions when deciding whether a refresh is necessary.
+    pub fn same_public_rates(&self, other: &Self) -> bool {
+        self.same_level_rates(other)
+            && self.evidence.touch_shifts == other.evidence.touch_shifts
+            && self.evidence.touch_shift_up == other.evidence.touch_shift_up
+            && self.evidence.touch_shift_marks == other.evidence.touch_shift_marks
+            && self.evidence.touch_shift_unresolved == other.evidence.touch_shift_unresolved
+            && self.evidence.touch_exposure_seconds == other.evidence.touch_exposure_seconds
+    }
+
+    /// Compare command, execution and depth predictions. The
+    /// queue-removal rate and evidence move with every ticker. Its rate is
+    /// compared in `same_execution_parameters`, and the learner keeps a model
+    /// whose removal law moved only there with its private ahead odds equal.
+    /// Comparing the whole law here rebuilt and switched the model at every
+    /// cut (Tokyo 2026-12-13: 580 switches in 3 minutes, each differing only
+    /// in `queue_removal` evidence and the build cut).
+    pub fn same_command_parameters(&self, other: &Self) -> bool {
+        // Compare the functions read by the kernel. Observation counts
+        // stay on the frozen law for recovery checks (missing_from), and
+        // advance independently in the learner's current cut.
+        // A change in identifiability switches rank integration between a
+        // posterior and a support envelope even when the fitted odds stay equal.
+        let identified = |law: &Self| law.queue_removal.as_ref()
+            .is_some_and(|q| q.evidence.information.information > 0.);
+        identified(self) == identified(other)
+            && self.evidence.restricted_residence_seconds == other.evidence.restricted_residence_seconds
+            && self.evidence.tracked_orders == other.evidence.tracked_orders
+            && self.service == other.service
+            && self.disposal_depth == other.disposal_depth
+            && match (&self.confirmation_latency, &other.confirmation_latency) {
+                (Some(a), Some(b)) => a.same_prediction(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(service) = &self.service { service.validate()?; }
+        if let Some(removal) = &self.queue_removal {
+            removal.validate()?;
+        }
+        if let Some(latency) = &self.confirmation_latency {
+            latency.validate()?;
+        }
+        if let Some(delay) = &self.report_delay {
+            delay.validate()?;
+        }
+        if let Some(depth) = &self.disposal_depth { depth.validate()?; }
+        if let Some(touch) = &self.touch_depth { touch.validate()?; }
+        if (self.evidence.tracked_orders>0)!=self.evidence.restricted_residence_seconds.is_some()
+            || self.evidence.restricted_residence_seconds.is_some_and(|v|!v.is_finite() || v<=0.)
+            || !self.evidence.touch_exposure_seconds.is_finite()
+            || self.evidence.touch_exposure_seconds < 0.0
+        {
+            return Err("invalid execution evidence".into());
+        }
+        self.evidence.through.validate()?;
+        Ok(())
+    }
+}
+
+/// The market states the model was calibrated on. A decision outside it
+/// is `Unknown`, never extrapolated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketSupport {
+    pub minimum_mark_ticks: i64,
+    pub maximum_mark_ticks: i64,
+}
+impl MarketSupport {
+    /// The support the exchange's price rules allow: every Mark tick from
+    /// the first positive tick at or above `min_price` to the tick floor of
+    /// `max_price` (0: no maximum, the largest tick an i64 price holds).
+    /// Derived, never configured (closeout contract §2.1).
+    pub fn of_limits(limits: &crate::rules::LimitRules) -> Result<Self> {
+        limits.validate()?;
+        let tick = limits.units.tick;
+        let first = (limits.min_price + tick - 1) / tick;
+        let last = if limits.max_price == 0 { i64::MAX } else { limits.max_price } / tick;
+        let support = Self { minimum_mark_ticks: first.max(1), maximum_mark_ticks: last };
+        support.validate()?;
+        Ok(support)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.minimum_mark_ticks <= 0
+            || self.maximum_mark_ticks < self.minimum_mark_ticks
+        {
+            return Err("invalid market support".into());
+        }
+        Ok(())
+    }
+}
+
+/// One released model, identified by its SHA-256 (`Model::sha256`).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    /// The identity, computed once per value (never serialized).
+    #[serde(skip)]
+    sha256_cache: std::sync::OnceLock<String>,
+    /// `MarketLaw::basis_sha256` of `market`, computed once per value (never
+    /// serialized). Read at every Official-Mark receipt and control check.
+    #[serde(skip)]
+    basis_sha256_cache: std::sync::OnceLock<String>,
+    /// `ControlSnapshot::market_scope` of this model, computed once per value.
+    #[serde(skip)]
+    market_scope_cache: std::sync::OnceLock<String>,
+    pub schema_version: u32,
+    /// Fingerprint of the Core contract the model was built for.
+    pub contract_sha256: String,
+    pub market: MarketLaw,
+    /// Public price evidence at built_through. Unavailable evidence does
+    /// not prevent the market learner from installing its first memory.
+    pub public_response: Result<std::sync::Arc<crate::joint::response::PriceResponse>>,
+    pub execution: ExecutionLaw,
+    pub support: MarketSupport,
+    /// Background evidence review time, independent of operating validity.
+    pub review_at_ns: u64,
+    pub built_through: Watermark,
+    /// The Core's admission of its FIFO filter expansions, measured when the
+    /// model was published (`QueueFilterBudget`); None before a measurement:
+    /// every expansion is then refused and queue laws are Unknown.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub queue_filter_budget: Option<QueueFilterBudget>,
+}
+
+/// The resources the Core may spend on the conditional FIFO expansions of
+/// one event (`control::execution`, final design §7: budgets from measured
+/// resources, checked before allocation, frozen with the published model so
+/// expansion bounds stay fixed). The unit of both is one successor
+/// entry of an expansion (`bytes_per_state` bytes):
+/// * `states`: entries alive at once, floor(B / bytes_per_state()) for the
+///   Core's measured memory share B;
+/// * `work`: entries formed per event, the measured expansion throughput
+///   (entries per CPU second) times the event's share of the decision
+///   latency objective.
+/// An expansion whose size, computed before it is formed, exceeds either
+/// leaves that order's queue law Unknown; nothing is truncated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueFilterBudget {
+    pub states: u64,
+    pub work: u64,
+}
+
+impl QueueFilterBudget {
+    /// Bytes of one successor entry: the largest entry any expansion forms
+    /// (the window enumeration's (state, queue ahead, mass) and the entry
+    /// bridge's (state, mass)).
+    pub fn bytes_per_state() -> usize {
+        std::mem::size_of::<((i64, i64, i64), i64, i64, f64)>()
+            .max(std::mem::size_of::<((i64, Option<i64>, i64, i64, i64), f64)>())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.states == 0 || self.work == 0 {
+            return Err("queue filter budget without room".into());
+        }
+        Ok(())
+    }
+}
+// A value clone can be edited before publication. Only Arc clones may
+// share identities computed from an immutable publication.
+impl Clone for Model {
+    fn clone(&self) -> Self {
+        Self {
+            sha256_cache: Default::default(),
+            basis_sha256_cache: Default::default(),
+            market_scope_cache: Default::default(),
+            schema_version: self.schema_version,
+            contract_sha256: self.contract_sha256.clone(),
+            market: self.market.clone(),
+            public_response: self.public_response.clone(),
+            execution: self.execution.clone(),
+            support: self.support.clone(),
+            review_at_ns: self.review_at_ns,
+            built_through: self.built_through.clone(),
+            queue_filter_budget: self.queue_filter_budget,
+        }
+    }
+}
+
+impl PartialEq for Model {
+    fn eq(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.contract_sha256 == other.contract_sha256
+            && self.public_response == other.public_response
+            && self.market == other.market
+            && self.execution == other.execution
+            && self.support == other.support
+            && self.review_at_ns == other.review_at_ns
+            && self.built_through == other.built_through
+            && self.queue_filter_budget == other.queue_filter_budget
+    }
+}
+impl Model {
+    /// A validated model bounds its component evidence by its publication cut.
+    pub fn evidence_covered_by(&self, cut: &Watermark) -> bool {
+        cut.covers(&self.built_through)
+    }
+
+    /// Compare model evidence already attributed to the same deployment WAL.
+    pub fn covers_model_evidence(&self, previous: &Self) -> bool {
+        self.built_through.covers(&previous.built_through)
+            && self.market.trained_through.covers(&previous.market.trained_through)
+            && self.market.evidence_cut().covers(previous.market.evidence_cut())
+            && self.execution.evidence.through.covers(&previous.execution.evidence.through)
+    }
+
+    /// Whether the two models state the same economic law: the same market
+    /// parameters on the same memory basis, the same execution parameters,
+    /// support and contract. They may differ in their
+    /// evidence cuts (built, trained, scored through), their market memory
+    /// initialization and their execution evidence counts, none of which a
+    /// decision on an installed memory reads.
+    pub fn same_economic_law(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.contract_sha256 == other.contract_sha256
+            && self.public_response == other.public_response
+            // The review time is not part of the law: a later re-read of
+            // the same evidence changes nothing a decision reads.
+            && self.support == other.support
+            && self.market.parameters_sha256 == other.market.parameters_sha256
+            && self.market.shares_memory_basis(&other.market)
+            && self.market.conditional_exposure.same_support(&other.market.conditional_exposure)
+            && self.queue_filter_budget == other.queue_filter_budget
+            && self.execution.same_execution_parameters(&other.execution)
+    }
+
+    /// Assemble a model; the identity is computed on first use.
+    pub fn new(
+        contract_sha256: String,
+        market: MarketLaw,
+        execution: ExecutionLaw,
+        support: MarketSupport,
+        review_at_ns: u64,
+        built_through: Watermark,
+    ) -> Self {
+        Self {
+            sha256_cache: std::sync::OnceLock::new(),
+            basis_sha256_cache: std::sync::OnceLock::new(),
+            market_scope_cache: std::sync::OnceLock::new(),
+            schema_version: MODEL_SCHEMA_VERSION,
+            public_response: Err("public impact not identified".into()),
+            contract_sha256,
+            market,
+            execution,
+            support,
+            review_at_ns,
+            built_through,
+            queue_filter_budget: None,
+        }
+    }
+    pub fn supported_schema(&self) -> bool {
+        // The first normalized publications still carried version 102.
+        // PriceResponse requires normalized_cluster_products and rejects
+        // the legacy raw field. Keep the original bytes and identity on replay.
+        self.schema_version == MODEL_SCHEMA_VERSION
+            || (self.schema_version == 102 && self.public_response.is_ok())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.supported_schema() || !is_sha256(&self.contract_sha256) {
+            return Err("unsupported model schema or contract identity".into());
+        }
+        self.market.validate()?;
+        match &self.public_response {
+            Ok(response) => {
+                response.validate()?;
+                if response.market_parameters_sha256 != self.market.parameters_sha256
+                    || response.classes.iter().flatten().any(|c|c.tilt.len()!=self.market.features.len())
+                    || !response.operator(&self.market.parameters)?.defect.is_finite() {
+                    return Err("public impact does not match the installed market law".into());
+                }
+            }
+            Err(reason) if reason.is_empty() => return Err("missing public response explanation".into()),
+            Err(_) => {}
+        }
+        self.execution.validate()?;
+        self.support.validate()?;
+        self.built_through.validate()?;
+        if let Some(budget) = &self.queue_filter_budget {
+            budget.validate()?;
+        }
+        if !self.built_through.covers(&self.market.trained_through)
+            || !self.built_through.covers(&self.market.conditional_exposure.through)
+            || !self.built_through.covers(&self.execution.evidence.through)
+            || self.market.qualification.as_ref().is_some_and(|proof| {
+                !self.built_through.covers(&proof.scored_through)
+            })
+        {
+            return Err("model evidence follows its publication cut".into());
+        }
+        if self.market.prehistory_cut.as_ref().is_some_and(|bound| {
+            !self.built_through.covers(&bound.through)
+        }) {
+            return Err("model residual bound follows its publication cut".into());
+        }
+        if self.market.memory_initialization.as_ref().is_some_and(|initialization| {
+            !self.built_through.covers(&initialization.through)
+        }) {
+            return Err("model memory initialization follows its publication cut".into());
+        }
+        if self.review_at_ns <= self.market.time_origin_ns {
+            return Err("model evidence review must follow its clock origin".into());
+        }
+        Ok(())
+    }
+    /// The model with its journal encoding, serialized once: its identity
+    /// (`sha256`) is the digest of that same text and is kept with it.
+    pub fn encoded(self: std::sync::Arc<Self>) -> Result<crate::engine::Encoded<Self>> {
+        let encoded = crate::engine::Encoded::of(self)?;
+        let digest = encoded.sha256();
+        if encoded.sha256_cache.get_or_init(|| digest.clone()) != &digest {
+            return Err("model changed after its identity was computed".into());
+        }
+        Ok(encoded)
+    }
+    pub fn sha256(&self) -> Result<String> {
+        if let Some(cached) = self.sha256_cache.get() {
+            return Ok(cached.clone());
+        }
+        let hash = crate::joint::controller::fingerprint(self)?;
+        let _ = self.sha256_cache.set(hash.clone());
+        Ok(hash)
+    }
+    /// `self.market.basis_sha256()`, cached like `sha256`: the same digest.
+    pub fn market_basis_sha256(&self) -> Result<String> {
+        if let Some(cached) = self.basis_sha256_cache.get() {
+            return Ok(cached.clone());
+        }
+        let hash = self.market.basis_sha256()?;
+        let _ = self.basis_sha256_cache.set(hash.clone());
+        Ok(hash)
+    }
+    /// `ControlSnapshot::market_scope(self)`, cached like `sha256`.
+    pub(crate) fn market_scope_sha256(&self, compute: impl FnOnce() -> Result<String>) -> Result<String> {
+        if let Some(cached) = self.market_scope_cache.get() {
+            return Ok(cached.clone());
+        }
+        let hash = compute()?;
+        let _ = self.market_scope_cache.set(hash.clone());
+        Ok(hash)
+    }
+    pub fn model_time(&self, at_ns: u64) -> Result<f64> {
+        self.market.model_time(at_ns)
+    }
+}
+
+#[test]
+fn qualification_advances_evidence_without_retraining_or_rebasing() {
+    let mut parameters = crate::joint::response::conditional_flow_tests::parameters();
+    parameters.beta.push(3.);
+    parameters.channels = EventKind::ladder(1).map(|kind| crate::joint::hawkes::Channel {
+        kind, ..parameters.channels[0].clone()
+    }).collect();
+    parameters.mean_baseline.resize(12, parameters.mean_baseline[0]);
+    parameters.excitation = vec![vec![vec![0.001, 0.001]; 12]; 12];
+    let hash = crate::joint::controller::fingerprint(&parameters).unwrap();
+    let cut = |sequence, c: &str| Watermark { sequence, chain_sha256: c.repeat(64) };
+    let mut law = MarketLaw {
+        time_origin_ns: 1,
+        instrument: "SOLUSDC".into(),
+        parameters,
+        parameters_sha256: hash.clone(),
+        conditional_exposure: ConditionalExposureEvidence::empty(hash, cut(5, "a")),
+        features: MarketFeature::law(1).to_vec(),
+        trained_through: cut(5, "a"),
+        adaptive_updates: 1,
+        excitation_changes: vec![1.; 12],
+        shape_covariance: vec![vec![0.;26];26],
+        shape_null: Vec::new(),
+        online_cross: std::sync::Arc::new(vec![vec![0.;26*26];78]),
+        information: vec![(0..26*26).map(|i| if i%27==0 {1.} else {0.}).collect();12],
+        qualification: Some(MarketQualification {
+            channel_events: vec![1; 12], events: 12, exposure_seconds: 0.5,
+            log_likelihood: -1., scored_through: cut(5, "a"),
+        }),
+        memory_initialization: None,
+        prehistory_cut: None,
+    };
+    law.validate().unwrap();
+    // A covered quiet channel need not move its excitation or receive a
+    // prospective event. Losing either aggressor direction is different.
+    let mut singular = law.clone();
+    singular.information[0][0] = 0.;
+    singular.validate().unwrap();
+    std::sync::Arc::make_mut(&mut singular.online_cross).pop();
+    assert!(singular.validate().is_err());
+    let mut quiet = law.clone();
+    quiet.excitation_changes[0] = 0.;
+    let q = quiet.qualification.as_mut().unwrap();
+    q.channel_events[2..].fill(0);
+    q.events = 2;
+    quiet.validate().unwrap();
+    let q = quiet.qualification.as_mut().unwrap();
+    q.channel_events[1] = 0;
+    q.events = 1;
+    assert!(quiet.validate().is_err());
+    let mut stale = law.clone();
+    stale.features = MarketFeature::law(2).to_vec();
+    assert!(!stale.adaptive_joint());
+    assert!(stale.validate().is_err());
+    let mut missing = law.clone();
+    missing.parameters.imbalance_memory = Default::default();
+    missing.parameters_sha256 = crate::joint::controller::fingerprint(&missing.parameters).unwrap();
+    missing.conditional_exposure = ConditionalExposureEvidence::empty(missing.parameters_sha256.clone(), cut(5, "a"));
+    assert!(!missing.adaptive_joint());
+    assert!(missing.validate().unwrap_err().contains("imbalance decay"));
+    let target = ReplacementMarket::new(&law).unwrap();
+    let seed = law.clone();
+    law.qualification = Some(MarketQualification {
+        channel_events: vec![1; 12], events: 12, exposure_seconds: 1., log_likelihood: -1.,
+        scored_through: cut(8, "b"),
+    });
+    law.validate().unwrap();
+    assert_eq!(law.trained_through, seed.trained_through);
+    assert_eq!(law.evidence_cut(), &cut(8, "b"));
+    assert!(target.covers(&law).unwrap());
+    assert!(!ReplacementMarket::new(&law).unwrap().covers(&seed).unwrap());
+    assert!(law.shares_memory_basis(&seed));
+    let mut changed = law.clone();
+    changed.parameters.channels[0].weights[0] += 0.5;
+    changed.parameters.excitation[0][1][0] += 0.1;
+    assert!(changed.shares_memory_basis(&law));
+    changed.parameters_sha256 = crate::joint::controller::fingerprint(&changed.parameters).unwrap();
+    assert!(!target.covers(&changed).unwrap());
+    changed = law.clone();
+    changed.parameters.beta[0] *= 2.;
+    assert!(!changed.shares_memory_basis(&law));
+    changed = law.clone();
+    changed.parameters.channels[0].mark_scale *= 2.;
+    assert!(!changed.shares_memory_basis(&law));
+    law.qualification.as_mut().unwrap().scored_through = cut(5, "b");
+    assert!(law.validate().is_err());
+    law.qualification.as_mut().unwrap().scored_through = cut(4, "a");
+    assert!(law.validate().is_err());
+}
+
+impl Model {
+    pub fn placement_evidence(&self) -> bool {
+        self.execution
+            .confirmation_latency
+            .as_ref()
+            .is_some_and(|law| [0, 1].into_iter().all(|op| !law.clock(op).is_empty()))
+    }
+    pub(crate) fn service_seconds(&self) -> Option<f64> {
+        let e = &self.execution.evidence;
+        if e.tracked_orders==0 {return None;}
+        let seconds=e.restricted_residence_seconds?;
+        (seconds.is_finite() && seconds > 0.).then_some(seconds)
+    }
+}
+
+#[test]
+fn operation_samples_only_identify_the_measured_operation() {
+    let mut law = ConfirmationLatencyLaw::default();
+    assert!(law.clock(0).is_empty());
+    law.basis[0].source = CommandLawSource::PlanningEnvelope { timeout_ns: 30_000_000, channel_samples: 1 };
+    law.basis[0].own_samples = 1;
+    law.planning_seconds[0].push((0.021, 1.));
+    law.validate().unwrap();
+    assert_eq!(law.clock(0)[0].0, 0.021);
+    assert!(law.clock(1).is_empty());
+    assert!(law.planning_seconds[1].is_empty());
+}

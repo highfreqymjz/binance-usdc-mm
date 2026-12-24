@@ -1,0 +1,28 @@
+{
+  "bid": {
+    "crossed": 65,
+    "lost_or_censored": 40,
+    "prior_exhausted": 2,
+    "eligible": 23,
+    "keep_first": 5,
+    "restart_first": 1,
+    "additional": 4,
+    "keep_unit_ticks": -1.4130434782608696,
+    "restart_unit_ticks": -1.608695652173913,
+    "extra_unit_ticks": 0.1956521739130435,
+    "extra_volume_lots": 7298
+  },
+  "ask": {
+    "crossed": 75,
+    "lost_or_censored": 57,
+    "prior_exhausted": 1,
+    "eligible": 17,
+    "keep_first": 6,
+    "restart_first": 0,
+    "additional": 6,
+    "keep_unit_ticks": 0.38235294117647056,
+    "restart_unit_ticks": 0.3235294117647059,
+    "extra_unit_ticks": 0.058823529411764705,
+    "extra_volume_lots": 20142
+  }
+}

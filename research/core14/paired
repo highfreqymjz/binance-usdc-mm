@@ -1,0 +1,88 @@
+previous
+
+running 1 test
+test engine::replay_public_cuts has been running for over 60 seconds
+clone ns count=366245 p50=1500 p99=2125 max=956417 sum=580638183
+total ns count=366245 p50=6834 p99=76833 max=76754458 sum=41812821865
+install ns count=867 p50=47521708 p99=67510292 max=76754458 sum=38493283699
+public ns count=365292 p50=6833 p99=59584 max=9123583 sum=3317947286
+other ns count=86 p50=4750 p99=1152833 max=1152833 sum=1590880
+identity within total ns count=867 sum=35325824137
+records installs decisions health=[366245, 867, 0, 1] last=366248
+clone ns count=366245 p50=1500 p99=2000 max=902333 sum=571754690
+total ns count=366245 p50=6708 p99=76792 max=658632083 sum=42752241524
+install ns count=867 p50=46501875 p99=88860083 max=658632083 sum=39326326542
+public ns count=365292 p50=6708 p99=59375 max=39331083 sum=3425477022
+other ns count=86 p50=4667 p99=34750 max=34750 sum=437960
+identity within total ns count=867 sum=35902564583
+records installs decisions health=[366245, 867, 0, 1] last=366248
+test engine::replay_public_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 179 filtered out; finished in 137.05s
+
+current
+
+running 1 test
+test engine::replay_public_cuts has been running for over 60 seconds
+clone ns count=366245 p50=1542 p99=3875 max=8224334 sum=638035930
+total ns count=366245 p50=6792 p99=86041 max=119281667 sum=42785281372
+install ns count=867 p50=48196458 p99=71131625 max=119281667 sum=39290750577
+public ns count=365292 p50=6792 p99=68500 max=11480459 sum=3493861925
+other ns count=86 p50=4958 p99=229209 max=229209 sum=668870
+identity within total ns count=867 sum=36000749004
+records installs decisions health=[366245, 867, 0, 1] last=366248
+clone ns count=366245 p50=1542 p99=3208 max=273125 sum=601473802
+total ns count=366245 p50=6792 p99=84875 max=159750000 sum=42700337143
+install ns count=867 p50=48341542 p99=71903667 max=159750000 sum=39283982351
+public ns count=365292 p50=6792 p99=67292 max=11444916 sum=3415849746
+other ns count=86 p50=4791 p99=36917 max=36917 sum=505046
+identity within total ns count=867 sum=36051850858
+records installs decisions health=[366245, 867, 0, 1] last=366248
+test engine::replay_public_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 179 filtered out; finished in 184.99s
+
+current
+
+running 1 test
+test engine::replay_public_cuts has been running for over 60 seconds
+clone ns count=366245 p50=1458 p99=2667 max=121584 sum=563893223
+total ns count=366245 p50=6584 p99=81083 max=100186917 sum=42057145750
+install ns count=867 p50=47871458 p99=69434833 max=100186917 sum=38751592583
+public ns count=365292 p50=6584 p99=64625 max=641000 sum=3305071087
+other ns count=86 p50=4709 p99=48167 max=48167 sum=482080
+identity within total ns count=867 sum=35554674792
+records installs decisions health=[366245, 867, 0, 1] last=366248
+clone ns count=366245 p50=1459 p99=2958 max=711250 sum=577283850
+total ns count=366245 p50=6667 p99=85541 max=108474917 sum=42488302779
+install ns count=867 p50=48248583 p99=75954333 max=108474917 sum=39123418529
+public ns count=365292 p50=6667 p99=67000 max=1854334 sum=3364432368
+other ns count=86 p50=4667 p99=31125 max=31125 sum=451882
+identity within total ns count=867 sum=35892698207
+records installs decisions health=[366245, 867, 0, 1] last=366248
+test engine::replay_public_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 179 filtered out; finished in 182.28s
+
+previous
+
+running 1 test
+test engine::replay_public_cuts has been running for over 60 seconds
+clone ns count=366245 p50=1458 p99=2584 max=2968208 sum=563501960
+total ns count=366245 p50=6708 p99=84125 max=181236875 sum=42586648941
+install ns count=867 p50=48611334 p99=69257334 max=181236875 sum=39207134522
+public ns count=365292 p50=6708 p99=65709 max=4953667 sum=3378126502
+other ns count=86 p50=4750 p99=962084 max=962084 sum=1387917
+identity within total ns count=867 sum=35959784531
+records installs decisions health=[366245, 867, 0, 1] last=366248
+clone ns count=366245 p50=1417 p99=2209 max=144375 sum=553106549
+total ns count=366245 p50=6584 p99=80625 max=181734083 sum=41936478938
+install ns count=867 p50=47849000 p99=68946958 max=181734083 sum=38646744348
+public ns count=365292 p50=6584 p99=63459 max=841791 sum=3289277337
+other ns count=86 p50=4667 p99=42166 max=42166 sum=457253
+identity within total ns count=867 sum=35469482885
+records installs decisions health=[366245, 867, 0, 1] last=366248
+test engine::replay_public_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 179 filtered out; finished in 135.25s
+
