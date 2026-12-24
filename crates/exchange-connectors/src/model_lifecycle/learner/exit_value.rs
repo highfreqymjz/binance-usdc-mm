@@ -271,12 +271,15 @@ impl ExitDepthLaw {
 
     /// Whether the depth observed since refutes what a solve reads of the
     /// `published` law: its units, the sides it covers and the sweeps it
-    /// plans for the funded lots. The time shares behind them move with
-    /// every credited profile and ask for nothing by themselves.
-    pub(super) fn refutes(&self, published: Option<&mm_core::control::model::DisposalDepthLaw>) -> bool {
-        let lots = self.needed.map_or(1, |lots| lots.max(1) as u64);
+    /// plans for the lots funded now (`needed` only grows, so it can exceed
+    /// them). The time shares behind them move with every credited profile
+    /// and ask for nothing by themselves.
+    pub(super) fn refutes(
+        &self, published: Option<&mm_core::control::model::DisposalDepthLaw>, funded_lots: Option<u64>,
+    ) -> bool {
         let read = |law: &mm_core::control::model::DisposalDepthLaw|
-            (law.tick_atoms, law.lot_atoms, law.sides.each_ref().map(Option::is_some), law.rounds(lots));
+            (law.tick_atoms, law.lot_atoms, law.sides.each_ref().map(Option::is_some),
+                funded_lots.map(|lots| law.rounds(lots)));
         self.published().as_ref().map(read) != published.map(read)
     }
 
@@ -665,8 +668,32 @@ fn time_on_the_same_depth_does_not_refute_the_disposal_law() {
     // Mean 1.75 of 2 lots: two sweeps.
     let law = observed([0., 1., 3.]).published();
     assert!(law.is_some());
-    assert!(!observed([0., 1., 4.]).refutes(law.as_ref()));
+    assert!(!observed([0., 1., 4.]).refutes(law.as_ref(), Some(2)));
     // Mean 0.8 of 2 lots: three sweeps.
-    assert!(observed([4., 4., 2.]).refutes(law.as_ref()));
-    assert!(observed([0., 1., 3.]).refutes(None));
+    assert!(observed([4., 4., 2.]).refutes(law.as_ref(), Some(2)));
+    assert!(observed([0., 1., 3.]).refutes(None, Some(2)));
+}
+
+#[test]
+fn the_disposal_law_is_tested_at_the_lots_funded_now() {
+    // `needed` is 4 lots from an earlier cut; 3 lots are funded now.
+    let observed = |seconds: [f64; 5]| ExitDepthLaw {
+        basis: Some((1, 1)), tracked: 4, needed: Some(4),
+        sides: [DepthSide {
+            seconds: seconds.to_vec(), age: vec![0.; 5],
+            cost_support: Some(SweepCostSupport {
+                covered: vec![None; 5], partial: vec![None; 5], maximum_request_lots: 4,
+            }),
+            ..DepthSide::default()
+        }, DepthSide::default()],
+        ..ExitDepthLaw::default()
+    };
+    // Always 3 lots displayed: one sweep for 3 lots, two for 4.
+    let law = observed([0., 0., 0., 1., 0.]).published();
+    // 2 or 4 lots, equally long: two sweeps for either.
+    let spread = observed([0., 0., 1., 0., 1.]);
+    assert!(!spread.refutes(law.as_ref(), Some(4)));
+    assert!(spread.refutes(law.as_ref(), Some(3)));
+    // Without a funded domain no sweep is planned.
+    assert!(!spread.refutes(law.as_ref(), None));
 }

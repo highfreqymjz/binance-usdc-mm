@@ -1188,7 +1188,7 @@ impl MarketStatistics {
 
 /// A published count rate x / t against the current y / u, in standard
 /// errors of the current count.
-pub(super) fn rate_refuted(x: f64, t: f64, y: f64, u: f64) -> bool {
+fn rate_refuted(x: f64, t: f64, y: f64, u: f64) -> bool {
     t <= 0. || u < t || y < x || (y / u - x / t).abs() > y.sqrt() / u
 }
 
@@ -1670,8 +1670,22 @@ impl QueueRemovalCalibration {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct EvaluatedLaws {
     pub(super) touch: TouchEvidence,
-    levels: Option<depth_statistics::LevelRates>,
+    /// ω (`QueueRemovalLaw::ahead_odds`), None without a removal law. The
+    /// displayed-level rates beside it are diagnostics no decision reads.
+    ahead_odds: Option<f64>,
     disposal: Option<mm_core::control::model::DisposalDepthLaw>,
+}
+
+fn ahead_odds(law: &ExecutionLaw) -> Option<f64> {
+    law.queue_removal.as_ref().map(|law| law.ahead_odds)
+}
+
+/// The lots a disposal is planned for at the cut of `state`, as the Core
+/// sizes it (`State::funding_horizon_from_facts`). None: no funded domain,
+/// so no disposal is planned there.
+fn funded_lots(state: &State) -> Option<u64> {
+    let (lattice, _) = state.funded_continuation_domain(state.clock_ns).ok()?;
+    Some(lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()).max(1))
 }
 
 /// See `LearnerState::execution_inputs`.
@@ -1777,6 +1791,40 @@ impl VenueAnswer {
     fn of(operation: CommandOperation, intent: &Intent) -> Option<Self> {
         Self::classify(operation, intent.status, intent.attempted_ns, intent.sent_ns, intent.receipt.as_ref())
     }
+}
+
+#[test]
+fn a_depth_packet_leaves_the_removal_odds_standing() {
+    let mut execution = ExecutionStatistics::default();
+    let removal = &mut execution.queue_removal;
+    removal.pure.pairs = 1;
+    removal.information.consume(1, &mut removal.forgetting, QUEUE_ODDS_MEMBER, |_| {
+        Some(private_calibration::ScalarLabel {
+            score: 0., fisher: 1., information: 1., vector: 0.5, loss: |_: f64| 0.,
+        })
+    });
+    let mut market = MarketStatistics::default();
+    // No removal law before both sides have displayed exposure.
+    assert_eq!(execution.ahead_odds(&market), None);
+    market.level_removal = LevelRemovalStatistics {
+        removed_lots: [1e6; 2], lot_seconds: [1e6; 2], added_lots: [1e6; 2], level_seconds: [100.; 2],
+        ..LevelRemovalStatistics::default()
+    };
+    let published = execution.ahead_odds(&market);
+    assert!(published.is_some());
+    // One ordinary packet: 5,000 lots in 0.1 s, four Poisson errors of the
+    // lot count away from the published rate.
+    market.level_removal.added_lots[0] += 5_000.;
+    market.level_removal.level_seconds = [100.1; 2];
+    assert_eq!(execution.ahead_odds(&market), published);
+    // A new own-order label moves the odds.
+    let removal = &mut execution.queue_removal;
+    removal.information.consume(2, &mut removal.forgetting, QUEUE_ODDS_MEMBER, |_| {
+        Some(private_calibration::ScalarLabel {
+            score: 0., fisher: 1., information: 1., vector: 1., loss: |_: f64| 0.,
+        })
+    });
+    assert_ne!(execution.ahead_odds(&market), published);
 }
 
 #[test]
@@ -2018,21 +2066,12 @@ impl ExecutionStatistics {
         Some(area*1e-9)
     }
 
-    /// The odds and level counts of the removal law at this cut. The public
-    /// base law needs displayed exposure on both sides; until then the queue
-    /// ahead has no removal law (Unknown, never a default).
-    fn level_rates(&self, market: &MarketStatistics, spread: Option<i64>) -> Option<depth_statistics::LevelRates> {
-        let removal = &market.level_removal;
-        self.queue_removal.odds()
-            .filter(|_| removal.lot_seconds.iter().all(|exposure| exposure.is_finite() && *exposure > 0.0))
-            .map(|ahead_odds| depth_statistics::LevelRates {
-                ahead_odds,
-                removed_lots: removal.removed_lots,
-                lot_seconds: removal.lot_seconds,
-                added_lots: removal.added_lots,
-                level_seconds: removal.level_seconds,
-                depth: market.depth_levels.published(spread),
-            })
+    /// The odds of the removal law at this cut. The public base law needs
+    /// displayed exposure on both sides; until then the queue ahead has no
+    /// removal law (Unknown, never a default).
+    fn ahead_odds(&self, market: &MarketStatistics) -> Option<f64> {
+        self.queue_removal.odds().filter(|_| market.level_removal.lot_seconds.iter()
+            .all(|exposure| exposure.is_finite() && *exposure > 0.0))
     }
 
     fn law(
@@ -2043,17 +2082,18 @@ impl ExecutionStatistics {
         spread: Option<i64>,
         through: Watermark,
     ) -> Result<ExecutionLaw> {
-        let queue_removal = self.level_rates(market, spread).map(|rates| {
+        let removal = &market.level_removal;
+        let queue_removal = self.ahead_odds(market).map(|ahead_odds| {
             mm_core::control::model::QueueRemovalLaw {
-                per_lot_second: [0, 1].map(|side| (rates.removed_lots[side] / rates.lot_seconds[side]).max(0.0)),
-                ahead_odds: rates.ahead_odds,
+                per_lot_second: [0, 1].map(|side| (removal.removed_lots[side] / removal.lot_seconds[side]).max(0.0)),
+                ahead_odds,
                 evidence: mm_core::control::model::QueueRemovalEvidence {
                     entry_cohorts: self.entry.cohorts.clone().into(),
-                    removed_lots: rates.removed_lots,
-                    lot_seconds: rates.lot_seconds,
-                    added_lots: rates.added_lots,
-                    level_seconds: rates.level_seconds,
-                    depth: rates.depth,
+                    removed_lots: removal.removed_lots,
+                    lot_seconds: removal.lot_seconds,
+                    added_lots: removal.added_lots,
+                    level_seconds: removal.level_seconds,
+                    depth: market.depth_levels.published(spread),
                     reached_generations: self.queue_removal.reached_generations,
                     unreached_generations: self.queue_removal.unreached_generations,
                     pure_pairs: self.queue_removal.pure.pairs,
@@ -2820,8 +2860,8 @@ impl LearnerState {
     pub(super) fn execution_inputs(&self) -> ExecutionInputs {
         let execution = &self.execution;
         // Only measurements that advance on own orders and requests. The
-        // displayed-depth counts grow at every depth reading: `refuted`
-        // tests the published laws against them.
+        // displayed-depth counts grow at every depth reading and ask for a
+        // pass only through what a solve reads of them (`refuted`).
         ExecutionInputs {
             entry_revision: execution.entry.revision,
             queue_removal: (
@@ -2834,15 +2874,14 @@ impl LearnerState {
         }
     }
 
-    /// The first of the published laws the evidence at this cut refutes, by name.
-    pub(super) fn refuted(&self, laws: &EvaluatedLaws, spread: Option<i64>) -> Result<Option<&'static str>> {
+    /// The first of the published laws the evidence at the cut of `state`
+    /// refutes, by name.
+    pub(super) fn refuted(&self, laws: &EvaluatedLaws, state: &State) -> Result<Option<&'static str>> {
         Ok(if laws.touch.refuted_by(&self.touch_evidence())? {
             Some("touch_law_refuted")
-        } else if depth_statistics::rates_refuted(
-            laws.levels.as_ref(), self.execution.level_rates(&self.statistics, spread).as_ref(),
-        ) {
-            Some("level_rates_refuted")
-        } else if self.exit_depth.refutes(laws.disposal.as_ref()) {
+        } else if laws.ahead_odds != self.execution.ahead_odds(&self.statistics) {
+            Some("removal_odds_changed")
+        } else if self.exit_depth.refutes(laws.disposal.as_ref(), funded_lots(state)) {
             Some("disposal_depth_refuted")
         } else {
             None
@@ -3759,7 +3798,7 @@ impl QuotePublisher {
                 .and_then(|mut law| {
                     // Kept until refuted, like the public service layer.
                     law.disposal_depth = match previous_model.map(|model| &model.execution.disposal_depth) {
-                        Some(held) if !current.exit_depth.refutes(held.as_ref()) => held.clone(),
+                        Some(held) if !current.exit_depth.refutes(held.as_ref(), funded_lots(state)) => held.clone(),
                         _ => current.exit_depth.published(),
                     };
                     law.service = Some(public_service.clone());
@@ -3785,16 +3824,14 @@ impl QuotePublisher {
                             // its publication refute it (`queue_filter_budget`):
                             // only a refuted or first budget rebuilds.
                             previous.public_response == response && previous.queue_filter_budget == queue_filter_budget &&
+                            // Depth counts that moved only the level rates keep
+                            // the model: decisions read the odds alone.
                             previous.supported_schema()
                                 && execution.same_command_parameters(prior)
-                                && (execution.same_public_rates(prior)
-                                    || (!depth_statistics::rates_refuted(
-                                            depth_statistics::LevelRates::of(prior).as_ref(),
-                                            depth_statistics::LevelRates::of(&execution).as_ref(),
-                                        )
-                                        && !TouchEvidence::of(&prior.evidence).refuted_by(
-                                            &TouchEvidence::of(&execution.evidence),
-                                        )?))
+                                && ahead_odds(&execution) == ahead_odds(prior)
+                                && !TouchEvidence::of(&prior.evidence).refuted_by(
+                                    &TouchEvidence::of(&execution.evidence),
+                                )?
                         }
                         None => false,
                     };
@@ -4199,7 +4236,7 @@ impl QuotePublisher {
     pub(super) fn laws_evaluated(&self) -> Option<EvaluatedLaws> {
         self.model.as_ref().map(|(model, _)| EvaluatedLaws {
             touch: TouchEvidence::of(&model.execution.evidence),
-            levels: depth_statistics::LevelRates::of(&model.execution),
+            ahead_odds: ahead_odds(&model.execution),
             disposal: model.execution.disposal_depth.clone(),
         })
     }

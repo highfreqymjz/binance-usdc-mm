@@ -365,10 +365,8 @@ impl Dependencies {
         state: &State, learning: &Learning, laws_evaluated: Option<&super::learner::EvaluatedLaws>,
         pending: Option<&Publication>, public_only: bool,
     ) -> Result<Self> {
-        let external_touch = state.external_touch().ok();
         let laws_refuted = match laws_evaluated {
-            Some(laws) => learning.control.refuted(laws, spread(external_touch.as_ref()))?
-                .map(|name| (name, laws.clone())),
+            Some(laws) => learning.control.refuted(laws, state)?.map(|name| (name, laws.clone())),
             None => None,
         };
         Ok(Self {
@@ -387,7 +385,7 @@ impl Dependencies {
                     && super::review_enabled(public_only, state.control.is_some(), pending.is_some_and(|p| p.snapshot.is_some()))
                     && learning.public.review_at_ns(state.clock_ns).is_some_and(|next| next > held)),
             touch: state.last_ticker.as_ref().map(|b| [b.bid, b.bid_quantity, b.ask, b.ask_quantity]),
-            external_touch,
+            external_touch: state.external_touch().ok(),
             order_root: if public_only { None } else { state.release_order_root()? },
             booked_trades: state.ledger.trade_count(),
             last_print_id: state.last_public_trade.as_ref().map(|t| t.trade_id),
@@ -408,7 +406,7 @@ impl Dependencies {
     }
 
     fn spread(&self) -> Option<i64> {
-        spread(self.external_touch.as_ref())
+        self.external_touch.as_ref().and_then(|t| t.ask_ticks.checked_sub(t.bid_ticks))
     }
 
     /// The law refuted at `later`, unless a pass already answered the
@@ -451,26 +449,22 @@ impl Dependencies {
     }
 }
 
-fn spread(touch: Option<&mm_core::control::market::Touch>) -> Option<i64> {
-    touch.and_then(|touch| touch.ask_ticks.checked_sub(touch.bid_ticks))
-}
-
 #[test]
 fn a_refutation_asks_for_one_pass_and_growing_evidence_for_none() {
     let refuted = |laws: &super::learner::EvaluatedLaws| Dependencies {
-        laws_refuted: Some(("level_rates_refuted", laws.clone())), ..Dependencies::default()
+        laws_refuted: Some(("removal_odds_changed", laws.clone())), ..Dependencies::default()
     };
     let first = super::learner::EvaluatedLaws::default();
     let mut second = first.clone();
     second.touch = super::learner::TouchEvidence::covering(1.);
     let quiet = Dependencies::default();
     assert_eq!(quiet.changed(&Dependencies::default()), None);
-    assert_eq!(quiet.changed(&refuted(&first)), Some("level_rates_refuted"));
+    assert_eq!(quiet.changed(&refuted(&first)), Some("removal_odds_changed"));
     // A pass that could not rebuild the model is not repeated for the same
     // laws, nor when the evidence returns to them; the next laws are tested.
     assert_eq!(refuted(&first).changed(&refuted(&first)), None);
     assert_eq!(refuted(&first).changed(&quiet), None);
-    assert_eq!(refuted(&first).changed(&refuted(&second)), Some("level_rates_refuted"));
+    assert_eq!(refuted(&first).changed(&refuted(&second)), Some("removal_odds_changed"));
 }
 
 #[test]
