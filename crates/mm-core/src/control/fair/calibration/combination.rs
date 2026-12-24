@@ -235,3 +235,38 @@ fn a_few_joint_windows_do_not_discard_the_inherited_evidence() {
     // A quarter of four windows leaves one: no slope.
     assert_eq!(fitted(&[([1., 0.], 1.); 4]).transferred(10, 40).weights(), [0.; 2]);
 }
+
+#[test]
+fn weights_minimize_the_squared_error_over_nonnegative_coefficients() {
+    // Deterministic rows of every sign pattern, with missing regressors.
+    let mut seed = 1u64;
+    let mut draw = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let mut seen = [0; 3];
+    for _ in 0..2000 {
+        let rows: Vec<_> = (0..6).map(|_| {
+            let mut v = || draw(9) as f64 - 4.;
+            ([v(), v()], v())
+        }).collect();
+        let c = fitted(&rows);
+        if c.tested.iter().any(|s| s.windows() < 2.) { continue; }
+        let a = c.weights();
+        let loss = |a: [f64; 2]| rows.iter()
+            .map(|(f, y)| (y - a[0] * f[0] - a[1] * f[1]).powi(2)).sum::<f64>();
+        let best = loss(a);
+        assert!(a.iter().all(|x| *x >= 0.));
+        // The problem is convex: no feasible step may improve it.
+        for step in [1e-3, 0.1, 1.] {
+            for d in [[1., 0.], [0., 1.], [1., 1.], [1., -1.]] {
+                for sign in [-1., 1.] {
+                    let b = [0, 1].map(|j| (a[j] + sign * step * d[j]).max(0.));
+                    assert!(best <= loss(b) + 1e-9, "{rows:?} {a:?} {b:?}");
+                }
+            }
+        }
+        seen[a.iter().filter(|x| **x > 0.).count()] += 1;
+    }
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+}
