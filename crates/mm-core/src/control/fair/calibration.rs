@@ -1107,6 +1107,51 @@ fn a_new_horizon_inherits_only_the_imbalance_evidence() {
     assert_eq!(c.price_horizon_ns, Some(10));
 }
 
+#[cfg(test)]
+fn open_window(start_ns: u64, end: u64, valid_until: u64) -> Origin {
+    Origin {
+        audit: None,
+        end, valid_until, start: 100., last: 100., x: 0., slope: None, weights: [0.; 2], change: 0., discount: 0.,
+        micro_change: None, start_ns, identified: true, published: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
+        jumps: vec![].into(), errors: vec![].into(), imbalance: 0.1, last_imbalance: None, sensitivity: None,
+    }
+}
+
+#[test]
+fn inherited_evidence_never_shares_a_move_with_an_open_window() {
+    for (opened, kept) in [(15, false), (20, true)] {
+        let mut c = Calibration::default();
+        c.update_horizons(20, 100);
+        c.pending.insert(10, open_window(opened, opened + 10, 100));
+        let combination = (0..4).try_fold(Combination::default(), |m, _| m.with(1., [0.1, 0.], 3.)).unwrap();
+        std::sync::Arc::make_mut(&mut c.scores)
+            .insert(20, Scores { last_end: 20, validated: 4, combination, ..Scores::default() });
+        c.update_horizons(10, 100);
+        assert_eq!(c.pending.contains_key(&10), kept);
+        assert_eq!(c.interrupted, u64::from(!kept));
+    }
+}
+
+#[test]
+fn a_held_cut_neither_labels_nor_drops_a_window_but_a_break_does() {
+    let mut c = Calibration::default();
+    c.pending.insert(10, open_window(5, 15, 30));
+    c.hold();
+    assert_eq!((c.pending.len(), c.interrupted), (1, 0));
+    // The next cut settles it on the price it carried through its end.
+    c.advance_labels(16, 101., 40, Some(0.));
+    assert_eq!((c.pending.len(), c.basis_matured, c.expired), (0, 1, 0));
+    assert_eq!(c.scores[&10].mid_loss, 0.);
+    // A quote that lapsed before the end is no label.
+    c.pending.insert(10, open_window(20, 30, 25));
+    c.hold();
+    c.advance_labels(31, 101., 40, Some(0.));
+    assert_eq!((c.pending.len(), c.basis_matured, c.expired), (0, 1, 1));
+    c.pending.insert(10, open_window(40, 50, 60));
+    c.interrupt();
+    assert_eq!((c.pending.len(), c.interrupted), (0, 1));
+}
+
 #[test]
 fn published_price_is_scored_before_its_label_moves_the_coefficients() {
     let mut s = Scores::default();

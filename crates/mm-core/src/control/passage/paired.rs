@@ -841,6 +841,56 @@ mod tests {
         assert_eq!(bid(&early, 5., 2_000_000, -1.), 0.);
     }
     #[test]
+    fn fill_bounds_are_the_extremes_over_every_order_within_a_millisecond() {
+        // Lots filled at our price by one exact sequence of prints.
+        fn exact(prints: &[Print], distance: i64, mut ahead: i64, lots: i64) -> i64 {
+            let mut filled = 0;
+            for &(_, d, v) in prints {
+                let left = if d > distance { ahead = 0; v } else if d == distance {
+                    let queued = v.min(ahead);
+                    ahead -= queued;
+                    v - queued
+                } else { 0 };
+                filled = (filled + left).min(lots);
+            }
+            filled
+        }
+        fn orders(done: &[Print], rest: &[Vec<Print>], out: &mut Vec<Vec<Print>>) {
+            let Some((ms, later)) = rest.split_first() else { return out.push(done.to_vec()) };
+            for i in 0..ms.len() {
+                let mut done = done.to_vec();
+                let mut ms = ms.clone();
+                done.push(ms.remove(i));
+                let mut rest = vec![ms];
+                if rest[0].is_empty() { rest.clear(); }
+                rest.extend_from_slice(later);
+                orders(&done, &rest, out);
+            }
+        }
+        let mut seed = 7u64;
+        let mut draw = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % n) as i64
+        };
+        let mut cleared = 0;
+        for _ in 0..3000 {
+            let (ahead, lots) = (draw(12), 1 + draw(5));
+            let tape: Vec<Vec<Print>> = (1..=3u64)
+                .map(|ms| (0..=draw(3)).map(|_| (ms, draw(3), 1 + draw(6))).collect())
+                .collect();
+            let leg = Passage::linear(ahead as f64, 1., 0, 100_000_000).leg(1, lots, 1.).unwrap();
+            let mut flow = Flow::default();
+            for ms in &tape { flow.observe(&leg, ms[0].0, 10, ms).unwrap(); }
+            let mut all = Vec::new();
+            orders(&[], &tape, &mut all);
+            let fills = all.iter().map(|x| exact(x, 1, ahead, lots));
+            let bounds = [fills.clone().min().unwrap(), fills.max().unwrap()];
+            assert_eq!(flow.fill, bounds, "{tape:?} ahead {ahead} lots {lots}");
+            cleared += u32::from(tape.iter().flatten().any(|x| x.1 > 1) && bounds[0] > 0);
+        }
+        assert!(cleared > 100);
+    }
+    #[test]
     fn a_cleared_queue_keeps_the_rank_posterior_up_to_that_print() {
         let rank = |ahead| Branch { probability: 0.5, delay_ns: 0, ahead, consumed: 0. };
         let old = Passage::new(vec![(0, 0.), (100_000_000, 2.)], vec![rank(10.), rank(0.)], Some(3)).unwrap();
