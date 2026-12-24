@@ -155,7 +155,7 @@ research 指定 MM_PUBLIC_SECONDS 时，使用生产 stream::run_observed 和生
 
 10. health::renews_depth 由 Session 和 after_public_frame 共用。session::apply_frame 在首次 refresh_health 后记录序号，只有复核产生新记录才重新派生。深度静默、最优价活跃是必须覆盖的反例。
 11. joint/online.rs 的 bounded 先按平方根因子行支持求连通分量。跨目标列、非连续列与空列由同一索引映射处理。连续行借用原切片，非连续时按局部列压紧。solve_component 使用统一约束求解器。外层候选的实际似然、稳定性与风险识别继续独立检查。
-12. 只读 research 在 BeginPublicStudy 后挂接 record_public_cuts，异步压缩输出 cuts.jsonl.gz。首行为研究初始序号、公开 Core 配置与绑定指纹，其余为已提交序号、链哈希、事件及预期状态切面。异步写线程在队列满时阻塞，研究结束核对写出数量。额外记录负载计入实测。ETH_CUTS 直接指向 gzip 文件，运行 cargo test --release --offline -p mm-core --lib replay_public_cuts -- --ignored --nocapture。测试以同一 reducer 重放 BindAdapter、BeginPublicStudy 和完整事件序列。在每个切面核对状态序号、时钟、深度序号和两侧最优价格，另比较两次回放的安装序号、模型可用性、订单与命令数量、库存。使用已提交事件的安装证明，不独立重算认证链，不重新调度学习线程，不授予真实发送能力。
+12. 只读 research 仅在设置 MM_PUBLIC_CUTS 时于 BeginPublicStudy 后挂接 record_public_cuts，异步压缩写入该路径，相对路径位于研究目录。需要回放证据的研究必须在启动前设置 MM_PUBLIC_CUTS=cuts.jsonl.gz。未设置时不录制，研究照常完成，事后无法补录。首行为研究初始序号、公开 Core 配置与绑定指纹，其余为已提交序号、链哈希、事件及预期状态切面。异步写线程在队列满时阻塞，研究结束核对写出数量。录制负载计入实测，延迟测量应不设置该变量。ETH_CUTS 直接指向 gzip 文件，运行 cargo test --release --offline -p mm-core --lib replay_public_cuts -- --ignored --nocapture。测试以同一 reducer 重放 BindAdapter、BeginPublicStudy 和完整事件序列。在每个切面核对状态序号、时钟、深度序号和两侧最优价格，另比较两次回放的安装序号、模型可用性、订单与命令数量、库存。使用已提交事件的安装证明，不独立重算认证链，不重新调度学习线程，不授予真实发送能力。
 13. passage/exit.rs 的 Exit 分开记录 proceeds_twice、marked_twice、observed_ns、residual、area，paired.rs 不再把已乘风险费率的数值写回面积字段。verification/queue_law.py 可返回同一经验分布的完成原子与非归一化权重，stopped_value.py 按实际完成样本计算条件能量分数。
 14. PublicLearner 对每个种子只有一个前瞻得分状态。research 与生产使用同一冻结路径。研究状态不再包含同种子自适应诊断。已有价格评价的基准对照是独立的价格标签统计。更改了 Scored 序列化结构，旧研究中间态不续读。
 
