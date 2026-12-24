@@ -339,12 +339,12 @@ impl Scores {
     }
 
     pub(super) fn weights(&self) -> [f64; 2] {
-        self.combination.weights(self.effective_windows())
+        self.combination.weights()
     }
 
     /// Coefficient sampling variance of the published displacement.
     pub(super) fn combination_variance(&self, weights: [f64; 2], forecasts: [f64; 2]) -> Result<f64> {
-        self.combination.variance(self.validation_mass, self.effective_windows(), weights, forecasts)
+        self.combination.variance(weights, forecasts)
     }
 
     // Nothing is forecast, so the whole realized change is residual. The
@@ -514,6 +514,13 @@ impl Scores {
     }
 }
 
+/// As many windows. A longer horizon matures fewer in the same clock time
+/// and could never catch up, so it may instead cover as much of that time,
+/// once a residual is left beside two coefficients.
+fn enough_evidence((next, n): (u64, f64), (current, held): (u64, f64)) -> bool {
+    n >= held || (next > current && n > 2. && n * next as f64 >= held * current as f64)
+}
+
 impl Calibration {
     pub(crate) fn reset_basis(&mut self) {
         // A completed midpoint plateau belongs to the instrument, not the
@@ -592,7 +599,7 @@ impl Calibration {
             // A measurement across the current clock refutes the candidate.
             if next > support || measured == *current || (measured > *current) != (next > *current) {
                 self.next_price_horizon_ns = None;
-            } else if windows(next) > 0. && windows(next) >= windows(*current) {
+            } else if windows(next) > 0. && enough_evidence((next, windows(next)), (*current, windows(*current))) {
                 *current = next;
                 self.next_price_horizon_ns = None;
             }
@@ -892,10 +899,23 @@ impl Calibration {
         };
         self.pending.retain(|&h,o| advance(h,o));
     }
-    /// The public stream itself broke. Nothing carries across it.
+    /// The public stream itself broke. The imbalance estimator restarts, and
+    /// so do the coefficients earned by the forecasts of the lost one.
     pub(crate) fn interrupt(&mut self) {
         self.censor();
         self.imbalance = Imbalance::default();
+        if self.scores.values().any(|s| s.combination != Combination::default()) {
+            for score in std::sync::Arc::make_mut(&mut self.scores).values_mut() {
+                score.combination = Combination::default();
+            }
+        }
+    }
+    /// The feeds of an unbroken stream disagree at this cut, or a quote is
+    /// out of date. This is no observation: whatever is open carries its own
+    /// validity bound, and the next cut settles or expires it. Censoring
+    /// here would drop exactly the moves that reach the depth feed first.
+    pub(crate) fn hold(&mut self) {
+        self.opened = None;
     }
     /// The external price is ambiguous behind our own display while the
     /// public stream continues. Only open intervals and windows are lost.
@@ -1067,6 +1087,11 @@ fn price_horizon_waits_for_equal_evidence_and_support_is_not_a_competing_clock()
     c.update_horizons(30, 100);
     assert_eq!(c.price_horizon_ns, Some(20));
     assert_eq!(c.horizons(), &[20,30,100]);
+    // A longer horizon needs the same covered time, not the same count.
+    assert!(!enough_evidence((30, 33.), (10, 100.)));
+    assert!(enough_evidence((30, 34.), (10, 100.)));
+    assert!(!enough_evidence((1000, 1.), (10, 3.)));
+    assert!(!enough_evidence((5, 99.), (10, 100.)));
     // A longer candidate cannot block a clock now measured shorter.
     c.update_horizons(15, 100);
     assert_eq!(c.horizons(), &[15,20,100]);
@@ -1120,10 +1145,34 @@ fn only_a_broken_stream_discards_the_completed_imbalance_moments() {
     let mut c = Calibration::default();
     c.imbalance.observe(1, 100., 20, Some(0.));
     c.observe_masked(2, 101., 20);
+    let earned = (0..2).try_fold(Combination::default(), |m, _| m.with(1., [1., 0.], 1.)).unwrap();
+    std::sync::Arc::make_mut(&mut c.scores).entry(10).or_default().combination = earned;
     c.censor();
     assert_ne!(c.imbalance, Imbalance::default());
+    assert_eq!(c.scores[&10].weights(), [1., 0.]);
+    // A coefficient never outlives the estimator that earned it.
     c.interrupt();
     assert_eq!(c.imbalance, Imbalance::default());
+    assert_eq!(c.scores[&10].weights(), [0.; 2]);
+}
+
+#[test]
+fn depth_ahead_of_its_ticker_neither_resets_nor_hides_the_move() {
+    let mut held = Calibration::default();
+    held.imbalance.observe(1, 100., 20, Some(0.));
+    let mut plain = held.clone();
+    held.hold();
+    assert_eq!(held.interrupted, 0);
+    for c in [&mut held, &mut plain] { c.imbalance.observe(5, 101., 25, Some(0.)); }
+    assert_eq!(held.imbalance, plain.imbalance);
+    // Past its validity the open interval is lost, the completed one stays.
+    let completed = held.imbalance.clone();
+    held.hold();
+    held.imbalance.observe(26, 103., 40, Some(0.));
+    let mut censored = completed;
+    censored.censor();
+    censored.observe(26, 103., 40, Some(0.));
+    assert_eq!(held.imbalance, censored);
 }
 
 #[test]

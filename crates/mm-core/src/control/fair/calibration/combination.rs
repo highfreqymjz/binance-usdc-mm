@@ -52,26 +52,39 @@ fn active(a: [f64; 2]) -> f64 {
     a.iter().filter(|x| **x > 0.).count() as f64
 }
 
+/// Discounted least-squares moments of the windows that test one fit.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Combination {
+struct Fit {
     gram: Moments,
     /// The same products under squared weights, for unequal discounts.
     squared: Moments,
     covariance: [f64; 2],
     energy: f64,
+    mass: f64,
+    mass_squared: f64,
 }
 
-impl Combination {
-    pub(super) fn with(&self, decay: f64, f: [f64; 2], y: f64) -> Result<Self> {
+impl Fit {
+    /// A window whose forecast is absent or zero says nothing about the
+    /// coefficient. It only ages the evidence.
+    fn with(&self, decay: f64, f: [f64; 2], y: f64, tested: bool) -> Result<Self> {
         let mut next = Self {
             gram: self.gram.map(|v| v * decay),
             squared: self.squared.map(|v| v * decay * decay),
-            covariance: [0, 1].map(|j| self.covariance[j] * decay + f[j] * y),
-            energy: self.energy * decay + y * y,
+            covariance: self.covariance.map(|v| v * decay),
+            energy: self.energy * decay,
+            mass: self.mass * decay,
+            mass_squared: self.mass_squared * decay * decay,
         };
-        accumulate(&mut next.gram, f, 1.);
-        accumulate(&mut next.squared, f, 1.);
+        if tested {
+            accumulate(&mut next.gram, f, 1.);
+            accumulate(&mut next.squared, f, 1.);
+            for (sum, v) in next.covariance.iter_mut().zip(f) { *sum += v * y; }
+            next.energy += y * y;
+            next.mass += 1.;
+            next.mass_squared += 1.;
+        }
         if next.gram.iter().chain(&next.squared).chain(&next.covariance).chain([&next.energy])
             .any(|v| !v.is_finite())
         {
@@ -80,27 +93,73 @@ impl Combination {
         Ok(next)
     }
 
-    /// A fit that leaves no residual degree of freedom has no identified
-    /// error, so its coefficients are not identified either.
-    pub(super) fn weights(&self, windows: f64) -> [f64; 2] {
-        let mut a = nonnegative(&self.gram, self.covariance);
-        if active(a) == 2. && windows <= 2. { a = strongest(&self.gram, self.covariance); }
-        if windows > active(a) { a } else { [0.; 2] }
+    fn windows(&self) -> f64 {
+        let n = self.mass * self.mass / self.mass_squared;
+        if n.is_finite() { n } else { 0. }
     }
 
-    /// Sampling variance of aᵀf from the coefficients alone. It carries the
-    /// leverage of an origin larger than the history that fitted them.
-    pub(super) fn variance(&self, mass: f64, windows: f64, a: [f64; 2], f: [f64; 2]) -> Result<f64> {
+    /// A fit that leaves no residual degree of freedom has no identified
+    /// error, so its coefficients are not identified either.
+    fn weights(&self) -> Option<[f64; 2]> {
+        let a = nonnegative(&self.gram, self.covariance);
+        (active(a) > 0. && self.windows() > active(a)).then_some(a)
+    }
+
+    fn explained(&self, a: [f64; 2]) -> f64 {
+        a[0] * self.covariance[0] + a[1] * self.covariance[1]
+    }
+}
+
+/// One fit per predictor on the windows where it moved the price, and the
+/// joint fit where both did. They coincide with the exact active set of a
+/// single regression once every window carries both forecasts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Combination {
+    alone: [Fit; 2],
+    joint: Fit,
+}
+
+impl Combination {
+    pub(super) fn with(&self, decay: f64, f: [f64; 2], y: f64) -> Result<Self> {
+        let tested = f.map(|v| v != 0.);
+        Ok(Self {
+            alone: [
+                self.alone[0].with(decay, [f[0], 0.], y, tested[0])?,
+                self.alone[1].with(decay, [0., f[1]], y, tested[1])?,
+            ],
+            joint: self.joint.with(decay, f, y, tested == [true; 2])?,
+        })
+    }
+
+    pub(super) fn weights(&self) -> [f64; 2] {
+        if let Some(a) = self.joint.weights().filter(|a| active(*a) == 2.) { return a; }
+        // A window without a forecast contributes no gain, so gains compare.
+        let single = self.alone.each_ref().map(|fit| fit.weights().map(|a| (fit.explained(a), a)));
+        match single {
+            [Some((x, _)), Some((y, b))] if y > x => b,
+            [Some((_, a)), _] | [None, Some((_, a))] => a,
+            [None, None] => [0.; 2],
+        }
+    }
+
+    /// Sampling variance of aᵀf from the coefficients alone, on the windows
+    /// that fitted them. It carries the leverage of an origin larger than
+    /// that history.
+    pub(super) fn variance(&self, a: [f64; 2], f: [f64; 2]) -> Result<f64> {
         let fitted = active(a);
         if fitted == 0. { return Ok(0.); }
-        let g = if fitted == 2. {
-            influence(&self.gram, f).ok_or("unidentified forecast combination")?
+        let (fit, g) = if fitted == 2. {
+            (&self.joint, influence(&self.joint.gram, f).ok_or("unidentified forecast combination")?)
         } else {
-            [0, 1].map(|j| if a[j] > 0. { f[j] / self.gram[2 * j] } else { 0. })
+            let j = usize::from(a[1] > 0.);
+            let mut g = [0.; 2];
+            g[j] = f[j] / self.alone[j].gram[2 * j];
+            (&self.alone[j], g)
         };
-        let explained = a[0] * self.covariance[0] + a[1] * self.covariance[1];
-        let residual = (self.energy - explained).max(0.) / mass * windows / (windows - fitted);
-        let variance = residual * quadratic(&self.squared, g);
+        let windows = fit.windows();
+        let residual = (fit.energy - fit.explained(a)).max(0.) / fit.mass * windows / (windows - fitted);
+        let variance = residual * quadratic(&fit.squared, g);
         if !variance.is_finite() { return Err("nonfinite combination variance".into()); }
         Ok(variance)
     }
@@ -113,31 +172,48 @@ fn fitted(rows: &[([f64; 2], f64)]) -> Combination {
 
 #[test]
 fn harmful_predictor_gets_zero_and_the_other_is_refitted_alone() {
-    // y = 2 f0 − f1. The clipped joint solution would keep 2, not 1.5.
-    let c = fitted(&[([1., 1.], 1.), ([1., 0.], 2.), ([0., 1.], -1.)]);
-    assert_eq!(c.weights(3.), [1.5, 0.]);
-    let none = fitted(&[([1., 0.], -1.), ([0., 1.], -1.), ([1., 1.], -2.)]);
-    assert_eq!(none.weights(3.), [0.; 2]);
-    let both = fitted(&[([1., 0.], 2.), ([0., 1.], 3.), ([1., 1.], 5.)]);
-    assert_eq!(both.weights(3.), [2., 3.]);
+    // y = 2 f0 − f1. The clipped joint solution would keep 2, not 7/6.
+    let c = fitted(&[([1., 1.], 1.), ([2., 1.], 3.), ([1., 2.], 0.)]);
+    assert_eq!(c.weights(), [7. / 6., 0.]);
+    let none = fitted(&[([1., 2.], -3.), ([2., 1.], -3.), ([1., 1.], -2.)]);
+    assert_eq!(none.weights(), [0.; 2]);
+    let both = fitted(&[([1., 2.], 8.), ([2., 1.], 7.), ([1., 1.], 5.)]);
+    assert_eq!(both.weights(), [2., 3.]);
 }
 
 #[test]
 fn duplicate_predictors_share_one_coefficient() {
     let c = fitted(&[([1., 1.], 1.), ([2., 2.], 2.), ([3., 3.], 3.)]);
-    assert_eq!(c.weights(3.), [1., 0.]);
+    assert_eq!(c.weights(), [1., 0.]);
 }
 
 #[test]
 fn one_window_cannot_identify_a_coefficient() {
     // An exact fit of one tiny forecast would extrapolate a thousandfold.
     let c = fitted(&[([0.001, 0.], 1.)]);
-    assert_eq!(c.weights(1.), [0.; 2]);
+    assert_eq!(c.weights(), [0.; 2]);
     let two = c.with(1., [1., 0.], 0.).unwrap();
-    let a = two.weights(2.);
+    let a = two.weights();
     assert!(a[0] > 0. && a[1] == 0.);
-    let near = two.variance(2., 2., a, [0.1, 0.]).unwrap();
-    let far = two.variance(2., 2., a, [1., 0.]).unwrap();
+    let near = two.variance(a, [0.1, 0.]).unwrap();
+    let far = two.variance(a, [1., 0.]).unwrap();
     assert!((far / near - 100.).abs() < 1e-9);
-    assert_eq!(two.variance(2., 2., [0.; 2], [1., 1.]).unwrap(), 0.);
+    assert_eq!(two.variance([0.; 2], [1., 1.]).unwrap(), 0.);
+}
+
+#[test]
+fn windows_without_a_forecast_do_not_identify_its_coefficient() {
+    // Six windows, but only one ever tested the imbalance forecast.
+    let mut rows = vec![([0., 0.], 0.); 5];
+    rows.push(([0.02, 0.], 4.));
+    assert_eq!(fitted(&rows).weights(), [0.; 2]);
+    // The second one leaves a residual, estimated from these two alone.
+    rows.push(([0.02, 0.], 0.));
+    let c = fitted(&rows);
+    let a = c.weights();
+    assert!((a[0] - 100.).abs() < 1e-9 && a[1] == 0.);
+    assert!((c.variance(a, [0.02, 0.]).unwrap() - 4.).abs() < 1e-9);
+    // One joint window cannot support two coefficients.
+    let mixed = fitted(&[([1., 0.], 1.), ([1., 0.], 1.), ([0., 1.], 1.), ([0., 1.], 1.), ([1., 1.], 9.)]);
+    assert!(mixed.weights().contains(&0.));
 }
