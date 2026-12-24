@@ -150,6 +150,7 @@ impl OperatingMetrics {
                 "unknown_ns_by_reason": self.window.depth_reason_ns,
                 "unknown_decision_counts":self.window.unknown_decision_counts,
                 "refused_decision_counts":self.window.refused_decision_counts,
+                "eligibility_counts_ask_bid":self.window.eligibility_counts,
                 "depth": state.depth_diagnostics(self.last_ns),
             })),
         ] {

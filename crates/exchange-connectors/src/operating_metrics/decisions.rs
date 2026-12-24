@@ -129,12 +129,18 @@ impl OperatingMetrics {
             Choice::Quote { .. } => record.decision.target.as_ref().map(|target| {
                 use mm_core::control::quote::Eligibility::*;
                 // Metrics store Ask first. Target stores Bid first.
+                for (counts, i) in self.window.eligibility_counts.iter_mut().zip([1, 0]) {
+                    *counts.entry(target.eligibility[i]).or_default() += 1;
+                }
                 let causes = [1, 0].map(|i| match target.eligibility[i] {
                     _ if target.deferred[i].is_some() => bit(Gap::PendingEntry),
                     Ready | RetainPriority => 0,
                     Pending | CancelBeforeRepost => bit(Gap::PendingEntry),
-                    EntryUnavailable | TimingUnavailable | ResponseUnavailable | QueueLost => bit(Gap::ConditionMissing),
-                    DepthUnavailable => bit(Gap::DepthMissing),
+                    EntryUnavailable | TimingUnavailable | NoResponseEvidence | ServiceUnavailable
+                    | InsideSpread | DisplayUncertain | QueueUnidentified | PeerUnvalued
+                    | ValuationFailed | QueueLost => bit(Gap::ConditionMissing),
+                    DepthUnavailable | DepthUnaligned | OutsideDepth => bit(Gap::DepthMissing),
+                    NonpositiveValue => bit(Gap::NonpositiveValue),
                     RiskLimited => bit(Gap::RiskLimited),
                     BelowMinimum => bit(Gap::BelowMinimum),
                 });
