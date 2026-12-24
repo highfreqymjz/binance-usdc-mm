@@ -95,6 +95,14 @@ impl State {
         Ok(((pair.0 as f64+pair.1 as f64)*0.5,until,ticker,evidence))
     }
 
+    /// `public_cut` past its freshness, coverage and gap checks: what is
+    /// left to refuse there is the external price behind our own display.
+    fn public_stream_current(&self, now: u64) -> bool {
+        let Ok(Some(ticker)) = self.economic_bbo_at(now) else { return false };
+        !self.has_depth_gap() && self.current_depth_until_ns(now).is_some()
+            && self.depth_evidence_at(now, Some(ticker)).usable()
+    }
+
     // The baseline is defined only on exact external sizes. Never use the
     // upper or lower endpoint of an ambiguous display as a point estimate.
     fn external_microprice(&self, t: &crate::facts::Ticker, mid: f64) -> Option<f64> {
@@ -181,8 +189,13 @@ impl State {
             let features = observed.as_ref().ok().and_then(|v| v.as_deref());
             calibration.observe_clock(model, now, mid, until);
             calibration.advance_labels(now, mid, until, features.and_then(|z| z.get(1)).copied());
-            let update = observed.as_ref().map_err(Clone::clone).and_then(|v| v.as_deref().ok_or_else(|| "missing market features".to_owned()))
-                .and_then(|z| calibration.observe(model, now, mid, until, || self.external_microprice(ticker, mid), z, &memory));
+            let update = match features {
+                Some(z) => calibration.observe(model, now, mid, until, || self.external_microprice(ticker, mid), z, &memory),
+                None => {
+                    calibration.observe_masked(now, mid, until);
+                    Err(observed.as_ref().err().cloned().unwrap_or_else(|| "missing market features".into()))
+                }
+            };
             let live = match update {
                 Ok(live) => live,
                 Err(reason) => { calibration.refuse(reason); None }
@@ -190,7 +203,14 @@ impl State {
             evaluation.observe(model, self.model_epoch, now, mid, until, live, || {
                 Ok((memory()?, features.ok_or("missing evaluation features")?))
             });
-        } else {calibration.interrupt(); evaluation.interrupt();}
+        } else {
+            // Our own display can hide the external price of an unbroken stream.
+            if quality.is_none() && self.model.is_some()
+                && self.market.as_deref().is_some_and(|m| m.degraded.is_none())
+                && self.public_stream_current(now)
+            { calibration.censor(); } else { calibration.interrupt(); }
+            evaluation.interrupt();
+        }
         // A retired horizon may have had an open window when the grid
         // changed. Drop it once that window matures, even on a stable grid.
         evaluation.retain_horizons(calibration.horizons());
