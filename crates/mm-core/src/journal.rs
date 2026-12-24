@@ -400,6 +400,9 @@ impl Journal {
     pub(crate) fn head(&self) -> (u64, [u8; 32]) {
         self.head
     }
+    pub(crate) fn max_record(&self) -> usize {
+        self.max_record
+    }
     pub(crate) fn ensure_ready(&self) -> Result<()> {
         if self.failed {
             return Err("account ledger write failed".into());

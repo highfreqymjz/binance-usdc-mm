@@ -263,6 +263,36 @@ impl State {
         }))
     }
 
+    /// Working Makers at or through the observed opposite price that have
+    /// no command in flight (`Engine::prepare_crossed_cancels`).
+    pub fn crossed_orders(&self, now_ns: u64) -> Result<Vec<OrderKey>> {
+        let mut crossed = Vec::new();
+        if !self.config.contract.capabilities.cancel || self.active_orders().len() == 0 {
+            return Ok(crossed);
+        }
+        let Some(top) = self.economic_bbo_at(now_ns)? else { return Ok(crossed) };
+        let top_ms = self.public_sources.get(crate::input::PublicStream::BookTicker.source())
+            .and_then(|cursor| cursor.last.as_ref()?.transaction_ms);
+        for (&id, managed) in self.active_orders() {
+            let order = &managed.order;
+            if managed.reduce_only || order.pending != Pending::None || order.remaining_bound() <= 0 {
+                continue;
+            }
+            if (order.side > 0 && managed.price >= top.ask) || (order.side < 0 && managed.price <= top.bid) {
+                // A late acknowledgement may refer to a generation that
+                // did not exist at this quote. Equal ms gives no ordering.
+                if self.generation_effective_ms(id, managed.generation)
+                    .is_some_and(|effect| top_ms.is_none_or(|ms| ms <= effect))
+                {
+                    continue;
+                }
+                let key = OrderKey { id, generation: managed.generation };
+                if !self.reported_full(&key, order.total) { crossed.push(key); }
+            }
+        }
+        Ok(crossed)
+    }
+
     /// Activate after `activate_ready` has checked current quote gates.
     /// Any joint plan of the Core's legal domain: at most one ordinary
     /// command per side (Post, Cancel or Amend, in any combination with the

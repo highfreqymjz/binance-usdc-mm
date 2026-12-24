@@ -6,6 +6,9 @@ impl State {
     /// state derived from the committed facts, once (final design §6.1
     /// `core.update_once`, §7: 事件解码/事实只处理一次).
     pub(super) fn apply_committed(&mut self, event: &Event, withdraw: &mut Option<u64>) -> Result<()> {
+        if let Event::EvidenceRun { frames, applied_ns } = event {
+            return self.apply_quotes(frames, *applied_ns);
+        }
         self.settled_native_terminals.clear();
         if let Event::CalibrationIndexBudget { bytes_per_index } = event {
             if *bytes_per_index > Self::MAX_CALIBRATION_INDEX_BYTES {
