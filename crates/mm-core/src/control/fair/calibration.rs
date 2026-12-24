@@ -1,8 +1,10 @@
 //! Non-overlapping prospective windows by horizon.
-//! Every window is priced with the Hawkes response known at its origin.
+//! Every window freezes the imbalance and the Hawkes displacement of its
+//! origin and scores the combination that origin published.
 use super::*;
 use std::collections::BTreeMap;
-mod study;
+mod combination;
+use combination::Combination;
 
 type SelectedWindow = (u64, f64, f64, f64, f64);
 type Labels = imbl::Vector<std::sync::Arc<serde_json::Value>>;
@@ -69,8 +71,6 @@ pub(crate) struct Calibration {
     basis_panel: Comparison,
     // Isolated research only. No retention past the next report boundary.
     #[serde(skip)]
-    study: Option<Box<study::Study>>,
-    #[serde(skip)]
     research: Option<std::sync::Arc<ResearchPanels>>,
     basis_matured: u64,
     interrupted: u64,
@@ -108,14 +108,20 @@ struct Origin {
     valid_until: u64,
     start: f64,
     last: f64,
+    /// Hawkes displacement alone.
     x: f64,
+    /// Coefficients of [imbalance, x] from windows closed before this
+    /// origin, and the displacement they publish.
+    weights: [f64; 2],
+    change: f64,
+    /// Slope of the imbalance regression alone, for the reported panel.
+    #[serde(deserialize_with = "Option::deserialize")]
+    slope: Option<f64>,
     discount: f64,
     micro_change: Option<f64>,
     identified: bool,
     #[serde(deserialize_with = "Option::deserialize")]
     published: Option<f64>,
-    #[serde(skip)]
-    alternatives: Option<[f64; 2]>,
     normal_lots: [Option<i64>; 2],
     before_consumption: [Option<f64>;2],
     start_ns: u64,
@@ -123,14 +129,21 @@ struct Origin {
     errors: std::sync::Arc<[f64]>,
     imbalance: f64,
     last_imbalance: Option<f64>,
+    /// Slope of the published displacement in the imbalance.
     sensitivity: Option<f64>,
+}
+
+impl Origin {
+    fn regressors(&self) -> [f64; 2] {
+        [self.imbalance, self.x]
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Scores {
     last_end: u64,
     joint_mass: f64,
-    // Raw prediction error = flow + liquidity + residual. Cross terms
+    // Published error = flow + liquidity + residual. Cross terms
     // remain signed. Row squares separate co-movement from marginal risk.
     components: [f64; 3],
     covariance: [[f64; 3]; 3],
@@ -147,6 +160,7 @@ pub(super) struct Scores {
     gain_mean: f64,
     comparison: Comparison,
     prediction_energy: f64,
+    combination: Combination,
 }
 
 // Prospective labels share an origin and market clock. Raw totals are
@@ -259,7 +273,7 @@ struct Comparison {
     attribution: Attribution,
     normal_flow: [FlowMoments; 2],
     paired_models: u64,
-    model_ss: [f64; 4],
+    model_ss: [f64; 3],
     signal: Signal,
     common: LossPanel,
     moving: LossPanel,
@@ -274,8 +288,9 @@ impl Comparison {
         self.identified += u64::from(o.identified);
         self.directional += u64::from(o.x != 0.);
         if !o.identified { return; }
-        if let Some([state, joint]) = o.alternatives {
-            let losses = [0., state, o.x, joint].map(|p| (y - p).powi(2));
+        // The imbalance regression alone, once its slope is identified.
+        if let Some(slope) = o.slope {
+            let losses = [0., slope * o.imbalance, o.x].map(|p| (y - p).powi(2));
             if losses.iter().all(|x| x.is_finite()) {
                 self.paired_models += 1;
                 for (sum, loss) in self.model_ss.iter_mut().zip(losses) { *sum += loss; }
@@ -304,7 +319,7 @@ impl Comparison {
             "matured": matured, "error_ticks2":self.attribution, "micro_available":self.micro_present,
             "hawkes_identified":self.identified, "directional":self.directional,
             "signal":self.signal.report(&self.common), "common": self.common.report(), "moving": self.moving.report(),
-            "paired_models":self.paired_models, "m0_m1_m2_m3_ss":self.model_ss,
+            "paired_models":self.paired_models, "m0_m1_m2_ss":self.model_ss,
             "normal_flow_bid_ask": self.normal_flow,
             "consumption_bid_ask": self.consumption,
             "public_consumption_windows_bid_ask": self.consumption.map(|c| c.n),
@@ -319,6 +334,28 @@ impl Scores {
         self.validation_mass.powi(2) / self.validation_square
     }
 
+    pub(super) fn weights(&self) -> [f64; 2] {
+        self.combination.weights()
+    }
+
+    /// Coefficient sampling variance of the published displacement.
+    pub(super) fn combination_variance(&self, weights: [f64; 2], regressors: [f64; 2]) -> Result<f64> {
+        self.combination.variance(weights, regressors)
+    }
+
+    // Nothing is forecast, so the whole realized change is residual. The
+    // estimator spread of the unmasked price stays as an upper bound.
+    fn attribute_midpoint(&self, risk: &mut PriceRisk) {
+        risk.weights = [0.; 2];
+        risk.joint_mass = self.validation_mass;
+        risk.validation_bias = self.mid_bias;
+        risk.innovation_means = [0., 0., self.mid_bias];
+        risk.innovation_covariance = [[0.; 3]; 3];
+        risk.innovation_covariance[2][2] = (self.mid_loss - self.mid_bias.powi(2)).max(0.);
+        risk.count_diagonal_mse = 0.;
+        risk.count_cross_mse = 0.;
+    }
+
     fn gain_per_second(&self, horizon: u64) -> Option<f64> {
         let score = self.gain_mean * 1e9 / horizon as f64;
         (self.validation_mass > 0. && score.is_finite()).then_some(score)
@@ -330,11 +367,14 @@ impl Scores {
         }
         let decay = (-o.discount * (o.end - self.last_end) as f64 * 1e-9).exp();
         let y = o.last - o.start;
-        let e = y - o.x;
-        let gain = o.x * (2. * y - o.x);
-        if ![gain, y*y, e*e, o.x*o.x].iter().all(|v| v.is_finite()) {
+        let e = y - o.change;
+        let gain = o.change * (2. * y - o.change);
+        if ![gain, y*y, e*e, o.change*o.change].iter().all(|v| v.is_finite()) {
             return Err("invalid realized price loss".into());
         }
+        // Scored above with the origin's coefficients. This label reaches
+        // only the coefficients of later origins.
+        self.combination = self.combination.with(decay, o.regressors(), y)?;
         self.last_end = o.end;
         self.validated = self.validated.saturating_add(1);
         let retained = self.validation_mass * decay;
@@ -343,7 +383,7 @@ impl Scores {
         self.comparison.record(o, y);
         for (mean, value) in [
             (&mut self.gain_mean, gain),
-            (&mut self.prediction_energy, o.x*o.x),
+            (&mut self.prediction_energy, o.change*o.change),
             (&mut self.mid_loss, y*y),
             (&mut self.fair_loss, e*e),
             (&mut self.fair_bias, e),
@@ -366,7 +406,8 @@ impl Scores {
         // Price labels do not depend on a simultaneous depth update.
         self.joint_mass *= decay;
         if let (Some(terminal), Some(sensitivity)) = (o.last_imbalance, o.sensitivity) {
-            let flow = o.errors.iter().sum::<f64>();
+            let hawkes = o.weights[1];
+            let flow = hawkes * o.errors.iter().sum::<f64>();
             let liquidity = sensitivity * (terminal - o.imbalance);
             let v = [flow, liquidity, e - flow - liquidity];
             // Keep the valid price label even when an optional component
@@ -385,7 +426,7 @@ impl Scores {
                 }
             }
             let squares = self.row_squares
-                + (o.errors.iter().map(|x| x*x).sum::<f64>() - self.row_squares) * share;
+                + (hawkes * hawkes * o.errors.iter().map(|x| x*x).sum::<f64>() - self.row_squares) * share;
             if !squares.is_finite() || components.iter().chain(covariance.iter().flatten()).any(|x| !x.is_finite()) {
                 return Err("nonfinite forecast attribution".into());
             }
@@ -397,17 +438,22 @@ impl Scores {
         Ok(())
     }
 
+    /// Every variance is already in units of the published displacement.
     pub(super) fn apply(
         &self,
         f: &mut Fair,
         parameter_parts: [f64; 4],
+        combination: f64,
     ) -> Result<()> {
         let parameter: f64 = parameter_parts.iter().sum();
         let n = self.effective_windows();
         let impact = f.impact_se_ticks.powi(2);
         let covariance = self.covariance;
         f.risk = PriceRisk {
-            estimator_sigma_ticks: [0.; 5],
+            weights: f.risk.weights,
+            regressors: f.risk.regressors,
+            combination,
+            estimator_sigma_ticks: [0.; 6],
             variance_bounds: [0.; 2],
             dependence_upper: 0.,
             parameter,
@@ -436,7 +482,7 @@ impl Scores {
         // The sharp supremum over all PSD correlation matrices is attained
         // when the signed forecast perturbations are perfectly aligned.
         let [a, b, c, d] = parameter_parts.map(f64::sqrt);
-        let parts = [a, b, c, d, impact.sqrt()];
+        let parts = [a, b, c, d, impact.sqrt(), combination.sqrt()];
         if parts.iter().any(|x| !x.is_finite()) {
             return Err("invalid estimator dispersion".into());
         }
@@ -446,7 +492,7 @@ impl Scores {
         // Sharp PSD bounds with fixed marginal variances and unknown correlations.
         f.risk.variance_bounds = [(2. * largest - upper).max(0.).powi(2), upper.powi(2)];
         f.uncertainty_ticks = upper;
-        f.risk.dependence_upper = (upper.powi(2) - parameter - impact).max(0.);
+        f.risk.dependence_upper = (upper.powi(2) - parameter - impact - combination).max(0.);
         f.error_rate = f.price_mse * 1e9 / f.horizon_ns as f64;
         if !(f.price.is_finite()
             && f.price > 0.
@@ -462,6 +508,13 @@ impl Scores {
     }
 }
 
+/// As many windows. A longer horizon matures fewer in the same clock time
+/// and could never catch up, so it may instead cover as much of that time,
+/// once a residual is left beside two coefficients.
+fn enough_evidence((next, n): (u64, f64), (current, held): (u64, f64)) -> bool {
+    n >= held || (next > current && n > 2. && n * next as f64 >= held * current as f64)
+}
+
 impl Calibration {
     pub(crate) fn reset_basis(&mut self) {
         // A completed midpoint plateau belongs to the instrument, not the
@@ -473,7 +526,6 @@ impl Calibration {
     // Frozen jump contributions are indexed by market row. A new aligned
     // quantity class within the same basis cannot change an open label.
     pub(crate) fn trade(&mut self, side: i8, row: Option<usize>, now: u64, normal: Option<i64>, features: Option<&[f64]>) -> Result<()> {
-        if let Some(study) = &mut self.study { study.trade(side); }
         for o in self.pending.values_mut().filter(|o| now <= o.end) {
             // EventKind::impact_index uses Ask then Bid at every level.
             if now <= o.start_ns { continue; }
@@ -501,7 +553,8 @@ impl Calibration {
     pub(super) fn use_masked_mid(&self, f: &mut Fair) -> Result<()> {
         let score = self.scores.get(&f.horizon_ns).ok_or("missing chosen mid horizon")?;
         f.price = f.mid;
-        f.risk.validation_bias = score.mid_bias;
+        f.fair_skill = (score.mid_loss > 0.).then_some(0.);
+        score.attribute_midpoint(&mut f.risk);
         f.price_mse = score.mid_loss;
         f.downside_mse = score.mid_downside;
         f.error_rate = score.mid_loss * 1e9 / f.horizon_ns as f64;
@@ -527,13 +580,17 @@ impl Calibration {
 
     fn update_horizons(&mut self, measured: u64, support: u64) {
         let current = self.price_horizon_ns.get_or_insert(measured);
+        let priced = *current;
         if *current > support {
             *current = measured;
         }
+        let windows = |h: u64| self.scores.get(&h)
+            .filter(|s| s.validated > 0).map_or(0., Scores::effective_windows);
         if let Some(next) = self.next_price_horizon_ns {
-            if next > support || measured == *current {
+            // A measurement across the current clock refutes the candidate.
+            if next > support || measured == *current || (measured > *current) != (next > *current) {
                 self.next_price_horizon_ns = None;
-            } else if self.scores.get(&next).is_some_and(|s| s.validated > 0) {
+            } else if windows(next) > 0. && enough_evidence((next, windows(next)), (*current, windows(*current))) {
                 *current = next;
                 self.next_price_horizon_ns = None;
             }
@@ -541,11 +598,22 @@ impl Calibration {
         if *current != measured && self.next_price_horizon_ns.is_none() {
             self.next_price_horizon_ns = Some(measured);
         }
+        // A horizon that starts here inherits the imbalance evidence of the
+        // one priced so far, never its forecast losses.
+        let current = *current;
+        for to in [Some(current), self.next_price_horizon_ns].into_iter().flatten() {
+            if to == priced || self.scores.contains_key(&to) { continue; }
+            let Some(source) = self.scores.get(&priced) else { continue };
+            let combination = source.combination.transferred(priced, to);
+            if combination == Combination::default() { continue; }
+            let score = Scores { last_end: source.last_end, combination, ..Scores::default() };
+            std::sync::Arc::make_mut(&mut self.scores).insert(to, score);
+        }
         // The inventory clock keeps its own label; kernel decays are
         // integration parameters, not competing price horizons.
         let scales = &mut self.public_ns;
         scales.clear();
-        scales.push(*current);
+        scales.push(current);
         scales.extend(self.next_price_horizon_ns);
         scales.push(support);
         scales.sort_unstable();
@@ -581,7 +649,6 @@ impl Calibration {
         memory: impl FnOnce() -> Result<&'a [Vec<f64>]>,
     ) -> Result<Option<crate::control::evaluation::LiveForecast>> {
         let basis = model.market_basis_ref()?;
-        let response = model.public_response.as_deref().map_err(Clone::clone)?;
         if self.basis != basis {
             let clock = std::mem::take(&mut self.price_clock);
             self.reset_basis();
@@ -591,12 +658,8 @@ impl Calibration {
         self.opened = None;
         self.last_failure = None;
         let imbalance = *features.get(1).ok_or("missing measured imbalance")?;
+        let response = model.public_response.as_deref().map_err(Clone::clone)?;
         let mut due = Vec::new();
-        let p = &model.market.parameters;
-        if self.research.is_some() && p.beta.len() >= 2 {
-            self.study.get_or_insert_with(Default::default)
-                .observe(now, mid, until, imbalance, &p.beta);
-        }
         let support = support_ns(response.maximum_seconds)?;
         if let Some(ns) = self.price_clock.horizon() {
             self.update_horizons(ns.min(support), support);
@@ -665,15 +728,18 @@ impl Calibration {
             }
             // Score the displacement representable by the published price.
             let x = projected_price(mid, contribution) - mid;
+            let score = self.scores.get(&h);
+            let weights = score.map_or([0.; 2], Scores::weights);
+            let change = combined_price(mid, weights, [imbalance, x]) - mid;
             let sensitivity = match op.imbalance_sensitivity(&law.parameters, features, h, &jumps) {
-                Ok(slope) => Some(mix_sensitivity + slope),
+                Ok(slope) => Some(weights[0] + weights[1] * (mix_sensitivity + slope)),
                 Err(error) => { self.window_failure = Some((h, error)); None }
             };
             // An empty projection measures mid risk but has no mark law
             // to freeze as the live/reference comparison.
             if selected == Some(h) && response.impacts.iter().any(Option::is_some) {
                 live = Some(crate::control::evaluation::LiveForecast {
-                    horizon: h, change: x, moments: (count, raw, qv),
+                    horizon: h, change, moments: (count, raw, qv),
                 });
             }
             let origin = Origin {
@@ -687,7 +753,9 @@ impl Calibration {
                     micro_change: micro.filter(|p| p.is_finite()).map(|p| p-mid),
                     identified,
                     published: live.as_ref().filter(|v| v.horizon == h).map(|v| v.change),
-                    alternatives: self.study.as_ref().and_then(|s| s.predict(h)),
+                    slope: score.and_then(|s| s.combination.imbalance_slope()),
+                    weights,
+                    change,
                     normal_lots: [Some(0); 2], before_consumption: [None;2],
                     last: mid,
                     x,
@@ -705,7 +773,6 @@ impl Calibration {
     }
 
     pub(crate) fn refuse(&mut self, reason: String) {
-        self.study = None;
         self.opened = None;
         self.last_failure = Some(reason);
     }
@@ -742,6 +809,7 @@ impl Calibration {
             .map(|(&ns, s)| serde_json::json!({
                 "horizon_ns":ns,"effective_windows":s.effective_windows(),
                 "prediction_energy_ticks2":s.prediction_energy,"paired_gain":s.gain_mean,"paired":s.validated,"gain_ticks2_per_second":s.gain_per_second(ns),
+                "imbalance_hawkes_weights":s.weights(),"imbalance_slope":s.combination.imbalance_slope(),
                 "comparison":s.comparison.report(s.validated)
             }))
             .collect();
@@ -774,7 +842,7 @@ impl Calibration {
                                 let count_error = o.errors.iter().sum::<f64>();
                                 serde_json::json!({
                                     "start_ns":o.start_ns,"end_ns":o.end,"available_ns":now,"mid":o.start,
-                                    "x":o.x,"published":o.published,"micro":o.micro_change,"identified":o.identified,
+                                    "x":o.x,"m1":o.slope.map(|b| b * o.imbalance),"published":o.published,"micro":o.micro_change,"identified":o.identified,
                                     "y":y,"imbalance":o.imbalance,
                                     "e_n":count_error,
                                     "stationary_ticks":o.audit.as_ref().map(|a|a.stationary),
@@ -826,11 +894,20 @@ impl Calibration {
         };
         self.pending.retain(|&h,o| advance(h,o));
     }
+    /// The feeds of an unbroken stream disagree at this cut, or a quote is
+    /// out of date. This is no observation: whatever is open carries its own
+    /// validity bound, and the next cut settles or expires it. Censoring
+    /// here would drop exactly the moves that reach the depth feed first.
+    pub(crate) fn hold(&mut self) {
+        self.opened = None;
+    }
+    /// A broken public stream, or an external price hidden behind our own
+    /// display. Only open intervals and windows are lost. Closed windows
+    /// keep the imbalance and the change they paired.
     pub(crate) fn interrupt(&mut self) {
         self.interrupted += self.pending.len() as u64;
         self.price_clock.last = None;
         self.price_clock.changed_at = None;
-        self.study = None;
         self.masked.pending.clear();
         self.pending.clear();
         self.opened = None;
@@ -850,7 +927,7 @@ fn zero_displacement_beats_harmful_displacement() {
     let mut origin = Origin {
         audit: None,
         end: 10, valid_until: 11, start: 100., last: 101., x: 0., discount: 0.,
-        micro_change: None, start_ns: 0, identified:true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
+        micro_change: None, start_ns: 0, identified:true, published: Some(0.), slope: None, weights: [0., 1.], change: 0., normal_lots: [Some(0); 2], before_consumption: [None;2],
         jumps: vec![].into(), errors: vec![].into(), imbalance: 0., last_imbalance: None, sensitivity: None,
     };
     scores.record(&origin).unwrap();
@@ -859,11 +936,11 @@ fn zero_displacement_beats_harmful_displacement() {
     assert_eq!(scores.gain_per_second(10), Some(0.));
     let mut tested = Scores::default();
     origin.last = origin.start;
-    origin.x = 0.01;
+    origin.change = 0.01;
     tested.record(&origin).unwrap();
     assert!(tested.gain_per_second(10) < scores.gain_per_second(10));
     origin.end += 10;
-    origin.x = 0.;
+    origin.change = 0.;
     tested.record(&origin).unwrap();
     assert!(tested.prediction_energy > 0.);
 }
@@ -874,7 +951,7 @@ fn common_origins_do_not_impute_missing_prices_or_double_count_consumption() {
     c.pending.insert(10, Origin {
         audit: None,
         end: 10, valid_until: 20, start: 100., last: 100., x: 0.5, discount: 0.,
-        micro_change: Some(0.25), start_ns: 1, identified: true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
+        micro_change: Some(0.25), start_ns: 1, identified: true, published: Some(0.), slope: None, weights: [0., 1.], change: 0., normal_lots: [Some(0); 2], before_consumption: [None;2],
         jumps: vec![0., 0.].into(), errors: vec![0., 0.].into(), imbalance: 0., last_imbalance: None, sensitivity: None,
     });
     c.trade(1,Some(0),1, Some(1), None).unwrap();
@@ -930,21 +1007,21 @@ fn horizon_energy_tracks_published_displacement_after_forgetting() {
     let mid = 6003.5;
     let mut o = Origin {
         audit: None,
-        end: 1_000_000_000, valid_until: u64::MAX, start: mid, last: mid, x: 1., discount: 0.,
-        micro_change: None, start_ns: 0, identified:true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None;2],
+        end: 1_000_000_000, valid_until: u64::MAX, start: mid, last: mid, x: 0., discount: 0.,
+        micro_change: None, start_ns: 0, identified:true, published: Some(0.), slope: None, weights: [0., 1.], change: 1., normal_lots: [Some(0); 2], before_consumption: [None;2],
         jumps: vec![].into(), errors: vec![].into(), imbalance: 0., last_imbalance: None, sensitivity: None,
     };
     let mut s = Scores::default();
     s.record(&o).unwrap();
     o.end += 1_000_000_000;
     o.discount = 1000.;
-    o.x = projected_price(mid, [-1e-11, 0.]) - mid;
+    o.change = projected_price(mid, [-1e-11, 0.]) - mid;
     s.record(&o).unwrap();
-    assert!(o.x < 0.);
-    assert_eq!(s.prediction_energy, o.x * o.x);
+    assert!(o.change < 0.);
+    assert_eq!(s.prediction_energy, o.change * o.change);
     assert_eq!(s.gain_mean, -s.prediction_energy);
     o.end += 1_000_000_000;
-    o.x = projected_price(mid, [-1e-14, 0.]) - mid;
+    o.change = projected_price(mid, [-1e-14, 0.]) - mid;
     s.record(&o).unwrap();
     assert_eq!(s.gain_per_second(1_000_000_000), Some(0.));
 }
@@ -955,7 +1032,7 @@ fn consumption_uses_frozen_direction_even_when_realized_sign_reverses() {
     let mut o = Origin {
         audit: None,
         end: 10, valid_until: 11, start: 100., last: 102., x: 0.5, discount: 0.,
-        micro_change: Some(-0.25), start_ns: 0, identified: true, published: Some(0.), alternatives: None, normal_lots: [Some(0); 2], before_consumption: [None,Some(100.)],
+        micro_change: Some(-0.25), start_ns: 0, identified: true, published: Some(0.), slope: None, weights: [0., 1.], change: 0., normal_lots: [Some(0); 2], before_consumption: [None,Some(100.)],
         jumps: vec![].into(), errors: vec![].into(), imbalance: 0., last_imbalance: None, sensitivity: None,
     };
     s.record(&o).unwrap();
@@ -971,24 +1048,97 @@ fn consumption_uses_frozen_direction_even_when_realized_sign_reverses() {
 }
 
 #[test]
-fn price_horizon_matures_before_switch_and_support_is_not_a_competing_clock() {
+fn price_horizon_waits_for_equal_evidence_and_support_is_not_a_competing_clock() {
     let mut c = Calibration::default();
+    let windows = |c: &mut Calibration, h: u64, n: u64| {
+        let s = std::sync::Arc::make_mut(&mut c.scores).entry(h).or_default();
+        (s.validated, s.validation_mass, s.validation_square) = (n, n as f64, n as f64);
+    };
     c.update_horizons(10, 100);
-    std::sync::Arc::make_mut(&mut c.scores).entry(100).or_default().validated = 50;
+    windows(&mut c, 100, 50);
+    windows(&mut c, 10, 3);
     c.update_horizons(20, 100);
     c.update_horizons(30, 100);
     assert_eq!(c.price_horizon_ns, Some(10));
     assert_eq!(c.horizons(), &[10,20,100]);
-    let candidate = std::sync::Arc::make_mut(&mut c.scores).entry(20).or_default();
-    candidate.validated = 1;
-    candidate.gain_mean = -1.;
+    // One matured label never displaces three.
+    for n in [1, 2] {
+        windows(&mut c, 20, n);
+        c.update_horizons(30, 100);
+        assert_eq!(c.price_horizon_ns, Some(10));
+    }
+    windows(&mut c, 20, 3);
     c.update_horizons(30, 100);
     assert_eq!(c.price_horizon_ns, Some(20));
     assert_eq!(c.horizons(), &[20,30,100]);
+    // A longer horizon needs the same covered time, not the same count.
+    assert!(!enough_evidence((30, 33.), (10, 100.)));
+    assert!(enough_evidence((30, 34.), (10, 100.)));
+    assert!(!enough_evidence((1000, 1.), (10, 3.)));
+    assert!(!enough_evidence((5, 99.), (10, 100.)));
+    // A longer candidate cannot block a clock now measured shorter.
+    c.update_horizons(15, 100);
+    assert_eq!(c.horizons(), &[15,20,100]);
     c.update_horizons(5, 5);
     assert_eq!(c.horizons(), &[5]);
     assert_eq!(c.price_horizon_ns, Some(5));
     assert!(c.scores.is_empty());
+}
+
+#[test]
+fn a_new_horizon_inherits_only_the_imbalance_evidence() {
+    let mut c = Calibration::default();
+    c.update_horizons(10, 100);
+    let combination = (0..4).try_fold(Combination::default(), |m, _| m.with(1., [0.5, 1.], 1.)).unwrap();
+    let priced = Scores { last_end: 7, validated: 4, combination, ..Scores::default() };
+    std::sync::Arc::make_mut(&mut c.scores).insert(10, priced);
+    c.update_horizons(20, 100);
+    let next = &c.scores[&20];
+    assert_eq!((next.last_end, next.validated), (7, 0));
+    // Four windows of half the length count as two and keep their slope.
+    assert_eq!(next.combination.imbalance_slope(), Some(2.));
+    assert_eq!(next.weights(), [2., 0.]);
+    // It cannot price before a label of its own matures.
+    assert_eq!(c.price_horizon_ns, Some(10));
+}
+
+#[test]
+fn published_price_is_scored_before_its_label_moves_the_coefficients() {
+    let mut s = Scores::default();
+    let mut o = Origin {
+        audit: None,
+        end: 10, valid_until: 11, start: 100., last: 102., x: -1., slope: None, weights: [0.; 2], change: 0., discount: 0.,
+        micro_change: None, start_ns: 0, identified: true, published: Some(0.), normal_lots: [Some(0); 2], before_consumption: [None;2],
+        jumps: vec![1.].into(), errors: vec![4.].into(), imbalance: 1., last_imbalance: Some(1.), sensitivity: Some(0.),
+    };
+    assert_eq!(s.weights(), [0.; 2]);
+    s.record(&o).unwrap();
+    // One window identifies no coefficient: the next origin is the midpoint.
+    assert_eq!((s.weights(), s.fair_loss), ([0.; 2], 4.));
+    o.end = 20;
+    s.record(&o).unwrap();
+    // The imbalance earns its slope, the opposed Hawkes earns none.
+    assert_eq!(s.weights(), [2., 0.]);
+    assert_eq!((s.fair_loss, s.gain_mean, s.prediction_energy), (4., 0., 0.));
+    (o.end, o.weights, o.change) = (30, s.weights(), 2.);
+    s.record(&o).unwrap();
+    assert_eq!((s.fair_loss, s.mid_loss, s.gain_mean), (4. - 4. / 3., 4., 4. / 3.));
+    // Count surprises of an unused Hawkes forecast explain no error.
+    assert_eq!((s.components[0], s.row_squares), (0., 0.));
+}
+
+#[test]
+fn masked_midpoint_does_not_inherit_the_published_attribution() {
+    let s = Scores { validation_mass: 3., mid_loss: 5., mid_bias: 1., fair_bias: 9., ..Scores::default() };
+    let mut risk = PriceRisk {
+        weights: [2., 1.], validation_bias: 9., innovation_means: [7., 1., 1.],
+        innovation_covariance: [[1.; 3]; 3], count_diagonal_mse: 1., parameter: 3., ..PriceRisk::default()
+    };
+    s.attribute_midpoint(&mut risk);
+    assert_eq!((risk.weights, risk.validation_bias, risk.count_diagonal_mse), ([0.; 2], 1., 0.));
+    assert_eq!(risk.innovation_means.iter().sum::<f64>(), s.mid_bias);
+    assert_eq!(risk.innovation_covariance.iter().flatten().sum::<f64>() + s.mid_bias.powi(2), s.mid_loss);
+    assert_eq!(risk.parameter, 3.);
 }
 
 #[test]
