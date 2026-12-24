@@ -11,7 +11,7 @@ def totals(panel):
     for k in ("windows", "count_ss", "mapping_ss", "twice_cross", "total_ss"):
         result["err_"+k] = panel["error_ticks2"][k]
     result["paired"] = panel["paired_models"]
-    for i, loss in zip(range(4), panel["m0_m1_m2_m3_ss"], strict=True):
+    for i, loss in zip(range(3), panel["m0_m1_m2_ss"], strict=True):
         result[f"m{i}"] = loss
     for side, flow in zip(("bid", "ask"), panel["normal_flow_bid_ask"], strict=True):
         for k in ("windows", "lots", "change_ticks", "lots_change_ticks"):
@@ -73,7 +73,7 @@ def summarize(r):
         for k in ("count_ss", "mapping_ss", "twice_cross", "total_ss")})
     n = r["paired"]
     result["paired_models"] = dict(windows=n, mse=[
-        r[f"m{i}"]/n if n else None for i in range(4)])
+        r[f"m{i}"]/n if n else None for i in range(3)])
     for side, sign in (("bid", 1), ("ask", -1)):
         count, v, y, vy = (r[side+"_flow_"+k] for k in
                           ("windows", "lots", "change_ticks", "lots_change_ticks"))
@@ -118,7 +118,7 @@ def segments(records, seconds, selected_only=False):
     active = [b for b in blocks.values() if b["paired"]]
     count, n = len(active), all_rows["paired"]
     se = []
-    for model in ("m1", "m2", "m3"):
+    for model in ("m1", "m2"):
         if count < 2:
             se.append(None)
             continue

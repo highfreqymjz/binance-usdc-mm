@@ -1,4 +1,5 @@
 use super::*;
+use crate::control::quote::Eligibility;
 
 impl State {
     pub(super) fn control_inputs_for_model(
@@ -123,18 +124,11 @@ impl State {
                     let exact = lower.as_ref().is_none_or(|other| other.depth_lots[side] == touch.depth_lots[side]);
                     return (d == 0 && exact && scope.sweep_touch(side)).then_some(touch.depth_lots[side]);
                 }
-                if !scope.ladder(side) || lower.as_ref().is_some_and(|t| [t.bid_ticks,t.ask_ticks][side]
+                if lower.as_ref().is_some_and(|t| [t.bid_ticks,t.ask_ticks][side]
                     != [touch.bid_ticks,touch.ask_ticks][side]) { return None; }
-                let sign: i8 = if side == 0 { 1 } else { -1 };
                 let price = if side == 0 { touch.bid_ticks.checked_sub(d as i64)? }
-                    else { touch.ask_ticks.checked_add(d as i64)? }.checked_mul(units.tick)?;
-                let key = (i64::from(sign), price);
-                let owned = own.get(&key).copied().unwrap_or(0);
-                if owned != certain.get(&key).copied().unwrap_or(0) || owned % i128::from(units.lot) != 0 {
-                    return None;
-                }
-                let lots = crate::control::execution::covered_depth_lots(&self.book, sign, price, units.lot)?;
-                lots.checked_sub(i64::try_from(owned / i128::from(units.lot)).ok()?).filter(|v| *v >= 0)
+                    else { touch.ask_ticks.checked_add(d as i64)? };
+                self.external_level(scope, side, price).ok()
             })
         }).collect();
         let open = self.exit_tier() != ExitTier::Reduce;
@@ -239,6 +233,19 @@ impl State {
             funding_review_limit_ns,
             next_command_id,
         }, market_until))
+    }
+    /// Others' displayed lots at one price of the aligned book, not limited
+    /// to the fitted levels. The error is the one evidence that is missing.
+    fn external_level(&self, scope: DepthEvidence, side: usize, price_ticks: i64) -> LevelEvidence {
+        if !scope.ladder(side) { return Err(Eligibility::DepthUnaligned); }
+        let units = self.config.contract.units();
+        let sign: i8 = if side == 0 { 1 } else { -1 };
+        let price = price_ticks.checked_mul(units.tick).ok_or(Eligibility::OutsideDepth)?;
+        let key = (i64::from(sign), price);
+        let own = [self.own_displayed_bounds(), self.own_displayed_certain()].map(|index|
+            index.ok().map(|x| x.get(&key).copied().unwrap_or(0)));
+        let displayed = crate::control::execution::covered_depth_lots(&self.book, sign, price, units.lot);
+        external_quantity(displayed, own, units.lot)
     }
     /// Incremental opening-margin ceiling for one signed side. Reducing
     /// orders consume no new capital until their fills cross through flat;
@@ -397,6 +404,35 @@ impl State {
             working_transition_cut,
             service_identity_sequence: self.service_identity.as_ref().map(|identity| identity.sequence),
         })
+    }
+}
+
+type LevelEvidence = std::result::Result<i64, Eligibility>;
+
+// Coverage first. Inside it only our own share can be ambiguous.
+fn external_quantity(displayed: Option<i64>, own: [Option<i128>; 2], lot: i64) -> LevelEvidence {
+    let displayed = displayed.ok_or(Eligibility::OutsideDepth)?;
+    let [Some(most), Some(least)] = own else { return Err(Eligibility::DisplayUncertain) };
+    if most != least || most % i128::from(lot) != 0 { return Err(Eligibility::DisplayUncertain); }
+    i64::try_from(i128::from(displayed) - most / i128::from(lot)).ok()
+        .filter(|v| *v >= 0).ok_or(Eligibility::DisplayUncertain)
+}
+
+#[test]
+fn an_ambiguous_own_order_is_not_a_depth_gap() {
+    let own = |most, least| [Some(most), Some(least)];
+    assert_eq!(external_quantity(Some(9), own(4, 4), 2), Ok(7));
+    assert_eq!(external_quantity(None, own(0, 0), 2), Err(Eligibility::OutsideDepth));
+    assert_eq!(external_quantity(None, own(4, 0), 2), Err(Eligibility::OutsideDepth));
+    for own in [own(4, 0), own(3, 3), own(20, 20), [None; 2]] {
+        assert_eq!(external_quantity(Some(9), own, 2), Err(Eligibility::DisplayUncertain));
+    }
+}
+
+impl QuoteFunding<'_> {
+    /// The external queue at an order's own price on this cut's book.
+    pub(crate) fn external_lots(&self, scope: DepthEvidence, side: usize, price_ticks: i64) -> LevelEvidence {
+        self.state.external_level(scope, side, price_ticks)
     }
 }
 

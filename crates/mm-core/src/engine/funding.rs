@@ -85,12 +85,7 @@ impl State {
         let lots = lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()).max(1);
         let units = self.config.contract.units();
         model.execution.check_depth_units(units.tick, units.lot)?;
-        let rounds = model.execution.disposal_depth.as_ref().into_iter()
-            .flat_map(|depth| depth.sides.iter().flatten())
-            .map(|side| side.capped_mean(lots))
-            .filter(|amount| amount.is_finite() && *amount > 0.0)
-            .map(|amount| (lots as f64 / amount).ceil())
-            .fold(1.0_f64, f64::max);
+        let rounds = model.execution.disposal_depth.as_ref().map_or(1.0, |depth| depth.rounds(lots));
         let policy = clock.accounting_time_policy.ok_or("Unknown: disposal lacks a request clock")?;
         // Account recovery uses the venue request deadline, independently of maker samples.
         let disposal_ns = ((1. + rounds) * policy.timeout_ms as f64 * 1e6).ceil() as u64;

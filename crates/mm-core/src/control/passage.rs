@@ -18,14 +18,63 @@ struct Branch {
     consumed: f64,
 }
 
-// Both the posterior and the joint envelope use the same native cuts.
-fn accumulate(volume: &mut [i64;2], delay: [u64;2], ms:u64, duration:u64, v:i64) -> Option<()> {
-    let t=ms.checked_mul(1_000_000)?;
-    let eligible=[t>delay[1] && ms<duration, t.checked_add(1_000_000)?>delay[0]];
-    for (k,ok) in eligible.into_iter().enumerate() {
-        if ok {volume[k]=volume[k].checked_add(v)?;}
+// Certain after the latest arrival, possible after the earliest. The
+// millisecond that ends the spell never certifies service.
+fn reached(delay: [u64; 2], ms: u64, duration: u64) -> Option<[bool; 2]> {
+    let t = ms.checked_mul(1_000_000)?;
+    Some([t > delay[1] && ms < duration, t.checked_add(1_000_000)? > delay[0]])
+}
+
+// Nanoseconds to one arrival atom, censored at the end of support.
+fn arrival(seconds: f64, end_ns: u64) -> Option<u64> {
+    (seconds.is_finite() && seconds >= 0.).then(|| ((seconds * 1e9).ceil() as u64).min(end_ns))
+}
+
+// The queue posterior of a settled resting generation.
+fn resting_ranks(order: &OrderBelief) -> Option<Vec<Branch>> {
+    let queue = order.queue_ahead.as_ref()?;
+    queue.validate().ok()?;
+    let upper = order.queue_ahead_lots.as_ref()?.upper;
+    if !upper.is_finite()
+        || order.remaining_lots <= 0
+        || !order.resting
+        || order.command_pending
+        || order.queue_entering
+    {
+        return None;
     }
-    Some(())
+    queue
+        .joint_atoms()
+        .map(|(a, unreported, probability)| {
+            (unreported == 0 && a as f64 <= upper).then_some(Branch {
+                probability,
+                delay_ns: 0,
+                ahead: a as f64,
+                consumed: 0.,
+            })
+        })
+        .collect()
+}
+
+fn normalized(mut branches: Vec<Branch>) -> Option<Vec<Branch>> {
+    if branches.iter().any(|b| {
+        !b.probability.is_finite()
+            || b.probability <= 0.
+            || !b.ahead.is_finite()
+            || b.ahead < 0.
+            || !b.consumed.is_finite()
+            || b.consumed < 0.
+    }) {
+        return None;
+    }
+    let mass = branches.iter().map(|b| b.probability).sum::<f64>();
+    if !mass.is_finite() || mass <= 0. {
+        return None;
+    }
+    for b in &mut branches {
+        b.probability /= mass;
+    }
+    Some(branches)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -56,36 +105,12 @@ impl Passage {
         let mut remaining = None;
         match entry {
             Entry::Resting(order) => {
-                let queue = order.queue_ahead.as_ref()?;
-                queue.validate().ok()?;
-                let upper = order.queue_ahead_lots.as_ref()?.upper;
-                if !upper.is_finite()
-                    || order.remaining_lots <= 0
-                    || !order.resting
-                    || order.command_pending
-                    || order.queue_entering
-                {
-                    return None;
-                }
+                branches = resting_ranks(order)?;
                 remaining = Some(order.remaining_lots);
-                for (a, unreported, p) in queue.joint_atoms() {
-                    if unreported != 0 || a as f64 > upper {
-                        return None;
-                    }
-                    branches.push(Branch {
-                        probability: p,
-                        delay_ns: 0,
-                        ahead: a as f64,
-                        consumed: 0.,
-                    });
-                }
             }
             Entry::Planned => {
                 for &(seconds, probability) in clock.delays[s] {
-                    if !seconds.is_finite() || seconds < 0. {
-                        return None;
-                    }
-                    let delay_ns = ((seconds * 1e9).ceil() as u64).min(release.through_ns);
+                    let delay_ns = arrival(seconds, release.through_ns)?;
                     let ahead = clock.depth_at(row, s, delay_ns)?;
                     let index = knots.binary_search_by_key(&delay_ns, |k| k.0).ok()?;
                     branches.push(Branch {
@@ -117,7 +142,7 @@ impl Passage {
 
     fn new(
         knots: Vec<(u64, f64)>,
-        mut branches: Vec<Branch>,
+        branches: Vec<Branch>,
         remaining: Option<i64>,
     ) -> Option<Self> {
         if knots.first() != Some(&(0, 0.))
@@ -125,27 +150,12 @@ impl Passage {
             || knots
                 .windows(2)
                 .any(|x| x[0].0 >= x[1].0 || !x[1].1.is_finite() || x[1].1 < x[0].1)
-            || branches.iter().any(|b| {
-                !b.probability.is_finite()
-                    || b.probability <= 0.
-                    || !b.ahead.is_finite()
-                    || b.ahead < 0.
-                    || !b.consumed.is_finite()
-                    || b.consumed < 0.
-            })
         {
             return None;
         }
-        let mass = branches.iter().map(|b| b.probability).sum::<f64>();
-        if !mass.is_finite() || mass <= 0. {
-            return None;
-        }
-        for b in &mut branches {
-            b.probability /= mass;
-        }
         Some(Self {
             knots: knots.into(),
-            branches: branches.into(),
+            branches: normalized(branches)?.into(),
             remaining,
         })
     }

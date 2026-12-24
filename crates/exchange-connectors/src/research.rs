@@ -13,7 +13,7 @@ use mm_core::engine::Engine;
 use std::{
     io::{BufRead, Read, Write},
     os::unix::fs::DirBuilderExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
@@ -101,7 +101,8 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
     let config = Arc::new(config);
     let host = Host::public_research(config.clone(), &mut engine)?;
     let first_cut=engine.wal_sequence();
-    let capture=engine.record_public_cuts(&output.join("cuts.jsonl.gz"),config.maximum_record_bytes)?;
+    let capture=cut_tape(output,std::env::var_os("MM_PUBLIC_CUTS"))
+        .map(|path|engine.record_public_cuts(&path,config.maximum_record_bytes)).transpose()?;
     let mut session = Session::new(binding.clone(), &engine)?;
     session.defer_economic_review();
     session.configure_model(&policy);
@@ -357,7 +358,24 @@ pub fn run(mut config: ConfigFile, output: &Path, limit: usize) -> Result<()> {
     report(&mut engine, &lifecycle, &mut out)?;
     let expected=engine.wal_sequence().checked_sub(first_cut).ok_or("study sequence regression")?;
     drop(engine);
-    let records=capture.join().map_err(|_|"cut recorder panicked")??;
-    if records!=expected {return Err("incomplete public cut tape".into());}
+    if let Some(capture)=capture {
+        let records=capture.join().map_err(|_|"cut recorder panicked")??;
+        if records!=expected {return Err("incomplete public cut tape".into());}
+    }
     Ok(())
+}
+
+/// Recording clones every committed event inside the measured commit path:
+/// only a requested tape pays for it. A relative path is in the study directory.
+fn cut_tape(output: &Path, requested: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    requested.filter(|path| !path.is_empty()).map(|path| output.join(path))
+}
+
+#[test]
+fn cuts_are_recorded_only_on_request() {
+    let output = Path::new("/study");
+    assert_eq!(cut_tape(output, None), None);
+    assert_eq!(cut_tape(output, Some("".into())), None);
+    assert_eq!(cut_tape(output, Some("cuts.jsonl.gz".into())), Some("/study/cuts.jsonl.gz".into()));
+    assert_eq!(cut_tape(output, Some("/tape/cuts.gz".into())), Some("/tape/cuts.gz".into()));
 }

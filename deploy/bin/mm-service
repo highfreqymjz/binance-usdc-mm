@@ -71,8 +71,11 @@ try:
     approved = manifest.approved_config(release, config_path)
     c = json.loads(approved, object_pairs_hook=manifest.unique_object)
     binding = c["binding"]
-    if (binding["venue"], binding["environment"], binding["contract"]["identity"]["instrument"]) != (
-            "binance", "live", os.environ["SYMBOL"]):
+    symbol = binding["contract"]["identity"]["instrument"]
+    # The watchdog protects the contract its config names, also after mm.env
+    # was changed for the next instance. Only a Trader must agree with both.
+    if ((binding["venue"], binding["environment"]) != ("binance", "live")
+            or (sys.argv[4] == "real" and symbol != os.environ["SYMBOL"])):
         raise ValueError("live identity mismatch")
     root = Path(config_path).parent
     if c["core_wal"] != str(root / "core.wal") or c["stop_file"] != str(root / "stop"):
@@ -89,6 +92,7 @@ try:
     print(hashlib.sha256(approved).hexdigest())
     print(binary_path)
     print(len(approved))
+    print(symbol)
 except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
     sys.exit("mm-service: " + str(error))
 PY_RELEASE
@@ -99,6 +103,7 @@ fi
 approved_config_sha=$(sed -n 1p <<<"$identity")
 bin=$(sed -n 2p <<<"$identity")
 config_bytes=$(sed -n 3p <<<"$identity")
+symbol=$(sed -n 4p <<<"$identity")
 
 args=("$role" --config "$config" --approved-config-sha256 "$approved_config_sha")
 invocation=${INVOCATION_ID:-}
@@ -117,7 +122,7 @@ else
   args+=(--emergency-wal "$dir/emergency/core.wal")
 fi
 rm -f -- "$stop"
-command=("$bin" --maximum-bytes "$config_bytes" --venue "$VENUE" --environment live --symbol "$SYMBOL")
+command=("$bin" --maximum-bytes "$config_bytes" --venue "$VENUE" --environment live --symbol "$symbol")
 set +e
 if [[ $role == watchdog ]]; then
   "${command[@]}" "${args[@]}" >"$report.new" &

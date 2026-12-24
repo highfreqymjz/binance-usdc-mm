@@ -7,7 +7,7 @@ def observation(t, basis, n, adverse):
     signal = dict(sum_x=0,sum_y=0,sum_xx=n,sum_yy=2*n,sum_xy=n,signed_n=n,hits=n)
     flow = dict(windows=0, lots=0, change_ticks=0, lots_change_ticks=0)
     panel = dict(error_ticks2=dict(windows=0, count_ss=0, mapping_ss=0, twice_cross=0, total_ss=0),
-                 normal_flow_bid_ask=[flow, flow], paired_models=0, m0_m1_m2_m3_ss=[0]*4,
+                 normal_flow_bid_ask=[flow, flow], paired_models=0, m0_m1_m2_ss=[0]*3,
                  signal=signal,matured=n,common=common,moving=dict(windows=0),
                  consumption_bid_ask=[dict(n=n,sum_y=n*adverse),dict(n=0)])
     return dict(as_of_ns=t*10**9, intervals=[dict(basis=basis,comparison=panel,selected_at_origin=False,selected_windows=[])])
@@ -57,9 +57,9 @@ class ResearchSegments(TestCase):
         rows = [observation(i, "a", 1, 0) for i in (0, 4)]
         for i, sample in enumerate(rows):
             panel = sample["intervals"][0]["comparison"]
-            panel.update(paired_models=1, m0_m1_m2_m3_ss=[2, 1, 2*i, 2],
+            panel.update(paired_models=1, m0_m1_m2_ss=[2, 1, 2*i],
                          error_ticks2=dict(windows=1, count_ss=9, mapping_ss=4,
                                            twice_cross=-12, total_ss=1))
         total = list(segments(rows, 4))[-1]
         self.assertEqual(total["error_ticks2"]["twice_cross"], -12)
-        self.assertEqual(total["gain_vs_mid_block_se"], [0., 1., 0.])
+        self.assertEqual(total["gain_vs_mid_block_se"], [0., 1.])

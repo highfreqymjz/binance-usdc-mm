@@ -38,6 +38,7 @@ pub struct SideRisk {
     pub resting_uncertainty_ticks: f64,
 }
 
+// None inside the external spread, where no recorded service is identified.
 pub(crate) fn distance(i: &ControlInputs<'_>, s: usize, price: i64) -> Option<usize> {
     let d = if s == 0 {
         i.touch.bid_ticks.checked_sub(price)?
@@ -45,6 +46,12 @@ pub(crate) fn distance(i: &ControlInputs<'_>, s: usize, price: i64) -> Option<us
         price.checked_sub(i.touch.ask_ticks)?
     };
     usize::try_from(d).ok()
+}
+
+// A resting rank needs its own aligned level, or an unchanged and unserved
+// touch while the ticker leads the book.
+pub(super) fn ranked(i: &ControlInputs<'_>, s: usize, d: usize) -> bool {
+    i.depth.ladder(s) || (d == 0 && i.depth.touch()[s])
 }
 
 // Carry the entire lot through the supported risk horizon unless an
@@ -503,7 +510,7 @@ pub(crate) fn assess(
             _ if restarting => rejoin(i, f, clock, r),
             Some(o) => {
                 distance(i, r, o.price_ticks)
-                    .filter(|&d| i.depth.ladder(r) || (d == 0 && i.depth.touch()[r]))
+                    .filter(|&d| ranked(i, r, d))
                     .and_then(|d| Passage::at(clock, f.ladder.get(d)?, r, Entry::Resting(o)))
             }
             None if i.exit_supported[r] && f.entry_clock_supported[r] => f.ladder.first().and_then(|row| Passage::at(clock, row, r, Entry::Planned)),

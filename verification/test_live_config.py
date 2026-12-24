@@ -1,6 +1,8 @@
 """Exercise initial configuration with isolated response fixtures, without credentials."""
 import importlib.util
 import json
+import os
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, mock
@@ -40,3 +42,46 @@ class InitialConfig(TestCase):
                 self.assertEqual(read.call_args.args[-1], ("--money-decimals", str(expected)))
                 self.assertEqual(config["core"]["contract"]["money_decimals"], expected)
                 self.assertEqual(config["binding"]["contract"], config["core"]["contract"])
+
+
+class PredecessorBudget(TestCase):
+    LIMIT = dict(limit=300, window_ms=300_000)
+
+    def report(self, **changes):
+        cut = dict(pool="ws-connect-local", limit=self.LIMIT, windows={"600000": 7}, lower_ms=600_001,
+                   blocked_until_ms=0, throttle_streak=2)
+        cut.update(changes.pop("cut", {}))
+        return dict(dict(certified_stop=True, instrument="SOLUSDC", head_sha256="a" * 64,
+                         head_sequence=9, stream_cut=cut), **changes)
+
+    def budget(self):
+        return dict(limits={"ws-connect-local": self.LIMIT}, usage={})
+
+    def test_another_symbol_hands_over_the_address_budget(self):
+        budget = self.budget()
+        identity = mk.inherit_stream_budget(self.report(), budget)
+        self.assertEqual(identity, dict(symbol="SOLUSDC", head_sequence=9, head_sha256="a" * 64))
+        self.assertEqual(budget["usage"], {"ws-connect-local": {
+            "600000": dict(observed=7, attempted=0, reserved=0)}})
+        self.assertEqual(budget["throttle_streak"], 2)
+
+    def test_uncertified_or_different_scope_is_refused(self):
+        for changes in (dict(certified_stop=False), dict(instrument=""), dict(head_sha256="a"),
+                        dict(head_sequence=0), dict(cut=dict(pool="other")),
+                        dict(cut=dict(limit=dict(limit=299, window_ms=300_000))),
+                        dict(cut=dict(windows={"600001": 1})), dict(cut=dict(windows={"600000": -1}))):
+            with self.subTest(changes=changes), self.assertRaises(mk.Refused):
+                mk.inherit_stream_budget(self.report(**changes), self.budget())
+
+    def test_handoff_evidence_names_the_predecessor(self):
+        symbol = json.loads((DEPLOY / "live.json").read_text())["symbol"]
+        config = dict(core=dict(requests=dict(budget=self.budget())), execution={})
+        evidence = dict(normalized={}, source=dict(body_sha256="b" * 64))
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(mk, "read_evidence", return_value=evidence), \
+                mock.patch.object(mk, "live_initial_config", return_value=config), \
+                mock.patch.object(mk, "size_core_wal"), mock.patch.object(mk, "publish_config"):
+            args = SimpleNamespace(venue="binance", symbol=symbol, predecessor=json.dumps(self.report()))
+            result = mk.prepare_live(args, os.path.realpath(root))
+        self.assertEqual(result["symbol"], symbol)
+        self.assertEqual(result["predecessor"]["symbol"], "SOLUSDC")

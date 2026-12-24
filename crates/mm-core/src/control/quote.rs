@@ -74,10 +74,12 @@ pub struct Target {
     pub deferred: [Option<String>; 2],
     /// Tick-lots per common price spell. Index = bid + 3*ask.
     /// Digits: 0 withdraw/empty, 1 keep, 2 submit/amend.
+    /// Relative to the own orders alone that rest or close inside the
+    /// external spread, at the worst of their fills, else to no order.
     pub action_values: [Option<f64>; 9],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Eligibility {
     Ready,
@@ -85,7 +87,26 @@ pub enum Eligibility {
     EntryUnavailable,
     TimingUnavailable,
     DepthUnavailable,
-    ResponseUnavailable,
+    /// Neither side has independent response evidence. No opening.
+    NoResponseEvidence,
+    /// No completed public service path or no usable tape of them.
+    ServiceUnavailable,
+    /// A new opening price inside the external spread has no recorded service.
+    InsideSpread,
+    /// The queue at this price needs a book aligned with the ticker and prints.
+    DepthUnaligned,
+    /// Aligned, but the external quantity at this price is not identified.
+    OutsideDepth,
+    /// Our own display may or may not be part of the public book.
+    DisplayUncertain,
+    /// No settled rank of the resting order or no valid queue at entry.
+    QueueUnidentified,
+    /// This side is identified, the opposite order's part is not.
+    PeerUnvalued,
+    /// The joint evaluation overflowed or was not finite.
+    ValuationFailed,
+    /// Valued, without a positive improvement over the safe alternative.
+    NonpositiveValue,
     RiskLimited,
     QueueLost,
     BelowMinimum,
@@ -611,7 +632,6 @@ pub(crate) fn target(
                 .min(resting_room[s]),
         );
     }
-    use super::passage::Entry;
     let can_keep =
         [0, 1].map(|s| held[s] > 0 && renewal_lots[s].is_some_and(|limit| held[s] <= limit));
     let mut minimum_lots = [None; 2];
@@ -634,7 +654,7 @@ pub(crate) fn target(
             size[s] = 0;
             sides[s] = Side::Withdraw;
             eligibility[s] = if closing[s] == 0 && fair.distinct_time_mass == [0.; 2] {
-                Eligibility::ResponseUnavailable
+                Eligibility::NoResponseEvidence
             } else {
                 Eligibility::RiskLimited
             };
@@ -809,75 +829,115 @@ pub(crate) fn target(
         .as_ref()
     };
 
+    // Value from the mid, not the forecast price. A path's J+K is the whole
+    // later mid move, including the part its own state predicted. That part
+    // is not recorded, so adding today's forecast would count it twice.
+    let edge = |s: usize, price: i64, width: f64| [1., -1.][s] * (fair.mid - price as f64) - width;
     let resting = [0, 1].map(|s| {
         let o = old[s]?;
-        if !i.depth.ladder(s) || fair.partial_depth {
-            return None;
-        }
-        let d = super::risk::distance(i, s, o.price_ticks)?;
-        let queue = super::passage::Passage::at(&clock, fair.ladder.get(d)?, s, Entry::Resting(o))?;
-        let mut leg = queue.leg(
-            d,
-            held[s],
-            [1., -1.][s] * (fair.mid - o.price_ticks as f64) - keep[s].required_width(),
-        )?;
-        if o.unsettled_rank() {
-            leg.pending_rank(o.same_level_ahead_lots?)?;
-        }
-        Some(leg)
+        let edge = edge(s, o.price_ticks, keep[s].required_width());
+        Some(if fair.partial_depth {
+            Err(Eligibility::DisplayUncertain)
+        } else {
+            match super::risk::distance(i, s, o.price_ticks) {
+                None => paired::Leg::unserved(held[s]).ok_or(Eligibility::ValuationFailed),
+                Some(d) if !super::risk::ranked(i, s, d) => Err(Eligibility::DepthUnaligned),
+                Some(d) => paired::Leg::resting(o, fair.inventory_horizon_ns, d, held[s], edge)
+                    .and_then(|mut leg| {
+                        if o.unsettled_rank() {
+                            leg.pending_rank(o.same_level_ahead_lots?)?;
+                        }
+                        Some(leg)
+                    })
+                    .ok_or(Eligibility::QueueUnidentified),
+            }
+        })
     });
     // Reuse the exact table for a subset of already compared actions.
     // Never reuse it after repricing or changing the signed remainder.
-    let evaluated = std::cell::Cell::new(None::<([Side; 2], paired::Scores)>);
+    let evaluated = std::cell::Cell::new(None::<([Side; 2], ScoreTable)>);
     let planned = |s: usize, price: i64, lots: i64| {
-        if fair.partial_depth || !i.depth.ladder(s) {
-            return None;
+        if fair.partial_depth {
+            return Err(Eligibility::DisplayUncertain);
         }
-        let d = super::risk::distance(i, s, price)?;
-        super::passage::Passage::at(&clock, fair.ladder.get(d)?, s, Entry::Planned)?.leg(
+        let d = super::risk::distance(i, s, price).ok_or(Eligibility::InsideSpread)?;
+        let row = fair.ladder.get(d);
+        // A leading ticker identifies the touch quantity alone.
+        let external = match (row, i.funding.external_lots(i.depth, s, price)) {
+            (Some(row), level) => row.external_depth[s]
+                .ok_or(level.err().unwrap_or(Eligibility::DisplayUncertain))?,
+            (None, level) => level?,
+        };
+        // Only a fitted level has a law for its queue up to the arrival.
+        let fitted = row.filter(|row| row.release[s].is_some());
+        paired::Leg::planned(
+            clock.delays[s],
+            fair.inventory_horizon_ns,
+            |t| match fitted {
+                Some(row) => clock.depth_at(row, s, t),
+                None => Some(external as f64),
+            },
             d,
             lots,
-            [1., -1.][s] * (fair.mid - price as f64) - risk[s].required_width(),
+            edge(s, price, risk[s].required_width()),
         )
+        .ok_or(Eligibility::QueueUnidentified)
     };
-    let score_orders = |actions: [Side; 2]| -> Option<paired::Scores> {
-        if let Some((evaluated_actions, mut v)) = evaluated.get()
+    let score_orders = |actions: [Side; 2]| -> std::result::Result<ScoreTable, [Eligibility; 2]> {
+        if let Some((evaluated_actions, mut table)) = evaluated.get()
             && (0..2).all(|s| {
                 !matches!(actions[s], Side::Quote { .. }) || actions[s] == evaluated_actions[s]
             })
         {
-            for (id, x) in v.iter_mut().enumerate() {
+            for (id, x) in table.values.iter_mut().enumerate() {
                 if (id % 3 == 2 && !matches!(actions[0], Side::Quote { .. }))
                     || (id / 3 == 2 && !matches!(actions[1], Side::Quote { .. }))
                 {
                     *x = None;
                 }
             }
-            return Some(v);
+            return Ok(table);
         }
-        if (0..2).any(|s| pending[s] || old[s].is_some() && resting[s].is_none()) {
-            return None;
+        // An unidentified existing order leaves no reference action.
+        let fault = [0, 1].map(|s| {
+            if pending[s] {
+                return Some(Eligibility::Pending);
+            }
+            resting[s].as_ref()?.as_ref().err().copied()
+        });
+        if fault != [None; 2] {
+            return Err(fault.map(|f| f.unwrap_or(Eligibility::PeerUnvalued)));
         }
-        let tape = service_tape()?;
+        let tape = service_tape().ok_or([Eligibility::ServiceUnavailable; 2])?;
+        let mut unvalued = [None; 2];
         let choices = [0, 1].map(|s| {
             let new = match actions[s] {
-                Side::Quote { price, lots } => planned(s, price, lots),
+                Side::Quote { price, lots } => match planned(s, price, lots) {
+                    // The reference action itself. Its own fills are common
+                    // to every comparison of the peer.
+                    Err(Eligibility::InsideSpread) if closes(lots, closing[s], can_keep[s]) => {
+                        paired::Leg::unserved(lots)
+                    }
+                    leg => leg.map_err(|e| unvalued[s] = Some(e)).ok(),
+                },
                 _ => None,
             };
             paired::Choices {
                 new,
-                old: resting[s].clone(),
+                old: resting[s].as_ref().and_then(|r| r.as_ref().ok()).cloned(),
                 cancel_ns: clock.cancel_ns,
             }
         });
-        let v = paired::values(
+        let values = paired::values(
             tape,
             choices,
             q,
             [0, 1].map(|s| risk[s].inventory_cost_rate),
-        )?;
-        evaluated.set(Some((actions, v)));
-        Some(v)
+        )
+        .ok_or([Eligibility::ValuationFailed; 2])?;
+        let table = ScoreTable { values, unvalued };
+        evaluated.set(Some((actions, table)));
+        Ok(table)
     };
     let preferred =
         if q != 0 {
@@ -891,7 +951,7 @@ pub(crate) fn target(
                 price: prices[s],
                 lots: minimum[s] + held[s],
             }));
-            usize::from(scores.is_some_and(|v| {
+            usize::from(scores.is_ok_and(|ScoreTable { values: v, .. }| {
                 v[6 + usize::from(can_keep[0])] > v[2 + 3 * usize::from(can_keep[1])]
             }))
         };
@@ -997,6 +1057,11 @@ pub(crate) fn target(
     // A retained order can only be withdrawn. Recheck the peer whenever
     // its proposed reverse quantity changes, without an iteration cutoff.
     let mut action_values = [None; 9];
+    // An order inside the spread has no value to compare its withdrawal with.
+    let withdrawable = [0, 1].map(|s| {
+        i.cancel_allowed
+            && old[s].is_none_or(|o| super::risk::distance(i, s, o.price_ticks).is_some())
+    });
     let final_limits = loop {
         // Both legs see the same immutable pre-projection actions. If a
         // peer disappears, recompute the surviving limit from the original
@@ -1077,13 +1142,14 @@ pub(crate) fn target(
         if sides != original {
             continue;
         }
-        let (base, allow) = action_set(sides, held, closing, can_keep, i.cancel_allowed);
+        let (base, allow) = action_set(sides, held, closing, can_keep, withdrawable);
         if !sides.iter().any(|side| matches!(side, Side::Quote { .. }))
             && !allow.iter().any(|row| row[0] && row[1])
         {
             break limits;
         }
-        let scores = score_orders(sides).unwrap_or([None; 9]);
+        let table = score_orders(sides);
+        let scores = table.map_or([None; 9], |t| t.values);
         action_values = scores;
         let best = select_actions(
             scores,
@@ -1101,14 +1167,7 @@ pub(crate) fn target(
                 size[s] = held[s];
                 eligibility[s] = Eligibility::RetainPriority;
             } else if best[s] == 0 && (held[s] > 0 || matches!(sides[s], Side::Quote { .. })) {
-                eligibility[s] = if scores[base[0] + 3 * base[1]].is_none()
-                    || matches!(sides[s], Side::Quote { .. })
-                        && scores[if s == 0 { 2 + 3 * base[1] } else { base[0] + 6 }].is_none()
-                {
-                    Eligibility::ResponseUnavailable
-                } else {
-                    Eligibility::RiskLimited
-                };
+                eligibility[s] = refusal(&table, s, base, matches!(sides[s], Side::Quote { .. }));
                 sides[s] = Side::Withdraw;
                 size[s] = 0;
             }
@@ -1146,22 +1205,122 @@ pub(crate) fn target(
     })
 }
 
+#[derive(Clone, Copy)]
+struct ScoreTable {
+    values: super::passage::paired::Scores,
+    /// Why a proposed quote of each side has no value.
+    unvalued: [Option<Eligibility>; 2],
+}
+
+// The one reason a side was withdrawn by the comparison, own cause first.
+fn refusal(
+    table: &std::result::Result<ScoreTable, [Eligibility; 2]>,
+    s: usize,
+    base: [usize; 2],
+    quoted: bool,
+) -> Eligibility {
+    let ScoreTable { values, unvalued } = match table {
+        Ok(table) => table,
+        Err(fault) => return fault[s],
+    };
+    if let Some(cause) = unvalued[s].filter(|_| quoted) {
+        return cause;
+    }
+    let mut action = base;
+    if quoted {
+        action[s] = 2;
+    }
+    if [base, action].iter().all(|a| values[a[0] + 3 * a[1]].is_some()) {
+        Eligibility::NonpositiveValue
+    } else if unvalued[1 - s].is_some() {
+        Eligibility::PeerUnvalued
+    } else {
+        // The remaining gap is a withdrawal without a cancellation clock.
+        Eligibility::TimingUnavailable
+    }
+}
+
+#[test]
+fn an_order_inside_the_spread_never_refuses_a_positive_peer() {
+    use super::passage::{Passage, exit::Tape, paired::{Choices, Leg, values}};
+    let row = |start_ms, side, movement: i64, prints| super::model::ServicePath {
+        side, prints, start_ms,
+        best: [100, 101],
+        shown: Some([2, 2]),
+        sizes: vec![],
+        distance: 0,
+        duration_ms: 10,
+        continuation_ms: 20,
+        jump_twice: 2 * movement,
+        continuation_twice: 0,
+        weight: 1.,
+    };
+    let score = |rows: Vec<_>, legs, q| {
+        let paths: std::sync::Arc<[super::model::ServicePath]> = rows.into();
+        values(&Tape::published(&paths, [Some(0); 2], 3, 1_000_000_000).unwrap(), legs, q, [0.; 2]).unwrap()
+    };
+    let served = || Passage::linear(0., 1., 0, 100_000_000).leg(0, 1, 0.5);
+    // The spell that moves against the resting bid prints nothing.
+    let rows = || vec![row(100, 0, -1, vec![]), row(200, 1, 0, vec![(3, 9)])];
+    let bid = Choices { old: Leg::unserved(3), new: None, cancel_ns: Some(0) };
+    let ask = Choices { old: None, new: served(), cancel_ns: Some(0) };
+    let v = score(rows(), [bid, ask], 0);
+    assert_eq!((v[0], v[1], v[6], v[7]), (Some(0.), Some(0.), Some(0.25), Some(0.25)));
+    let sides = [Side::Hold, Side::Quote { price: 101, lots: 1 }];
+    let (base, allow) = action_set(sides, [3, 0], [0; 2], [true, false], [false, true]);
+    assert_eq!(select_actions(v, [1, 0], base, allow, 0), [1, 2]);
+    // The same ask at a loss stays refused.
+    let bid = Choices { old: Leg::unserved(3), new: None, cancel_ns: Some(0) };
+    let ask = Choices { old: None, new: Passage::linear(0., 1., 0, 100_000_000).leg(0, 1, -0.5), cancel_ns: Some(0) };
+    assert_eq!(select_actions(score(rows(), [bid, ask], 0), [1, 0], base, allow, 0), [1, 0]);
+    // A closing ask inside the spread leaves an opening bid comparable.
+    let bid = Choices { old: None, new: served(), cancel_ns: Some(0) };
+    let ask = Choices { old: None, new: Leg::unserved(1), cancel_ns: Some(0) };
+    let v = score(vec![row(100, 0, 0, vec![(3, 9)])], [bid, ask], 1);
+    assert_eq!((v[0], v[2], v[6], v[8]), (Some(0.), Some(0.5), Some(0.), Some(0.5)));
+    let sides = [Side::Quote { price: 100, lots: 1 }, Side::Quote { price: 100, lots: 1 }];
+    let (base, allow) = action_set(sides, [0; 2], [0, 1], [false; 2], [true; 2]);
+    assert_eq!((base, select_actions(v, [0; 2], base, allow, 1)), ([0, 2], [2, 2]));
+}
+
+#[test]
+fn each_refusal_names_one_cause_on_the_side_that_has_it() {
+    let mut table = ScoreTable { values: [None; 9], unvalued: [Some(Eligibility::InsideSpread), None] };
+    table.values[0] = Some(0.);
+    table.values[6] = Some(1.);
+    // An inside bid leaves the ask valued and selectable.
+    let allow = [[true, false, true]; 2];
+    assert_eq!(select_actions(table.values, [0; 2], [0; 2], allow, 0), [0, 2]);
+    assert_eq!(refusal(&Ok(table), 0, [0; 2], true), Eligibility::InsideSpread);
+    assert_eq!(refusal(&Ok(table), 1, [0; 2], true), Eligibility::NonpositiveValue);
+    assert_eq!(refusal(&Ok(table), 1, [2, 0], true), Eligibility::PeerUnvalued);
+    let fault = [Eligibility::QueueUnidentified, Eligibility::PeerUnvalued];
+    assert_eq!([0, 1].map(|s| refusal(&Err(fault), s, [0; 2], true)), fault);
+    table.unvalued = [None; 2];
+    assert_eq!(refusal(&Ok(table), 0, [1, 0], false), Eligibility::TimingUnavailable);
+}
+
+// A reducing quote that replaces nothing worth keeping needs no score.
+fn closes(lots: i64, closing: i64, can_keep: bool) -> bool {
+    !can_keep && lots <= closing
+}
+
 fn action_set(
     sides: [Side; 2],
     held: [i64; 2],
     closing: [i64; 2],
     can_keep: [bool; 2],
-    cancel_allowed: bool,
+    withdrawable: [bool; 2],
 ) -> ([usize; 2], [[bool; 3]; 2]) {
     let base = [0, 1].map(|s| match sides[s] {
         Side::Hold if held[s] > 0 => 1,
         Side::Quote { .. } if can_keep[s] => 1,
-        Side::Quote { lots, .. } if lots <= closing[s] => 2,
+        Side::Quote { lots, .. } if closes(lots, closing[s], can_keep[s]) => 2,
         _ => 0,
     });
     let allow = [0, 1].map(|s| {
         [
-            base[s] == 0 || (base[s] == 1 && held[s] > closing[s] && cancel_allowed),
+            base[s] == 0 || (base[s] == 1 && held[s] > closing[s] && withdrawable[s]),
             base[s] == 1,
             matches!(sides[s], Side::Quote { .. }),
         ]
@@ -1232,7 +1391,7 @@ fn replay_actions(law:&super::model::PublicServiceLaw)->Vec<([u64;9],[usize;2])>
         // Unit inventory and unit rate are test units only.
         for q in [-1,0,1] {
             let sides=[0,1].map(|s| Side::Quote{price:p[0].best[s],lots:1});
-            let (base,allow)=action_set(sides,[1;2],[0;2],[true;2],true);
+            let (base,allow)=action_set(sides,[1;2],[0;2],[true;2],[true;2]);
             let choices=[0,1].map(|s| {
                 let depth=p[0].shown.unwrap()[s];
                 let existing=Passage::resting_fixture(span);

@@ -20,14 +20,21 @@ fn support_ns(seconds:f64)->Result<u64>{
 pub(crate) use calibration::Calibration;
 
 /// All variances and covariances are in tick². Signed innovation components
-/// are count surprises, imbalance repricing, unexplained raw price change
-/// and raw minus calibrated price. Their sum is the paired final error.
+/// are count surprises, imbalance repricing and unexplained price change,
+/// all scaled as published. Their sum is the paired final error.
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceRisk {
-    /// Upper cross contribution for unidentified dependence across estimators.
-    pub estimator_sigma_ticks: [f64; 5],
+    /// Ticks per unit of external touch imbalance and per tick of Hawkes
+    /// displacement in the price, and those two regressors.
+    pub weights: [f64; 2],
+    pub regressors: [f64; 2],
+    /// Variance from the coefficients.
+    pub combination: f64,
+    /// Four parameter parts, impact, combination.
+    pub estimator_sigma_ticks: [f64; 6],
     pub variance_bounds: [f64; 2],
+    /// Upper cross contribution for unidentified dependence across estimators.
     pub dependence_upper: f64,
     pub parameter: f64,
     /// Online weights and excitation, mark law, multiplicity, joint batch shape.
@@ -101,7 +108,9 @@ pub struct Fair {
     pub public_horizon_ns: Option<u64>,
     pub horizon_ns: u64,
     pub mid: f64,
+    /// Hawkes projection alone.
     pub raw: f64,
+    /// Published price: midpoint plus the weighted displacements.
     pub price: f64,
     pub paired_windows: u64,
     pub effective_windows: f64,
@@ -455,6 +464,8 @@ impl<'a> Projection<'a> {
         // Economic clocks use the empirical law. Bounds on actual writes stay separate.
         // Cancel exposure has its own measured distribution and hard lifetime.
         let (horizon_ns, scores) = calibration.select(model, upper)?;
+        let weights = scores.weights();
+        let imbalance = *features.get(1).ok_or("missing measured imbalance")?;
         let mut integrals = Counts::new();
         let mut integrate = |ns| -> Result<std::sync::Arc<[f64]>> {
             let counts = match integrals.entry(ns) {
@@ -593,7 +604,8 @@ impl<'a> Projection<'a> {
                         e.insert((parts.into_iter().map(f64::sqrt).sum::<f64>(), unresolved.sqrt()))
                     }
                 };
-                let uncertainty_ticks = impact_variance.map(|v| parameters + v.sqrt());
+                // Only the published share of the Hawkes drift can err.
+                let uncertainty_ticks = impact_variance.map(|v| weights[1] * (parameters + v.sqrt()));
                 if uncertainty_ticks.iter().any(|u| !u.is_finite()) {
                     return Err("nonfinite execution uncertainty".into());
                 }
@@ -725,7 +737,7 @@ impl<'a> Projection<'a> {
         let mut class_adjustment_ticks = [0.; 2];
         // A latency atom at the forecast horizon already contracted
         // this exact count vector with the same impact covariance.
-        let (impact_diagonal, impact_cross, side_impact_se_ticks) = match horizon_impact {
+        let (impact_diagonal, impact_cross, side_impact) = match horizon_impact {
             Some(impact) => impact,
             None => {
                 let mut counts = vec![0.; conditional.len()];
@@ -737,6 +749,9 @@ impl<'a> Projection<'a> {
                 cut.variance(&counts)?
             }
         };
+        let scale = weights[1] * weights[1];
+        let (impact_diagonal, impact_cross) = (scale * impact_diagonal, scale * impact_cross);
+        let side_impact_se_ticks = side_impact.map(|sigma| weights[1] * sigma);
         let impact_se_ticks = (impact_diagonal + impact_cross).max(0.).sqrt();
         let mut inventory_qv = amend.map(|_| 0.);
         let mut side_lag_qv = [0.; 2];
@@ -763,6 +778,7 @@ impl<'a> Projection<'a> {
             side_lag_qv[1 - k] += early[j] * c.second;
         }
         let raw = projected_price(mid, contribution);
+        let regressors = [imbalance, raw - mid];
         let horizon_qv = second.iter().sum::<f64>();
         if let (Some(qv), Some(observed)) = (&mut inventory_qv, calibration.inventory_mid_qv(inventory_horizon_ns)) {
             *qv = qv.max(observed);
@@ -791,7 +807,7 @@ impl<'a> Projection<'a> {
         let mut f = Fair {
             partial_depth: false,
             amend,
-            risk: PriceRisk::default(),
+            risk: PriceRisk { weights, regressors, ..PriceRisk::default() },
             timing,
             entry_clock_supported,
             service_ns,
@@ -805,7 +821,7 @@ impl<'a> Projection<'a> {
             horizon_ns,
             mid,
             raw,
-            price: raw,
+            price: combined_price(mid, weights, regressors),
             paired_windows: 0,
             effective_windows: 0.,
             uncertainty_ticks: impact_se_ticks,
@@ -835,7 +851,11 @@ impl<'a> Projection<'a> {
             flow_lots,
             ordinary_fraction,
         };
-        scores.apply(&mut f, parameter)?;
+        scores.apply(
+            &mut f,
+            parameter.map(|v| scale * v),
+            scores.combination_variance(weights, regressors)?,
+        )?;
         if f.jump_second_moment.contains(&None) {
             // A partial signed projection still has to carry whole-book
             // risk. The paired mid return is observed over this same clock
@@ -844,6 +864,7 @@ impl<'a> Projection<'a> {
             // overlapping risks twice.
             f.horizon_qv = f.horizon_qv.max(f.mid_mse);
         }
+        // Identification of the flow law, whatever its share of the price.
         f.risk.unresolved_sensitivity_ticks = unresolved.sqrt();
         f.risk.impact_diagonal = impact_diagonal;
         f.risk.impact_cross = impact_cross;
@@ -854,4 +875,14 @@ impl<'a> Projection<'a> {
 
 fn projected_price(mid: f64, contribution: [f64; 2]) -> f64 {
     mid + contribution.iter().sum::<f64>()
+}
+
+fn combined_price(mid: f64, weights: [f64; 2], regressors: [f64; 2]) -> f64 {
+    mid + (weights[0] * regressors[0] + weights[1] * regressors[1])
+}
+
+#[test]
+fn price_without_measured_skill_is_the_midpoint() {
+    assert_eq!(combined_price(6003.5, [0.; 2], [0.7, -3.]), 6003.5);
+    assert_eq!(combined_price(6003.5, [0.5, 0.], [1., -3.]), 6004.);
 }

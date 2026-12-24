@@ -95,6 +95,22 @@ impl State {
         Ok(((pair.0 as f64+pair.1 as f64)*0.5,until,ticker,evidence))
     }
 
+    /// An identified loss of public history. Feeds that arrive out of order
+    /// and quotes past their lifetime are not one.
+    fn public_stream_broken(&self) -> bool {
+        self.model.is_none() || self.market.as_deref().is_none_or(|m| m.degraded.is_some())
+            || !self.has_current_depth_coverage()
+            || self.public_sources.get(crate::input::PublicStream::BookTicker.source())
+                .is_none_or(crate::input::PublicCursor::identified_gap)
+    }
+
+    /// `public_cut` past its freshness, coverage and gap checks: what is
+    /// left to refuse there is the external price behind our own display.
+    fn public_stream_current(&self, now: u64) -> bool {
+        let Ok(Some(ticker)) = self.economic_bbo_at(now) else { return false };
+        self.current_depth_until_ns(now).is_some() && self.depth_evidence_at(now, Some(ticker)).usable()
+    }
+
     // The baseline is defined only on exact external sizes. Never use the
     // upper or lower endpoint of an ambiguous display as a point estimate.
     fn external_microprice(&self, t: &crate::facts::Ticker, mid: f64) -> Option<f64> {
@@ -190,7 +206,12 @@ impl State {
             evaluation.observe(model, self.model_epoch, now, mid, until, live, || {
                 Ok((memory()?, features.ok_or("missing evaluation features")?))
             });
-        } else {calibration.interrupt(); evaluation.interrupt();}
+        } else {
+            // Our own display can hide the external price of an unbroken stream.
+            if self.public_stream_broken() || self.public_stream_current(now) { calibration.interrupt(); }
+            else { calibration.hold(); }
+            evaluation.interrupt();
+        }
         // A retired horizon may have had an open window when the grid
         // changed. Drop it once that window matures, even on a stable grid.
         evaluation.retain_horizons(calibration.horizons());
