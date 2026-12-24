@@ -38,7 +38,7 @@ Core 命中缓存时借用盘口和自有展示，未命中才构造缓存项。
 
 ### 原生公开观测
 
-research 指定 MM_PUBLIC_SECONDS 时，使用生产 stream::run_observed 和生产网络时钟推导。只允许每条公开路由连接一次与一次深度快照，禁止私有路径。只读研究配置隔离，连接计划不授予生产账户权限。未指定时沿用显式标准输入协议，原生失败直接退出。两种来源共用 public_arrivals_at 和状态提交。排队报价合并提交时，visibility.tsv 和 stages.tsv 仍每帧一行，同一次提交的各行共用应用与完成时刻。读线程对原生帧只解码一次，按 retained_bytes 占用在途预算，超限时拒绝本场连续性。研究记录 native.tsv 保存有序收包时间、墙钟、解码结束时间与原文。读线程的原文写入仍有观测开销。验证器 verification/native_capture.py 只接受严格对齐的已应用记录，分别计数桥接前缀和结束尾部。观察秒数不进入经济判断。
+research 指定 MM_PUBLIC_SECONDS 时，使用生产 stream::run_observed 和生产网络时钟推导。只允许每条公开路由连接一次与一次深度快照，禁止私有路径。只读研究配置隔离，连接计划不授予生产账户权限。未指定时沿用显式标准输入协议，原生失败直接退出。两种来源共用 public_arrivals_at 和状态提交。排队报价合并提交时，visibility.tsv 和 stages.tsv 仍每帧一行，各行保留自己的取出、应用与解码时刻，共用提交与完成时刻。读线程对原生帧只解码一次，按 retained_bytes 占用在途预算，超限时拒绝本场连续性。研究记录 native.tsv 保存有序收包时间、墙钟、解码结束时间与原文。读线程的原文写入仍有观测开销。验证器 verification/native_capture.py 只接受严格对齐的已应用记录，分别计数桥接前缀和结束尾部。观察秒数不进入经济判断。
 
 ### 公开观察队列
 
@@ -143,7 +143,7 @@ research 指定 MM_PUBLIC_SECONDS 时，使用生产 stream::run_observed 和生
 
 10. health::renews_depth 由 Session 和 after_public_frame 共用。session::apply_frame 在首次 refresh_health 后记录序号，只有复核产生新记录才重新派生。深度静默、最优价活跃是必须覆盖的反例。
 11. joint/online.rs 的 bounded 先按平方根因子行支持求连通分量。跨目标列、非连续列与空列由同一索引映射处理。连续行借用原切片，非连续时按局部列压紧。solve_component 使用统一约束求解器。外层候选的实际似然、稳定性与风险识别继续独立检查。
-12. 只读 research 仅在设置 MM_PUBLIC_CUTS 时于 BeginPublicStudy 后挂接 record_public_cuts，异步压缩写入该路径，相对路径位于研究目录。需要回放证据的研究必须在启动前设置 MM_PUBLIC_CUTS=cuts.jsonl.gz。未设置时不录制，研究照常完成，事后无法补录。首行为研究初始序号、公开 Core 配置与绑定指纹，其余为已提交序号、链哈希、事件及预期状态切面。异步写线程在队列满时阻塞，研究结束核对写出数量。录制负载计入实测，延迟测量应不设置该变量。ETH_CUTS 直接指向 gzip 文件，运行 cargo test --release --offline -p mm-core --lib replay_public_cuts -- --ignored --nocapture。测试以同一 reducer 重放 BindAdapter、BeginPublicStudy 和完整事件序列。在每个切面核对状态序号、时钟、深度序号和两侧最优价格，另比较两次回放的安装序号、模型可用性、订单与命令数量、库存。使用已提交事件的安装证明，不独立重算认证链，不重新调度学习线程，不授予真实发送能力。同一文件运行 recorded_quotes_in_runs_leave_the_state_of_single_quotes，比较相邻报价合并与逐帧的状态。MM_NATIVE 指向含 native.tsv 的目录，在 exchange-connectors 运行 recorded_quotes_in_runs_teach_what_single_quotes_teach 比较学习统计，运行 recorded_quotes_cost_per_frame 按录制就绪时刻比较两种方式的每帧耗时。MM_ROWS 限制行数，MM_SLOWER 把本机耗时折算到另一主机。
+12. 只读 research 仅在设置 MM_PUBLIC_CUTS 时于 BeginPublicStudy 后挂接 record_public_cuts，异步压缩写入该路径，相对路径位于研究目录。需要回放证据的研究必须在启动前设置 MM_PUBLIC_CUTS=cuts.jsonl.gz。未设置时不录制，研究照常完成，事后无法补录。首行为研究初始序号、公开 Core 配置与绑定指纹，其余为已提交序号、链哈希、事件及预期状态切面。异步写线程在队列满时阻塞，研究结束核对写出数量。录制负载计入实测，延迟测量应不设置该变量。ETH_CUTS 直接指向 gzip 文件，运行 cargo test --release --offline -p mm-core --lib replay_public_cuts -- --ignored --nocapture。测试以同一 reducer 重放 BindAdapter、BeginPublicStudy 和完整事件序列。在每个切面核对状态序号、时钟、深度序号和两侧最优价格，另比较两次回放的安装序号、模型可用性、订单与命令数量、库存。使用已提交事件的安装证明，不独立重算认证链，不重新调度学习线程，不授予真实发送能力。同一文件运行 recorded_quotes_in_runs_leave_the_state_of_single_quotes，比较相邻报价合并与逐帧的状态。MM_NATIVE 指向含 native.tsv 的目录，在 exchange-connectors 运行 recorded_quotes_in_runs_teach_what_single_quotes_teach 比较学习统计（容器须给足 CPU 配额，配额节流会拒绝其中一份拟合），运行 recorded_quotes_cost_per_frame 按录制就绪时刻比较两种方式的每帧耗时。MM_ROWS 限制行数，MM_SLOWER 把本机耗时折算到另一主机。
 13. passage/exit.rs 的 Exit 分开记录 proceeds_twice、marked_twice、observed_ns、residual、area，paired.rs 不再把已乘风险费率的数值写回面积字段。verification/queue_law.py 可返回同一经验分布的完成原子与非归一化权重，stopped_value.py 按实际完成样本计算条件能量分数。
 14. PublicLearner 对每个种子只有一个前瞻得分状态。research 与生产使用同一冻结路径。研究状态不再包含同种子自适应诊断。已有价格评价的基准对照是独立的价格标签统计。更改了 Scored 序列化结构，旧研究中间态不续读。
 
