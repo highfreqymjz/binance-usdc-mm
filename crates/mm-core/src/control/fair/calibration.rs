@@ -607,6 +607,11 @@ impl Calibration {
             let combination = source.combination.transferred(priced, to);
             if combination == Combination::default() { continue; }
             let score = Scores { last_end: source.last_end, combination, ..Scores::default() };
+            // A window opened before that evidence closed shares its moves.
+            if self.pending.get(&to).is_some_and(|o| o.start_ns < score.last_end) {
+                self.pending.remove(&to);
+                self.interrupted += 1;
+            }
             std::sync::Arc::make_mut(&mut self.scores).insert(to, score);
         }
         // The inventory clock keeps its own label; kernel decays are

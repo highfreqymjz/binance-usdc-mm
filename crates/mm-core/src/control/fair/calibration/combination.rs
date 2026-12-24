@@ -31,65 +31,70 @@ pub(super) fn influence(g: &Moments, v: [f64; 2]) -> Option<[f64; 2]> {
     x.iter().all(|x| x.is_finite()).then_some(x)
 }
 
-/// The better single regressor with positive covariance, or neither.
-fn strongest(g: &Moments, r: [f64; 2]) -> [f64; 2] {
-    let gain = [0, 1].map(|j| {
-        if r[j] > 0. && g[2 * j] > 0. { r[j] * r[j] / g[2 * j] } else { 0. }
-    });
-    let j = usize::from(gain[1] > gain[0]);
-    let mut a = [0.; 2];
-    if gain[j] > 0. { a[j] = r[j] / g[2 * j]; }
-    a
-}
-
-/// Exact active set of min ½aᵀGa − rᵀa over a ≥ 0. By convexity the
-/// interior stationary point is the optimum whenever it is feasible.
-pub(super) fn nonnegative(g: &Moments, r: [f64; 2]) -> [f64; 2] {
-    influence(g, r).filter(|a| a.iter().all(|x| *x > 0.)).unwrap_or_else(|| strongest(g, r))
-}
-
-fn active(a: [f64; 2]) -> f64 {
-    a.iter().filter(|x| **x > 0.).count() as f64
-}
-
-/// Discounted least-squares moments of the windows that test one fit.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Discounted realized energy and count of one set of windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Fit {
-    gram: Moments,
-    /// The same products under squared weights, for unequal discounts.
-    squared: Moments,
-    covariance: [f64; 2],
+struct Sample {
     energy: f64,
     mass: f64,
     mass_squared: f64,
 }
 
-impl Fit {
-    fn scaled(&self, weight: f64) -> Self {
+impl Sample {
+    fn scaled(self, weight: f64, squared: f64) -> Self {
+        Self { energy: self.energy * weight, mass: self.mass * weight, mass_squared: self.mass_squared * squared }
+    }
+
+    fn add(&mut self, y: f64) {
+        self.energy += y * y;
+        self.mass += 1.;
+        self.mass_squared += 1.;
+    }
+
+    fn windows(&self) -> f64 {
+        let n = self.mass * self.mass / self.mass_squared;
+        if n.is_finite() { n } else { 0. }
+    }
+}
+
+/// One regression over every window with a nonzero regressor. An absent
+/// regressor moved nothing there. Each coefficient still needs its own
+/// windows: rows that never tested it cannot identify it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Combination {
+    gram: Moments,
+    /// The same products under squared weights, for unequal discounts.
+    squared: Moments,
+    covariance: [f64; 2],
+    all: Sample,
+    /// Windows that tested each regressor.
+    tested: [Sample; 2],
+}
+
+impl Combination {
+    fn scaled(&self, weight: f64, squared: f64) -> Self {
         Self {
             gram: self.gram.map(|v| v * weight),
-            squared: self.squared.map(|v| v * weight * weight),
+            squared: self.squared.map(|v| v * squared),
             covariance: self.covariance.map(|v| v * weight),
-            energy: self.energy * weight,
-            mass: self.mass * weight,
-            mass_squared: self.mass_squared * weight * weight,
+            all: self.all.scaled(weight, squared),
+            tested: self.tested.map(|s| s.scaled(weight, squared)),
         }
     }
 
-    /// A window whose forecast is absent or zero says nothing about the
-    /// coefficient. It only ages the evidence.
-    fn with(&self, decay: f64, f: [f64; 2], y: f64, tested: bool) -> Result<Self> {
-        let mut next = self.scaled(decay);
-        if tested {
+    pub(super) fn with(&self, decay: f64, f: [f64; 2], y: f64) -> Result<Self> {
+        let mut next = self.scaled(decay, decay * decay);
+        if f != [0.; 2] {
             accumulate(&mut next.gram, f, 1.);
             accumulate(&mut next.squared, f, 1.);
             for (sum, v) in next.covariance.iter_mut().zip(f) { *sum += v * y; }
-            next.energy += y * y;
-            next.mass += 1.;
-            next.mass_squared += 1.;
+            next.all.add(y);
+            for (sample, v) in next.tested.iter_mut().zip(f) {
+                if v != 0. { sample.add(y); }
+            }
         }
-        if next.gram.iter().chain(&next.squared).chain(&next.covariance).chain([&next.energy])
+        if next.gram.iter().chain(&next.squared).chain(&next.covariance).chain([&next.all.energy])
             .any(|v| !v.is_finite())
         {
             return Err("nonfinite forecast combination".into());
@@ -97,87 +102,68 @@ impl Fit {
         Ok(next)
     }
 
-    fn windows(&self) -> f64 {
-        let n = self.mass * self.mass / self.mass_squared;
-        if n.is_finite() { n } else { 0. }
-    }
-
-    /// A fit that leaves no residual degree of freedom has no identified
-    /// error, so its coefficients are not identified either.
-    fn weights(&self) -> Option<[f64; 2]> {
-        let a = nonnegative(&self.gram, self.covariance);
-        (active(a) > 0. && self.windows() > active(a)).then_some(a)
-    }
-
-    fn explained(&self, a: [f64; 2]) -> f64 {
-        a[0] * self.covariance[0] + a[1] * self.covariance[1]
-    }
-}
-
-/// One fit per predictor on the windows where it moved the price, and the
-/// joint fit where both did. They coincide with the exact active set of a
-/// single regression once every window carries both forecasts.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Combination {
-    alone: [Fit; 2],
-    joint: Fit,
-}
-
-impl Combination {
-    pub(super) fn with(&self, decay: f64, f: [f64; 2], y: f64) -> Result<Self> {
-        let tested = f.map(|v| v != 0.);
-        Ok(Self {
-            alone: [
-                self.alone[0].with(decay, [f[0], 0.], y, tested[0])?,
-                self.alone[1].with(decay, [0., f[1]], y, tested[1])?,
-            ],
-            joint: self.joint.with(decay, f, y, tested == [true; 2])?,
-        })
-    }
-
-    /// The imbalance evidence of this horizon for another one, weighted by
-    /// the time the two share as nested windows. Repeated transfers never
-    /// weigh more than a direct one. A Hawkes displacement is a forecast
-    /// over its own horizon and does not transfer.
+    /// The imbalance evidence of this horizon for another one. A window
+    /// counts as the share of time the two horizons have in common, so the
+    /// sample shrinks as well as its weight. A Hawkes displacement is a
+    /// forecast over its own horizon and does not transfer.
     pub(super) fn transferred(&self, from_ns: u64, to_ns: u64) -> Self {
-        let overlap = from_ns.min(to_ns) as f64 / from_ns.max(to_ns) as f64;
-        Self { alone: [self.alone[0].scaled(overlap), Fit::default()], joint: Fit::default() }
+        let share = from_ns.min(to_ns) as f64 / from_ns.max(to_ns) as f64;
+        let imbalance = Self {
+            gram: [self.gram[0], 0., 0.],
+            squared: [self.squared[0], 0., 0.],
+            covariance: [self.covariance[0], 0.],
+            all: self.tested[0],
+            tested: [self.tested[0], Sample::default()],
+        };
+        imbalance.scaled(share, share)
+    }
+
+    /// One coefficient alone. Without a residual degree of freedom its
+    /// error is not identified, so neither is the coefficient.
+    fn single(&self, j: usize) -> Option<f64> {
+        let (g, r) = (self.gram[2 * j], self.covariance[j]);
+        (self.tested[j].windows() > 1. && g > 0. && r > 0.).then(|| r / g)
     }
 
     /// Ticks per unit of imbalance on the imbalance alone.
     pub(super) fn imbalance_slope(&self) -> Option<f64> {
-        self.alone[0].weights().map(|a| a[0])
+        self.single(0)
     }
 
+    /// Exact active set. The interior stationary point is the optimum
+    /// whenever it is feasible, otherwise the better single regressor is.
     pub(super) fn weights(&self) -> [f64; 2] {
-        if let Some(a) = self.joint.weights().filter(|a| active(*a) == 2.) { return a; }
-        // A window without a forecast contributes no gain, so gains compare.
-        let single = self.alone.each_ref().map(|fit| fit.weights().map(|a| (fit.explained(a), a)));
-        match single {
-            [Some((x, _)), Some((y, b))] if y > x => b,
-            [Some((_, a)), _] | [None, Some((_, a))] => a,
-            [None, None] => [0.; 2],
+        if self.all.windows() > 2. && self.tested.iter().all(|s| s.windows() > 1.)
+            && let Some(a) = influence(&self.gram, self.covariance).filter(|a| a.iter().all(|x| *x > 0.))
+        {
+            return a;
         }
+        let single = [0, 1].map(|j| self.single(j));
+        let gain = [0, 1].map(|j| single[j].map_or(0., |a| a * self.covariance[j]));
+        let j = usize::from(gain[1] > gain[0]);
+        let mut a = [0.; 2];
+        a[j] = single[j].unwrap_or(0.);
+        a
     }
 
-    /// Sampling variance of aᵀf from the coefficients alone, on the windows
-    /// that fitted them. It carries the leverage of an origin larger than
-    /// that history.
+    /// Sampling variance of aᵀf from the coefficients alone, with the
+    /// residual of the windows that tested them. It carries the leverage of
+    /// an origin larger than that history.
     pub(super) fn variance(&self, a: [f64; 2], f: [f64; 2]) -> Result<f64> {
-        let fitted = active(a);
+        let fitted = a.iter().filter(|x| **x > 0.).count() as f64;
         if fitted == 0. { return Ok(0.); }
-        let (fit, g) = if fitted == 2. {
-            (&self.joint, influence(&self.joint.gram, f).ok_or("unidentified forecast combination")?)
+        let (sample, g) = if fitted == 2. {
+            (&self.all, influence(&self.gram, f).ok_or("unidentified forecast combination")?)
         } else {
             let j = usize::from(a[1] > 0.);
             let mut g = [0.; 2];
-            g[j] = f[j] / self.alone[j].gram[2 * j];
-            (&self.alone[j], g)
+            g[j] = f[j] / self.gram[2 * j];
+            (&self.tested[j], g)
         };
-        let windows = fit.windows();
-        let residual = (fit.energy - fit.explained(a)).max(0.) / fit.mass * windows / (windows - fitted);
-        let variance = residual * quadratic(&fit.squared, g);
+        let windows = sample.windows();
+        let explained = a[0] * self.covariance[0] + a[1] * self.covariance[1];
+        let residual = (sample.energy - explained).max(0.) / sample.mass * windows / (windows - fitted);
+        let variance = residual * quadratic(&self.squared, g);
         if !variance.is_finite() { return Err("nonfinite combination variance".into()); }
         Ok(variance)
     }
@@ -231,7 +217,21 @@ fn windows_without_a_forecast_do_not_identify_its_coefficient() {
     let a = c.weights();
     assert!((a[0] - 100.).abs() < 1e-9 && a[1] == 0.);
     assert!((c.variance(a, [0.02, 0.]).unwrap() - 4.).abs() < 1e-9);
-    // One joint window cannot support two coefficients.
+    // Windows that tested one regressor still count beside a joint one.
     let mixed = fitted(&[([1., 0.], 1.), ([1., 0.], 1.), ([0., 1.], 1.), ([0., 1.], 1.), ([1., 1.], 9.)]);
-    assert!(mixed.weights().contains(&0.));
+    assert_eq!(mixed.weights(), [2.75; 2]);
+}
+
+#[test]
+fn a_few_joint_windows_do_not_discard_the_inherited_evidence() {
+    let held = fitted(&[([1., 0.], 1.); 4]).transferred(20, 10);
+    assert_eq!((held.all.windows(), held.imbalance_slope()), (2., Some(1.)));
+    let c = [([1., 1.], 5.), ([1., -1.], 3.), ([1., 2.], 6.)].iter()
+        .fold(held, |c, (f, y)| c.with(1., *f, *y).unwrap());
+    // Those three alone fit [4, 1] exactly.
+    let a = c.weights();
+    assert!((a[0] - 34. / 13.).abs() < 1e-12 && (a[1] - 19. / 13.).abs() < 1e-12);
+    assert!(c.variance(a, [1., 1.]).unwrap() > 0.);
+    // A quarter of four windows leaves one: no slope.
+    assert_eq!(fitted(&[([1., 0.], 1.); 4]).transferred(10, 40).weights(), [0.; 2]);
 }
