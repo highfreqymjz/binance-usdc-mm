@@ -328,6 +328,41 @@ impl<'a> Tape<'a> {
         Some(least)
     }
 
+    // Net continuation at every inventory of the range, in order. Between
+    // service knots it is quadratic, so three points fix each segment.
+    pub(super) fn nets(
+        &self, i: usize, [lo, hi]: [i64; 2], rates: [f64; 2], out: &mut Vec<f64>,
+    ) -> Option<()> {
+        let n = usize::try_from(hi.checked_sub(lo)?).ok()?.checked_add(1)?;
+        out.clear();
+        out.try_reserve_exact(n).ok()?;
+        out.resize(n, 0.);
+        for (sign, outer, inner) in [
+            (1, hi.max(0), lo.max(1)),
+            (-1, lo.min(0).checked_neg()?, hi.min(-1).checked_neg()?),
+        ] {
+            let at = |k: i64| {
+                let x = self.exposure(i, sign * k)?;
+                Some((x.net(sign * k, rates), x.previous_knot))
+            };
+            let mut k = outer;
+            while k >= inner {
+                let (f0, knot) = at(k)?;
+                if knot >= k { return None; }
+                let last = knot.max(inner - 1) + 1;
+                let f1 = if k > last { at(k - 1)?.0 } else { f0 };
+                let f2 = if k - 1 > last { at(k - 2)?.0 } else { f1 };
+                let (slope, bend) = (f0 - f1, f0 - 2. * f1 + f2);
+                for q in last..=k {
+                    let m = (k - q) as f64;
+                    out[(sign * q - lo) as usize] = f0 - m * slope + 0.5 * m * (m - 1.) * bend;
+                }
+                k = last - 1;
+            }
+        }
+        Some(())
+    }
+
     // First passage over full generations only. A partial terminal spell,
     // missing depth or a broken tape leaves the remaining lots censored.
     pub(super) fn exposure(&self, i: usize, q: i64) -> Option<Exit> {
