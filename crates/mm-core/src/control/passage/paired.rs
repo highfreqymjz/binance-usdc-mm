@@ -452,6 +452,13 @@ pub(in crate::control) fn evaluate(
     // or pair ranks from independently averaged marginals.
     let &(action_index, bid_action, ask_action) = active.last()?;
     let mut moments = JointMoments::default();
+    let mut opening = (initial == 0 && choices.iter().all(|c| c.old.is_none()
+        && c.new.as_ref().is_none_or(|l| !l.unserved))).then(|| super::super::lifecycle::Opening {
+        distance: choices.each_ref().map(|c| c.new.as_ref().map(|l| l.distance)),
+        ahead: choices.each_ref().map(|c| c.new.as_ref().map(|l| l.ahead)),
+        components: [2,6,8].map(|id| scores[id].map(|_| [0.;7])),
+        ..Default::default()
+    });
     let identified = choices[0].unidentified(bid_action) == 0
         && choices[1].unidentified(ask_action) == 0;
     let mut start = [[initial; 2]; 9];
@@ -467,6 +474,12 @@ pub(in crate::control) fn evaluate(
     let mut prints = [Vec::<Print>::new(), Vec::new()];
     for (i, spell) in tape.spells().enumerate() {
         let p = &spell[0];
+        if let Some(o) = &mut opening {
+            o.spells += 1;
+            for path in spell.iter().filter(|r| !r.prints.is_empty()) {
+                o.furthest_print[path.side] = o.furthest_print[path.side].max(Some(path.distance));
+            }
+        }
         let movement = (p.jump_twice as f64 + p.continuation_twice as f64) * 0.5;
         for s in 0..2 {
             prints[s].clear();
@@ -479,6 +492,14 @@ pub(in crate::control) fn evaluate(
             }
             if rows.len() > 1 {
                 prints[s].sort_unstable_by_key(|x| x.0);
+            }
+        }
+        if let Some(o) = &mut opening {
+            for s in 0..2 {
+                if let (Some(l), Some(last)) = (&choices[s].new, prints[s].last()) {
+                    o.reached_price[s] += 1;
+                    o.reached_after_arrival[s] += usize::from(super::reached(l.delay,last.0,p.duration_ms)?[1]);
+                }
             }
         }
         // One conditional measure for all seven moments, cash, area
@@ -549,6 +570,9 @@ pub(in crate::control) fn evaluate(
             &state,
             &state,
         )?;
+        if let Some(o) = &mut opening {
+            for s in 0..2 { o.possible_fill[s] += usize::from(state[s][2].fill[1] > 0); }
+        }
         if identified {
             moments.observe([state[0][bid_action].fill, state[1][ask_action].fill],
                             movement, mass);
@@ -580,7 +604,18 @@ pub(in crate::control) fn evaluate(
             let lo = initial.checked_add(bid.fill[0] - ask.fill[1])?;
             let hi = initial.checked_add(bid.fill[1] - ask.fill[0])?;
             let cash=JointCash {legs:[bid,ask],initial};
+            let mut record = |q:i64, exit:Exit| {
+                let Some(o) = opening.as_mut() else { return };
+                let slot = match id { 2=>0,6=>1,8=>2,_=>return };
+                let Some(parts) = o.components[slot].as_mut() else {return};
+                let rate = 0.5 * rates[usize::from(q<0)];
+                let change = movement * q as f64;
+                let terms = [cash.at(q)-change, change, -area[id], exit.proceeds_twice as f64 * 0.5,
+                    exit.marked_twice as f64 * 0.5, -rate*exit.area, -rate*exit.excess_area];
+                for (sum,x) in parts.iter_mut().zip(terms) { *sum += mass*x; }
+            };
             if lo == initial && hi == initial {
+                record(initial, Exit::default());
                 *scores[id].as_mut()? += mass * (cash.at(initial) - area[id]);
                 continue;
             }
@@ -636,11 +671,16 @@ pub(in crate::control) fn evaluate(
             }
             let left = tail(lo)?;
             let right = if lo == hi { left } else { tail(hi)? };
-            let mut joint=tape.least_net(i,lo,hi,rates,[left,right],|q|cash.at(q))?;
+            let (mut joint, mut at)=tape.least_net(i,lo,hi,rates,[left,right],|q|cash.at(q))?;
             let kink=cash.kink()?;
             if lo<kink && kink<hi && kink!=0 {
                 let e=tail(kink)?;
-                joint=joint.min(cash.at(kink)+e.net(kink,rates));
+                let v = cash.at(kink)+e.net(kink,rates);
+                if v < joint { at = kink; }
+                joint=joint.min(v);
+            }
+            if initial == 0 && choices.iter().all(|c| c.old.is_none()) {
+                record(at, tail(at)?);
             }
             let net=joint-area[id]-prior.net(initial,rates);
             *scores[id].as_mut()? += mass * net;
@@ -655,7 +695,11 @@ pub(in crate::control) fn evaluate(
             return None;
         }
     }
+    if let Some(o) = &mut opening {
+        for x in o.components.iter_mut().flatten().flatten() { *x /= weight; }
+    }
     let attribution = Attribution {
+        opening,
         action_index,
         moments: if identified { moments.normalize(weight) } else { None },
         survival: tape.survival,
@@ -711,6 +755,9 @@ mod tests {
         let (scores, report) =
             evaluate(&tape, [new(3), new(3)], 0, [0.; 2], Some([2, 2])).unwrap();
         assert_eq!(report.action_index, 8);
+        for (id,parts) in [2,6,8].into_iter().zip(report.opening.unwrap().components) {
+            assert_eq!(scores[id],Some(parts.unwrap().iter().sum()));
+        }
         let k = report.moments.unwrap();
         assert_eq!(k.mean, [[0.75; 2], [0.25; 2]]);
         assert_eq!(k.second, [[2.25; 2], [0.25; 2]]);
@@ -1206,7 +1253,7 @@ mod tests {
                 let net = |q| tape.exposure(0,q).unwrap();
                 let actual = tape
                     .least_net(0, lo, hi, [1.; 2], [net(lo), net(hi)], |_|0.)
-                    .unwrap();
+                    .unwrap().0;
                 let expected = (lo..=hi)
                     .map(|q| {
                         let x = net(q);

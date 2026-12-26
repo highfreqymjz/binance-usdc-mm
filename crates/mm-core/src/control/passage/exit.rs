@@ -332,10 +332,16 @@ impl<'a> Tape<'a> {
         rates: [f64; 2],
         ends: [Exit; 2],
         cash: impl Fn(i64)->f64,
-    ) -> Option<f64> {
-        let mut least = (cash(lo)+ends[0].net(lo,rates)).min(cash(hi)+ends[1].net(hi,rates));
+    ) -> Option<(f64, i64)> {
+        let mut at = lo;
+        let mut least = cash(lo)+ends[0].net(lo,rates);
+        let mut consider = |q, value: f64| {
+            if value < least { at = q; }
+            least = least.min(value);
+        };
+        consider(hi, cash(hi)+ends[1].net(hi,rates));
         if lo < 0 && hi > 0 {
-            least = least.min(cash(0));
+            consider(0, cash(0));
         }
         for (s, outer, inner, mut knot) in [
             (0, hi.max(0), lo.max(0), ends[1].previous_knot),
@@ -353,12 +359,12 @@ impl<'a> Tape<'a> {
                     return None;
                 }
                 let x = self.exposure(i, if s == 0 { knot } else { -knot })?;
-                least = least.min(cash(if s==0 {knot} else {-knot})+x.net(if s==0 {knot} else {-knot},rates));
+                consider(if s==0 {knot} else {-knot}, cash(if s==0 {knot} else {-knot})+x.net(if s==0 {knot} else {-knot},rates));
                 last = knot;
                 knot = x.previous_knot;
             }
         }
-        Some(least)
+        Some((least, at))
     }
 
     // Net continuation at every inventory of the range, in order. Between

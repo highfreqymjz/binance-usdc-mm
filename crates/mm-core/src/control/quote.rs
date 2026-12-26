@@ -110,6 +110,12 @@ pub enum Eligibility {
     ValuationFailed,
     /// Valued, without a positive improvement over the safe alternative.
     NonpositiveValue,
+    /// No completed spell reached this new quote in the recorded paths.
+    NoPriceReach,
+    /// All qualifying prints precede even the earliest possible activation.
+    BeforeArrival,
+    /// Some prints reached this price but none could fill the proposed rank.
+    NoPenetration,
     RiskLimited,
     QueueLost,
     BelowMinimum,
@@ -1253,6 +1259,14 @@ fn refusal(
     };
     if let Some(cause) = unvalued[s].filter(|_| quoted) {
         return cause;
+    }
+    if quoted && let Ok(t) = table
+        && let Some(o) = t.attribution.opening
+        && o.distance[s].is_some() && o.spells > 0 && o.possible_fill[s] == 0
+    {
+        return if o.reached_price[s] == 0 { Eligibility::NoPriceReach }
+            else if o.reached_after_arrival[s] == 0 { Eligibility::BeforeArrival }
+            else { Eligibility::NoPenetration };
     }
     let mut action = base;
     if quoted {

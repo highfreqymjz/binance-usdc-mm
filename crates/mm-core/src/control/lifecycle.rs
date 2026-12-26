@@ -52,7 +52,23 @@ pub struct Survival {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Opening {
+    pub spells: usize,
+    pub reached_price: [usize; 2],
+    pub reached_after_arrival: [usize; 2],
+    pub possible_fill: [usize; 2],
+    pub furthest_print: [Option<i64>; 2],
+    pub distance: [Option<i64>; 2],
+    pub ahead: [Option<[i64; 2]>; 2],
+    /// Bid, ask, pair. Signed lot-ticks at the minimizing inventory.
+    /// Entry net of width, price change, holding, exit, mark, exit risk, tail risk.
+    pub components: [Option<[f64; 7]>; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Attribution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<Opening>,
     pub action_index: usize,
     pub directional_age_ns: Option<u64>,
     pub moments: Option<JointMoments>,
