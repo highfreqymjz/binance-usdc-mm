@@ -290,7 +290,25 @@ pub(super) fn value_once(
         .peekable();
     let mut tail = false;
     let mut switch = policy.switch_ns;
+    // With no exposure, orders, commands or outstanding reports, runoff
+    // cannot create a new position. Still return the terminal venue spread.
+    let settled = |s: &ExitStart, q: i64, empty: bool| {
+        q == 0
+            && s.known_q == 0
+            && empty
+            && s.awaiting == [false; 2]
+            && s.known.iter().all(Option::is_none)
+            && s.actual
+                .iter()
+                .all(|leg| leg.pending.is_none() && leg.live.is_none())
+    };
+    let mut check_settled = true;
     loop {
+        if check_settled && settled(&state, ledger.out.q, reports.is_empty()) {
+            state.venue = window.terminal_book();
+            break;
+        }
+        check_settled = false;
         let next = changes.peek().map_or(u64::MAX, |e| matched(e));
         let command = state
             .actual
@@ -372,6 +390,7 @@ pub(super) fn value_once(
             }
         } else {
             while reports.front().is_some_and(|r| r.time == now) {
+                check_settled = true;
                 let r = reports.pop_front()?;
                 if let Some((live, cancel)) = r.ack {
                     state.awaiting[r.side] = false;
@@ -696,6 +715,26 @@ mod tests {
         assert_eq!((out.cash_twice, out.first_ns[1]), (4, Some(4 * MS)));
     }
 
+    #[test]
+    fn flat_tail_still_marks_terminal_spread_and_keeps_unconfirmed_risk() {
+        let changes = [(1, book(98, 103)), (3, book(96, 104))];
+        let out = run(&changes, [Slot::default(); 2], 0, policy());
+        assert_eq!(out.terminal_spread, 8);
+        assert_eq!(out.score(), Some(0.));
+        let mut bid = old(0, 2, 0);
+        bid.pending = Some((2 * MS, Command::Cancel));
+        let pending = run(
+            &changes,
+            [bid, Slot::default()],
+            0,
+            Policy {
+                report_ns: 3 * MS,
+                ..policy()
+            },
+        );
+        assert_eq!(pending.pending, [true, false]);
+        assert_eq!(pending.terminal_spread, 8);
+    }
     #[test]
     fn requeue_waits_for_cancel_ack() {
         let mut ask = old(1, 1, 0);

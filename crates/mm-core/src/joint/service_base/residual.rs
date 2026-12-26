@@ -11,6 +11,7 @@ pub(super) struct Ring {
     limit: usize,
     pub(super) decay: f64,
     pub(super) evicted: u64,
+    pub(super) unchanged: u64,
     pub(super) breaks: u64,
     pub(super) last: Option<Book>,
 }
@@ -71,6 +72,22 @@ impl Ring {
                 .is_some_and(|&(run, frontier)| run == self.run && ms < frontier)
         {
             self.interrupt();
+        }
+        // Repeated BBOs are liveness, not new decisions. Preserve the first
+        // observation (never move its receipt forward), all prints, the first
+        // book after a print and all changes. Watermarks still advance via seal.
+        if self.limit > 0
+            && decay.is_finite()
+            && matches!(change, Change::Book(_))
+            && self.events.back().is_some_and(|prev| {
+                prev.run == self.run
+                    && prev.change == change
+                    && prev.sequence < sequence
+                    && prev.received <= received
+            })
+        {
+            self.unchanged = self.unchanged.saturating_add(1);
+            return;
         }
         if self.limit == 0 || !decay.is_finite() || self.events.try_reserve(1).is_err() {
             self.interrupt();
@@ -280,6 +297,35 @@ mod tests {
         r.discount(0.);
         assert!(r.publish().events.is_empty());
     }
+    #[test]
+    fn repeated_quotes_extend_coverage_without_evicting_the_prefix() {
+        let mut r = tape();
+        r.limit(4);
+        for t in 1..=100 {
+            r.push(t, t, t, book(99, 2), 0.);
+            r.seal(t + 1);
+        }
+        r.push(101, 101, 101, trade(2), 0.);
+        r.push(102, 102, 102, book(99, 2), 0.);
+        r.push(103, 103, 103, book(99, 3), 0.);
+        r.seal(104);
+        let law = r.publish();
+        assert!(law.valid());
+        assert_eq!((r.evicted, r.unchanged, law.events.len()), (0, 99, 4));
+        assert_eq!(law.cuts[0].received, 1);
+        assert_eq!(
+            law.window(law.cuts[0], 102_000_000)
+                .unwrap()
+                .future()
+                .count(),
+            3
+        );
+        r.interrupt();
+        r.push(104, 104, 104, book(99, 3), 0.);
+        r.seal(106);
+        assert_eq!(r.publish().events.last().unwrap().sequence, 104);
+    }
+
     #[test]
     fn equal_millisecond_sizes_keep_commit_order_and_empty_windows() {
         let mut r = tape();

@@ -84,7 +84,16 @@ pub struct Window<'a> {
 }
 
 impl Window<'_> {
-    pub fn future(&self) -> impl Iterator<Item = &ServiceEvent> {
+    pub(crate) fn terminal_book(&self) -> Book {
+        self.future()
+            .rev()
+            .find_map(|e| match e.change {
+                Change::Book(book) => Some(book),
+                _ => None,
+            })
+            .unwrap_or(self.start.book)
+    }
+    pub fn future(&self) -> impl DoubleEndedIterator<Item = &ServiceEvent> {
         self.events
             .iter()
             .filter(|e| e.sequence > self.start.sequence)

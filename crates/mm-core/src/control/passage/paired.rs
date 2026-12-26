@@ -194,14 +194,7 @@ fn hold(q: i64, delta: f64, p: &Policy<'_>) -> f64 {
 }
 
 pub(in crate::control) fn mark(window: Window<'_>) -> f64 {
-    let book = window
-        .future()
-        .filter_map(|e| match e.change {
-            crate::control::model::Change::Book(b) => Some(b),
-            _ => None,
-        })
-        .last()
-        .unwrap_or(window.start.book);
+    let book = window.terminal_book();
     let [a, b] = window.start.book.best;
     ((book.best[0] - a) as f64 + (book.best[1] - b) as f64) * 0.5
 }

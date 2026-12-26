@@ -117,6 +117,7 @@ pub struct PublicServiceLearner {
 pub struct PublicServiceStatus {
     pub residual_breaks: u64,
     pub residual_evicted: u64,
+    pub residual_unchanged: u64,
     pub forgetting_per_second: f64,
     pub cells: usize,
     pub scored_blocks: u64,
@@ -267,6 +268,7 @@ impl PublicServiceLearner {
         PublicServiceStatus {
             residual_breaks: self.tape.breaks,
             residual_evicted: self.tape.evicted,
+            residual_unchanged: self.tape.unchanged,
             forgetting_per_second: self.forgetting.per_second(SHARED),
             cells: self.cells.len(),
             scored_blocks: self.scored_blocks,
