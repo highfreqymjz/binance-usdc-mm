@@ -9,7 +9,7 @@ fn excess(n: f64, rate: f64, ns: u64) -> f64 {
     (-rate).mul_add(ns as f64 * 1e-9, n)
 }
 
-fn support_ns(seconds:f64)->Result<u64>{
+pub(crate) fn support_ns(seconds:f64)->Result<u64>{
     if !(seconds.is_finite() && seconds>0.) {return Err("invalid response support".into());}
     let mut ns=(seconds*1e9).floor() as u64;
     if ns as f64*1e-9>seconds {ns=ns.saturating_sub(1);}
@@ -142,12 +142,13 @@ struct EventLaw {
 }
 
 pub(crate) struct ServiceClock<'a> {
-    pub(super) paths: Option<&'a std::sync::Arc<[super::model::ServicePath]>>,
+    pub(super) paths: Option<&'a super::model::ResidualLaw>,
     levels: Vec<[EventLaw; 2]>,
     operator: std::sync::Arc<crate::joint::response::ResponseOperator>,
     memory: &'a [Vec<f64>],
     base: Vec<f64>,
     pub(super) delays: [&'a [(f64, f64)]; 2],
+    pub(super) post_ns: Option<u64>,
     pub(super) cancel_ns: Option<u64>,
     pub(super) restart_ns: [Option<u64>;2],
     counts: std::cell::RefCell<Counts>,
@@ -235,10 +236,11 @@ impl<'a> ServiceClock<'a> {
         Ok(Self {
             operator,
             levels,
-            paths:model.execution.service.as_ref().map(|s|&s.paths),
+            paths:model.execution.service.as_ref().map(|s|s.paths.as_ref()),
             memory: &i.memory,
             base,
             delays,
+            post_ns:latest(0),
             cancel_ns:latest(1),
             // No current queue credit. Budget the in-flight operation,
             // a confirmed withdrawal and a new Post in sequence.

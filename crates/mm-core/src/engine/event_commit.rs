@@ -231,10 +231,11 @@ impl State {
             if let crate::input::Fact::PublicObservation(o) = fact {
                 let cursor = self.public_sources.entry(frame.source.clone()).or_default();
                 if matches!(o.stream,crate::input::PublicStream::BookTicker|crate::input::PublicStream::DepthDelta)
-                    && cursor.epoch!=o.epoch {self.public_prints.touch_history.clear();}
+                    && cursor.epoch!=o.epoch {self.public_prints.touch_history.clear(); self.spell=Default::default();}
                 let previous_id = cursor.native_sequence;
                 cursor.observe(o, frame.receive_ns)?;
                 if cursor.identified_gap() && matches!(o.stream,crate::input::PublicStream::BookTicker|crate::input::PublicStream::DepthDelta) {
+                    self.spell=Default::default();
                     self.public_prints.touch_history.clear();
                 }
                 // A missing mark has unknown price and size. No active entry
@@ -245,6 +246,7 @@ impl State {
                         && self.execution.continuous_prints.zip(o.transaction_ms)
                             .is_some_and(|((_, last), now)| last <= now);
                     if !follows {
+                        self.spell=Default::default();
                         self.execution.invalidate_public_queues();
                         self.execution_inputs = None;
                     }
@@ -487,6 +489,7 @@ impl State {
     }
 
     pub(super) fn rebase_public_sources(&mut self) {
+        self.spell=Default::default();
         self.public_sources = self.public_sources.iter().map(|(key, source)| {
             let mut source = source.clone();
             source.rebase_origin();

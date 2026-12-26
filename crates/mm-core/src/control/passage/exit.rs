@@ -1,595 +1,750 @@
-//! One passive generation per uninterrupted own-price stay. Opposite
-//! price changes do not consume another command or reset FIFO.
-use super::super::model::ServicePath;
-use std::sync::{Arc, Weak};
-use crate::control::lifecycle::Survival;
-mod survival;
+//! One self-financing ledger, from the decision through passive runoff.
+//! All prices live in the sample's coordinate system. Only venue checks
+//! need the translation back to the current contract's price.
+use super::super::model::{Book, Change, Window};
+use std::collections::VecDeque;
 
-// Moments of volume still to be served at each interval, measured back
-// from the right endpoint. Joining two blocks only adds nonnegative terms.
-#[derive(Default, Clone, Copy)]
-struct Block {
-    volume: i128,
-    cash: i128,
-    ms: u64,
-    first: f64,
-    second: f64,
-}
-impl Block {
-    fn leaf(ms: u64, served: i64, px: i64) -> Self {
-        let v = served as f64;
-        Self {
-            ms,
-            volume: served.into(),
-            cash: i128::from(px) * i128::from(served),
-            first: v * ms as f64,
-            second: v * v * ms as f64,
-        }
-    }
-    fn join(self, b: Self) -> Option<Self> {
-        let v = b.volume as f64;
-        Some(Self {
-            volume: self.volume.checked_add(b.volume)?,
-            cash: self.cash.checked_add(b.cash)?,
-            ms: self.ms.checked_add(b.ms)?,
-            first: self.first + b.first + v * self.ms as f64,
-            second: self.second + b.second + v * (2. * self.first + v * self.ms as f64),
-        })
-    }
-    fn area(self, q: f64) -> f64 {
-        let residual = q - self.volume as f64;
-        self.second + residual * (2. * self.first + residual * self.ms as f64)
-    }
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Order {
+    pub price: i64,
+    pub left: i64,
+    pub ahead: i64,
+    // The current BBO alone cannot identify service inside the spread.
+    pub opaque: bool,
 }
 
-#[derive(Default, Copy, Clone, Debug)]
-pub(super) struct Exit {
-    pub area: f64,
-    pub excess_area: f64,
-    pub residual: i64,
-    // Cash of serviced lots and the censor mark are kept separate.
-    pub proceeds_twice: i128,
-    pub marked_twice: i128,
-    pub observed_ns: u64,
-    pub previous_knot: i64,
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Command {
+    Cancel,
+    Enter { order: Order, amend: bool },
 }
 
-impl Exit {
-    pub(super) fn gain(self)->f64 {
-        (self.proceeds_twice + self.marked_twice) as f64 * 0.5
-    }
-    pub(super) fn net(self, q:i64, rates:[f64;2])->f64 {
-        self.gain()-(self.area+self.excess_area)*rates[usize::from(q<0)]*0.5
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Slot {
+    pub live: Option<Order>,
+    pub pending: Option<(u64, Command)>,
+    generation: u64,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub(super) struct Outcome {
+    pub cash_twice: i128,
+    pub terminal_spread: i64,
+    pub uncovered: bool,
+    pub reached: [bool; 2],
+    pub arrived: [bool; 2],
+    pub residual_twice: i128,
+    pub q: i64,
+    pub area: [f64; 2],
+    pub risk: f64,
+    pub fills: [i64; 2],
+    pub first_ns: [Option<u64>; 2],
+    pub open: [bool; 2],
+    pub pending: [bool; 2],
+}
+
+impl Outcome {
+    pub fn score(self) -> Option<f64> {
+        let v = self.cash_twice.checked_add(self.residual_twice)? as f64 * 0.5 - self.risk;
+        v.is_finite().then_some(v)
     }
 }
 
-pub(in crate::control) struct Tape<'a> {
-    paths: &'a [ServicePath],
-    index: Arc<Index>,
-    pub(in crate::control) survival: [Option<Survival>; 2],
-    support_ns: u64,
+struct Ledger {
+    mid2: i128,
+    last: u64,
+    rates: [f64; 2],
+    out: Outcome,
 }
-struct Index {
-    curves: [survival::Curve;2],
-    offsets: Vec<usize>,
-    end: Vec<usize>,
-    // Exclusive end and suffix service for a fresh generation entering
-    // in the middle of a same-price stay.
-    first: Vec<[(usize, i64); 2]>,
-    tree: Vec<[Block; 2]>,
-    base: usize,
-}
-struct Cached {
-    publication: Weak<[ServicePath]>,
-    restart: [Option<u64>; 2],
-    cap: i64,
-    index: Arc<Index>,
-}
-thread_local! {static CACHE:std::cell::RefCell<Option<Cached>>=const{std::cell::RefCell::new(None)};}
 
-impl<'a> Tape<'a> {
-    pub(in crate::control) fn published(
-        paths: &'a Arc<[ServicePath]>,
-        restart: [Option<u64>; 2],
-        cap: i64,
-        support_ns: u64,
-    ) -> Option<Self> {
-        if support_ns == 0 {
-            return None;
-        }
-        CACHE.with_borrow_mut(|slot| {
-            if let Some(hit) = slot
-                && hit.cap == cap
-                && hit.restart == restart
-                && Weak::ptr_eq(&hit.publication, &Arc::downgrade(paths))
-            {
-                return Some(Self {
-                    paths,
-                    index: hit.index.clone(),
-                    survival: hit.index.curves.each_ref().map(|c| c.beyond(support_ns)),
-                    support_ns,
-                });
+fn mid2(book: Book) -> i128 {
+    i128::from(book.best[0]) + i128::from(book.best[1])
+}
+
+impl Ledger {
+    fn advance(&mut self, t: u64) -> Option<()> {
+        let q = self.out.q as f64;
+        let s = usize::from(q < 0.);
+        let area = q * q * (t.checked_sub(self.last)? as f64 * 1e-9);
+        self.out.area[s] += area;
+        self.out.risk += 0.5 * self.rates[s] * area;
+        self.last = t;
+        Some(())
+    }
+
+    fn fill(&mut self, s: usize, n: i64, price: i64, t: u64) -> Option<()> {
+        self.advance(t)?;
+        let signed = if s == 0 { n } else { -n };
+        let cash = (self.mid2 - 2 * i128::from(price)).checked_mul(i128::from(signed))?;
+        self.out.cash_twice = self.out.cash_twice.checked_add(cash)?;
+        self.out.q = self.out.q.checked_add(signed)?;
+        self.out.fills[s] = self.out.fills[s].checked_add(n)?;
+        self.out.first_ns[s].get_or_insert(t);
+        Some(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::control) struct Policy<'a> {
+    pub switch_ns: u64,
+    pub end_ns: u64,
+    pub post_ns: Option<u64>,
+    pub cancel_ns: Option<u64>,
+    pub report_ns: u64,
+    pub rates: [f64; 2],
+    pub current: Book,
+    pub size: &'a dyn Fn(usize, i64, i64) -> Option<i64>,
+    pub commands_first: bool,
+    pub bucket_end: bool,
+    pub through: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Report {
+    // An acknowledgement carries the state at matching, never the state
+    // at delivery (which may contain fills still in flight).
+    ack: Option<(Option<Order>, bool)>,
+    time: u64,
+    side: usize,
+    generation: u64,
+    lots: i64,
+}
+
+#[derive(Default)]
+pub(super) struct Reports(VecDeque<Report>);
+
+// The cursor is never rewound at the switch. Actual stock and resting
+// quantities may lead what the controller has learned from private reports.
+struct ExitStart {
+    actual: [Slot; 2],
+    known: [Option<Order>; 2],
+    awaiting: [bool; 2],
+    known_generation: [u64; 2],
+    known_q: i64,
+    venue: Book,
+    visible: Book,
+    original: Book,
+    same: [bool; 2],
+}
+
+impl ExitStart {
+    fn effect(&mut self, s: usize, cmd: Command, policy: &Policy<'_>) -> Option<()> {
+        let slot = &mut self.actual[s];
+        slot.pending = None;
+        slot.live = match cmd {
+            Command::Cancel => None,
+            Command::Enter { mut order, amend } => {
+                // Post-only rejection leaves an old generation untouched.
+                if (s == 0 && order.price >= self.venue.best[1])
+                    || (s == 1 && order.price <= self.venue.best[0])
+                    || (amend && slot.live.is_none())
+                {
+                    return Some(());
+                }
+                if self.venue.best[s] == order.price {
+                    order.ahead = if self.same[s] {
+                        policy.current.shown[s]
+                            .checked_add(self.venue.shown[s] - self.original.shown[s])?
+                            .max(0)
+                    } else {
+                        self.venue.shown[s]
+                    };
+                }
+                (order.left > 0).then_some(order)
             }
-            let tape = Self::new(paths, restart, cap, support_ns)?;
-            *slot = Some(Cached {
-                publication: Arc::downgrade(paths),
-                restart,
-                cap,
-                index: tape.index.clone(),
-            });
-            Some(tape)
-        })
-    }
-    pub(super) fn spells(&self) -> impl Iterator<Item = &[ServicePath]> {
-        self.index
-            .offsets
-            .windows(2)
-            .map(|w| &self.paths[w[0]..w[1]])
-    }
-    // Condition only the currently held direction. Do not use old age
-    // for a new position on the opposite side of zero. Outside observed
-    // support retain the unconditional reference instead of a zero cost.
-    pub(in crate::control) fn at_age(mut self, inventory: i64, age: Option<u64>) -> Self {
-        if inventory != 0 && let Some(age) = age {
-            let s = usize::from(inventory < 0);
-            if let Some(t) = self.support_ns.checked_add(age)
-                && let Some(conditional) = self.index.curves[s].beyond(t)
-            {
-                self.survival[s] = Some(conditional);
-            }
-        }
-        self
+        };
+        slot.generation = slot.generation.checked_add(1)?;
+
+        Some(())
     }
 
-    fn head(&self, i: usize) -> &ServicePath {
-        &self.paths[self.index.offsets[i]]
-    }
-    pub(super) fn new(
-        paths: &'a [ServicePath],
-        restart: [Option<u64>; 2],
-        cap: i64,
-        support_ns: u64,
-    ) -> Option<Self> {
-        if paths.is_empty() || cap <= 0 || support_ns == 0 {
-            return None;
-        }
-        let spells: Vec<_> = paths.chunk_by(|a, b| a.start_ms == b.start_ms).collect();
-        if paths.iter().any(|p|p.side>=2) { return None; }
-        let n = spells.len();
-        let mut offsets = vec![0];
-        for x in &spells {
-            offsets.push(offsets.last()? + x.len());
-        }
-        let mut first = vec![[(0, 0); 2]; n];
-        // First lot service can precede the price generation boundary.
-        let mut first_ms = vec![[0u64; 2]; n];
-        let base = n.checked_next_power_of_two()?;
-        let mut tree = Vec::new();
-        let len = base.checked_mul(2)?;
-        tree.try_reserve_exact(len).ok()?;
-        tree.resize(len, [Block::default(); 2]);
-        let mut end = vec![n; n + 1];
-        for i in (0..n).rev() {
-            let p = &spells[i][0];
-            if p.shown.is_none() {
-                end[i] = i;
+    fn runoff(&mut self, now: u64, policy: &Policy<'_>, retry: bool) -> Option<()> {
+        for s in 0..2 {
+            let slot = &mut self.actual[s];
+            if self.awaiting[s] || slot.pending.is_some() {
                 continue;
             }
-            end[i] = if i + 1 < n && Self::linked(p, &spells[i + 1][0]) {
-                end[i + 1]
+            let reduce = if s == 0 {
+                self.known_q.saturating_neg()
             } else {
-                i + 1
-            };
-        }
-        let mut row = Vec::<(u64, bool, i64)>::new();
-        let mut prints = Vec::<(u64, i128)>::new();
-        // Millisecond of a print behind our price and the volume that can
-        // have served the queue before it. Nothing is ahead afterwards.
-        let mut cleared = Vec::<(u64, i128)>::new();
-        let mut sizes = Vec::<(u64, i64)>::new();
-        for s in 0..2 {
-            let r = 1 - s;
-            let mut begin = 0;
-            while begin < n {
-                if end[begin] == begin {
-                    begin += 1;
+                self.known_q
+            }
+            .max(0);
+            let price = self.visible.best[s];
+            let (lag, cmd) = if let Some(old) = self.known[s] {
+                if old.opaque || (old.price == price && old.left <= reduce) {
                     continue;
                 }
-                let mut stop = begin + 1;
-                while stop < end[begin] && spells[stop][0].best[r] == spells[begin][0].best[r] {
-                    stop += 1;
+                (policy.cancel_ns, Command::Cancel)
+            } else {
+                if reduce == 0 || !retry {
+                    continue;
                 }
-                sizes.clear();
-                prints.clear();
-                cleared.clear();
-                let mut volume = 0i128;
-                let origin = spells[begin][0].start_ms;
-                for j in begin..stop {
-                    let p = &spells[j][0];
-                    let ms = p.start_ms.checked_sub(origin)?;
-                    sizes.push((ms, p.shown?[r]));
-                    sizes.extend(p.sizes.iter().map(|(t, d)| (ms + *t, d[r])));
-                    tree[base + j][s].ms = p.duration_ms;
-                    row.clear();
-                    row.extend(spells[j].iter().filter(|x| x.side == r).flat_map(|x| {
-                        x.prints.iter().map(|&(t, v)| (t, x.distance > 0, v))
-                    }));
-                    row.sort_unstable_by_key(|x| x.0);
-                    for same in row.chunk_by(|a, b| a.0 == b.0) {
-                        let t = same[0].0;
-                        // A print tied only to the opposite quote's move
-                        // remains at our price. The own boundary is ambiguous.
-                        if t == p.duration_ms && j + 1 == stop {
-                            continue;
-                        }
-                        let sum = |behind| {
-                            same.iter()
-                                .filter(|x| x.1 == behind)
-                                .try_fold(0i128, |a, x| a.checked_add(x.2.into()))
-                        };
-                        let through = sum(true)?;
-                        // Their order inside the millisecond is unknown. The
-                        // queue takes the prints at our price first.
-                        volume = volume.checked_add(sum(false)?)?;
-                        if through > 0 {
-                            cleared.push((ms + t, volume));
-                        }
-                        volume = volume.checked_add(through)?;
-                        prints.push((ms + t, volume));
-                    }
-                }
-                let (mut u, mut v, mut w) = (0usize, 0usize, 0usize);
-                for j in begin..stop {
-                    let entry = spells[j][0].start_ms - origin;
-                    let served = if let Some(delay) = restart[r] {
-                        let t = entry.checked_add(delay / 1_000_000)?;
-                        let previous = u;
-                        while u + 1 < sizes.len() && sizes[u + 1].0 <= t {
-                            u += 1;
-                        }
-                        while v < prints.len() && prints[v].0 <= t {
-                            v += 1;
-                        }
-                        while w < cleared.len() && cleared[w].0 <= t {
-                            w += 1;
-                        }
-                        let before = if v == 0 { 0 } else { prints[v - 1].1 };
-                        let mut ahead = sizes[u].1;
-                        // A same-ms quantity update can precede or follow entry.
-                        if sizes[u].0 == t {
-                            for k in (previous..u).rev() {
-                                if sizes[k].0 < entry {
-                                    break;
-                                }
-                                ahead = ahead.max(sizes[k].1);
-                                if sizes[k].0 < t {
-                                    break;
-                                }
-                            }
-                        }
-                        let ahead = cleared
-                            .get(w)
-                            .map_or(i128::from(ahead), |x| i128::from(ahead).min(x.1 - before));
-                        if volume > before + ahead {
-                            let k = prints.partition_point(|&(_, cumulative)| cumulative <= before + ahead);
-                            first_ms[j][s] = prints.get(k)?.0.checked_sub(entry)?;
-                        }
-                        (volume - before - ahead).clamp(0, i128::from(cap)) as i64
-                    } else {
-                        0
-                    };
-                    first[j][s] = (stop, served);
-                }
-                let last = stop - 1;
-                let px = spells[last][0].best[r];
-                tree[base + last][s] = Block::leaf(
-                    tree[base + last][s].ms,
-                    first[begin][s].1,
-                    if s == 0 { px } else { -px },
-                );
-                begin = stop;
-            }
-        }
-        for i in (1..base).rev() {
-            for s in 0..2 {
-                tree[i][s] = tree[2 * i][s].join(tree[2 * i + 1][s])?;
-            }
-        }
-        let curve = |s:usize| if restart[1-s].is_some() {
-            survival::Curve::build(&spells,&first,&first_ms,&end,s)
-        } else {Some(survival::Curve::default())};
-        let curves = [curve(0)?,curve(1)?];
-        Some(Self {
-            paths,
-            survival: curves.each_ref().map(|c| c.beyond(support_ns)),
-            index: Arc::new(Index {
-                curves,
-                offsets,
-                end,
-                tree,
-                base,
-                first,
-            }),
-            support_ns,
-        })
-    }
-
-    fn linked(p: &ServicePath, b: &ServicePath) -> bool {
-        p.start_ms.checked_add(p.duration_ms) == Some(b.start_ms)
-            && b.duration_ms == p.continuation_ms
-            && b.jump_twice == p.continuation_twice
-            && (b.best[0] - p.best[0]).checked_add(b.best[1] - p.best[1]) == Some(p.jump_twice)
-    }
-
-    // Between service knots the cash is affine and the integrated
-    // squared residual is convex. The least net continuation on each
-    // interval is therefore attained at an endpoint, including zero.
-    pub(super) fn least_net(
-        &self,
-        i: usize,
-        lo: i64,
-        hi: i64,
-        rates: [f64; 2],
-        ends: [Exit; 2],
-        cash: impl Fn(i64)->f64,
-    ) -> Option<(f64, i64)> {
-        let mut at = lo;
-        let mut least = cash(lo)+ends[0].net(lo,rates);
-        let mut consider = |q, value: f64| {
-            if value < least { at = q; }
-            least = least.min(value);
-        };
-        consider(hi, cash(hi)+ends[1].net(hi,rates));
-        if lo < 0 && hi > 0 {
-            consider(0, cash(0));
-        }
-        for (s, outer, inner, mut knot) in [
-            (0, hi.max(0), lo.max(0), ends[1].previous_knot),
-            (
-                1,
-                lo.min(0).checked_neg()?,
-                hi.min(0).checked_neg()?,
-                ends[0].previous_knot,
-            ),
-        ] {
-            if outer == inner { continue; }
-            let mut last = outer;
-            while knot > inner {
-                if knot >= last {
+                let actual_price =
+                    price.checked_add(policy.current.best[0] - self.original.best[0])?;
+                let Some(n) = (policy.size)(s, actual_price, reduce) else {
+                    continue;
+                };
+                if n <= 0 || n > reduce {
                     return None;
                 }
-                let x = self.exposure(i, if s == 0 { knot } else { -knot })?;
-                consider(if s==0 {knot} else {-knot}, cash(if s==0 {knot} else {-knot})+x.net(if s==0 {knot} else {-knot},rates));
-                last = knot;
-                knot = x.previous_knot;
-            }
-        }
-        Some((least, at))
-    }
-
-    // Net continuation at every inventory of the range, in order. Between
-    // service knots it is quadratic, so three points fix each segment.
-    pub(super) fn nets(
-        &self, i: usize, [lo, hi]: [i64; 2], rates: [f64; 2], out: &mut Vec<f64>,
-    ) -> Option<()> {
-        let n = usize::try_from(hi.checked_sub(lo)?).ok()?.checked_add(1)?;
-        out.clear();
-        out.try_reserve_exact(n).ok()?;
-        out.resize(n, 0.);
-        for (sign, outer, inner) in [
-            (1, hi.max(0), lo.max(1)),
-            (-1, lo.min(0).checked_neg()?, hi.min(-1).checked_neg()?),
-        ] {
-            let at = |k: i64| {
-                let x = self.exposure(i, sign * k)?;
-                Some((x.net(sign * k, rates), x.previous_knot))
+                let order = Order {
+                    price,
+                    left: n,
+                    ahead: self.visible.shown[s],
+                    opaque: false,
+                };
+                (
+                    policy.post_ns,
+                    Command::Enter {
+                        order,
+                        amend: false,
+                    },
+                )
             };
-            let mut k = outer;
-            while k >= inner {
-                let (f0, knot) = at(k)?;
-                if knot >= k { return None; }
-                let last = knot.max(inner - 1) + 1;
-                let f1 = if k > last { at(k - 1)?.0 } else { f0 };
-                let f2 = if k - 1 > last { at(k - 2)?.0 } else { f1 };
-                let (slope, bend) = (f0 - f1, f0 - 2. * f1 + f2);
-                for q in last..=k {
-                    let m = (k - q) as f64;
-                    out[(sign * q - lo) as usize] = f0 - m * slope + 0.5 * m * (m - 1.) * bend;
-                }
-                k = last - 1;
+            if let Some(delay) = lag {
+                slot.pending = Some((now.checked_add(delay)?, cmd));
             }
         }
         Some(())
     }
 
-    // First passage over full generations only. A partial terminal spell,
-    // missing depth or a broken tape leaves the remaining lots censored.
-    pub(super) fn exposure(&self, i: usize, q: i64) -> Option<Exit> {
-        if q == 0 {
-            return Some(Exit::default());
+    fn trade(&mut self, s: usize, price: i64, v: i64, through: bool) -> Option<(i64, i64)> {
+        let slot = &mut self.actual[s];
+        let Some(o) = &mut slot.live else {
+            return Some((0, 0));
+        };
+        if o.opaque || (s == 0 && price > o.price) || (s == 1 && price < o.price) {
+            return Some((0, 0));
         }
-        let s = usize::from(q < 0);
-        let lots = q.checked_abs()?;
-        let mut remaining = lots;
-        let mut ns = self.support_ns;
-        let mut area = 0.;
-        let mut cash = 0i128;
-        let mut mark = 0i128;
-        let mut previous_knot = 0;
-        let start = i + 2;
-        let origin = self.head(i);
-        let mid2 = i128::from(origin.best[0])
-            + i128::from(origin.best[1])
-            + i128::from(origin.jump_twice)
-            + i128::from(origin.continuation_twice);
-        let reference = if s == 0 { mid2 } else { -mid2 };
-        if self.index.end[i] > start {
-            let mut left = self.index.base + start;
-            let right = self.index.base + self.index.end[i];
-            let (stop, service) = self.index.first[start][s];
-            let mut partial = stop > start + 1 || self.index.first[start - 1][s].0 == stop;
-            while left < right && ns > 0 && remaining > 0 {
-                let mut len = (left & left.wrapping_neg()).min(1usize << (right - left).ilog2());
-                if partial {
-                    len = stop - start;
-                    let ms = self.head(stop - 1).start_ms + self.head(stop - 1).duration_ms
-                        - self.head(start).start_ms;
-                    if ms > ns / 1_000_000 {
-                        // Mark through the last covered segment without using
-                        // the full generation's terminal service.
-                        let k = self.index.offsets[start..stop].partition_point(|&idx| {
-                            let p = &self.paths[idx];
-                            p.start_ms + p.duration_ms - self.head(start).start_ms <= ns / 1_000_000
-                        });
-                        if k > 0 {
-                            let p = self.head(start + k - 1);
-                            let close = i128::from(p.best[0])
-                                + i128::from(p.best[1])
-                                + i128::from(p.jump_twice);
-                            mark = (if s == 0 { close } else { -close }) - reference;
-                            let elapsed=p.start_ms+p.duration_ms-self.head(start).start_ms;
-                            area+=(remaining as f64).powi(2)*elapsed as f64;
-                            ns-=elapsed*1_000_000;
-                        }
-                        break;
-                    }
-                }
-                let mut node = left / len;
-                while !partial && len > 1 {
-                    let b = self.index.tree[node][s];
-                    if b.ms <= ns / 1_000_000 && b.volume < i128::from(remaining) {
-                        break;
-                    }
-                    node *= 2;
-                    len /= 2;
-                }
-                let b = if partial {
-                    partial = false;
-                    let p = self.head(stop - 1);
-                    let px = p.best[1 - s];
-                    Block::leaf(
-                        p.start_ms + p.duration_ms - self.head(start).start_ms,
-                        service,
-                        if s == 0 { px } else { -px },
-                    )
-                } else {
-                    self.index.tree[node][s]
-                };
-                if b.ms > ns / 1_000_000 {
-                    break;
-                }
-                let last = self.head(left + len - 1 - self.index.base);
-                let close = i128::from(last.best[0])
-                    + i128::from(last.best[1])
-                    + i128::from(last.jump_twice);
-                mark = (if s == 0 { close } else { -close }) - reference;
-                let x = remaining as f64;
-                if b.volume >= remaining.into() {
-                    // A crossing block has been descended to one generation.
-                    previous_knot = lots - remaining;
-                    let price = b.cash.checked_div(b.volume)?;
-                    cash = cash.checked_add(price.checked_mul(i128::from(remaining))?)?;
-                    area += x * x * b.ms as f64;
-                    remaining = 0;
-                } else {
-                    cash = cash.checked_add(b.cash)?;
-                    area += b.area(x);
-                    remaining -= i64::try_from(b.volume).ok()?;
-                }
-                ns -= b.ms * 1_000_000;
-                left += len;
+        if price != o.price {
+            if !through {
+                return Some((0, 0));
             }
+            o.ahead = 0;
         }
-        let total = area * 1e-3 + (remaining as f64).powi(2) * ns as f64 * 1e-9;
-        let filled = i128::from(lots - remaining);
-        let proceeds = cash
-            .checked_mul(2)?
-            .checked_sub(reference.checked_mul(filled)?)?;
-        let marked=mark.checked_mul(i128::from(remaining))?;
-        proceeds.checked_add(marked)?;
-        if remaining > 0 {
-            previous_knot = lots - remaining;
+        let used = v.min(o.ahead);
+        o.ahead -= used;
+        let n = (v - used).min(o.left);
+        o.left -= n;
+        let limit = o.price;
+        if o.left == 0 {
+            slot.live = None;
         }
-        // Full residual risk through H is already in total. Beyond H
-        // use only observed excess waiting time, never 1/h or a fictitious fill.
-        let excess_area = (remaining as f64).powi(2)
-            * self.survival[s].map_or(0., |x| x.observed_excess_seconds);
-        (total.is_finite() && total >= 0. && excess_area.is_finite()).then_some(Exit {
-            excess_area,
-            area: total,
-            residual: remaining,
-            proceeds_twice:proceeds,
-            marked_twice:marked,
-            observed_ns:self.support_ns-ns,
-            previous_knot,
-        })
+        if let Some((_, Command::Enter { order, amend: true })) = &mut slot.pending {
+            order.left = order.left.saturating_sub(n).max(0);
+        }
+        Some((n, limit))
     }
 }
 
-#[test]
-fn cached_index_separates_publications_commands_and_order_limits() {
-    let paths: Arc<[ServicePath]> = vec![ServicePath {
-        start_ms: 1,
-        best: [7, 8],
-        shown: Some([1, 1]),
-        sizes: vec![],
-        side: 0,
-        distance: 0,
-        duration_ms: 5,
-        continuation_ms: 1,
-        prints: vec![(2, 4)],
-        jump_twice: 1,
-        continuation_twice: -1,
-        weight: 1.,
-    }]
-    .into();
-    let clock = [Some(0); 2];
-    let first = Tape::published(&paths, clock, 3, 1).unwrap();
-    let second = Tape::published(&paths, clock, 3, 2).unwrap();
-    assert!(Arc::ptr_eq(&first.index, &second.index));
-    assert_eq!(second.support_ns, 2);
-    let changed = Tape::published(&paths, clock, 1, 2).unwrap();
-    assert_eq!(changed.index.first[0][1].1, 1);
-    let late = Tape::published(&paths, [Some(2_000_000); 2], 1, 2).unwrap();
-    assert_eq!(late.index.first[0][1].1, 0);
-    let copy: Arc<[ServicePath]> = paths.to_vec().into();
-    let fresh = Tape::published(&copy, [Some(2_000_000); 2], 1, 2).unwrap();
-    assert!(!Arc::ptr_eq(&fresh.index, &late.index));
+pub(super) fn value_once(
+    window: Window<'_>,
+    slots: [Slot; 2],
+    q: i64,
+    policy: &Policy<'_>,
+    scratch: &mut Reports,
+) -> Option<Outcome> {
+    let book = window.start.book;
+    let mut state = ExitStart {
+        actual: slots,
+        known: slots.map(|s| s.live),
+        known_generation: slots.map(|s| s.generation),
+        awaiting: [false; 2],
+        known_q: q,
+        venue: book,
+        visible: book,
+        original: book,
+        same: [true; 2],
+    };
+    let mut ledger = Ledger {
+        mid2: mid2(book),
+        last: 0,
+        rates: policy.rates,
+        out: Outcome {
+            q,
+            ..Default::default()
+        },
+    };
+    let reports = &mut scratch.0;
+    reports.clear();
+    // Exchange timestamps identify a bucket, not the position of an
+    // arrival inside it. Compare the first and last possible nanosecond
+    // on the same side of all commands in the bucket. Late history is
+    // already matched, so it has no positive exposure time before zero.
+    let matched = |e: &crate::control::model::ServiceEvent| {
+        let t = window.match_ns(e);
+        if policy.bucket_end && e.ms >= window.start.ms {
+            t.saturating_add(1_000_000 - 1).min(policy.end_ns)
+        } else {
+            t
+        }
+    };
+    let mut changes = window.future().peekable();
+    let mut visible = window
+        .future()
+        .filter_map(|e| match e.change {
+            Change::Book(b) => Some((window.visible_ns(e).max(matched(e)), b)),
+            _ => None,
+        })
+        .peekable();
+    let mut tail = false;
+    let mut switch = policy.switch_ns;
+    loop {
+        let next = changes.peek().map_or(u64::MAX, |e| matched(e));
+        let command = state
+            .actual
+            .iter()
+            .filter_map(|s| s.pending.map(|p| p.0))
+            .min()
+            .unwrap_or(u64::MAX);
+        let notice = visible.peek().map_or(u64::MAX, |x| x.0);
+        let report = reports.front().map_or(u64::MAX, |r| r.time);
+        let now = next.min(command).min(notice).min(report).min(switch);
+        if now > policy.end_ns || now == u64::MAX {
+            break;
+        }
+        // A late prefix has already matched when the decision is made.
+        let prefix = changes.peek().is_some_and(|e| e.ms < window.start.ms);
+        let mut retry = false;
+        let mut control = false;
+        if command == now && (next != now || (policy.commands_first && !prefix)) {
+            for s in 0..2 {
+                if let Some((t, cmd)) = state.actual[s].pending
+                    && t == now
+                {
+                    state.effect(s, cmd, policy)?;
+                    state.awaiting[s] = true;
+                    reports.try_reserve(1).ok()?;
+                    reports.push_back(Report {
+                        time: now.checked_add(policy.report_ns)?,
+                        side: s,
+                        generation: state.actual[s].generation,
+                        lots: 0,
+                        ack: Some((state.actual[s].live, matches!(cmd, Command::Cancel))),
+                    });
+                }
+            }
+        } else if next == now {
+            match changes.next()?.change {
+                Change::Book(b) => {
+                    for s in 0..2 {
+                        state.same[s] &= b.best[s] == book.best[s];
+                    }
+                    state.venue = b;
+                }
+                Change::Print { side, price, lots } => {
+                    let slot = &state.actual[side];
+                    let reaches = |o: Order| {
+                        !o.opaque
+                            && (price == o.price
+                                || policy.through
+                                    && if side == 0 {
+                                        price < o.price
+                                    } else {
+                                        price > o.price
+                                    })
+                    };
+                    if slot.live.is_some_and(reaches) {
+                        ledger.out.reached[side] = true;
+                        ledger.out.arrived[side] = true;
+                    }
+                    if let Some((_, Command::Enter { order, .. })) = slot.pending {
+                        ledger.out.reached[side] |= reaches(order);
+                    }
+                    let (n, limit) = state.trade(side, price, lots, policy.through)?;
+                    if n > 0 {
+                        ledger.fill(side, n, limit, now)?;
+                        let time = now.checked_add(policy.report_ns)?;
+                        if !tail {
+                            switch = switch.min(time);
+                        }
+                        reports.try_reserve(1).ok()?;
+                        reports.push_back(Report {
+                            time,
+                            side,
+                            lots: n,
+                            generation: state.actual[side].generation,
+                            ack: None,
+                        });
+                    }
+                }
+            }
+        } else {
+            while reports.front().is_some_and(|r| r.time == now) {
+                let r = reports.pop_front()?;
+                if let Some((live, cancel)) = r.ack {
+                    state.awaiting[r.side] = false;
+                    state.known[r.side] = live;
+                    state.known_generation[r.side] = r.generation;
+                    retry |= cancel;
+                    continue;
+                }
+                retry = true;
+                state.known_q =
+                    state
+                        .known_q
+                        .checked_add(if r.side == 0 { r.lots } else { -r.lots })?;
+                if state.known_generation[r.side] == r.generation {
+                    let mut old = state.known[r.side]?;
+                    old.left = old.left.checked_sub(r.lots)?;
+                    if old.left < 0 {
+                        return None;
+                    }
+                    state.known[r.side] = (old.left > 0).then_some(old);
+                }
+            }
+            while visible.peek().is_some_and(|v| v.0 == now) {
+                state.visible = visible.next()?.1;
+            }
+            if now == switch {
+                retry = true;
+                tail = true;
+                switch = u64::MAX;
+            }
+            control = true;
+            retry |= notice == now;
+        }
+        if tail && control && now < policy.end_ns {
+            state.runoff(now, policy, retry)?;
+        }
+    }
+    ledger.advance(policy.end_ns)?;
+    ledger.out.terminal_spread = state.venue.spread();
+    ledger.out.uncovered =
+        ledger.out.q.unsigned_abs() > state.venue.shown[usize::from(ledger.out.q < 0)] as u64;
+    ledger.out.residual_twice =
+        (mid2(state.venue) - ledger.mid2).checked_mul(i128::from(ledger.out.q))?;
+    ledger.out.open = state.actual.map(|s| s.live.is_some());
+    ledger.out.pending = [0, 1].map(|s| state.awaiting[s] || state.actual[s].pending.is_some());
+    Some(ledger.out)
 }
 
-#[test]
-fn a_print_behind_the_exit_price_clears_the_queue_for_each_generation() {
-    let row = |start_ms, ask, distance, prints| ServicePath {
-        start_ms,
-        best: [7, ask],
-        shown: Some([50, 50]),
-        sizes: vec![],
-        side: 0,
-        distance,
-        duration_ms: 10,
-        continuation_ms: 10,
-        prints,
-        jump_twice: 1,
-        continuation_twice: 1,
-        weight: 1.,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::model::{Cut, ServiceEvent};
+    const MS: u64 = 1_000_000;
+    const START: Book = Book {
+        best: [99, 101],
+        shown: [3; 2],
     };
-    // One bid stay over two ask moves. Fifty lots are ahead at each entry.
-    let paths = [
-        row(100, 8, 0, vec![(2, 4)]),
-        row(100, 8, 2, vec![(2, 3), (10, 5)]),
-        row(110, 9, 0, vec![(4, 6)]),
-        row(110, 9, 1, vec![(5, 2), (10, 9)]),
-    ];
-    let served = |paths: &[ServicePath], delay| {
-        let t = Tape::new(paths, [Some(delay); 2], 100, 1).unwrap();
-        t.index.first.iter().map(|x| x[1].1).collect::<Vec<_>>()
-    };
-    // Four same-millisecond lots may precede the first deeper print. The
-    // second generation enters behind a new queue, cleared at 115.
-    assert_eq!(served(&paths, 0), [16, 2]);
-    assert_eq!(served(&paths, 3_000_000), [13, 2]);
-    // A deeper print tied to the own boundary certifies nothing.
-    assert_eq!(served(&paths, 5_000_000), [13, 0]);
-    // Four lots at our own price leave fifty ahead.
-    assert_eq!(served(&paths[..1], 0), [0]);
+
+    fn print(side: usize, lots: i64) -> Change {
+        Change::Print {
+            side,
+            price: START.best[side],
+            lots,
+        }
+    }
+    fn book(bid: i64, ask: i64) -> Change {
+        Change::Book(Book {
+            best: [bid, ask],
+            ..START
+        })
+    }
+    fn old(s: usize, left: i64, ahead: i64) -> Slot {
+        Slot {
+            live: Some(Order {
+                price: START.best[s],
+                left,
+                ahead,
+                opaque: false,
+            }),
+            ..Default::default()
+        }
+    }
+    fn policy() -> Policy<'static> {
+        Policy {
+            switch_ns: MS / 2,
+            end_ns: 4 * MS,
+            post_ns: Some(MS),
+            cancel_ns: Some(MS),
+            report_ns: 0,
+            rates: [20.; 2],
+            current: START,
+            size: &|_, _, n| Some(n),
+            commands_first: true,
+            bucket_end: false,
+            through: true,
+        }
+    }
+    fn run(changes: &[(u64, Change)], slots: [Slot; 2], q: i64, p: Policy<'_>) -> Outcome {
+        let events: Vec<_> = changes
+            .iter()
+            .enumerate()
+            .map(|(j, &(ms, change))| ServiceEvent {
+                ms,
+                received: ms * MS,
+                sequence: j as u64 + 1,
+                change,
+                decay: 0.,
+                run: 0,
+            })
+            .collect();
+        let start = Cut {
+            spell: Default::default(),
+            ms: 0,
+            received: 0,
+            sequence: 0,
+            book: START,
+            age_ns: 0,
+            decay: 0.,
+            from: 0,
+            until: events.len(),
+            frontier_ms: 5,
+        };
+        value_once(
+            Window {
+                start,
+                events: &events,
+            },
+            slots,
+            q,
+            &p,
+            &mut Reports::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn queue_value_changes_sign_on_the_two_hand_ledger_examples() {
+        let a = [(1, print(1, 2)), (3, print(1, 1)), (4, book(98, 100))];
+        let b = [(1, print(1, 2)), (4, book(102, 104))];
+        let score = |x: &[_], ahead| run(x, [Slot::default(), old(1, 2, ahead)], 2, policy());
+        for (path, rank, expected, area) in [
+            (&a[..], 1, 1.94, 6.),
+            (&a, 3, -2.16, 16.),
+            (&b, 1, 3.93, 7.),
+            (&b, 3, 5.84, 16.),
+        ] {
+            let out = score(path, rank);
+            assert!((out.score().unwrap() - expected).abs() < 1e-12);
+            assert!((out.area[0] * 1e3 - area).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn partial_exit_survives_peer_moves_and_the_switch() {
+        let mut p = policy();
+        p.switch_ns = 4 * MS;
+        let out = run(
+            &[(1, print(1, 2)), (2, book(98, 101)), (3, print(1, 1))],
+            [Slot::default(), old(1, 2, 1)],
+            2,
+            p,
+        );
+        assert_eq!((out.q, out.fills, out.cash_twice), (0, [0, 2], 4));
+    }
+
+    #[test]
+    fn retiring_order_can_cross_zero_and_both_area_rates_apply() {
+        let out = run(
+            &[(1, print(1, 2))],
+            [Slot::default(), old(1, 3, 0)],
+            1,
+            Policy {
+                rates: [20., 40.],
+                ..policy()
+            },
+        );
+        assert_eq!(out.q, -1);
+        assert!((out.risk - 0.07).abs() < 1e-12);
+        assert!(out.open[0] && !out.open[1]);
+    }
+
+    #[test]
+    fn amendment_never_reuses_a_print_and_debits_old_partial_fills() {
+        let mut bid = old(0, 4, 0);
+        bid.pending = Some((
+            2 * MS,
+            Command::Enter {
+                order: Order {
+                    price: 98,
+                    left: 3,
+                    ahead: 0,
+                    opaque: false,
+                },
+                amend: true,
+            },
+        ));
+        let deep = Change::Print {
+            side: 0,
+            price: 98,
+            lots: 2,
+        };
+        for first in [true, false] {
+            let out = run(
+                &[(1, print(0, 1)), (2, deep), (3, deep)],
+                [bid, Slot::default()],
+                0,
+                Policy {
+                    switch_ns: 4 * MS,
+                    report_ns: 4 * MS,
+                    commands_first: first,
+                    ..policy()
+                },
+            );
+            assert_eq!(
+                (out.fills, out.cash_twice),
+                ([3, 0], if first { 10 } else { 6 })
+            );
+        }
+    }
+
+    #[test]
+    fn reject_preserves_rank_and_old_limit_even_when_print_is_deeper() {
+        let mut ask = old(1, 2, 100);
+        ask.pending = Some((
+            MS,
+            Command::Enter {
+                order: Order {
+                    price: 99,
+                    left: 1,
+                    ahead: 1,
+                    opaque: false,
+                },
+                amend: true,
+            },
+        ));
+        let out = run(
+            &[(
+                2,
+                Change::Print {
+                    side: 1,
+                    price: 103,
+                    lots: 1,
+                },
+            )],
+            [Slot::default(), ask],
+            2,
+            policy(),
+        );
+        assert_eq!((out.cash_twice, out.q), (2, 1));
+    }
+
+    #[test]
+    fn only_visible_reports_trigger_runoff_and_unlanded_orders_remain_pending() {
+        let changes = [(1, print(0, 1)), (3, print(1, 10))];
+        let slots = [old(0, 1, 0), Slot::default()];
+        let early = run(
+            &changes,
+            slots,
+            0,
+            Policy {
+                switch_ns: 4 * MS,
+                ..policy()
+            },
+        );
+        let late = run(
+            &changes,
+            slots,
+            0,
+            Policy {
+                switch_ns: 4 * MS,
+                report_ns: 3 * MS,
+                ..policy()
+            },
+        );
+        assert_eq!((early.q, late.q), (0, 1));
+        let mut bid = Slot::default();
+        bid.pending = Some((
+            5 * MS,
+            Command::Enter {
+                order: old(0, 1, 0).live.unwrap(),
+                amend: false,
+            },
+        ));
+        let out = run(&changes, [bid, Slot::default()], 0, policy());
+        assert_eq!((out.fills, out.pending), ([0; 2], [true, false]));
+    }
+
+    #[test]
+    fn cancel_before_new_generation_and_no_requeue_on_other_side_change() {
+        let out = run(
+            &[
+                (1, book(99, 102)),
+                (
+                    2,
+                    Change::Print {
+                        side: 1,
+                        price: 102,
+                        lots: 1,
+                    },
+                ),
+                (
+                    3,
+                    Change::Print {
+                        side: 1,
+                        price: 102,
+                        lots: 3,
+                    },
+                ),
+                (
+                    4,
+                    Change::Print {
+                        side: 1,
+                        price: 102,
+                        lots: 1,
+                    },
+                ),
+            ],
+            [Slot::default(), old(1, 1, 0)],
+            1,
+            policy(),
+        );
+        assert_eq!((out.cash_twice, out.first_ns[1]), (4, Some(4 * MS)));
+    }
+
+    #[test]
+    fn requeue_waits_for_cancel_ack() {
+        let mut ask = old(1, 1, 0);
+        ask.pending = Some((MS, Command::Cancel));
+        let changes = [(3, print(1, 100))];
+        let slots = [Slot::default(), ask];
+        assert_eq!(run(&changes, slots, 1, policy()).q, 0);
+        let delayed = run(
+            &changes,
+            slots,
+            1,
+            Policy {
+                report_ns: 3 * MS,
+                ..policy()
+            },
+        );
+        assert_eq!(delayed.q, 1);
+        assert_eq!(delayed.fills, [0, 0]);
+    }
+
+    #[test]
+    fn centered_book_equals_full_notional_including_half_ticks() {
+        for mid in [201, 202, 200000000001i128] {
+            for q in -3..=3 {
+                for b in 1..=5 {
+                    for a in 1..=5 {
+                        let mut l = Ledger {
+                            mid2: mid,
+                            last: 0,
+                            rates: [0.; 2],
+                            out: Outcome {
+                                q,
+                                ..Default::default()
+                            },
+                        };
+                        let bid = (mid / 2 - 1) as i64;
+                        let ask = bid + 3;
+                        l.fill(0, b, bid, 1).unwrap();
+                        l.fill(1, a, ask, 2).unwrap();
+                        for movement in -5..=5 {
+                            let marked = l.out.cash_twice + i128::from(l.out.q) * movement;
+                            let direct = 2 * i128::from(ask * a - bid * b)
+                                + i128::from(q + b - a) * (mid + movement)
+                                - i128::from(q) * mid;
+                            assert_eq!(marked, direct);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

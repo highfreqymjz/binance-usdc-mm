@@ -1,7 +1,8 @@
 //! Observed service by side and ordinary size. Score each completed stay
 //! against earlier observations, then update its discounted sufficient statistics.
+mod residual;
 use crate::Result;
-use crate::control::model::{PublicServiceCell, PublicServiceLaw, ServicePath};
+use crate::control::model::{Change, PublicServiceCell, PublicServiceLaw};
 use crate::learning::{CandidateLabel, Discounted, ForgettingRate, SHARED};
 use serde::{Deserialize, Serialize};
 
@@ -91,16 +92,11 @@ struct Cell {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicServiceLearner {
-    // No half-observed spell crosses a checkpoint or a source break.
+    // No event or partially observed cut crosses a cold restart.
     #[serde(skip)]
-    start: Option<(u64, [i64; 2], Option<[i64;2]>)>,
+    tape: residual::Ring,
     #[serde(skip)]
-    sizes: Vec<(u64,[i64;2])>,
-    #[serde(skip)]
-    volume: std::collections::BTreeMap<(usize, i64), Vec<(u64, i64)>>,
-    #[serde(skip)]
-    waiting: Vec<ServicePath>,
-    paths: Vec<ServicePath>,
+    tape_ns: Option<u64>,
     open: [Option<OpenBlock>; 2],
     cells: Vec<Cell>,
     forgetting: ForgettingRate,
@@ -119,6 +115,8 @@ pub struct PublicServiceLearner {
 /// The learner's counters, for the public learner's status.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct PublicServiceStatus {
+    pub residual_breaks: u64,
+    pub residual_evicted: u64,
     pub forgetting_per_second: f64,
     pub cells: usize,
     pub scored_blocks: u64,
@@ -204,113 +202,55 @@ impl PublicServiceLearner {
     /// A break of the trade or quote stream: the open blocks may have missed
     /// prints and are dropped unscored, never closed.
     pub fn break_path(&mut self) {
-        self.start = None;
-        self.volume.clear();
-        self.sizes.clear();
-        self.waiting.clear();
+        self.tape.interrupt();
     }
 
-    pub fn print(&mut self, ms: u64, side: usize, price: i64, lots: i64) -> Result<()> {
-        let Some((start, best, _)) = self.start else {
-            return Ok(());
-        };
-        if side > 1 || price <= 0 || lots <= 0 || ms <= start {
-            self.break_path();
-            return Ok(());
-        }
-        let distance = if side == 0 {
-            best[0] - price
-        } else {
-            price - best[1]
-        };
-        if distance < 0 {
-            // A better print cannot be attributed to the old queue.
-            self.break_path();
-            return Ok(());
-        }
-        let v = self.volume.entry((side, distance)).or_default();
-        if v.last().is_some_and(|x| x.0 > ms - start) || v.try_reserve(1).is_err() {
-            self.refused_blocks += 1;
-            self.break_path();
-        } else {
-            v.push((ms - start, lots));
-        }
-        Ok(())
+    pub fn set_event_limit(&mut self, n: usize) {
+        self.tape.limit(n);
     }
 
-    pub fn move_book(&mut self, ms: u64, best: [i64; 2], shown:Option<[i64;2]>, now_ns: u64) -> Result<()> {
-        if best[0] <= 0 || best[1] <= best[0] {
-            return Err("invalid price spell".into());
-        }
-        let old = self.start;
-        if old.is_some_and(|(t, prior, _)| t > ms || (t==ms && prior!=best)) {
-            self.interrupt();
-            return Ok(());
-        }
-        if let Some((start,prior,_))=old && prior==best {
-            if let Some(depth)=shown {
-                if self.sizes.try_reserve(1).is_err() { self.break_path(); return Ok(()); }
-                self.sizes.push((ms-start,depth));
-            } else { self.break_path(); }
-            return Ok(());
-        }
-        for s in 0..2 {
-            if old.is_none_or(|(_, b, _)| b[s] != best[s]) {
-                self.best_moved(s, best[s], now_ns)?;
-            }
-        }
-        self.start = Some((ms, best, shown));
-        let Some((start, prior, depth)) = old else {
-            return Ok(());
-        };
-        let jump = (best[0] - prior[0])
-            .checked_add(best[1] - prior[1])
-            .ok_or("price jump overflow")?;
-        self.discount_to(now_ns);
-        // Anchor every completed spell, including intervals with no
-        // ordinary service on either side. Other levels are sparse.
-        self.volume.entry((0, 0)).or_default();
-        if self.paths.try_reserve(self.waiting.len()).is_err()
-            || self.waiting.try_reserve(self.volume.len()).is_err()
+    pub fn decay_at(&mut self, now_ns: u64) -> f64 {
+        // Receipt weights need only the current shared forgetting rate.
+        // Do not rescale the FIFO cell table on every public receipt.
+        if let Some(last) = self.tape_ns
+            && now_ns > last
         {
-            self.refused_blocks += 1;
-            self.break_path();
-            return Ok(());
-        }
-        // Display support is [start,end). A quantity update followed by
-        // a move in the same exchange millisecond cannot provide an entry
-        // before that move. Terminal prints still carry timing ambiguity.
-        let duration=ms-start;
-        if self.sizes.last().is_some_and(|x|x.0>duration) ||
-            self.sizes.windows(2).any(|w|w[0].0>w[1].0) {
-            self.break_path();
-            return Err("nonchronological display within price spell".into());
-        }
-        self.sizes.truncate(self.sizes.partition_point(|x|x.0<duration));
-        for mut path in self.waiting.drain(..) {
-            path.continuation_ms = ms - start;
-            path.continuation_twice = jump;
-            self.paths.push(path);
-        }
-        for ((side, distance), prints) in std::mem::take(&mut self.volume) {
-            if prints.last().is_some_and(|x| x.0 > ms - start) {
-                self.break_path();
-                return Err("service beyond price spell".into());
+            let rho = self.forgetting.rho(SHARED, (now_ns - last) as f64 * 1e-9);
+            if rho.is_finite() {
+                self.tape.discount(rho);
             }
-            self.waiting.push(ServicePath {
-                start_ms: start,
-                best:prior, shown:depth,
-                sizes:if (side,distance)==(0,0){std::mem::take(&mut self.sizes)}else{Vec::new()},
-                continuation_ms: 0,
-                side,
-                distance,
-                duration_ms: ms - start,
-                prints,
-                jump_twice: jump,
-                continuation_twice: 0,
-                weight: 1.,
-            });
         }
+        self.tape_ns = Some(now_ns);
+        self.tape.decay
+    }
+
+    pub fn seal(&mut self, frontier_ms: u64) {
+        self.tape.seal(frontier_ms);
+    }
+
+    pub fn record(
+        &mut self,
+        ms: u64,
+        received: u64,
+        sequence: u64,
+        decay: f64,
+        change: Change,
+    ) -> Result<()> {
+        match change {
+            Change::Book(book) if book.valid() => {
+                for s in 0..2 {
+                    if self.tape.last.is_none_or(|b| b.best[s] != book.best[s]) {
+                        self.best_moved(s, book.best[s], received)?;
+                    }
+                }
+            }
+            Change::Print { side, price, lots } if side < 2 && price > 0 && lots > 0 => {}
+            _ => {
+                self.break_path();
+                return Ok(());
+            }
+        }
+        self.tape.push(ms, received, sequence, change, decay);
         Ok(())
     }
 
@@ -325,6 +265,8 @@ impl PublicServiceLearner {
 
     pub fn status(&self) -> PublicServiceStatus {
         PublicServiceStatus {
+            residual_breaks: self.tape.breaks,
+            residual_evicted: self.tape.evicted,
             forgetting_per_second: self.forgetting.per_second(SHARED),
             cells: self.cells.len(),
             scored_blocks: self.scored_blocks,
@@ -351,10 +293,6 @@ impl PublicServiceLearner {
         self.forgetting.project(SHARED, MEMBER, now_ns);
         let rho = self.forgetting.rho(SHARED, seconds);
         if rho.is_finite() {
-            self.paths.retain_mut(|p| {
-                p.weight *= rho;
-                p.weight > 0.
-            });
             for cell in &mut self.cells {
                 cell.served.discount(rho, seconds);
                 cell.ordinary.discount(rho, seconds);
@@ -527,7 +465,7 @@ impl PublicServiceLearner {
 
     pub fn law(&self) -> PublicServiceLaw {
         PublicServiceLaw {
-            paths: self.paths.clone().into(),
+            paths: self.tape.publish().into(),
             cells: self
                 .cells
                 .iter()
@@ -545,73 +483,5 @@ impl PublicServiceLearner {
                 })
                 .collect(),
         }
-    }
-}
-
-#[test]
-fn price_spell_requires_following_move_and_never_bridges_a_gap() {
-    let mut x = PublicServiceLearner::default();
-    x.move_book(10, [100, 101], Some([5,6]), 1).unwrap();
-    for ms in 11..=14 {
-        x.print(ms, 0, 100, 30).unwrap();
-    }
-    x.move_book(14, [99, 100], Some([5,6]), 2).unwrap();
-    assert!(x.law().paths.is_empty());
-    x.move_book(15, [100, 101], Some([5,6]), 3).unwrap();
-    let model = x.law();
-    model.validate().unwrap();
-    let p = &model.paths[0];
-    assert_eq!(p.prints, [(1, 30), (2, 30), (3, 30), (4, 30)]);
-    assert_eq!((p.jump_twice, p.continuation_twice), (-2, 2));
-    x.print(16, 0, 100, 50).unwrap();
-    x.move_book(17, [99, 100], Some([5,6]), 4).unwrap();
-    x.interrupt();
-    x.move_book(20, [98, 99], Some([5,6]), 5).unwrap();
-    let law = x.law();
-    law.validate().unwrap();
-    assert_eq!(law.paths.len(), 2);
-    assert_eq!(law.paths[0].continuation_ms, 1);
-    assert!(law.paths[1].prints.is_empty());
-    assert_eq!(law.paths[1].start_ms, 14);
-}
-
-#[test]
-fn same_ms_sizes_survive_publication_and_never_leak_across_breaks() {
-    let mut x = PublicServiceLearner::default();
-    for (t,b,n) in [(10,100,2),(10,100,3),(11,100,5),(11,100,1),(12,99,2),(13,100,2)] {
-        x.move_book(t,[b,101],Some([n,2]),t*1_000_000).unwrap();
-    }
-    let law=x.law();
-    law.validate().unwrap();
-    assert_eq!(law.paths[0].sizes,[(0,[3,2]),(1,[5,2]),(1,[1,2])]);
-    x.move_book(14,[100,101],Some([7,2]),14_000_000).unwrap();
-    x.interrupt();
-    for (t,b) in [(15,99),(16,100),(17,99)] {
-        x.move_book(t,[b,101],Some([1,2]),t*1_000_000).unwrap();
-    }
-    assert!(x.law().paths.last().unwrap().sizes.is_empty());
-}
-
-#[test]
-fn boundary_display_is_not_an_entry_but_terminal_volume_is_recorded() {
-    let mut law=PublicServiceLearner::default();
-    law.move_book(10,[100,101],Some([5,6]),1).unwrap();
-    law.move_book(11,[100,101],Some([4,6]),2).unwrap();
-    law.move_book(12,[100,101],Some([1,6]),3).unwrap();
-    law.print(12,0,100,3).unwrap();
-    law.move_book(12,[99,100],Some([2,5]),4).unwrap();
-    law.move_book(13,[98,99],Some([2,4]),5).unwrap();
-    let observed=law.law();
-    observed.validate().unwrap();
-    assert_eq!(observed.paths[0].sizes,[(1,[4,6])]);
-    assert_eq!(observed.paths[0].prints,[(2,3)]);
-}
-
-#[cfg(test)]
-impl PublicServiceLearner {
-    pub(crate) fn retain_recent_spells(&mut self, count: usize) {
-        let keep = self.paths.chunk_by(|a,b| a.start_ms == b.start_ms)
-            .rev().take(count).map(|group| group.len()).sum::<usize>();
-        self.paths.drain(..self.paths.len()-keep);
     }
 }

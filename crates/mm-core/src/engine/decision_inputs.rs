@@ -122,7 +122,7 @@ impl State {
             [0,1].map(|side| {
                 if newer {
                     let exact = lower.as_ref().is_none_or(|other| other.depth_lots[side] == touch.depth_lots[side]);
-                    return (d == 0 && exact && scope.sweep_touch(side)).then_some(touch.depth_lots[side]);
+                    return scope.fresh_post(side,d,touch.depth_lots[side],exact);
                 }
                 if lower.as_ref().is_some_and(|t| [t.bid_ticks,t.ask_ticks][side]
                     != [touch.bid_ticks,touch.ask_ticks][side]) { return None; }
@@ -160,6 +160,7 @@ impl State {
             economic_wealth,
             official_mark: mark,
             inventory_lots,
+            spell: if own.is_empty() { self.spell } else { Default::default() },
             directional_age_ns: self.realized.directional_age(now_ns),
             touch,
             economic_bbo,

@@ -29,6 +29,7 @@ pub struct ControlInputs<'a> {
     pub(crate) economic_wealth: Option<super::interval::Interval>,
     pub(crate) official_mark: &'a crate::facts::OfficialMark,
     pub inventory_lots: i64,
+    pub(crate) spell: super::model::Spell,
     pub(crate) directional_age_ns: Option<u64>,
     pub touch: Touch,
     pub(crate) economic_bbo: Option<&'a crate::facts::Ticker>,
@@ -568,7 +569,8 @@ pub(crate) fn continuous_decision(
             return Err("Unknown: unresolved delivery or position".into());
         }
         work.check_deadline()?;
-        let mut target = target_at(inputs, model, continuation, None)?;
+        let mut target = target_at(inputs, model, continuation, None, Some(&work))?;
+        work.check_deadline()?;
         // Defer only an additional vacant Post when the request window
         // cannot carry both actions. Never drop a protective withdrawal,
         // invent another price, or transfer the deferred leg's allocation.
@@ -633,7 +635,7 @@ pub(crate) fn current_target(
     prices: [i64; 2],
     signed: [Option<i64>; 2],
 ) -> Result<super::quote::Target> {
-    target_at(inputs, model, continuation, Some((prices,signed)))
+    target_at(inputs, model, continuation, Some((prices,signed)),None)
 }
 
 fn target_at(
@@ -641,7 +643,8 @@ fn target_at(
     model: &super::model::Model,
     continuation: &super::snapshot::LocalContinuation,
     price_bounds: Option<([i64;2],[Option<i64>;2])>,
+    work: Option<&super::inventory::ResourceLimitedWork>,
 ) -> Result<super::quote::Target> {
     let forecast = super::fair::Projection::new(model).project(inputs, continuation)?;
-    super::quote::target(inputs, continuation, model, forecast, price_bounds)
+    super::quote::target(inputs, continuation, model, forecast, price_bounds, work)
 }

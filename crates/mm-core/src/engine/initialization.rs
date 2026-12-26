@@ -124,6 +124,7 @@ impl State {
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
             last_reduce_refusal: None,
+            spell: Default::default(),
             service_through_ms: [None; 2],
         })
     }

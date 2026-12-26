@@ -758,7 +758,11 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     identified_events: Vec<IdentifiedEvent>,
     /// Native millisecond groups, closed only by the trade watermark.
     #[serde(skip)]
-    pending_moves: std::collections::VecDeque<(u64, [i64;2], Option<[i64;2]>)>,
+    stamp: Stamp,
+    #[serde(skip)]
+    origin: Option<mm_core::control::Origin>,
+    #[serde(skip)]
+    pending_moves: std::collections::VecDeque<(u64, [i64;2], Option<[i64;2]>, Stamp)>,
     /// The (bid, ask) ticks of the latest accepted quote, for best moves.
     #[serde(skip)]
     last_best: Option<(i64, i64)>,
@@ -829,6 +833,14 @@ impl AttributionCounts {
     }
 }
 
+// Preserve commit order and the discount at receipt, even for delayed settlement.
+#[derive(Debug,Default,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+pub(in crate::model_lifecycle) struct Stamp {
+    pub received:u64,
+    pub sequence:u64,
+    pub decay_bits:u64,
+}
+
 /// One element of the ordered identification stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::model_lifecycle) enum IdentifiedEvent {
@@ -837,8 +849,8 @@ pub(in crate::model_lifecycle) enum IdentifiedEvent {
     /// change, a refused observation, an overflow, a refused allocation):
     /// no block may span it.
     Break,
-    BestMoved { ms:u64, best:[i64;2], shown:Option<[i64;2]> },
-    Print { ms:u64, side:usize, price:i64, lots:i64 },
+    BestMoved { ms:u64, best:[i64;2], shown:Option<[i64;2]>, stamp:Stamp },
+    Print { ms:u64, side:usize, price:i64, lots:i64, stamp:Stamp },
     IncompletePath,
 }
 
@@ -1065,6 +1077,8 @@ impl ResponseLevel {
     }
 }
 
+fn unknown_display() -> bool { true }
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenTrade {
@@ -1072,6 +1086,12 @@ struct OpenTrade {
     // exists. Keep this print on the same causal, two-watermark timeline.
     #[serde(default)]
     path_only: bool,
+    #[serde(default)]
+    stamp:Stamp,
+    // Older checkpoints lack own-display evidence. Never treat an
+    // unresolved print as externally available after restoration.
+    #[serde(default = "unknown_display")]
+    contaminated:bool,
     // Last already committed top in this exchange millisecond. A later
     // exchange timestamp means this entire node was already observable.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1157,16 +1177,17 @@ impl TradeImpacts {
     fn break_identification(&mut self) {
         self.pending_moves.clear();
         self.last_best = None;
+        self.origin = None;
         self.push_event(IdentifiedEvent::Break);
     }
 
     // Absence of a visible print does not certify a quiet matching engine.
     // Pending moves are bounded by the same retention/pressure check as quotes.
     fn place_moves_before(&mut self, ms: u64) {
-        while let Some(&(stamp, best, shown)) = self.pending_moves.front() {
-            if stamp >= ms { break; }
+        while let Some(&(time, best, shown, stamp)) = self.pending_moves.front() {
+            if time >= ms { break; }
             self.pending_moves.pop_front();
-            self.push_event(IdentifiedEvent::BestMoved { ms:stamp, best, shown });
+            self.push_event(IdentifiedEvent::BestMoved { ms:time, best, shown, stamp });
         }
     }
 
@@ -1201,7 +1222,8 @@ impl TradeImpacts {
 
     fn joint_sum(&mut self, trade: OpenTrade) -> Option<&mut JointTradeSum> {
         let total = trade.total_category?;
-        let classes = &mut self.joint_sums[trade.row];
+        if trade.path_only { return None; }
+        let classes = self.joint_sums.get_mut(trade.row)?;
         let key = (total, trade.category);
         let index = match classes.binary_search_by_key(&key, |class| (class.total, class.ordinary)) {
             Ok(index) => index,
@@ -1343,6 +1365,15 @@ impl TradeImpacts {
         let quantities = (!price_only && ticker.bid_quantity > 0 && ticker.ask_quantity > 0)
             .then_some([ticker.bid_quantity, ticker.ask_quantity]);
         self.quote_ms = Some(ms);
+        let stamp=self.stamp;
+        self.origin=quantities.map(|shown| {
+            let best=[bid,ask];
+            let age_ns=self.origin.filter(|x|x.book.best==best).map_or(0,|x|
+                x.age_ns.saturating_add(stamp.received.saturating_sub(x.received)));
+            mm_core::control::Origin{sequence:stamp.sequence,received:stamp.received,
+                ms:ms.max(self.trade_ms.unwrap_or(ms)),age_ns,
+                book:mm_core::control::model::Book{best,shown}}
+        });
         if self.last_best.is_some() {
             // Keep the visible size trajectory for entry ties. If price
             // changed within the bucket, its intermediate FIFO is unknown.
@@ -1352,7 +1383,7 @@ impl TradeImpacts {
                 quantities=None;
             }
             if self.pending_moves.try_reserve(1).is_ok() {
-                self.pending_moves.push_back((ms,[bid,ask],quantities));
+                self.pending_moves.push_back((ms,[bid,ask],quantities,self.stamp));
             } else {
                 self.pending_moves.clear();
                 self.pending_break=true;
@@ -1394,6 +1425,8 @@ impl TradeImpacts {
                     return Err("unidentified service outside response ladder".into());
                 }
                 return Ok((trade_response_basis(law)?, (OpenTrade {
+                    stamp:self.stamp, contaminated: !state.own_displayed_bounds().is_ok_and(|levels|
+                        !levels.contains_key(&(if trade.side<0 {1} else {-1},trade.price))),
                     path_only: true, visible: None, prior_level_atoms: None, row,
                     side: usize::from(trade.side > 0), category: None, total_category: None,
                     aligned_quantities: Some((trade.quantity / lot, keyed, trade.price / tick)),
@@ -1428,7 +1461,10 @@ impl TradeImpacts {
                     &state.book, sign, trade.price, lot)?;
                 depth.checked_mul(lot)
             })();
-            Ok((trade_response_basis(law)?, (OpenTrade { path_only: false, visible: None, prior_level_atoms, row, side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, total_lots: trade.quantity / lot, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
+            Ok((trade_response_basis(law)?, (OpenTrade {path_only:false, stamp:self.stamp,
+                contaminated: !state.own_displayed_bounds().is_ok_and(|levels|
+                    !levels.contains_key(&(if trade.side<0 {1} else {-1},trade.price))),
+                visible: None, prior_level_atoms, row, side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, total_lots: trade.quantity / lot, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
                 excess as f64, strength, categories)))
         })();
         let (basis, (mut current, lots, strength, categories)) = match observed {
@@ -1602,9 +1638,10 @@ impl TradeImpacts {
                 self.push_event(IdentifiedEvent::IncompletePath);
             } else {
                 for trade in &node {
+                    if trade.contaminated {self.push_event(IdentifiedEvent::IncompletePath);continue;}
                     match trade.aligned_quantities {
                         Some((_,Some(lots),price)) if lots>0 =>
-                            self.push_event(IdentifiedEvent::Print {ms,side:trade.side,price,lots}),
+                            self.push_event(IdentifiedEvent::Print {ms,side:trade.side,price,lots,stamp:trade.stamp}),
                         Some((_,Some(0),_))=>{},
                         _=>self.push_event(IdentifiedEvent::IncompletePath),
                     }
@@ -1846,6 +1883,9 @@ impl TradeImpacts {
         self.sums.iter().flatten().flatten().all(|value| value.is_finite())
             && self.open.iter().all(|trade| {
                 trade.side < 2 && (0.0..=1.0).contains(&trade.joint_weight)
+                    && (!trade.path_only || (trade.total_category.is_none() && trade.category.is_none()
+                        && trade.joint_weight == 0. && trade.aligned_quantities.is_some_and(|(n,k,p)|
+                            n==trade.total_lots && n>0 && p>0 && k.is_some_and(|q| q>=0 && q<=n))))
             })
             && self.joint_sums.iter().all(|classes| {
                 classes.windows(2).all(|pair| {
@@ -2226,7 +2266,8 @@ impl Learning {
     /// Each public aggressive trade of a covered batch contributes its
     /// event marks once, and each bookTicker the mid they are read on. A
     /// batch excluded from training ends the run.
-    pub(super) fn observe_trades(&mut self, batch: &LearningReceipt<'_>, forgetting_rate: Option<f64>, price_only: bool) {
+    pub(super) fn observe_trades(&mut self, batch: &LearningReceipt<'_>, forgetting_rate: Option<f64>, price_only: bool, decay:f64) {
+        self.trade_impacts.stamp=Stamp {received:batch.frame.receive_ns,sequence:batch.record_sequence,decay_bits:decay.to_bits()};
         if self.through.as_ref().is_some_and(|cut| batch.record_sequence <= cut.sequence) { return }
         // Only the assembler admits receipts here. Exclusions, gaps and
         // epoch transitions already terminated the previous price stream.
@@ -2239,6 +2280,15 @@ impl Learning {
             match fact {
                 mm_core::input::Fact::PublicTrade(trade) => {
                     self.trade_impacts.observe_trade(batch.applied_state, trade, ms, forgetting_rate, price_only);
+                    let x=&mut self.trade_impacts;
+                    if let Some(t)=x.open.back().filter(|t|t.stamp==x.stamp && !t.contaminated
+                        && t.aligned_quantities.is_some_and(|(_,n,_)|n.is_some_and(|v|v>0)))
+                        && let Some(origin)=&mut x.origin {
+                        origin.age_ns=origin.age_ns.saturating_add(x.stamp.received.saturating_sub(origin.received));
+                        origin.received=x.stamp.received;
+                        origin.sequence=x.stamp.sequence;
+                        origin.ms=origin.ms.max(t.ms);
+                    }
                 }
                 mm_core::input::Fact::Ticker(ticker) => {
                     let state = batch.applied_state;
@@ -2250,7 +2300,16 @@ impl Learning {
                         self.interrupt_trades_for_receipt(batch);
                         return;
                     }
-                    self.trade_impacts.observe_quote(ticker, ms, units.tick, forgetting_rate, price_only);
+                    let mut external = ticker.clone();
+                    let clean = (|| {
+                        let own=state.own_displayed_certain().ok()?;
+                        for (side,p,n) in [(1,ticker.bid,&mut external.bid_quantity),(-1,ticker.ask,&mut external.ask_quantity)] {
+                            if state.own_display_ambiguous(side,p).ok()? {return None;}
+                            *n=n.checked_sub(i64::try_from(*own.get(&(side,p)).unwrap_or(&0)).ok()?)?;
+                        }
+                        Some(())
+                    })().is_some();
+                    self.trade_impacts.observe_quote(&external, ms, units.tick, forgetting_rate, price_only || !clean);
                 }
                 _ => {}
             }
@@ -2289,6 +2348,19 @@ impl Learning {
     /// (`TradeImpacts::drain_identified_events`).
     pub(in crate::model_lifecycle) fn drain_identified_events(&mut self) -> Vec<IdentifiedEvent> {
         self.trade_impacts.drain_identified_events()
+    }
+
+    pub(super) fn probe_origin(&self,lot:i64)->Option<mm_core::control::Origin> {
+        let mut x=self.trade_impacts.origin?;
+        if lot<=0 || x.book.shown.iter().any(|v|*v<=0 || *v%lot!=0) {return None;}
+        x.book.shown=x.book.shown.map(|v|v/lot);
+        Some(x)
+    }
+
+    pub(super) fn service_frontier(&self) -> Option<u64> {
+        let x=&self.trade_impacts;
+        if x.pending_break {return None;}
+        Some(x.open.front().map(|t|t.ms).or(x.trade_ms)?.min(x.quote_ms?))
     }
 
     /// Identification events refused an allocation since warmup.
@@ -2834,14 +2906,14 @@ mod receipt_tests {
         let mut x = TradeImpacts::default();
         x.quote_ms = Some(103);
         x.trade_ms = Some(99);
-        x.pending_moves.extend([(100,[10,11],None),(101,[9,11],None)]);
+        x.pending_moves.extend([(100,[10,11],None,Stamp::default()),(101,[9,11],None,Stamp::default())]);
         x.advance_watermark();
         assert_eq!(x.pending_moves.len(), 2);
         x.trade_ms = Some(101);
         x.advance_watermark();
-        assert_eq!(x.pending_moves.pop_front(), Some((101,[9,11],None)));
+        assert_eq!(x.pending_moves.pop_front(), Some((101,[9,11],None,Stamp::default())));
         x.trade_ms = Some(105);
-        x.pending_moves.push_back((103, [9, 10],None));
+        x.pending_moves.push_back((103, [9, 10],None,Stamp::default()));
         x.advance_watermark();
         assert_eq!(x.pending_moves.len(), 1);
         x.quote_ms = Some(104);
@@ -2856,12 +2928,40 @@ mod receipt_tests {
         x.quotes.push_back(TouchQuote(99, 10, 11, Some([5, 5]), false));
         x.quote_ms = Some(99);
         x.trade_ms = Some(100);
-        x.open.push_back(OpenTrade {
-            path_only: false, visible: None, row: 0, side: 0, category: Some(0), total_category: None,
+        x.open.push_back(OpenTrade {path_only:false,stamp:Stamp::default(),contaminated:false,
+            visible: None, row: 0, side: 0, category: Some(0), total_category: None,
             aligned_quantities: Some((1, Some(1), 10)), prior_level_atoms: None,
             joint_weight: 1., total_lots: 1, price: 10, ms: 100, receive_ns: 1, trade_id: 1, trade_ids: None,
         });
         x
+    }
+
+    #[test]
+    fn pending_print_restore_preserves_stamp_and_censors_legacy_visibility() {
+        let mut t=pending_node().open[0];
+        t.stamp.sequence=42;
+        t.contaminated=false;
+        let mut json=serde_json::to_value(t).unwrap();
+        let restored:OpenTrade=serde_json::from_value(json.clone()).unwrap();
+        assert!(!restored.contaminated);
+        assert_eq!(restored.stamp.sequence,42);
+        json.as_object_mut().unwrap().remove("contaminated");
+        let legacy:OpenTrade=serde_json::from_value(json).unwrap();
+        assert!(legacy.contaminated);
+    }
+
+    #[test]
+    fn contaminated_off_ladder_print_breaks_the_path_instead_of_serving_it() {
+        let mut x = pending_node();
+        x.open[0].path_only = true;
+        x.open[0].contaminated = true;
+        x.open[0].total_category = None;
+        x.quote_ms = Some(101);
+        x.trade_ms = Some(101);
+        x.settle();
+        let events = x.drain_identified_events();
+        assert!(matches!(events.as_slice(), [IdentifiedEvent::IncompletePath]));
+        assert!(x.sums.iter().all(Vec::is_empty));
     }
 
     #[test]
@@ -2887,8 +2987,8 @@ mod receipt_tests {
         x.settle();
         let events = x.drain_identified_events();
         assert!(matches!(events.as_slice(), [
-            IdentifiedEvent::Print {ms:100,side:0,price:10,lots:1},
-            IdentifiedEvent::Print {ms:100,side:0,price:7,lots:2}
+            IdentifiedEvent::Print {ms:100,side:0,price:10,lots:1,..},
+            IdentifiedEvent::Print {ms:100,side:0,price:7,lots:2,..}
         ]));
         assert!(x.sums.iter().all(Vec::is_empty));
         x.settle();

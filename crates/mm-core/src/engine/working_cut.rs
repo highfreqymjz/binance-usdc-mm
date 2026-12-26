@@ -62,7 +62,7 @@ impl State {
         }
         let result = crate::joint::controller::fingerprint(&(
             (self.book.epoch, self.book.sequence, self.book.receive_ns, &self.book.invalid),
-            (&self.last_ticker, &self.last_public_trade, self.service_through_ms),
+            (&self.last_ticker, &self.last_public_trade, self.service_through_ms, self.spell),
             (&self.official_mark, &self.reference_price, &self.funding_forecast),
             (&self.health, self.position_confirmed, self.ledger.position, self.ledger.cash_product_atoms),
             pending_command_headroom,

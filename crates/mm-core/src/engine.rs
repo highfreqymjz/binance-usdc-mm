@@ -1820,6 +1820,7 @@ pub struct State {
     last_reduce_refusal: Option<(i64, u64, Action)>,
     // Independent high-water marks for non-RPI (or unclassified) prints.
     // An unrelated later print must not clear an earlier side's uncertainty.
+    spell: crate::control::model::Spell,
     service_through_ms: [Option<u64>; 2],
 }
 /// The release and approved configuration a service run declared at start.

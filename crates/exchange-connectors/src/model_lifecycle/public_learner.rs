@@ -279,6 +279,8 @@ pub(super) struct PublicState {
     /// The public layer of the own-service allocation, learned from the
     /// identified touch services the Official-Mark learner forms.
     public_service: mm_core::joint::service_base::PublicServiceLearner,
+    #[serde(skip)]
+    forward: mm_core::control::Forward,
     /// Exchange time (ms) of the last identified service, for the status.
     #[serde(skip)]
     last_identified_ms: Option<u64>,
@@ -354,6 +356,7 @@ pub(super) struct PublicState {
 struct PublicServiceReport {
     #[serde(flatten)]
     learner: mm_core::joint::service_base::PublicServiceStatus,
+    residual_forward:mm_core::control::Forward,
     identified_services_refused: u64,
     /// Lone prints at the resting best whose millisecond had no quote: not
     /// identified (their service unobserved), never counted as zero.
@@ -764,8 +767,10 @@ impl PublicState {
         // The trade stream's own learned forgetting rate (1/s), when an
         // online estimator of it is running.
         let forgetting_rate = self.trainer.as_ref().map(|seed| seed.frozen.filter.stats.estimator.forgetting.rate);
+        self.public_service.set_event_limit(self.window_limit(state));
         if coverage_open || price_only {
-            self.official_mark.observe_trades(batch, forgetting_rate, price_only);
+            let decay=self.public_service.decay_at(receive_ns);
+            self.official_mark.observe_trades(batch, forgetting_rate, price_only, decay);
         }
         // Every batch hands the identification stream over in node order:
         // the identified services, the moves of the resting best that end a
@@ -784,17 +789,22 @@ impl PublicState {
                         self.public_service.observe(observation)?;
                     }
                 }
-                official_mark::IdentifiedEvent::BestMoved {ms,best,shown} => {
+                official_mark::IdentifiedEvent::BestMoved {ms,best,shown,stamp} => {
                     let depth = shown.filter(|x|lot>0 && x.iter().all(|v|*v>0 && *v%lot==0))
                         .map(|x|x.map(|v|v/lot));
-                    self.public_service.move_book(ms,best,depth,receive_ns)?;
+                    if let Some(shown)=depth {
+                        use mm_core::control::model::{Change, Book};
+                        self.public_service.record(ms,stamp.received,stamp.sequence,f64::from_bits(stamp.decay_bits),Change::Book(Book{best,shown}))?;
+                    } else {self.public_service.break_path();self.forward.interrupt();}
                 }
-                official_mark::IdentifiedEvent::Print {ms,side,price,lots} =>
-                    self.public_service.print(ms,side,price,lots)?,
-                official_mark::IdentifiedEvent::IncompletePath => self.public_service.break_path(),
-                official_mark::IdentifiedEvent::Break => self.public_service.interrupt(),
+                official_mark::IdentifiedEvent::Print {ms,side,price,lots,stamp} =>
+                    self.public_service.record(ms,stamp.received,stamp.sequence,f64::from_bits(stamp.decay_bits),
+                        mm_core::control::model::Change::Print{side,price,lots})?,
+                official_mark::IdentifiedEvent::IncompletePath => {self.public_service.break_path();self.forward.interrupt();}
+                official_mark::IdentifiedEvent::Break => {self.public_service.interrupt();self.forward.interrupt();}
             }
         }
+        if let Some(frontier)=self.official_mark.service_frontier() {self.public_service.seal(frontier);}
         if batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
             let mark_coordinates = if coverage_open {
                 official_mark::coordinates(state, receive_ns)
@@ -836,7 +846,10 @@ impl PublicState {
         let run = size_of::<PublicRun>() + size_of::<Arc<PublicRun>>();
         let marks = self.last_tick().saturating_add(1)
             .saturating_mul(4 * size_of::<(EventKind, i64)>());
-        state.calibration_index_budget_bytes() as usize / marks.saturating_add(event + run + 4 * size_of::<usize>())
+        state.calibration_index_budget_bytes() as usize / marks.saturating_add(event + run + 4 * size_of::<usize>()
+            // Ring + published tape, cut and the two publication indices.
+            + 2 * size_of::<mm_core::control::model::ServiceEvent>()
+            + size_of::<mm_core::control::model::Cut>() + 2 * size_of::<usize>())
     }
 
     fn reduce_budget(&mut self, state: &State) {
@@ -1022,8 +1035,13 @@ impl PublicState {
     }
 
     /// The published public layer of the own-service allocation.
-    pub(super) fn public_service_law(&self) -> mm_core::control::model::PublicServiceLaw {
-        self.public_service.law()
+    pub(super) fn public_service_law(&mut self,state:&State,latest:Option<&mm_core::control::model::Model>) -> mm_core::control::model::PublicServiceLaw {
+        let mut law=self.public_service.law();
+        let contract=&state.config.contract;
+        let origin=self.official_mark.probe_origin(contract.units().lot);
+        let budget=state.market_applicable_until_ns(state.clock_ns).saturating_sub(state.clock_ns)/2;
+        self.forward.publish(Arc::make_mut(&mut law.paths),origin,state.model.as_deref().or(latest),contract,budget);
+        law
     }
 
     pub(super) fn official_mark(&self) -> &official_mark::Learning {
@@ -1430,6 +1448,7 @@ impl PublicState {
                 last_fit:self.last_fit.as_ref(),
                 public_service: PublicServiceReport {
                     learner: self.public_service.status(),
+                    residual_forward:self.forward.clone(),
                     identified_services_refused: self.official_mark.identified_services_refused(),
                     identified_without_quote: self.official_mark.identified_without_quote(),
                     last_identified_ms: self.last_identified_ms,

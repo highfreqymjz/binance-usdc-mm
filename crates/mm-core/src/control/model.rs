@@ -6,12 +6,12 @@ use crate::Result;
 use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 mod service;
-pub use service::{PublicServiceCell, PublicServiceLaw, ServicePath};
+pub use service::{Spell, PublicServiceCell, PublicServiceLaw, Book, Change, ServiceEvent, ResidualLaw, Cut, Window};
 
 
 /// Format of [`Model`].
-/// Version 106 carries watermark-closed public volume and continuation paths.
-pub const MODEL_SCHEMA_VERSION: u32 = 109;
+/// Version 111 carries decision cuts and jointly sealed market increments.
+pub const MODEL_SCHEMA_VERSION: u32 = 111;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

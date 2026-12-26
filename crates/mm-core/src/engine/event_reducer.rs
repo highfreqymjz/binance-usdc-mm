@@ -895,6 +895,10 @@ impl State {
                 let ordinary = trade.normal_quantity
                     .filter(|q| q % units.lot == 0)
                     .map(|q| q / units.lot);
+                match (trade.side,ordinary) {
+                    (-1|1,Some(n)) if n>=0 => self.spell.print(usize::from(trade.side>0),n,trade.receive_ns),
+                    _ => self.spell=Default::default(),
+                }
                 if ordinary != Some(0) && let Some(ms) = self.execution.print_ms {
                     for (side, through) in self.service_through_ms.iter_mut().enumerate() {
                         if !matches!(trade.side, -1 | 1) || side == usize::from(trade.side > 0) {
@@ -961,6 +965,16 @@ impl State {
                     };
                     let top=[price(1,ticker.bid,ticker.bid_quantity),price(-1,ticker.ask,ticker.ask_quantity)];
                     self.public_prints.note_touch(ms,id,top);
+                }
+                if self.last_ticker.as_ref().is_none_or(|old| (old.bid,old.ask)!=(ticker.bid,ticker.ask)) {
+                    self.spell.reset(ticker.receive_ns);
+                }
+                let lot=self.config.contract.units().lot;
+                if lot>0 && [ticker.bid_quantity,ticker.ask_quantity].into_iter().all(|n|n>0&&n%lot==0)
+                    && self.own_displayed_bounds().is_ok_and(|o|o.is_empty()) {
+                    self.spell.sizes([ticker.bid_quantity/lot,ticker.ask_quantity/lot]);
+                } else {
+                    self.spell=Default::default();
                 }
                 self.last_ticker = Some(ticker.clone());
             }

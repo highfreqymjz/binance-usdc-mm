@@ -137,7 +137,7 @@ impl OperatingMetrics {
                     Ready | RetainPriority => 0,
                     Pending | CancelBeforeRepost => bit(Gap::PendingEntry),
                     EntryUnavailable | TimingUnavailable | NoResponseEvidence | ServiceUnavailable
-                    | NoPriceReach | BeforeArrival | NoPenetration
+                    | ScenarioDisagreement | NoPriceReach | BeforeArrival | NoPenetration
                     | InsideSpread | DisplayUncertain | QueueUnidentified | PeerUnvalued
                     | ValuationFailed | QueueLost => bit(Gap::ConditionMissing),
                     DepthUnavailable | DepthUnaligned | OutsideDepth => bit(Gap::DepthMissing),

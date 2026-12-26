@@ -1434,7 +1434,7 @@ impl Driver {
                         incumbent: self.learning.public.incumbent().cloned(),
                         review_at_ns: self.learning.public.review_at_ns(now_ns),
                         official_mark,
-                        public_service: self.learning.public.public_service_law(),
+                        public_service: self.learning.public.public_service_law(&state,self.latest.as_ref().map(|p|p.model.value().as_ref())),
                     };
                     self.learning.note_snapshot(started);
                     self.jobs.send(Job::Solve(self.generation, Box::new(job))).map_err(|_| "learning thread stopped")?;

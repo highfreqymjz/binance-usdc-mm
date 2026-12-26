@@ -12,7 +12,7 @@ pub struct DepthEvidence {
     touch: [bool; 2],
     pending: [bool; 2],
     sweep_touch: [bool; 2],
-    // Strictly newer observation of an unchanged L2 best price. Usable
+    // Strictly newer observation at the exact prospective Post price. Usable
     // only to seed a fresh Post, never as an incumbent FIFO rank.
     post_anchor: [Option<PostAnchor>;2],
 }
@@ -24,6 +24,12 @@ impl DepthEvidence {
     pub fn touch(self) -> [bool; 2] { self.touch }
     pub fn ladder(self, s: usize) -> bool { self.book_matches && self.pending.get(s) == Some(&false) }
     pub(crate) fn sweep_touch(self, s: usize) -> bool { self.sweep_touch[s] }
+    // A native ticker carries one price per side. No extrapolation to
+    // deeper levels or to orders whose original generation is live.
+    pub(crate) fn fresh_post(self, side:usize, distance:usize, lots:i64, exact:bool)->Option<i64>{
+        (side<2 && self.usable() && distance==0 && exact && lots>0 &&
+            self.sweep_touch[side]).then_some(lots)
+    }
     pub(crate) fn post_anchor(self, s: usize) -> Option<PostAnchor> { self.post_anchor[s] }
     pub fn full(self) -> bool { self.book_matches && self.pending == [false; 2] }
     pub fn class(self) -> usize {
@@ -112,12 +118,13 @@ impl State {
         if id > self.book.sequence && top_ms > depth_ms && lot > 0
             && self.execution.depth_ms == Some(depth_ms)
         {
-            let best = [self.book.bids.last_key_value(), self.book.asks.first_key_value()];
+            let own = self.own_displayed_bounds().ok();
             for (s,(px,size)) in [(ticker.bid,ticker.bid_quantity),(ticker.ask,ticker.ask_quantity)]
                 .into_iter().enumerate()
             {
                 if proof.sweep_touch[s] && !proof.touch[s] && size > 0 && size % lot == 0
-                    && best[s].is_some_and(|(&price,_)| price == px)
+                    && (coverage.bid_floor..=coverage.ask_ceiling).contains(&px)
+                    && own.is_some_and(|levels| !levels.contains_key(&(if s==0 {1} else {-1},px)))
                 {
                     proof.post_anchor[s] = Some(PostAnchor { sequence: id, transaction_ms: top_ms, lots: size / lot });
                 }
@@ -142,6 +149,9 @@ impl State {
             "ticker": ticker, "depth": depth,
             "trade": cursor(PublicStream::AggregateTrade), "live_trade_ms": self.execution.print_ms,
             "service_ms_bid_ask": self.service_through_ms, "queue_bid_ask": evidence.touch(),
+            "post_touch": evidence.sweep_touch,
+            "post_anchor": evidence.post_anchor.map(|a|a.is_some()),
+            "ranked_ladder":[evidence.ladder(0),evidence.ladder(1)],
             "inside": evidence.usable(), "full": evidence.full(), "reason": evidence.reason()
         })
     }
@@ -181,4 +191,15 @@ fn liquidation_capacity_is_side_specific_and_does_not_prove_rank() {
     assert!(d.permits(0,10,[10,13]));
     assert!(!d.permits(1,13,[10,13]));
     assert!(!d.touch()[0]);
+}
+
+#[test]
+fn leading_native_post_never_implies_deep_or_incumbent_rank() {
+    let d=DepthEvidence::resolve((10,100),(11,102),[Some(101),Some(102)],[false;2],[90,110]).unwrap();
+    assert_eq!(d.fresh_post(0,0,7,true),Some(7));
+    assert_eq!(d.fresh_post(0,1,7,true),None);
+    assert_eq!(d.fresh_post(1,0,7,true),None);
+    assert_eq!(d.fresh_post(0,0,7,false),None);
+    assert_eq!(d.fresh_post(0,0,0,true),None);
+    assert!(!d.ladder(0) && !d.touch()[0]);
 }

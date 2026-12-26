@@ -1,6 +1,8 @@
 //! First passage through the conditional Hawkes service curve. Timing or
 //! FIFO uncertainty is integrated *after* inversion. Random future flow
 //! around its conditional mean is not identified by this projection.
+pub(super) mod study;
+mod support;
 pub(super) mod paired;
 pub(super) mod exit;
 use super::{
@@ -16,13 +18,6 @@ struct Branch {
     delay_ns: u64,
     ahead: f64,
     consumed: f64,
-}
-
-// Certain after the latest arrival, possible after the earliest. The
-// millisecond that ends the spell never certifies service.
-fn reached(delay: [u64; 2], ms: u64, duration: u64) -> Option<[bool; 2]> {
-    let t = ms.checked_mul(1_000_000)?;
-    Some([t > delay[1] && ms < duration, t.checked_add(1_000_000)? > delay[0]])
 }
 
 // Nanoseconds to one arrival atom, censored at the end of support.
@@ -253,11 +248,6 @@ impl Passage {
 
 #[cfg(test)]
 impl Passage {
-    pub(super) fn resting_fixture(end:u64)->Self {
-        let mut p=Self::linear(0.,1.,0,end);
-        p.remaining=Some(1);
-        p
-    }
     pub(super) fn linear(ahead: f64, volume: f64, delay: u64, end: u64) -> Self {
         let mut knots = vec![(0, 0.)];
         if delay > 0 {

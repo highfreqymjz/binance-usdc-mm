@@ -15,3 +15,8 @@ jobs:
           toolchain=$(cat deploy/rust-version)
           rustup toolchain install "$toolchain" --profile minimal
           cargo +"$toolchain" check --locked --workspace --bins --lib
+          cargo +"$toolchain" test --locked --workspace
+          python3 -m venv "$RUNNER_TEMP/verify"
+          "$RUNNER_TEMP/verify/bin/pip" install numpy==2.2.6
+          "$RUNNER_TEMP/verify/bin/python" -B -m unittest discover -s verification
+          cargo +"$toolchain" build --locked --release --workspace
