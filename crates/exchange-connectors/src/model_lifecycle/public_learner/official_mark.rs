@@ -785,6 +785,7 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
 pub(in crate::model_lifecycle) struct AttributionCounts {
     /// Trades taken into an open node.
     observed: [u64; 2],
+    path_only_prints: [u64; 2],
     /// Trades refused before a node, by reason (at most `REASONS` distinct
     /// reasons; the rest under "other").
     refused: std::collections::BTreeMap<String, u64>,
@@ -1067,6 +1068,10 @@ impl ResponseLevel {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenTrade {
+    // Exchange price and ordinary lots are known, but no response channel
+    // exists. Keep this print on the same causal, two-watermark timeline.
+    #[serde(default)]
+    path_only: bool,
     // Last already committed top in this exchange millisecond. A later
     // exchange timestamp means this entire node was already observable.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1378,7 +1383,24 @@ impl TradeImpacts {
             let distance = state.public_prints.trade_distance.ok_or("unobserved trade distance")?;
             let kind = mm_core::joint::hawkes::EventKind::trade(trade.side < 0, distance);
             let row = kind.impact_index().ok_or("invalid trade distance")?;
-            let channel = law.parameters.channel_index(kind).ok_or("trade outside response ladder")?;
+            let Some(channel) = law.parameters.channel_index(kind) else {
+                // The fitted price ladder is not the limit of observable
+                // execution. No interpolation of class, depth or Hawkes row.
+                let tick = state.config.contract.units().tick;
+                let keyed = mm_core::joint::response::ClassKey::quantity_lots(trade, lot)?;
+                if price_only || tick <= 0 || trade.price <= 0 || trade.price % tick != 0
+                    || keyed.is_none_or(|n| n > trade.quantity / lot)
+                {
+                    return Err("unidentified service outside response ladder".into());
+                }
+                return Ok((trade_response_basis(law)?, (OpenTrade {
+                    path_only: true, visible: None, prior_level_atoms: None, row,
+                    side: usize::from(trade.side > 0), category: None, total_category: None,
+                    aligned_quantities: Some((trade.quantity / lot, keyed, trade.price / tick)),
+                    joint_weight: 0., total_lots: trade.quantity / lot, price: trade.price,
+                    ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids,
+                }, 0., 0., 0)));
+            };
             // The memory is excited by the trade's total quantity
             // (`MarketState::observe_trade`); the class is keyed separately.
             let strength = law.parameters.channels[channel].excitation_strength(trade.quantity / lot)?;
@@ -1406,7 +1428,7 @@ impl TradeImpacts {
                     &state.book, sign, trade.price, lot)?;
                 depth.checked_mul(lot)
             })();
-            Ok((trade_response_basis(law)?, (OpenTrade { visible: None, prior_level_atoms, row, side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, total_lots: trade.quantity / lot, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
+            Ok((trade_response_basis(law)?, (OpenTrade { path_only: false, visible: None, prior_level_atoms, row, side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, total_lots: trade.quantity / lot, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
                 excess as f64, strength, categories)))
         })();
         let (basis, (mut current, lots, strength, categories)) = match observed {
@@ -1455,6 +1477,19 @@ impl TradeImpacts {
                 ..Self::default()
             };
             self.break_identification();
+        }
+        if current.path_only {
+            // Do not grow the fitted arrays to match the distance of a sweep.
+            self.discount(trade.receive_ns, forgetting_rate);
+            self.trade_ms = Some(current.ms);
+            if self.censored_trade_ms.is_none_or(|cut| current.ms > cut) {
+                self.attribution.path_only_prints[current.side] += 1;
+                self.open.push_back(current);
+            } else {
+                self.attribution.censored_prints += 1;
+            }
+            self.settle();
+            return;
         }
         let rows = self.sums.len().max(current.row + 1);
         self.sums.resize_with(rows, Vec::new);
@@ -1574,6 +1609,14 @@ impl TradeImpacts {
                         _=>self.push_event(IdentifiedEvent::IncompletePath),
                     }
                 }
+            }
+            // The sweep is valid execution evidence, but assigning the
+            // joint price move to any subset would bias the price model.
+            if node.iter().any(|t| t.path_only) {
+                for trade in node.into_iter().filter(|t| !t.path_only) {
+                    self.settle_quantity(trade);
+                }
+                continue;
             }
             let side = node[0].side;
             let alignable = node.iter().all(|trade| trade.side == side && trade.aligned_quantities
@@ -2814,11 +2857,42 @@ mod receipt_tests {
         x.quote_ms = Some(99);
         x.trade_ms = Some(100);
         x.open.push_back(OpenTrade {
-            visible: None, row: 0, side: 0, category: Some(0), total_category: None,
+            path_only: false, visible: None, row: 0, side: 0, category: Some(0), total_category: None,
             aligned_quantities: Some((1, Some(1), 10)), prior_level_atoms: None,
             joint_weight: 1., total_lots: 1, price: 10, ms: 100, receive_ns: 1, trade_id: 1, trade_ids: None,
         });
         x
+    }
+
+    #[test]
+    fn off_ladder_sweep_is_service_only_after_both_watermarks() {
+        let mut x = pending_node();
+        let mut far = x.open[0];
+        far.path_only = true;
+        far.category = None;
+        far.total_category = None;
+        far.row = 6;
+        far.price = 7;
+        far.aligned_quantities = Some((3,Some(2),7));
+        // An unobserved host memory budget can discard a waiting node
+        // with a Break, but must never publish its prints early.
+        let mut waiting = pending_node();
+        waiting.open.push_back(far);
+        waiting.quote_ms = Some(101);
+        waiting.settle();
+        assert!(waiting.drain_identified_events().iter().all(|e| matches!(e, IdentifiedEvent::Break)));
+        x.open.push_back(far);
+        x.quote_ms = Some(101);
+        x.trade_ms = Some(101);
+        x.settle();
+        let events = x.drain_identified_events();
+        assert!(matches!(events.as_slice(), [
+            IdentifiedEvent::Print {ms:100,side:0,price:10,lots:1},
+            IdentifiedEvent::Print {ms:100,side:0,price:7,lots:2}
+        ]));
+        assert!(x.sums.iter().all(Vec::is_empty));
+        x.settle();
+        assert!(x.drain_identified_events().is_empty());
     }
 
     #[test]
