@@ -2,6 +2,8 @@
 //! price changes do not consume another command or reset FIFO.
 use super::super::model::ServicePath;
 use std::sync::{Arc, Weak};
+use crate::control::lifecycle::Survival;
+mod survival;
 
 // Moments of volume still to be served at each interval, measured back
 // from the right endpoint. Joining two blocks only adds nonnegative terms.
@@ -43,6 +45,7 @@ impl Block {
 #[derive(Default, Copy, Clone, Debug)]
 pub(super) struct Exit {
     pub area: f64,
+    pub excess_area: f64,
     pub residual: i64,
     // Cash of serviced lots and the censor mark are kept separate.
     pub proceeds_twice: i128,
@@ -56,16 +59,18 @@ impl Exit {
         (self.proceeds_twice + self.marked_twice) as f64 * 0.5
     }
     pub(super) fn net(self, q:i64, rates:[f64;2])->f64 {
-        self.gain()-self.area*rates[usize::from(q<0)]*0.5
+        self.gain()-(self.area+self.excess_area)*rates[usize::from(q<0)]*0.5
     }
 }
 
 pub(in crate::control) struct Tape<'a> {
     paths: &'a [ServicePath],
     index: Arc<Index>,
+    pub(in crate::control) survival: [Option<Survival>; 2],
     support_ns: u64,
 }
 struct Index {
+    curves: [survival::Curve;2],
     offsets: Vec<usize>,
     end: Vec<usize>,
     // Exclusive end and suffix service for a fresh generation entering
@@ -101,6 +106,7 @@ impl<'a> Tape<'a> {
                 return Some(Self {
                     paths,
                     index: hit.index.clone(),
+                    survival: hit.index.curves.each_ref().map(|c| c.beyond(support_ns)),
                     support_ns,
                 });
             }
@@ -120,6 +126,21 @@ impl<'a> Tape<'a> {
             .windows(2)
             .map(|w| &self.paths[w[0]..w[1]])
     }
+    // Condition only the currently held direction. Do not use old age
+    // for a new position on the opposite side of zero. Outside observed
+    // support retain the unconditional reference instead of a zero cost.
+    pub(in crate::control) fn at_age(mut self, inventory: i64, age: Option<u64>) -> Self {
+        if inventory != 0 && let Some(age) = age {
+            let s = usize::from(inventory < 0);
+            if let Some(t) = self.support_ns.checked_add(age)
+                && let Some(conditional) = self.index.curves[s].beyond(t)
+            {
+                self.survival[s] = Some(conditional);
+            }
+        }
+        self
+    }
+
     fn head(&self, i: usize) -> &ServicePath {
         &self.paths[self.index.offsets[i]]
     }
@@ -140,6 +161,8 @@ impl<'a> Tape<'a> {
             offsets.push(offsets.last()? + x.len());
         }
         let mut first = vec![[(0, 0); 2]; n];
+        // First lot service can precede the price generation boundary.
+        let mut first_ms = vec![[0u64; 2]; n];
         let base = n.checked_next_power_of_two()?;
         let mut tree = Vec::new();
         let len = base.checked_mul(2)?;
@@ -247,6 +270,10 @@ impl<'a> Tape<'a> {
                         let ahead = cleared
                             .get(w)
                             .map_or(i128::from(ahead), |x| i128::from(ahead).min(x.1 - before));
+                        if volume > before + ahead {
+                            let k = prints.partition_point(|&(_, cumulative)| cumulative <= before + ahead);
+                            first_ms[j][s] = prints.get(k)?.0.checked_sub(entry)?;
+                        }
                         (volume - before - ahead).clamp(0, i128::from(cap)) as i64
                     } else {
                         0
@@ -268,9 +295,15 @@ impl<'a> Tape<'a> {
                 tree[i][s] = tree[2 * i][s].join(tree[2 * i + 1][s])?;
             }
         }
+        let curve = |s:usize| if restart[1-s].is_some() {
+            survival::Curve::build(&spells,&first,&first_ms,&end,s)
+        } else {Some(survival::Curve::default())};
+        let curves = [curve(0)?,curve(1)?];
         Some(Self {
             paths,
+            survival: curves.each_ref().map(|c| c.beyond(support_ns)),
             index: Arc::new(Index {
+                curves,
                 offsets,
                 end,
                 tree,
@@ -471,7 +504,12 @@ impl<'a> Tape<'a> {
         if remaining > 0 {
             previous_knot = lots - remaining;
         }
-        (total.is_finite() && total >= 0.).then_some(Exit {
+        // Full residual risk through H is already in total. Beyond H
+        // use only observed excess waiting time, never 1/h or a fictitious fill.
+        let excess_area = (remaining as f64).powi(2)
+            * self.survival[s].map_or(0., |x| x.observed_excess_seconds);
+        (total.is_finite() && total >= 0. && excess_area.is_finite()).then_some(Exit {
+            excess_area,
             area: total,
             residual: remaining,
             proceeds_twice:proceeds,

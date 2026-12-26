@@ -77,6 +77,9 @@ pub struct Target {
     /// Relative to the own orders alone that rest or close inside the
     /// external spread, at the worst of their fills, else to no order.
     pub action_values: [Option<f64>; 9],
+    /// First fully funded comparison, before rejected actions are removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<super::lifecycle::Attribution>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -153,9 +156,8 @@ fn select_actions(
             [current, base].into_iter().any(|before| {
                 let mut only = before;
                 only[s] = 2;
-                !values[index(only)]
-                    .zip(values[index(before)])
-                    .is_some_and(|(x, y)| x > y && x > 0.)
+                !super::lifecycle::delta(&values, only, before).is_some_and(|d| d > 0.)
+                    || !values[index(only)].is_some_and(|x| x > 0.)
             })
         }) {
             continue;
@@ -564,8 +566,10 @@ pub(crate) fn target(
     }
     let first = 1 + rules.min_price.saturating_sub(1).max(0) / tick;
     passive[1] = passive[1].max(first);
+    let mut band_bounds = None;
     if let Some(band) = &i.contract.price_band {
         let [lower, upper] = band.quote_bounds(i.official_mark)?;
+        band_bounds = Some(lower..=upper);
         let unit = i128::from(tick);
         passive[0] = passive[0].min((upper / unit).min(i128::from(i64::MAX)) as i64);
         passive[1] = passive[1]
@@ -599,6 +603,20 @@ pub(crate) fn target(
             keep[s].half_width,
             passive[s],
         )?;
+        // Outward only, never shift a liquidation or renew a live order
+        // for capacity alone. Funding and signed revalidation follow below.
+        if old[s].is_none() && closing[s] == 0 && !fair.partial_depth && i.depth.ladder(s) {
+            let volume = fair.ladder.iter().map(|row| row.service[s]).sum::<Option<f64>>();
+            if let Some(x) = volume.and_then(|v| i.funding.capacity_price(i.depth, s, v))
+                && let Some(px) = x.checked_mul(tick)
+                && px >= rules.min_price && px > 0
+                && (rules.max_price == 0 || px <= rules.max_price)
+                && band_bounds.as_ref().is_none_or(|range| range.contains(&i128::from(px)))
+                && i.depth.permits(s, px, top)
+            {
+                prices[s] = if s == 0 { prices[s].min(x) } else { prices[s].max(x) };
+            }
+        }
     }
     if let Some(o) = old[1] {
         prices[0] = prices[0].min(o.price_ticks - 1);
@@ -824,7 +842,7 @@ pub(crate) fn target(
                 clock.restart_ns,
                 rules.max_quantity / lot,
                 fair.inventory_horizon_ns,
-            )
+            ).map(|t| t.at_age(q, i.directional_age_ns))
         })
         .as_ref()
     };
@@ -928,14 +946,15 @@ pub(crate) fn target(
                 cancel_ns: clock.cancel_ns,
             }
         });
-        let values = paired::values(
+        let (values, attribution) = paired::evaluate(
             tape,
             choices,
             q,
             [0, 1].map(|s| risk[s].inventory_cost_rate),
+            if fair.partial_depth { None } else { Some(i.touch.depth_lots) },
         )
         .ok_or([Eligibility::ValuationFailed; 2])?;
-        let table = ScoreTable { values, unvalued };
+        let table = ScoreTable { values, unvalued, attribution };
         evaluated.set(Some((actions, table)));
         Ok(table)
     };
@@ -1057,6 +1076,7 @@ pub(crate) fn target(
     // A retained order can only be withdrawn. Recheck the peer whenever
     // its proposed reverse quantity changes, without an iteration cutoff.
     let mut action_values = [None; 9];
+    let mut lifecycle = None;
     // An order inside the spread has no value to compare its withdrawal with.
     let withdrawable = [0, 1].map(|s| {
         i.cancel_allowed
@@ -1158,6 +1178,12 @@ pub(crate) fn target(
             allow,
             preferred,
         );
+        if lifecycle.is_none() && let Ok(row) = table {
+            let mut trace = row.attribution;
+            trace.directional_age_ns = i.directional_age_ns;
+            trace.compare(&scores, best, base);
+            lifecycle = Some(trace);
+        }
         for s in 0..2 {
             if pending[s] || sides[s] == Side::Withdraw {
                 continue;
@@ -1191,6 +1217,7 @@ pub(crate) fn target(
     Ok(Target {
         deferred: [None, None],
         action_values,
+        lifecycle,
         price_ticks: prices,
         size_lots: size,
         renewal_lots,
@@ -1207,6 +1234,7 @@ pub(crate) fn target(
 
 #[derive(Clone, Copy)]
 struct ScoreTable {
+    attribution: super::lifecycle::Attribution,
     values: super::passage::paired::Scores,
     /// Why a proposed quote of each side has no value.
     unvalued: [Option<Eligibility>; 2],
@@ -1219,7 +1247,7 @@ fn refusal(
     base: [usize; 2],
     quoted: bool,
 ) -> Eligibility {
-    let ScoreTable { values, unvalued } = match table {
+    let ScoreTable { values, unvalued, .. } = match table {
         Ok(table) => table,
         Err(fault) => return fault[s],
     };
@@ -1285,7 +1313,7 @@ fn an_order_inside_the_spread_never_refuses_a_positive_peer() {
 
 #[test]
 fn each_refusal_names_one_cause_on_the_side_that_has_it() {
-    let mut table = ScoreTable { values: [None; 9], unvalued: [Some(Eligibility::InsideSpread), None] };
+    let mut table = ScoreTable { attribution: Default::default(), values: [None; 9], unvalued: [Some(Eligibility::InsideSpread), None] };
     table.values[0] = Some(0.);
     table.values[6] = Some(1.);
     // An inside bid leaves the ask valued and selectable.
@@ -1400,7 +1428,15 @@ fn replay_actions(law:&super::model::PublicServiceLaw)->Vec<([u64;9],[usize;2])>
                 paired::Choices{old:existing.leg(0,1,edge),new:fresh.leg(0,1,edge),cancel_ns:Some(0)}
             });
             let start=Instant::now();
-            let values=paired::values(&tape,choices,q,[1.;2]).unwrap();
+            let (values, trace) = paired::evaluate(&tape, choices, q, [1.;2], p[0].shown).unwrap();
+            let m = trace.moments.unwrap();
+            assert_eq!(trace.action_index, 8);
+            assert!(m.paired[0] <= m.paired[1]);
+            for side in 0..2 {
+                assert!(m.mean[side][0] <= m.mean[side][1]);
+                assert!(m.price_cross[side][0] <= m.price_cross[side][1]);
+                assert!(m.second[side][0] <= m.second[side][1]);
+            }
             assert!(values.iter().all(|v|v.is_some_and(f64::is_finite)));
             let selected=select_actions(values,[1;2],base,allow,usize::from(q>0));
             println!("paths={} q={q} selected={selected:?} elapsed={:?}",p.len(),start.elapsed());
@@ -1408,3 +1444,7 @@ fn replay_actions(law:&super::model::PublicServiceLaw)->Vec<([u64;9],[usize;2])>
         }
         result
 }
+
+#[cfg(test)]
+#[path = "continuous_replay.rs"]
+mod continuous_replay;

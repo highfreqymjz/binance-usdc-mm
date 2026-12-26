@@ -29,6 +29,7 @@ pub struct ControlInputs<'a> {
     pub(crate) economic_wealth: Option<super::interval::Interval>,
     pub(crate) official_mark: &'a crate::facts::OfficialMark,
     pub inventory_lots: i64,
+    pub(crate) directional_age_ns: Option<u64>,
     pub touch: Touch,
     pub(crate) economic_bbo: Option<&'a crate::facts::Ticker>,
     /// Same side-specific evidence policy as the independent send check.

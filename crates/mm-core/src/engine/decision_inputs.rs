@@ -160,6 +160,7 @@ impl State {
             economic_wealth,
             official_mark: mark,
             inventory_lots,
+            directional_age_ns: self.realized.directional_age(now_ns),
             touch,
             economic_bbo,
             depth: scope,
@@ -430,6 +431,36 @@ fn an_ambiguous_own_order_is_not_a_depth_gap() {
 }
 
 impl QuoteFunding<'_> {
+    /// Only a fresh side with no possible own display can invert raw volume.
+    /// The tree stores atoms, while projected ordinary flow is in lots.
+    pub(crate) fn capacity_price(
+        &self, scope: DepthEvidence, side: usize, flow: f64,
+    ) -> Option<i64> {
+        if side > 1 || !scope.ladder(side) || !flow.is_finite() || flow <= 0.
+            || flow.ceil() >= i64::MAX as f64
+        {
+            return None;
+        }
+        let sign = if side == 0 { 1 } else { -1 };
+        if self.state.own_displayed_bounds().ok()?.iter()
+            .any(|(&(s, _), &n)| s == sign && n != 0)
+        {
+            return None;
+        }
+        let book = &self.state.book;
+        let levels = if side == 0 { &book.bids } else { &book.asks };
+        let atoms = i128::from(flow.ceil() as i64) * i128::from(book.units.lot);
+        let price = levels.price_at_volume(atoms, side == 0)?;
+        let covered = book.coverage.as_ref()?;
+        if price < covered.bid_floor || price > covered.ask_ceiling
+            || book.units.tick <= 0 || price % book.units.tick != 0
+        {
+            return None;
+        }
+        Some(price / book.units.tick)
+    }
+
+
     /// The external queue at an order's own price on this cut's book.
     pub(crate) fn external_lots(&self, scope: DepthEvidence, side: usize, price_ticks: i64) -> LevelEvidence {
         self.state.external_level(scope, side, price_ticks)

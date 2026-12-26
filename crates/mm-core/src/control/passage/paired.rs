@@ -7,6 +7,7 @@ use super::Passage;
 #[cfg(test)]
 use crate::control::model::ServicePath;
 use std::cmp::Ordering;
+use crate::control::lifecycle::{Attribution, JointMoments};
 
 #[derive(Clone)]
 pub(in crate::control) struct Leg {
@@ -408,12 +409,20 @@ pub(in crate::control) type Scores = [Option<f64>; 9];
 // comparison. Scores are then relative to that order alone, at the worst
 // of all its fill histories. Its empty history is one of them, so a
 // positive score is also positive without that order.
+#[cfg(test)]
 pub(in crate::control) fn values(
+    tape: &super::exit::Tape<'_>, choices: [Choices; 2], initial: i64, rates: [f64;2],
+) -> Option<Scores> {
+    evaluate(tape, choices, initial, rates, None).map(|x| x.0)
+}
+
+pub(in crate::control) fn evaluate(
     tape: &super::exit::Tape<'_>,
     choices: [Choices; 2],
     initial: i64,
     rates: [f64; 2],
-) -> Option<Scores> {
+    displayed: Option<[i64; 2]>,
+) -> Option<(Scores, Attribution)> {
     if rates.iter().any(|r| !r.is_finite() || *r < 0.) {
         return None;
     }
@@ -439,6 +448,12 @@ pub(in crate::control) fn values(
         }
     }
     let active = &active[..count];
+    // Report the complete proposed pair before projection. Never mix cuts
+    // or pair ranks from independently averaged marginals.
+    let &(action_index, bid_action, ask_action) = active.last()?;
+    let mut moments = JointMoments::default();
+    let identified = choices[0].unidentified(bid_action) == 0
+        && choices[1].unidentified(ask_action) == 0;
     let mut start = [[initial; 2]; 9];
     for &(id, b, a) in active {
         start[id] = [
@@ -466,7 +481,10 @@ pub(in crate::control) fn values(
                 prints[s].sort_unstable_by_key(|x| x.0);
             }
         }
-        weight += p.weight;
+        // One conditional measure for all seven moments, cash, area
+        // and both sides of a replacement. Discounting is upstream.
+        let mass = p.weight * crate::control::lifecycle::overlap(displayed, p.shown);
+        weight += mass;
         // Identical inventory and mark on every action. Retain the
         // denominator without evaluating a tail that cancels exactly.
         if prints.iter().all(|x| x.is_empty()) {
@@ -531,6 +549,10 @@ pub(in crate::control) fn values(
             &state,
             &state,
         )?;
+        if identified {
+            moments.observe([state[0][bid_action].fill, state[1][ask_action].fill],
+                            movement, mass);
+        }
         // At most two endpoints and one cash kink per action and one unchanged inventory.
         let mut cache = [(0i64, Exit::default()); 3 * 9 + 1];
         let mut used = 0;
@@ -559,7 +581,7 @@ pub(in crate::control) fn values(
             let hi = initial.checked_add(bid.fill[1] - ask.fill[0])?;
             let cash=JointCash {legs:[bid,ask],initial};
             if lo == initial && hi == initial {
-                *scores[id].as_mut()? += p.weight * (cash.at(initial) - area[id]);
+                *scores[id].as_mut()? += mass * (cash.at(initial) - area[id]);
                 continue;
             }
             // With one uncertain resting rank and a known opposite fill,
@@ -598,7 +620,7 @@ pub(in crate::control) fn values(
                 } else {
                     (lo..=hi).map(net).fold(f64::INFINITY, f64::min)
                 };
-                *scores[id].as_mut()? += p.weight * (joint-area[id]);
+                *scores[id].as_mut()? += mass * (joint-area[id]);
                 continue;
             }
             if let Some((s,_)) = exact {
@@ -609,7 +631,7 @@ pub(in crate::control) fn values(
                     let q = initial.checked_add(delta)?;
                     Some(cash.at(q) + tape.exposure(i,q)?.net(q,rates))
                 })?;
-                *scores[id].as_mut()? += p.weight * (joint-area[id]-prior.net(initial,rates));
+                *scores[id].as_mut()? += mass * (joint-area[id]-prior.net(initial,rates));
                 continue;
             }
             let left = tail(lo)?;
@@ -621,7 +643,7 @@ pub(in crate::control) fn values(
                 joint=joint.min(cash.at(kink)+e.net(kink,rates));
             }
             let net=joint-area[id]-prior.net(initial,rates);
-            *scores[id].as_mut()? += p.weight * net;
+            *scores[id].as_mut()? += mass * net;
         }
     }
     if !weight.is_finite() || weight <= 0. {
@@ -633,7 +655,13 @@ pub(in crate::control) fn values(
             return None;
         }
     }
-    Some(scores)
+    let attribution = Attribution {
+        action_index,
+        moments: if identified { moments.normalize(weight) } else { None },
+        survival: tape.survival,
+        ..Attribution::default()
+    };
+    Some((scores, attribution))
 }
 
 #[cfg(test)]
@@ -667,6 +695,75 @@ mod tests {
         let t = Tape::new(paths, [Some(0); 2], 3, 1_000_000_000).unwrap();
         values(&t, legs, q, [rate; 2]).unwrap()
     }
+    #[test]
+    fn seven_moments_match_the_priced_pair_including_empty_spells() {
+        let mut bid = path(0, 1, 3);
+        bid.continuation_twice = 0;
+        let mut ask = bid.clone();
+        ask.side = 1;
+        ask.prints = vec![(2, 1)];
+        let mut empty = bid.clone();
+        empty.start_ms += 100;
+        empty.prints.clear();
+        empty.weight = 3.;
+        let paths = [bid, ask, empty];
+        let tape = Tape::new(&paths, [Some(0); 2], 3, 1_000_000_000).unwrap();
+        let (scores, report) =
+            evaluate(&tape, [new(3), new(3)], 0, [0.; 2], Some([2, 2])).unwrap();
+        assert_eq!(report.action_index, 8);
+        let k = report.moments.unwrap();
+        assert_eq!(k.mean, [[0.75; 2], [0.25; 2]]);
+        assert_eq!(k.second, [[2.25; 2], [0.25; 2]]);
+        assert_eq!(k.price_cross, k.mean);
+        assert_eq!(k.paired, [0.75; 2]);
+        let gross = k.mean[0][0] + k.mean[1][0] + k.price_cross[0][0] - k.price_cross[1][0];
+        assert_eq!(scores[8], Some(gross));
+    }
+
+    #[test]
+    fn first_lot_time_excludes_arrival_and_requires_strict_penetration() {
+        let mut p = path(1, 1, 99);
+        // Arrival at 1 ms. Two lots then deplete the queue, the third fills.
+        p.prints.extend([(3, 2), (6, 1), (9, 8)]);
+        let paths = [p];
+        let tape = Tape::new(&paths, [Some(1_000_000); 2], 5, 4_000_000).unwrap();
+        let sell = tape.survival[0].unwrap();
+        assert!((sell.observed_excess_seconds - 0.002).abs() < 1e-12);
+        assert_eq!(sell.censored_fraction, 0.);
+        assert_eq!(tape.survival[1].unwrap().censored_fraction, 1.);
+    }
+
+    #[test]
+    fn tail_uses_only_linked_observed_wait_and_preserves_cash() {
+        let paths: Vec<_> = (0..4).map(|j| {
+            let mut p = path(1, 2, 3);
+            p.best = [100 + j, 101 + j];
+            p.start_ms += 10 * j as u64;
+            p.continuation_ms = 10;
+            p.continuation_twice = 2;
+            if j != 2 { p.prints.clear(); }
+            p
+        }).collect();
+        let tape = Tape::new(&paths, [Some(0); 2], 3, 10_000_000).unwrap();
+        // Sell-service waiting times 22, 12, 2, 10(censored) ms.
+        let long = tape.survival[0].unwrap();
+        assert!((long.observed_excess_seconds - 0.007).abs() < 1e-12);
+        assert!((long.events_per_second - 2. / 0.014).abs() < 1e-9);
+        assert_eq!(long.censored_fraction, 0.);
+        assert_eq!(tape.survival[1].unwrap().censored_fraction, 1.);
+        let q = tape.exposure(0, 3).unwrap();
+        assert_eq!(q.residual, 2);
+        assert!((q.area - 0.09).abs() < 1e-12);
+        assert!((q.excess_area - 0.028).abs() < 1e-12);
+        assert!((q.net(3, [2., 1.]) - (q.gain() - 0.118)).abs() < 1e-12);
+        assert_eq!(tape.exposure(0, 1).unwrap().excess_area, 0.);
+        let aged = tape.at_age(3, Some(10_000_000));
+        assert!((aged.survival[0].unwrap().observed_excess_seconds - 0.002).abs() < 1e-12);
+        assert_eq!(aged.exposure(0, 3).unwrap().gain(), q.gain());
+        let missing = Tape::new(&paths, [Some(0), None], 3, 10_000_000).unwrap();
+        assert!(missing.survival[0].is_none());
+    }
+
     #[test]
     fn only_same_spell_can_offset_and_replenishment_is_not_assumed() {
         let a = path(0, 1, 50);
@@ -1206,4 +1303,9 @@ fn joint_cash_keeps_both_leg_quantities_consistent_with_inventory() {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(in crate::control) fn observed_leg(ahead:i64,distance:usize,lots:i64,edge:f64)->Option<Leg>{
+    Leg::queued(&[Branch{probability:1.,delay_ns:0,ahead:ahead as f64,consumed:0.}],Some(lots),5_000_000_000,distance,lots,edge)
 }

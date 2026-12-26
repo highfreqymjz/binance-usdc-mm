@@ -69,6 +69,33 @@ fn memory_window() -> std::sync::MutexGuard<'static, MemoryWindow> {
     MEMORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The ignored native stream comparison has no host sampler. Give it a
+/// finite fixture sized by the same per-index share as calibration_index_budget.
+/// Run this recorded test in isolation. Never replace a live host sample.
+#[cfg(test)]
+pub(super) fn recorded_study_memory() -> impl Drop {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let mut w = memory_window();
+            if self.0 && w.expires_ms == u64::MAX {
+                w.headroom = None;
+                w.solver_headroom = None;
+                w.expires_ms = 0;
+            }
+        }
+    }
+    let mut w = memory_window();
+    if w.headroom.is_some() || w.solver_headroom.is_some() || w.generation != 0 {
+        return Reset(false);
+    }
+    let room = 128 * u64::from(mm_core::engine::State::MAX_CALIBRATION_INDEX_BYTES);
+    w.headroom = Some(room);
+    w.solver_headroom = Some(room);
+    w.expires_ms = u64::MAX;
+    Reset(true)
+}
+
 static CPU_THROTTLED: AtomicBool = AtomicBool::new(false);
 /// The tightest cgroup CPU quota over this process's hierarchy (`cpu.max`),
 /// in millionths of a core, plus one; 0 where no level sets one.
@@ -655,6 +682,8 @@ pub(crate) fn queue_filter_budget(
 
 /// Start once during initialization, before the numerical allocation path.
 pub(crate) fn start_observer() {
+    #[cfg(all(test, not(target_os = "linux")))]
+    if memory_window().expires_ms == u64::MAX { return; }
     OBSERVER_START.call_once(|| {
         let mut counters = Counters::default();
         observe_resources(&mut counters);

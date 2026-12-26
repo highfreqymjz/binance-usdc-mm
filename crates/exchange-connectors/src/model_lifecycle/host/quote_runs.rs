@@ -360,6 +360,7 @@ fn a_redelivered_or_refused_quote_ends_its_run_and_keeps_the_quotes_before_it() 
 /// Two learners on one recorded study with real model installs: `single`
 /// sees each record as committed, `joined` the same quotes as runs.
 struct Twin {
+    bounded: bool,
     contract: String,
     before: Arc<State>,
     held: Vec<(u64, [u8; 32], Event, Arc<State>)>,
@@ -416,12 +417,19 @@ impl Twin {
         self.next += 1;
         self.before = Arc::clone(after);
         if self.single.ready_fit.is_some() || self.joined.ready_fit.is_some() { self.compare(); }
-        let fits = [&mut self.single, &mut self.joined].map(|learning| learning.ready_fit.take().map(|fit| {
-            learning.public.adopt(fit.run(&mut || {}));
-        }).is_some());
-        assert_eq!(fits[0], fits[1], "a fit is due at the same evidence");
-        self.fits += u64::from(fits[0]);
-        if fits[0] { self.compare(); }
+        match (self.single.ready_fit.take(),self.joined.ready_fit.take()) {
+            (Some(a),Some(b)) => {
+                let [left,right] = if self.bounded {
+                    public_learner::paired_fits(*a,*b)
+                } else { [a.run(&mut || {}),b.run(&mut || {})] };
+                self.single.public.adopt(left);
+                self.joined.public.adopt(right);
+                self.fits+=1;
+                self.compare();
+            }
+            (None,None) => {}
+            _ => panic!("a fit is due at the same evidence"),
+        }
         assert_eq!((&self.single.failure, &self.joined.failure), (&None, &None));
         if self.runs % 1000 == 1 && held.len() > 1 { self.compare(); }
     }
@@ -450,7 +458,7 @@ struct Outcome {
 /// A frame is taken when it was recorded ready or when the consumer is
 /// free, whichever is later. `slower` stretches the measured time to
 /// another host's.
-fn drive(rows: &[Row], commits: Commits, slower: f64, twin: Option<Arc<Mutex<Option<Twin>>>>) -> Outcome {
+fn drive(rows: &[Row], commits: Commits, slower: f64, twin: Option<Arc<Mutex<Option<Twin>>>>, drain: bool) -> Outcome {
     let directory = scratch(&format!("recorded-{commits:?}"));
     let mut config = config(&directory);
     config.public_learning.as_mut().unwrap().time_origin_ns = rows[0].receive_ns - 1;
@@ -475,6 +483,7 @@ fn drive(rows: &[Row], commits: Commits, slower: f64, twin: Option<Arc<Mutex<Opt
             learning
         };
         *slot.lock().unwrap() = Some(Twin {
+            bounded: BOUNDED.get(),
             contract: contract.clone(), before: engine.shared_state(), held: Vec::new(), single: learning(), joined: learning(),
             next: sequence + 1, runs: 0, quotes: 0, fits: 0, published: 0, compared: 0,
         });
@@ -531,13 +540,20 @@ fn drive(rows: &[Row], commits: Commits, slower: f64, twin: Option<Arc<Mutex<Opt
         // The replay is faster than the market: outside the measured time,
         // let the learner stay close and the first model be installed.
         let waiting = Instant::now();
-        while flow.cut.load(Ordering::Acquire) + 64 < flow.head.load(Ordering::Acquire)
+        let backlog = if drain { 0 } else { 64 };
+        while flow.cut.load(Ordering::Acquire) + backlog < flow.head.load(Ordering::Acquire)
             || lifecycle.study_status().installs == 0 && {
                 let report = Arc::clone(&Flow::slot(&flow.report));
                 report.status.fit_running || report.status.solve_running
             }
         {
             assert!(!flow.stopped.load(Ordering::Acquire), "learner stopped");
+            // A dropped tail has no following record for resynchronization.
+            // Like the live producer, supply that record before waiting again.
+            let head = flow.head.load(Ordering::Acquire);
+            if flow.last_gap.load(Ordering::Acquire) == head && flow.cut.load(Ordering::Acquire) < head {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_micros(20));
         }
         waited += waiting.elapsed();
@@ -545,6 +561,15 @@ fn drive(rows: &[Row], commits: Commits, slower: f64, twin: Option<Arc<Mutex<Opt
             eprintln!("{commits:?}: row {i}, {:.0} s, of them {:.0} s waiting for the learner, installs {}",
                 begun.elapsed().as_secs_f64(), waited.as_secs_f64(), lifecycle.study_status().installs);
         }
+    }
+    if drain {
+        let head = flow.head.load(Ordering::Acquire);
+        let cut = flow.cut.load(Ordering::Acquire);
+        let lost = flow.overflows.load(Ordering::Acquire);
+        eprintln!("learner head {head} cut {cut} dropped {lost}");
+        assert_eq!(head, engine.committed_watermark().0);
+        assert_eq!(head, cut);
+        assert_eq!(lost, 0);
     }
     outcome.installs = lifecycle.study_status().installs;
     let status = lifecycle.study_status();
@@ -574,14 +599,36 @@ fn recorded() -> Vec<Row> {
 #[test]
 #[ignore = "requires a recorded native stream in MM_NATIVE"]
 fn recorded_quotes_in_runs_teach_what_single_quotes_teach() {
+    compare_recording()
+}
+
+thread_local! { static BOUNDED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
+
+#[test]
+#[ignore = "isolated ETHUSDC twin learning with the receipt-window fit budget"]
+fn recorded_budgeted_twins() {
+    BOUNDED.set(true);
+    compare_recording();
+    BOUNDED.set(false);
+}
+
+fn compare_recording() {
     let rows = recorded();
     let slot = Arc::new(Mutex::new(None));
-    let outcome = drive(&rows, Commits::Single, 1., Some(Arc::clone(&slot)));
+    let _memory = crate::model_lifecycle::resource_pressure::recorded_study_memory();
+    let outcome = drive(&rows, Commits::Single, 1., Some(Arc::clone(&slot)), false);
     let mut twin = slot.lock().unwrap().take().unwrap();
     twin.close();
     twin.compare();
     eprintln!("rows {} installs {} runs {} quotes in runs {} fits {} published in runs {} comparisons {}", rows.len(), outcome.installs,
         twin.runs, twin.quotes, twin.fits, twin.published, twin.compared);
+    if twin.published == 0 {
+        let stats = statistics(&twin.single);
+        let public = &stats["public"];
+        for key in ["collected", "window_evicted", "fits_refused", "last_refusal", "parameter_publications"] {
+            eprintln!("{key} {}", public[key]);
+        }
+    }
     assert!(twin.runs > 0 && twin.fits > 0 && twin.published > 0);
 }
 
@@ -592,7 +639,7 @@ fn recorded_quotes_cost_per_frame() {
     // Measured time to that of the recording host.
     let slower = std::env::var("MM_SLOWER").map_or(1., |x| x.parse().unwrap());
     for commits in [Commits::Single, Commits::Runs, Commits::Single, Commits::Runs] {
-        let Outcome { mut delays, turns, installs } = drive(&rows, commits, slower, None);
+        let Outcome { mut delays, turns, installs } = drive(&rows, commits, slower, None, false);
         delays.sort_unstable();
         let at = |q: usize| delays[(delays.len() - 1) * q / 1000] as f64 / 1e6;
         let sum = |keep: &dyn Fn(&(u64, u64, bool)) -> bool| turns.iter().filter(|t| keep(t))
@@ -607,4 +654,29 @@ fn recorded_quotes_cost_per_frame() {
         let (ns, frames, _) = sum(&|t| !t.2);
         eprintln!("  other: {frames} frames, {:.1} us per frame", ns as f64 / 1e3 / frames as f64);
     }
+}
+
+/// Replay the host with the normal budget on every fit. The twin comparison
+/// additionally solves both reference fits synchronously without a deadline.
+#[test]
+#[ignore = "isolated ETHUSDC native stream, MM_NATIVE"]
+fn recorded_native_learning() {
+    check_native(false);
+}
+
+#[test]
+#[ignore = "isolated ETHUSDC full learning audit with producer backpressure"]
+fn recorded_native_lossless() {
+    check_native(true);
+}
+
+fn check_native(drain: bool) {
+    let rows = recorded();
+    let _memory = crate::model_lifecycle::resource_pressure::recorded_study_memory();
+    let outcome = drive(&rows, Commits::Single, 1., None, drain);
+    let processed: u64 = outcome.turns.iter().map(|turn| turn.1).sum();
+    assert_eq!(processed as usize, rows.len());
+    assert_eq!(outcome.delays.len(), rows.len());
+    assert!(outcome.installs > 0);
+    eprintln!("processed {processed} installs {}", outcome.installs);
 }

@@ -69,6 +69,9 @@ pub(crate) struct Realized {
     pending: BTreeMap<u64, Vec<FillOrigin>>,
     last: Option<(u64, u64, f64)>,
     started: Option<u64>,
+    // The current directional excursion is distinct from a flat-to-flat
+    // reporting interval. A restored balance has no invented inception.
+    directional_start: Option<u64>,
     durations: BTreeMap<u64, u64>,
     both: f64,
     best: f64,
@@ -79,6 +82,10 @@ pub(crate) struct Realized {
     inventory: f64,
 }
 impl Realized {
+    pub(super) fn directional_age(&self, now: u64) -> Option<u64> {
+        now.checked_sub(self.directional_start?)
+    }
+
     fn censor(&mut self) {
         self.report.censored_endpoints = self
             .report
@@ -202,6 +209,11 @@ impl Realized {
             }
         }
 
+        if after == 0 {
+            self.directional_start = None;
+        } else if position.signum() != after.signum() {
+            self.directional_start = Some(to);
+        }
         if position == 0 && after != 0 {
             self.started = Some(to);
         } else if position != 0 && after == 0 {
@@ -480,4 +492,17 @@ fn unmatched_receipt_records_only_observed_mid_displacement() {
     assert_eq!(row.mean_mid_move_ticks, Some(-1.));
 
 
+}
+
+#[test]
+fn directional_age_does_not_inherit_a_reversed_or_unknown_position() {
+    let mut r = Realized::default();
+    r.interval(0, 1, 2, 1, 1, [0; 2], None);
+    assert_eq!(r.directional_age(2), None);
+    r.interval(1, 2, 1, -1, 1, [0; 2], None);
+    r.interval(2, 3, -1, -3, 1, [0; 2], None);
+    assert_eq!(r.directional_age(7), Some(5));
+    assert_eq!(r.directional_age(1), None);
+    r.interval(3, 8, -3, 0, 1, [0; 2], None);
+    assert_eq!(r.directional_age(8), None);
 }

@@ -423,6 +423,31 @@ pub(super) struct FitJob {
     pub(super) deadline: Option<std::time::Instant>,
 }
 
+// Record which objective checkpoint first hit the receipt-window budget.
+// The paired test executes both fits independently, stopping at the same
+// checkpoint so OS scheduling alone cannot make two equal inputs diverge.
+#[cfg(test)]
+thread_local! {
+    static REFERENCE_CUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(super) fn paired_fits(a: FitJob, b: FitJob) -> [Result<Scored>; 2] {
+    assert_eq!(a.window_ns, b.window_ns);
+    let mut count = 0usize;
+    REFERENCE_CUT.set(Some(usize::MAX));
+    let first = a.with_budget().run(&mut || count += 1);
+    let cut = REFERENCE_CUT.replace(None).unwrap();
+    let mut other = 0usize;
+    let second = b.run(&mut || {
+        other += 1;
+        assert!(other <= count, "reference objective paths diverged");
+        REFERENCE_CUT.set(Some(cut.saturating_sub(other)));
+    });
+    REFERENCE_CUT.set(None);
+    assert_eq!(count, other);
+    [first, second]
+}
+
 impl FitJob {
     /// A fit may take at most as long as the window it reads spans: a law
     /// whose fit outlasts its evidence would be older than that evidence.
@@ -1498,11 +1523,19 @@ fn fit_public_market(
     // thread has a backlog.
     // It ends at its time budget, or when the host refuses memory, at its
     // best point.
+    #[cfg(test)]
+    let mut checks = 0usize;
     let mut stop = || {
         use mm_core::joint::numeric::Termination;
         between();
-        if cancelled.load(std::sync::atomic::Ordering::Acquire)
-            || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        let expired = deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
+        #[cfg(test)]
+        {
+            checks += 1;
+            if REFERENCE_CUT.get() == Some(0) { return Some(Termination::Deadline); }
+            if expired && REFERENCE_CUT.get().is_some() { REFERENCE_CUT.set(Some(checks)); }
+        }
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) || expired {
             return Some(Termination::Deadline);
         }
         super::resource_pressure::host_shortage().filter(|cause| !cause.is_cpu()).map(|_| Termination::ResourceRefused)

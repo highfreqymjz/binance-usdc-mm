@@ -606,3 +606,12 @@ fn boundary_display_is_not_an_entry_but_terminal_volume_is_recorded() {
     assert_eq!(observed.paths[0].sizes,[(1,[4,6])]);
     assert_eq!(observed.paths[0].prints,[(2,3)]);
 }
+
+#[cfg(test)]
+impl PublicServiceLearner {
+    pub(crate) fn retain_recent_spells(&mut self, count: usize) {
+        let keep = self.paths.chunk_by(|a,b| a.start_ms == b.start_ms)
+            .rev().take(count).map(|group| group.len()).sum::<usize>();
+        self.paths.drain(..self.paths.len()-keep);
+    }
+}

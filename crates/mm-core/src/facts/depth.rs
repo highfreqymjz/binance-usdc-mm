@@ -285,6 +285,25 @@ impl super::Levels {
             }
         }
     }
+    /// First occupied price reaching an inclusive quantity in touch order.
+    /// An empty book or a request past the last covered lot has no answer.
+    pub(crate) fn price_at_volume(&self, mut atoms: i128, descending: bool) -> Option<i64> {
+        if atoms <= 0 { return None; }
+        let mut node = self.map.0.as_deref()?;
+        loop {
+            let (first, last) = node.children(descending);
+            let ahead = volume(first);
+            if atoms <= ahead {
+                node = first.as_deref()?;
+            } else {
+                atoms -= ahead;
+                if atoms <= i128::from(node.size) { return Some(node.price); }
+                atoms -= i128::from(node.size);
+                node = last.as_deref()?;
+            }
+        }
+    }
+
     /// Boundary price and inclusive quantity at raw rank k, in touch order.
     pub(crate) fn prefix(&self, mut k: usize, descending: bool) -> Option<(i64, i128)> {
         if k == 0 || k > self.len() {
@@ -334,10 +353,14 @@ mod tests {
             if desc { rows.reverse(); }
             let mut total = 0i128;
             for (i, (&p, &q)) in rows.into_iter().enumerate() {
+                assert_eq!(tree.price_at_volume(total + 1, desc), Some(p));
                 total += i128::from(q);
+                assert_eq!(tree.price_at_volume(total, desc), Some(p));
                 assert_eq!(tree.rank(p, desc), Some((i + 1, q)));
                 assert_eq!(tree.prefix(i + 1, desc), Some((p, total)));
             }
+            assert_eq!(tree.price_at_volume(0, desc), None);
+            assert_eq!(tree.price_at_volume(total + 1, desc), None);
             assert_eq!(tree.prefix(ordered.len()+1, desc), None);
         }
     }

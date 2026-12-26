@@ -1,4 +1,5 @@
 pub mod fair;
+pub mod lifecycle;
 pub mod evaluation;
 pub mod quote;
 pub mod risk;
