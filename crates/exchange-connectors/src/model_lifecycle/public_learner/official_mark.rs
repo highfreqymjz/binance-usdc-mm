@@ -790,6 +790,9 @@ pub(in crate::model_lifecycle) struct AttributionCounts {
     /// Trades taken into an open node.
     observed: [u64; 2],
     path_only_prints: [u64; 2],
+    same_ms_reprices: u64,
+    unobserved_sizes: u64,
+    memory_interrupts: u64,
     /// Trades refused before a node, by reason (at most `REASONS` distinct
     /// reasons; the rest under "other").
     refused: std::collections::BTreeMap<String, u64>,
@@ -1347,6 +1350,27 @@ impl TradeImpacts {
             })
     }
 
+    fn queue_book(&mut self, ms:u64, bid:i64, ask:i64, quantities:Option<[i64;2]>) {
+        if self.last_best.is_some() {
+            // Book tickers in one exchange millisecond still have ordered
+            // native updates. Keep every external price and size. Never
+            // infer a fill from these moves; allocation needs a print.
+            // The separate mark below continues to flag a revised bucket.
+            if quantities.is_none() { self.attribution.unobserved_sizes+=1; }
+            if self.pending_moves.back().is_some_and(|x|x.0==ms && x.1!=[bid,ask]) {
+                self.attribution.same_ms_reprices+=1;
+            }
+            if self.pending_moves.try_reserve(1).is_ok() {
+                self.pending_moves.push_back((ms,[bid,ask],quantities,self.stamp));
+            } else {
+                self.pending_moves.clear();
+                self.pending_break=true;
+                self.identified_services_refused=self.identified_services_refused.saturating_add(1);
+            }
+        }
+        self.last_best = Some((bid, ask));
+    }
+
     /// One committed bookTicker at exchange time `ms`.
     fn observe_quote(&mut self, ticker: &mm_core::facts::Ticker, ms: Option<u64>, tick: i64, forgetting_rate: Option<f64>, price_only: bool) {
         if ms.zip(self.quote_ms).is_some_and(|(now, last)| now < last) {
@@ -1374,23 +1398,7 @@ impl TradeImpacts {
                 ms:ms.max(self.trade_ms.unwrap_or(ms)),age_ns,
                 book:mm_core::control::model::Book{best,shown}}
         });
-        if self.last_best.is_some() {
-            // Keep the visible size trajectory for entry ties. If price
-            // changed within the bucket, its intermediate FIFO is unknown.
-            let mut quantities=quantities;
-            if self.pending_moves.back().is_some_and(|x|x.0==ms && x.1!=[bid,ask]) {
-                while self.pending_moves.back().is_some_and(|x|x.0==ms){self.pending_moves.pop_back();}
-                quantities=None;
-            }
-            if self.pending_moves.try_reserve(1).is_ok() {
-                self.pending_moves.push_back((ms,[bid,ask],quantities,self.stamp));
-            } else {
-                self.pending_moves.clear();
-                self.pending_break=true;
-                self.identified_services_refused=self.identified_services_refused.saturating_add(1);
-            }
-        }
-        self.last_best = Some((bid, ask));
+        self.queue_book(ms,bid,ask,quantities);
         match self.quotes.back_mut() {
             Some(last) if last.0 == ms => {
                 if (last.1, last.2, last.3) != (bid, ask, quantities) {
@@ -1838,6 +1846,7 @@ impl TradeImpacts {
             // The trades already contributed to their frequencies. Drop the
             // incomplete association window without assigning it an outcome.
             self.attribution.discarded_open += self.open.len() as u64;
+            self.attribution.memory_interrupts+=1;
             self.attribution.discarded_memory += self.open.len() as u64;
             self.break_identification();
             self.censored_trade_ms = self.censored_trade_ms.max(self.trade_ms);
@@ -2934,6 +2943,29 @@ mod receipt_tests {
             joint_weight: 1., total_lots: 1, price: 10, ms: 100, receive_ns: 1, trade_id: 1, trade_ids: None,
         });
         x
+    }
+
+    #[test]
+    fn ordered_price_moves_in_one_bucket_do_not_invent_a_gap_or_a_fill() {
+        let mut x=TradeImpacts::default();
+        for (seq,ms,bid) in [(1,99,99),(2,100,100),(3,100,101),(4,101,102)] {
+            x.stamp=Stamp { sequence:seq,received:seq, ..Default::default() };
+            x.quote_ms=Some(ms);
+            x.queue_book(ms,bid,bid+1,Some([bid,4]));
+        }
+        assert_eq!(x.attribution.same_ms_reprices,1);
+        x.trade_ms=Some(100);
+        x.advance_watermark();
+        assert!(x.drain_identified_events().is_empty());
+        x.trade_ms=Some(101);
+        x.advance_watermark();
+        let events=x.drain_identified_events();
+        assert!(matches!(events.as_slice(),[
+            IdentifiedEvent::BestMoved{ms:100,best:[100,101],shown:Some([100,4]),stamp:Stamp{sequence:2,..}},
+            IdentifiedEvent::BestMoved{ms:100,best:[101,102],shown:Some([101,4]),stamp:Stamp{sequence:3,..}}
+        ]));
+        x.advance_watermark();
+        assert!(x.drain_identified_events().is_empty());
     }
 
     #[test]

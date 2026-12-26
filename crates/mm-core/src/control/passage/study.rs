@@ -117,6 +117,11 @@ struct Frozen {
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct Forward {
     available_cuts: usize,
+    retained_events: usize,
+    longest_sealed_ms: u64,
+    required_ns: Option<u64>,
+    complete_cuts: usize,
+    work_budget_ns: u64,
     published_cuts: usize,
     event_budget: Option<usize>,
     pending: Option<Frozen>,
@@ -150,6 +155,15 @@ impl Forward {
         // Always settle against uncompressed facts before choosing new representatives.
         self.settle(law);
         self.available_cuts = law.cuts.len();
+        self.retained_events = law.events.len();
+        self.work_budget_ns = budget_ns;
+        self.longest_sealed_ms = law.cuts.iter()
+            .map(|c| c.frontier_ms.saturating_sub(c.ms)).max().unwrap_or_default();
+        self.required_ns = model.and_then(|m| m.public_response.as_ref().ok())
+            .and_then(|r| support_ns(r.maximum_seconds).ok());
+        self.complete_cuts = self.required_ns.map_or(0, |end| law.cuts.iter()
+            .filter(|c| c.ms.checked_add(end / 1_000_000).is_some_and(|last| last < c.frontier_ms))
+            .count());
         self.event_budget = None;
         if let Some(model) = model
             && let Ok(response) = &model.public_response
