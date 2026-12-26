@@ -19,6 +19,11 @@ pub(in crate::joint) struct BatchScore {
 }
 
 impl BatchScore {
+    // Same factor and tolerance as the covariance certificate.
+    pub(in crate::joint) fn full_information(&self) -> bool {
+        Qr::full_rank(&self.factor, self.gradient.len())
+    }
+
     // Project the accepted joint Fisher onto log scales, log caps and log decays.
     // In factor coordinates the shape pullback B is diagonal on the
     // shape columns. Store B' G^+ B and the nonzero rows of P_null B.
@@ -33,7 +38,7 @@ impl BatchScore {
         let mut jac = self.jacobian.clone();
         jac.resize(2 * jac.len() + self.bases, -1.);
         let mut covariance = vec![vec![0.; jac.len()]; jac.len()];
-        let basis = (!Qr::full_rank(&self.factor, d))
+        let basis = (!self.full_information())
             .then(|| crate::joint::online::Identified::new(&self.factor, d));
         self.final_rank = basis.as_ref().map_or(d, |b| b.rank());
         let mut null = vec![vec![0.; jac.len()]; if basis.is_some() { d } else { 0 }];

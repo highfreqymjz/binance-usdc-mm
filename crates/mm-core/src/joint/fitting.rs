@@ -620,14 +620,20 @@ pub fn fit_hawkes_batches(
                 && value.is_finite() && value < best - resolution * best.abs()
             {
                 if step != 1. {
-                    score.reset(&trial, &scale_support);
-                    let checked = nll(&law, Some(&mut score))?;
+                    trial_score.reset(&trial, &scale_support);
+                    let checked = nll(&law, Some(&mut trial_score))?;
                     if checked != value {
                         return Err("inconsistent likelihood on accepted backtrack".into());
                     }
                 }
+                // A likelihood gain cannot replace an improved identifiable
+                // fit with a singular one. Never certify the initial seed by
+                // this rule. Keep the parameters and factor from the same cut.
+                if best < initial && score.full_information() && !trial_score.full_information() {
+                    break 'fisher Termination::Stalled;
+                }
                 std::mem::swap(&mut start, &mut trial);
-                if step == 1. { std::mem::swap(&mut score, &mut trial_score); }
+                std::mem::swap(&mut score, &mut trial_score);
                 parameters = law;
                 best = value;
                 continue 'fisher;
