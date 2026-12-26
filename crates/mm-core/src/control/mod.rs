@@ -3,6 +3,7 @@ pub mod evaluation;
 pub mod quote;
 pub mod risk;
 mod passage;
+pub use passage::study::{Forward,Origin};
 
 pub mod condition;
 pub mod execution;

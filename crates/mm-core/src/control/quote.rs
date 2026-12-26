@@ -56,6 +56,24 @@ fn revalidation_never_reprices_or_enlarges_the_signed_order() {
     assert!(!Side::Withdraw.covers(Side::Hold));
 }
 
+/// Conditional means in the reported timing/rank scenario. Cash and
+/// terminal mark are tick-lots. Risk is a preference, not an expense.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ActionAccount {
+    pub centered_cash: f64,
+    pub terminal_mark: f64,
+    pub risk: f64,
+    pub hold_score: f64,
+    pub absolute_residual_lots: f64,
+    pub inventory_squared_seconds: f64,
+    pub fills: [f64; 2],
+    pub fill_mid_move: [f64; 2],
+    pub open_probability: [f64; 2],
+    pub pending_probability: [f64; 2],
+    pub late_support: [bool; 2],
+    pub commands_first: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -72,11 +90,12 @@ pub struct Target {
     pub sides: [Side; 2],
     /// Preserve both economic targets for deferred revalidation.
     pub deferred: [Option<String>; 2],
-    /// Tick-lots per common price spell. Index = bid + 3*ask.
+    /// Tick-lots over one common finite horizon. Index = bid + 3*ask.
     /// Digits: 0 withdraw/empty, 1 keep, 2 submit/amend.
-    /// Relative to the own orders alone that rest or close inside the
-    /// external spread, at the worst of their fills, else to no order.
+    /// Relative to holding initial stock through the same window.
     pub action_values: [Option<f64>; 9],
+    #[serde(default)]
+    pub action_accounts: [Option<ActionAccount>; 9],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -503,6 +522,7 @@ pub(crate) fn target(
     model: &super::model::Model,
     (fair, integrals): (Fair, super::fair::Integrals),
     signed: Option<([i64; 2], [Option<i64>; 2])>,
+    work:Option<&super::inventory::ResourceLimitedWork>,
 ) -> Result<Target> {
     let clock = super::fair::ServiceClock::new(i, model, &fair, integrals)?;
     let q = i.inventory_lots;
@@ -815,34 +835,41 @@ pub(crate) fn target(
     });
     let minimum = [0, 1].map(|s| minimum_lots[s].map_or(0, |m| (m - held[s]).max(0).min(add[s])));
     let release = [0, 1].map(|s| (closing[s] - held[s]).max(0).min(add[s]));
-    use super::passage::{exit::Tape, paired};
-    let tape = std::cell::OnceCell::new();
-    let service_tape = || {
-        tape.get_or_init(|| {
-            Tape::published(
-                clock.paths?,
-                clock.restart_ns,
-                rules.max_quantity / lot,
-                fair.inventory_horizon_ns,
-            )
-        })
-        .as_ref()
+    use super::passage::{exit::Policy, paired};
+    let exit_size=|_side:usize,price:i64,reduce:i64| {
+        let atoms=price.checked_mul(tick)?;
+        if atoms<=0 || atoms<rules.min_price || (rules.max_price>0 && atoms>rules.max_price) {return None;}
+        if let Some(band)=&i.contract.price_band {
+            let [lo,hi]=band.quote_bounds(i.official_mark).ok()?;
+            if !(lo..=hi).contains(&i128::from(atoms)) {return None;}
+        }
+        let n=reduce.min(rules.max_quantity/lot).min(i64::from(c.maximum_gross_lots));
+        (n>=i.contract.minimum_maker_lots(atoms,reduce).ok()?).then_some(n)
     };
-
-    // Value from the mid, not the forecast price. A path's J+K is the whole
-    // later mid move, including the part its own state predicted. That part
-    // is not recorded, so adding today's forecast would count it twice.
-    let edge = |s: usize, price: i64, width: f64| [1., -1.][s] * (fair.mid - price as f64) - width;
+    let service_tape=|| {
+        let law=clock.paths?;
+        let current=super::model::Book {best:[i.touch.bid_ticks,i.touch.ask_ticks],shown:i.touch.depth_lots};
+        if !current.valid() || !law.cuts.iter().any(|cut|cut.book.spread()==current.spread()
+            && law.window(*cut,fair.inventory_horizon_ns).is_some()) {return None;}
+        let policy=Policy{
+            switch_ns:fair.horizon_ns,end_ns:fair.inventory_horizon_ns,
+            post_ns:clock.post_ns.filter(|_|i.request_headroom>0),
+            cancel_ns:clock.cancel_ns.filter(|_|i.cancel_allowed),
+            report_ns:clock.post_ns.unwrap_or(fair.inventory_horizon_ns),
+            rates:[0,1].map(|s|risk[s].inventory_cost_rate),
+            current,size:&exit_size,commands_first:false,bucket_end:false,through:true,
+        };
+        Some(paired::Tape{law,policy,work})
+    };
     let resting = [0, 1].map(|s| {
         let o = old[s]?;
-        let edge = edge(s, o.price_ticks, keep[s].required_width());
         Some(if fair.partial_depth {
             Err(Eligibility::DisplayUncertain)
         } else {
             match super::risk::distance(i, s, o.price_ticks) {
                 None => paired::Leg::unserved(held[s]).ok_or(Eligibility::ValuationFailed),
                 Some(d) if !super::risk::ranked(i, s, d) => Err(Eligibility::DepthUnaligned),
-                Some(d) => paired::Leg::resting(o, fair.inventory_horizon_ns, d, held[s], edge)
+                Some(_) => paired::Leg::resting(o, held[s])
                     .and_then(|mut leg| {
                         if o.unsettled_rank() {
                             leg.pending_rank(o.same_level_ahead_lots?)?;
@@ -868,19 +895,7 @@ pub(crate) fn target(
                 .ok_or(level.err().unwrap_or(Eligibility::DisplayUncertain))?,
             (None, level) => level?,
         };
-        // Only a fitted level has a law for its queue up to the arrival.
-        let fitted = row.filter(|row| row.release[s].is_some());
-        paired::Leg::planned(
-            clock.delays[s],
-            fair.inventory_horizon_ns,
-            |t| match fitted {
-                Some(row) => clock.depth_at(row, s, t),
-                None => Some(external as f64),
-            },
-            d,
-            lots,
-            edge(s, price, risk[s].required_width()),
-        )
+        paired::Leg::planned(clock.delays[s],external,price,lots)
         .ok_or(Eligibility::QueueUnidentified)
     };
     let score_orders = |actions: [Side; 2]| -> std::result::Result<ScoreTable, [Eligibility; 2]> {
@@ -894,6 +909,7 @@ pub(crate) fn target(
                     || (id / 3 == 2 && !matches!(actions[1], Side::Quote { .. }))
                 {
                     *x = None;
+                    table.accounts[id] = None;
                 }
             }
             return Ok(table);
@@ -928,14 +944,9 @@ pub(crate) fn target(
                 cancel_ns: clock.cancel_ns,
             }
         });
-        let values = paired::values(
-            tape,
-            choices,
-            q,
-            [0, 1].map(|s| risk[s].inventory_cost_rate),
-        )
+        let (values,accounts) = paired::evaluate(&tape,choices,q)
         .ok_or([Eligibility::ValuationFailed; 2])?;
-        let table = ScoreTable { values, unvalued };
+        let table = ScoreTable { values, accounts, unvalued };
         evaluated.set(Some((actions, table)));
         Ok(table)
     };
@@ -1057,6 +1068,7 @@ pub(crate) fn target(
     // A retained order can only be withdrawn. Recheck the peer whenever
     // its proposed reverse quantity changes, without an iteration cutoff.
     let mut action_values = [None; 9];
+    let mut action_accounts = [None; 9];
     // An order inside the spread has no value to compare its withdrawal with.
     let withdrawable = [0, 1].map(|s| {
         i.cancel_allowed
@@ -1151,6 +1163,7 @@ pub(crate) fn target(
         let table = score_orders(sides);
         let scores = table.map_or([None; 9], |t| t.values);
         action_values = scores;
+        action_accounts = table.map_or([None;9], |t| t.accounts);
         let best = select_actions(
             scores,
             held.map(|n| usize::from(n > 0)),
@@ -1191,6 +1204,7 @@ pub(crate) fn target(
     Ok(Target {
         deferred: [None, None],
         action_values,
+        action_accounts,
         price_ticks: prices,
         size_lots: size,
         renewal_lots,
@@ -1207,6 +1221,7 @@ pub(crate) fn target(
 
 #[derive(Clone, Copy)]
 struct ScoreTable {
+    accounts: [Option<ActionAccount>;9],
     values: super::passage::paired::Scores,
     /// Why a proposed quote of each side has no value.
     unvalued: [Option<Eligibility>; 2],
@@ -1219,7 +1234,7 @@ fn refusal(
     base: [usize; 2],
     quoted: bool,
 ) -> Eligibility {
-    let ScoreTable { values, unvalued } = match table {
+    let ScoreTable { values, unvalued, .. } = match table {
         Ok(table) => table,
         Err(fault) => return fault[s],
     };
@@ -1241,51 +1256,8 @@ fn refusal(
 }
 
 #[test]
-fn an_order_inside_the_spread_never_refuses_a_positive_peer() {
-    use super::passage::{Passage, exit::Tape, paired::{Choices, Leg, values}};
-    let row = |start_ms, side, movement: i64, prints| super::model::ServicePath {
-        side, prints, start_ms,
-        best: [100, 101],
-        shown: Some([2, 2]),
-        sizes: vec![],
-        distance: 0,
-        duration_ms: 10,
-        continuation_ms: 20,
-        jump_twice: 2 * movement,
-        continuation_twice: 0,
-        weight: 1.,
-    };
-    let score = |rows: Vec<_>, legs, q| {
-        let paths: std::sync::Arc<[super::model::ServicePath]> = rows.into();
-        values(&Tape::published(&paths, [Some(0); 2], 3, 1_000_000_000).unwrap(), legs, q, [0.; 2]).unwrap()
-    };
-    let served = || Passage::linear(0., 1., 0, 100_000_000).leg(0, 1, 0.5);
-    // The spell that moves against the resting bid prints nothing.
-    let rows = || vec![row(100, 0, -1, vec![]), row(200, 1, 0, vec![(3, 9)])];
-    let bid = Choices { old: Leg::unserved(3), new: None, cancel_ns: Some(0) };
-    let ask = Choices { old: None, new: served(), cancel_ns: Some(0) };
-    let v = score(rows(), [bid, ask], 0);
-    assert_eq!((v[0], v[1], v[6], v[7]), (Some(0.), Some(0.), Some(0.25), Some(0.25)));
-    let sides = [Side::Hold, Side::Quote { price: 101, lots: 1 }];
-    let (base, allow) = action_set(sides, [3, 0], [0; 2], [true, false], [false, true]);
-    assert_eq!(select_actions(v, [1, 0], base, allow, 0), [1, 2]);
-    // The same ask at a loss stays refused.
-    let bid = Choices { old: Leg::unserved(3), new: None, cancel_ns: Some(0) };
-    let ask = Choices { old: None, new: Passage::linear(0., 1., 0, 100_000_000).leg(0, 1, -0.5), cancel_ns: Some(0) };
-    assert_eq!(select_actions(score(rows(), [bid, ask], 0), [1, 0], base, allow, 0), [1, 0]);
-    // A closing ask inside the spread leaves an opening bid comparable.
-    let bid = Choices { old: None, new: served(), cancel_ns: Some(0) };
-    let ask = Choices { old: None, new: Leg::unserved(1), cancel_ns: Some(0) };
-    let v = score(vec![row(100, 0, 0, vec![(3, 9)])], [bid, ask], 1);
-    assert_eq!((v[0], v[2], v[6], v[8]), (Some(0.), Some(0.5), Some(0.), Some(0.5)));
-    let sides = [Side::Quote { price: 100, lots: 1 }, Side::Quote { price: 100, lots: 1 }];
-    let (base, allow) = action_set(sides, [0; 2], [0, 1], [false; 2], [true; 2]);
-    assert_eq!((base, select_actions(v, [0; 2], base, allow, 1)), ([0, 2], [2, 2]));
-}
-
-#[test]
 fn each_refusal_names_one_cause_on_the_side_that_has_it() {
-    let mut table = ScoreTable { values: [None; 9], unvalued: [Some(Eligibility::InsideSpread), None] };
+    let mut table = ScoreTable { values: [None; 9], accounts:[None;9], unvalued: [Some(Eligibility::InsideSpread), None] };
     table.values[0] = Some(0.);
     table.values[6] = Some(1.);
     // An inside bid leaves the ask valued and selectable.
@@ -1326,85 +1298,4 @@ fn action_set(
         ]
     });
     (base, allow)
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires audited ETHUSDC wire10.tsv"]
-fn recorded_service_to_joint_action() {
-    use crate::joint::service_base::PublicServiceLearner;
-    use std::collections::BTreeMap;
-    // Only a closed historical tape. Equal-ms prints at the boundary are
-    // ambiguous in paired::values. No hypothetical fill feeds the next cut.
-    let raw=std::fs::read_to_string(std::env::var("ETH_WIRE").unwrap()).unwrap();
-    let atoms=|s:&str,n:usize| {
-        let (a,b)=s.split_once('.').unwrap_or((s,""));
-        assert!(b.len()<=n);
-        format!("{a}{b:0<n$}").parse::<i64>().unwrap()
-    };
-    let mut events=BTreeMap::<u64,(Vec<_>,Vec<_>)>::new();
-    for line in raw.lines() {
-        let f:Vec<_>=line.split_whitespace().collect();
-        let ms=f[2].parse().unwrap();
-        match f[3] {
-            "bookTicker"=>events.entry(ms).or_default().1.push((
-                [atoms(f[4],2),atoms(f[5],2)],[atoms(f[6],3),atoms(f[7],3)])),
-            "aggTrade"=>{
-                let lots=atoms(f[11],3);
-                if lots>0 { events.entry(ms).or_default().0.push((usize::from(f[8]=="0"),atoms(f[9],2),lots)); }
-            }
-            _=>{}
-        }
-    }
-    let replay=|| {
-        let mut learner=PublicServiceLearner::default();
-        for (&ms,(trades,books)) in &events {
-            for &(s,px,n) in trades {learner.print(ms,s,px,n).unwrap();}
-            for &(best,shown) in books {learner.move_book(ms,best,Some(shown),ms*1_000_000).unwrap();}
-        }
-        let law=learner.law();
-        replay_actions(&law)
-    };
-    assert_eq!(replay(),replay());
-}
-
-#[test]
-#[ignore = "requires frozen public service from a completed ETHUSDC run"]
-fn installed_service_to_joint_action() {
-    let bytes=std::fs::read(std::env::var("ETH_SERVICE").unwrap()).unwrap();
-    let replay=|| replay_actions(&serde_json::from_slice(&bytes).unwrap());
-    assert_eq!(replay(),replay());
-}
-
-#[cfg(test)]
-fn replay_actions(law:&super::model::PublicServiceLaw)->Vec<([u64;9],[usize;2])> {
-    use super::passage::{Passage,exit::Tape,paired};
-    use std::time::Instant;
-        law.validate().unwrap();
-        let p=&law.paths;
-        assert!(p.iter().any(|a|!a.prints.is_empty()));
-        let cap=p.iter().flat_map(|x|x.prints.iter().map(|v|v.1)).max().unwrap();
-        let span=(p.last().unwrap().start_ms-p[0].start_ms)*1_000_000;
-        let tape=Tape::published(p,[Some(0);2],cap,span).unwrap();
-        let mut result=Vec::new();
-        // Fixed fixtures exercise the actual selector with both old/new legs.
-        // Unit inventory and unit rate are test units only.
-        for q in [-1,0,1] {
-            let sides=[0,1].map(|s| Side::Quote{price:p[0].best[s],lots:1});
-            let (base,allow)=action_set(sides,[1;2],[0;2],[true;2],[true;2]);
-            let choices=[0,1].map(|s| {
-                let depth=p[0].shown.unwrap()[s];
-                let existing=Passage::resting_fixture(span);
-                let fresh=Passage::linear(depth as f64,1.,0,span);
-                let edge=(p[0].best[1]-p[0].best[0]) as f64/2.;
-                paired::Choices{old:existing.leg(0,1,edge),new:fresh.leg(0,1,edge),cancel_ns:Some(0)}
-            });
-            let start=Instant::now();
-            let values=paired::values(&tape,choices,q,[1.;2]).unwrap();
-            assert!(values.iter().all(|v|v.is_some_and(f64::is_finite)));
-            let selected=select_actions(values,[1;2],base,allow,usize::from(q>0));
-            println!("paths={} q={q} selected={selected:?} elapsed={:?}",p.len(),start.elapsed());
-            result.push((values.map(|x|x.unwrap().to_bits()),selected));
-        }
-        result
 }

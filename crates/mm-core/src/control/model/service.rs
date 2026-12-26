@@ -2,12 +2,12 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-/// Observed service during completed best-price stays.
+/// Independent FIFO observations and a shared event tape for joint valuation.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicServiceLaw {
     pub cells: Vec<PublicServiceCell>,
-    pub paths: std::sync::Arc<[ServicePath]>,
+    pub paths: std::sync::Arc<ResidualLaw>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,63 +23,127 @@ pub struct PublicServiceCell {
     pub effective_blocks: f64,
 }
 
-/// One completed public price spell, followed to the next distinct move.
-/// The last millisecond is ambiguous. Its prints provide a volume interval.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Book {
+    pub best: [i64; 2],
+    pub shown: [i64; 2],
+}
+
+impl Book {
+    pub(crate) fn valid(self) -> bool {
+        self.best[0] > 0 && self.best[1] > self.best[0] && self.shown.iter().all(|&n| n > 0)
+    }
+    pub fn spread(self) -> i64 {
+        self.best[1] - self.best[0]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Change {
+    Book(Book),
+    Print { side: usize, price: i64, lots: i64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ServiceEvent {
+    pub ms: u64,
+    pub received: u64,
+    pub sequence: u64,
+    pub change: Change,
+    pub decay: f64,
+    pub run: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Cut {
+    pub ms: u64,
+    pub received: u64,
+    pub sequence: u64,
+    pub book: Book,
+    pub age_ns: u64,
+    pub decay: f64,
+    pub from: usize,
+    pub until: usize,
+    pub frontier_ms: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ServicePath {
-    pub start_ms: u64,
-    pub best: [i64;2],
-    pub shown: Option<[i64;2]>,
-    /// Same-price display changes on the unique anchor only.
-    pub sizes: Vec<(u64,[i64;2])>,
-    pub continuation_ms: u64,
-    pub side: usize,
-    pub distance: i64,
-    pub duration_ms: u64,
-    pub prints: Vec<(u64, i64)>,
-    pub jump_twice: i64,
-    pub continuation_twice: i64,
-    pub weight: f64,
+pub struct ResidualLaw {
+    pub horizon_ns: Option<u64>,
+    pub events: Vec<ServiceEvent>,
+    pub cuts: Vec<Cut>,
+    pub mean_life_ns: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Window<'a> {
+    pub start: Cut,
+    pub events: &'a [ServiceEvent],
+}
+
+impl Window<'_> {
+    pub fn future(&self) -> impl Iterator<Item = &ServiceEvent> {
+        self.events
+            .iter()
+            .filter(|e| e.sequence > self.start.sequence)
+    }
+    pub fn match_ns(&self, e: &ServiceEvent) -> u64 {
+        e.ms.saturating_sub(self.start.ms).saturating_mul(1_000_000)
+    }
+    pub fn visible_ns(&self, e: &ServiceEvent) -> u64 {
+        e.received
+            .saturating_sub(self.start.received)
+            .max(self.match_ns(e))
+    }
+}
+
+impl ResidualLaw {
+    pub fn window(&self, start: Cut, end_ns: u64) -> Option<Window<'_>> {
+        if self.horizon_ns.is_some_and(|h| h != end_ns) {
+            return None;
+        }
+        let last = start.ms.checked_add(end_ns / 1_000_000)?;
+        if last >= start.frontier_ms {
+            return None;
+        }
+        let events = self.events.get(start.from..start.until)?;
+        let n = events.partition_point(|e| e.ms <= last);
+        Some(Window {
+            start,
+            events: &events[..n],
+        })
+    }
+    pub(crate) fn valid(&self) -> bool {
+        self.mean_life_ns.is_none_or(|m| m > 0. && m.is_finite())
+            && self
+                .events
+                .windows(2)
+                .all(|w| (w[0].run, w[0].ms) <= (w[1].run, w[1].ms))
+            && self.events.iter().all(|e| {
+                e.decay.is_finite()
+                    && match e.change {
+                        Change::Book(b) => b.valid(),
+                        Change::Print { side, price, lots } => side < 2 && price > 0 && lots > 0,
+                    }
+            })
+            && self.cuts.iter().all(|c| {
+                c.book.valid()
+                    && c.decay.is_finite()
+                    && c.ms < c.frontier_ms
+                    && self.events.get(c.from..c.until).is_some_and(|span| {
+                        span.is_empty()
+                            || (span[0].run == span.last().unwrap().run
+                                && span.last().unwrap().ms < c.frontier_ms)
+                    })
+            })
+    }
 }
 
 impl PublicServiceLaw {
     pub fn validate(&self) -> Result<()> {
-        if self.paths.iter().any(|p| {
-            p.best[0]<=0 || p.best[0]>=p.best[1] || p.shown.is_some_and(|d|d.contains(&0)||d.iter().any(|v|*v<0))
-                || p.side > 1
-                || p.distance < 0
-                || (!p.sizes.is_empty() && (p.side,p.distance)!=(0,0))
-                || p.sizes.iter().any(|(t,d)|*t>=p.duration_ms||d.iter().any(|x|*x<=0))
-                || p.sizes.windows(2).any(|w|w[0].0>w[1].0)
-                || p.duration_ms == 0
-                || !p.weight.is_finite()
-                || p.weight <= 0.
-                || p.continuation_ms == 0
-                || p.start_ms.checked_add(p.duration_ms).and_then(|t| t.checked_add(p.continuation_ms)).is_none()
-                || (p.prints.is_empty() && (p.side, p.distance) != (0, 0))
-                || p.prints
-                    .iter()
-                    .any(|&(t, v)| t == 0 || t > p.duration_ms || v <= 0)
-                || p.prints.windows(2).any(|w| w[0].0 > w[1].0)
-                || p.prints
-                    .iter()
-                    .try_fold(0i64, |a, x| a.checked_add(x.1))
-                    .is_none()
-        }) {
-            return Err("invalid cumulative service path".into());
-        }
-        let mut end = None;
-        for spell in self.paths.chunk_by(|a,b| a.start_ms == b.start_ms) {
-            let head = &spell[0];
-            if (head.side, head.distance) != (0, 0)
-                || end.is_some_and(|t| head.start_ms < t)
-                || spell.windows(2).any(|w| (w[0].side,w[0].distance) >= (w[1].side,w[1].distance))
-                || spell.iter().any(|p| p.best!=head.best || p.shown!=head.shown || p.duration_ms != head.duration_ms
-                    || p.continuation_ms != head.continuation_ms || p.weight != head.weight
-                    || p.jump_twice != head.jump_twice || p.continuation_twice != head.continuation_twice)
-            { return Err("inconsistent joint service spell".into()); }
-            end = Some(head.start_ms + head.duration_ms);
+        if !self.paths.valid() {
+            return Err("invalid residual service tape".into());
         }
         if self.cells.windows(2).any(|pair| {
             (pair[0].side, pair[0].distance_ticks, pair[0].ordinary_lots)

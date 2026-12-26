@@ -1,6 +1,16 @@
 # 实施状态
 
-## 2026-12-24　研究复核与估值修正（当前交接）
+## 2026-12-26　库存续值和剩余联合分布（当前交接）
+
+**生产资格 NotVerified。** 基线 `77408751a735404af79b8fe7f56bcbfe039ae9e8`。源码及规范树 `30c90b10086112586eb8c55ae823d831113d7a12`，本交接记录所在提交即交付版本。没有部署、发单、历史行情回放或账户变更。没有核对东京主机实际 SHA。
+
+- 从 `control/quote.rs::target` 进入 `passage/paired.rs::evaluate` 和 `exit.rs::value_once`。沿用单目标和至多九个动作，按同一 T 结算，单独输出中心现金、终值、风险和持有基准。撤改前原单仍能成交，保留触价反向单的队前和余量。删除两跳等待、尾段重新起排、逐手库存数组和重复宽度扣减。手算反例中保留减重排为 +4.10 或 −1.91 tick·手。
+- 从 `public_learner/official_mark.rs` 的封口序列进入 `joint/service_base/residual.rs`，在发布时生成按提交顺序的剩余窗口。初版以最新可见撮合毫秒映射起点，按同毫秒首尾两种顺序估值，私人时延以规划时钟近似。深档持续排位、前排撤销和订单冲击仍不能从公开 BBO 唯一识别。模型格式 110，旧价格段模型不兼容。未修改账本、WAL、保护和发送授权，未迁移旧实例。
+- `public-learner.json` 的 `public_service.residual_forward` 给出可用切面数、发布数、估算工作预算、冻结预测和成熟损失。核对同一批成熟窗口的 `squared_error_base` 与 `squared_error_kernel`，除以 `matured` 得各自均方误差。零样本无结论。此探针固定双侧触价单至 T，仅评估公开代理。条件核不参与生产排序。实机耗时、预算压缩导致的动作翻转、条件核前瞻增量及实际退出收益均未验证。
+
+本次在 Linux x86_64、Rust 1.101.0 执行 `cargo check --workspace --locked`、`cargo test --workspace --locked -j 1` 和 `cargo build --release --workspace --locked -j 1`，全部通过。核心 189、连接层 76、订单竞态 2，共 267 项通过，0 失败。7 项依赖历史录制的测试未运行。并发编译曾被 SIGKILL，改为串行完成，未修改编译配置。这些结果没有覆盖东京实机时延、私人队列真实性或收益。
+
+## 2026-12-24　研究复核与估值修正
 
 **没有报价规则证明退出后净收益为正，生产资格 NotVerified，未部署，未启动实盘。** 依据见[研究复核结论](../research/CONCLUSIONS.md)。合约范围现为 ETHUSDC。东京主机上没有 mm 服务单元在运行，只跑过不连账户的只读研究。
 
