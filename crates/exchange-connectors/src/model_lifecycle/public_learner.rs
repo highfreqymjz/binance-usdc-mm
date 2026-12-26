@@ -1083,7 +1083,7 @@ impl PublicState {
             // Allow new evidence into a deficient batch, within the existing
             // memory bound. A fixed-length suffix can repeat the same rank
             // deficit indefinitely even after many fresh packets.
-            read = read.min(span.max((self.fit_read as usize).saturating_add(self.fresh_packets)));
+            read = read.min(span.max((self.fit_read as usize).saturating_add(self.fit_read as usize)));
             let mut skip = self.held-read;
             while skip != 0 {
                 let head = runs.front()?;
@@ -1185,8 +1185,14 @@ impl PublicState {
                 return;
             };
             let expected = self.requested_channels;
-            if expected > self.last_tick() * 6 && deficient_shape(&e.shape_null) {
-                self.refuse_fit("wider fit has unidentified shape; retaining incumbent".into());
+            // A new basis must be installed before its controller can be
+            // built. Reject unidentifiable replacements here, never wait
+            // for a control bound to a not-yet-installed basis.
+            if deficient_shape(&e.shape_null) {
+                if self.repair_packets.is_some() {
+                    self.repair_packets = Some(e.train_packets);
+                }
+                self.refuse_fit("replacement fit has unidentified shape; retaining incumbent".into());
                 return;
             }
             if self.repair_packets.is_some() {
