@@ -751,6 +751,19 @@ impl Lifecycle {
             self.status.refusal = Some("new basis awaits settled execution, reconciliation or qualification".into());
             return Ok(());
         }
+        // A basis change clears the installed control. Do not create an
+        // avoidable gap while the old bundle still covers actual obligations.
+        // Never extend validity or transfer a snapshot across model hashes.
+        if replacing && engine.state().model_cuts_verified()
+            && engine.state().control_cuts_verified()
+            && Self::covers_obligations(engine.state(), now_ns)
+            && !snapshot.as_ref().is_some_and(|s|
+                s.model_sha256.as_str() == model_sha256.as_str() && s.covers(now_ns)
+                && engine.state().check_continuation_obligations(&s.continuation, now_ns).is_ok())
+        {
+            self.status.refusal = Some("basis change awaits a matching control while current bundle serves".into());
+            return Ok(());
+        }
         match installed.filter(|_| !replacing) {
             None => {
                 if engine.state().model_fault.is_some() {

@@ -540,6 +540,19 @@ fn fisher_bytes(last_tick: usize) -> usize {
     dimension.saturating_pow(2).saturating_mul(size_of::<f64>())
 }
 
+// The neighbour is observed immediately, but the first model must earn
+// its support on the touch before spending information on deeper rows.
+fn fit_levels(qualified: bool, width: usize, wider: bool) -> usize {
+    if qualified { width + usize::from(wider) } else { 1 }
+}
+
+#[test]
+fn identify_touch_before_growing() {
+    assert_eq!(fit_levels(false, 1, true), 1);
+    assert_eq!(fit_levels(true, 1, false), 1);
+    assert_eq!(fit_levels(true, 1, true), 2);
+}
+
 fn deficient_shape(rows: &[Vec<f64>]) -> bool {
     let Some(row) = rows.first() else { return false };
     let resolution = rows.len().max(row.len()) as f64 * f64::EPSILON;
@@ -1039,7 +1052,7 @@ impl PublicState {
         let width = self.last_tick();
         let supported = self.window_channels.chunks_exact(6)
             .take_while(|row| !row.contains(&0)).count();
-        let wider = self.frontier_trade == [true;2] && supported > width && self.frontier_fits;
+        let wider = self.qualified && self.repair_packets.is_none() && self.frontier_trade == [true;2] && supported > width && self.frontier_fits;
         let repairing = !wider && self.repair_trade == [true;2] && supported >= width
             && self.repair_packets.is_some_and(|n| self.fresh_packets >= n);
         let expanding = self.qualified && (wider || repairing);
@@ -1059,7 +1072,7 @@ impl PublicState {
         let last = self.runs.iter().rev().find_map(|run| run.events.back())?;
         if next <= last.end { return None; }
         let (sequence, hash) = self.position?;
-        let target=if repairing {width} else if self.qualified {width+1} else {supported.min(width+1)};
+        let target = fit_levels(self.qualified, width, wider);
         // Preserve the previous measured span and support for every requested row.
         // Trim the fit snapshot only. Rare frontier trades stay observable.
         let mut runs = self.runs.clone();
@@ -1067,7 +1080,10 @@ impl PublicState {
         if repairing && self.fit_read > 0 {
             let span=support_span(runs.iter().rev().flat_map(|r|r.events.iter().rev())
                 .map(|event|event.marks.iter().filter_map(|(kind,_)|kind.ladder_index())),target*6)?;
-            read=read.min(span.max(self.fit_read as usize));
+            // Allow new evidence into a deficient batch, within the existing
+            // memory bound. A fixed-length suffix can repeat the same rank
+            // deficit indefinitely even after many fresh packets.
+            read = read.min(span.max((self.fit_read as usize).saturating_add(self.fresh_packets)));
             let mut skip = self.held-read;
             while skip != 0 {
                 let head = runs.front()?;
@@ -1169,6 +1185,10 @@ impl PublicState {
                 return;
             };
             let expected = self.requested_channels;
+            if expected > self.last_tick() * 6 && deficient_shape(&e.shape_null) {
+                self.refuse_fit("wider fit has unidentified shape; retaining incumbent".into());
+                return;
+            }
             if self.repair_packets.is_some() {
                 self.repair_packets=Some(e.train_packets);
             }
